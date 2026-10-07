@@ -60,6 +60,7 @@
   "tests/runner/transports/ws_tunnel/test_transport.py": 2,
   "tests/runtime/harnesses/test_process_manager.py": 2,
   "tests/runtime/harnesses/test_scaffold_policy_evaluation.py": 1,
+  "tests/server/integration/test_cursor_receipt_epoch_clear_e2e.py": 1,
   "tests/server/integration/test_host_session_binding.py": 2,
   "tests/server/integration/test_hosts_create_directory.py": 1,
   "tests/server/integration/test_hosts_filesystem.py": 1,

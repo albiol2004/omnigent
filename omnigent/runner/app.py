@@ -9044,9 +9044,9 @@ def create_runner_app(
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
             _cancel_claude_prompt_waiter(conversation_id)
             _harness = _session_harness_name(conversation_id)
-            # Killing Claude's pane fails a turn still waiting to deliver into it;
+            # Killing the pane fails a turn still waiting to deliver into it;
             # mark that turn interrupted first so it ends cancelled, not failed.
-            _cancels_turn = _harness == "claude-native" and isinstance(
+            _cancels_turn = _harness in ("claude-native", "codex-native") and isinstance(
                 _active_turns.get(conversation_id), asyncio.Task
             )
             if _cancels_turn:
@@ -10097,9 +10097,9 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import _publish_terminal_deleted_event
         from omnigent.terminals.pane_reaper import (
             BACKGROUND_SHELL_PANE_HOLD_S,
-            PANE_OUTPUT_BUSY_WINDOW_S,
             NativePaneReaper,
             PaneRef,
+            _pane_is_busy_after_harness,
         )
 
         def _native_panes_for_reaper() -> list[PaneRef]:
@@ -10176,53 +10176,33 @@ def create_runner_app(
 
         async def _native_pane_busy_without_shell(pane: PaneRef) -> bool:
             conv_id = pane.conversation_id
-            if conv_id in _active_turns or (
-                process_manager is not None and process_manager.has_active_turn(conv_id)
-            ):
-                return True
             # A pane parked on a permission prompt emits nothing and reports no
-            # active turn, so every signal above reads idle. Reaping it kills the
-            # prompt and strands its approval card unanswerable.
+            # active turn. Reaping it kills the prompt and strands its approval card.
             if approval_wait_is_fresh(conv_id):
                 return True
             # A settled turn's background agent still works in this pane.
             if resource_registry.session_has_background_agents(conv_id):
                 return True
-            # An attached viewer alone does not spare the pane (a tab left open
-            # overnight kept idle native stacks resident). Count it only when a
-            # human drove it recently: a CLI keypress, or any web-bridge event.
-            input_at = await asyncio.to_thread(
-                _tmux_last_client_input_at, str(pane.socket_path), "main"
-            )
-            if input_at is not None and time.time() - input_at < PANE_OUTPUT_BUSY_WINDOW_S:
-                return True
+            # See _pane_is_busy_after_harness for why an orphaned pane (harness
+            # released) is spared only by recent human input.
             instance = _pane_reaper_registry.get(conv_id, pane.terminal_name, "main")
-            if instance is not None and instance.client_interaction_within(
-                PANE_OUTPUT_BUSY_WINDOW_S
-            ):
-                return True
-            # Output is primary evidence, independent of the status pipeline (a
-            # stalled forwarder once froze it and got a live session reaped). The
-            # watcher's screen diff ignores title updates and identical repaints.
-            screen_changed = (
-                instance.screen_changed_within(PANE_OUTPUT_BUSY_WINDOW_S)
-                if instance is not None
-                else None
+            return await _pane_is_busy_after_harness(
+                conv_id=conv_id,
+                socket_path=pane.socket_path,
+                active_turns=_active_turns,
+                process_manager=process_manager,
+                native_pane_status=_native_pane_status,
+                tmux_last_client_input_at=_tmux_last_client_input_at,
+                client_interaction_within=(
+                    instance.client_interaction_within if instance is not None else None
+                ),
+                tmux_window_activity_at=_tmux_window_activity_at,
+                now=time.time(),
+                screen_changed_within=(
+                    instance.screen_changed_within if instance is not None else None
+                ),
+                server_confirms_turn_in_flight=_server_confirms_turn_in_flight,
             )
-            if screen_changed is None:
-                # No fresh watcher view: tmux stamps window_activity on every byte.
-                activity_at = await asyncio.to_thread(
-                    _tmux_window_activity_at, str(pane.socket_path), "main"
-                )
-                screen_changed = (
-                    activity_at is not None
-                    and time.time() - activity_at < PANE_OUTPUT_BUSY_WINDOW_S
-                )
-            if screen_changed:
-                return True
-            if _native_pane_status.get(conv_id) == "running":
-                return await _server_confirms_turn_in_flight(conv_id)
-            return False
 
         async def _reap_native_pane(pane: PaneRef) -> None:
             conv_id = pane.conversation_id

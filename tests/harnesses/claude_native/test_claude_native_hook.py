@@ -2255,6 +2255,49 @@ def test_reattach_5xx_counts_as_hard_failure(monkeypatch: pytest.MonkeyPatch) ->
     assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
 
 
+def test_reattach_rides_out_a_brief_5xx_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prompt raised during an 11-minute run of 502s reaches Omnigent once it recovers.
+
+    Giving up sooner leaves only Claude's terminal prompt, which a web-driven
+    session never shows, so the session stays stuck after the server is back.
+    """
+    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    client = _scripted_client(
+        script=[("5xx", 0.0)] * (cap - 1) + [("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest"},
+        hook_label="permission",
+    )
+
+    assert resp is not None and resp.status_code == 200
+    assert client.calls[-1] >= 11 * 60, "the last retry must land after an 11-minute outage"
+
+
+def test_reattach_5xx_retries_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that never recovers still ends the retries within 20 minutes."""
+    client = _scripted_client(
+        script=[("5xx", 0.0)], monkeypatch=monkeypatch, sleep_advances_clock=True
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest"},
+        hook_label="permission",
+    )
+
+    assert resp is None
+    assert client.clock["t"] <= 20 * 60
+
+
 def test_reattach_cap_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
     """``OMNIGENT_HOOK_MAX_RETRIES`` tunes the hard-failure cap.
 
@@ -2296,7 +2339,7 @@ def test_reattach_bad_env_max_retries_falls_back(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "banana")
     reloaded = importlib.reload(claude_native_hook)
     try:
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 8  # default preserved
+        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 40  # default preserved
     finally:
         monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
         importlib.reload(claude_native_hook)

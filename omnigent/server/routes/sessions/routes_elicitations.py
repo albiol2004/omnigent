@@ -10,6 +10,7 @@ from fastapi import (
     Request,
 )
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -25,13 +26,20 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    LEVEL_READ,
     AuthProvider,
+)
+from omnigent.server.routes._auth_helpers import (
+    _require_access_and_level_sync,
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_user as _require_user,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
@@ -50,6 +58,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.session_lifecycle import title_without_closed_marker
 
 # Level needed to view or answer an elicitation. Elicitations carry
 # collaborative prompts (``AskUserQuestion``, plan review, MCP forms) as
@@ -58,6 +67,44 @@ from omnigent.stores.permission_store import PermissionStore
 # two paths must stay at the same level. Raising it to owner is a product
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
+
+
+def _pending_events_by_owner() -> dict[str, list[dict[str, Any]]]:
+    """
+    Group every outstanding elicitation event by the session that owns it.
+
+    Reads only the in-memory :mod:`omnigent.runtime.pending_elicitations`
+    index. A child (sub-agent) prompt is mirrored into each ancestor's
+    index entry with ``params.target_session_id`` naming the child; here it
+    is attributed back to that child, so the same prompt is never listed
+    twice and is never hidden under an ancestor that only holds a copy.
+    The owner's own copy wins over a mirror when both exist.
+
+    :returns: Mapping of owning session id to its pending events, e.g.
+        ``{"conv_child123": [{"type": "response.elicitation_request", ...}]}``.
+        Events keep the shape ``GET /v1/sessions/{id}`` reports in
+        ``pending_elicitations``.
+    """
+    own: dict[str, dict[str, dict[str, Any]]] = {}
+    mirrors: dict[str, dict[str, dict[str, Any]]] = {}
+    for index_session_id in pending_elicitations.pending_session_ids():
+        for position, event in enumerate(pending_elicitations.snapshot_for(index_session_id)):
+            params = event.get("params")
+            target = params.get("target_session_id") if isinstance(params, dict) else None
+            owner_id = target if isinstance(target, str) and target else index_session_id
+            elicitation_id = event.get("elicitation_id")
+            event_key = (
+                elicitation_id
+                if isinstance(elicitation_id, str)
+                else f"{index_session_id}:{position}"
+            )
+            bucket = own if owner_id == index_session_id else mirrors
+            bucket.setdefault(owner_id, {}).setdefault(event_key, event)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for owner_id in [*own, *(owner for owner in mirrors if owner not in own)]:
+        events = {**mirrors.get(owner_id, {}), **own.get(owner_id, {})}
+        grouped[owner_id] = list(events.values())
+    return grouped
 
 
 def register_elicitations_routes(
@@ -70,6 +117,95 @@ def register_elicitations_routes(
     permission_store: PermissionStore | None = None,
 ) -> None:
     """Register the elicitations routes on router."""
+
+    def _visible_pending_sessions(user_id: str | None) -> list[dict[str, Any]]:
+        """
+        Build the ``GET /elicitations/pending`` rows the caller may see.
+
+        Cost is bounded by the number of sessions with a pending prompt
+        (a handful), never by the total session count: it takes one batched
+        conversation read, then per pending session one access check plus a
+        walk up its parent chain. No list scan, no item reads.
+
+        :param user_id: Authenticated caller, or ``None`` when auth is off.
+        :returns: One row per visible owning session, newest ``updated_at``
+            first.
+        """
+        grouped = _pending_events_by_owner()
+        if not grouped:
+            return []
+        conversations = conversation_store.get_conversations(list(grouped))
+        rows: list[dict[str, Any]] = []
+        for owner_id, events in grouped.items():
+            conv = conversations.get(owner_id)
+            # An id the store no longer knows (deleted session with a stale
+            # index entry) or an archived one is dropped, like the session list.
+            if conv is None or conv.archived:
+                continue
+            try:
+                # Same READ bar as GET /v1/sessions/{id}; sub-agents delegate
+                # to their parent chain, so a viewer of the parent sees them.
+                _require_access_and_level_sync(
+                    user_id, owner_id, LEVEL_READ, permission_store, conversation_store
+                )
+            except OmnigentError:
+                continue
+            root = conv
+            seen = {conv.id}
+            while root.parent_conversation_id is not None:
+                parent = conversation_store.get_conversation(root.parent_conversation_id)
+                if parent is None or parent.id in seen:
+                    break
+                seen.add(parent.id)
+                root = parent
+            rows.append(
+                {
+                    "session_id": conv.id,
+                    "title": title_without_closed_marker(conv.title),
+                    "agent_id": conv.agent_id,
+                    "updated_at": conv.updated_at,
+                    "parent_session_id": conv.parent_conversation_id,
+                    "root_session_id": root.id,
+                    "pending_elicitations": events,
+                }
+            )
+        rows.sort(key=lambda row: (-row["updated_at"], row["session_id"]))
+        return rows
+
+    @router.get(
+        "/elicitations/pending",
+        # Internal elicitation flow — hidden from the public API reference,
+        # like the sibling elicitation routes.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def list_pending_elicitations(request: Request) -> dict[str, Any]:
+        """
+        List the sessions that currently have outstanding elicitations.
+
+        A cheap discovery endpoint for approval relays: it reads only the
+        in-memory :mod:`omnigent.runtime.pending_elicitations` index and
+        never scans sessions or loads transcripts, so its cost does not grow
+        with the number of sessions. Prompts raised by sub-agent sessions are
+        listed under the sub-agent that owns them (``session_id``), with
+        ``parent_session_id`` / ``root_session_id`` to find the top-level
+        session; resolve them at
+        ``POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve``.
+        Visibility matches ``GET /v1/sessions``: only sessions the caller can
+        read, archived sessions omitted.
+
+        :param request: The inbound request, used for identity extraction.
+        :returns: ``{"object": "list", "data": [...]}`` where each row has
+            ``session_id``, ``title``, ``agent_id``, ``updated_at``,
+            ``parent_session_id``, ``root_session_id`` and
+            ``pending_elicitations`` (the same event dicts a session snapshot
+            reports). Empty ``data`` when nothing is pending.
+        :raises OmnigentError: 401 when auth is enabled and the caller is
+            unauthenticated.
+        """
+        user_id = _require_user(request, auth_provider)
+        rows = await asyncio.to_thread(_visible_pending_sessions, user_id)
+        return {"object": "list", "data": rows}
 
     @router.post(
         "/sessions/{session_id}/elicitations/{elicitation_id}/resolve",

@@ -1215,6 +1215,45 @@ which is what policy ASK gates rely on, so the verdict cannot be
 conflated with a generic session event. Any value other than
 `action: "accept"` denies.
 
+### List Pending Elicitations
+
+```
+GET /v1/elicitations/pending
+
+200 OK
+{
+  "object": "list",
+  "data": [
+    {
+      "session_id": "conv_child123",
+      "title": "researcher:auth",
+      "agent_id": "ag_abc123",
+      "updated_at": 1795626206,
+      "parent_session_id": "conv_root123",
+      "root_session_id": "conv_root123",
+      "pending_elicitations": [
+        {"type": "response.elicitation_request",
+         "elicitation_id": "elicit_abc123",
+         "params": {"message": "Approval required", "tool_name": "Bash"}}
+      ]
+    }
+  ]
+}
+```
+
+Cheap discovery of every session that is blocked on an approval or input
+prompt. It reads only the in-memory pending-elicitation index: no session
+scan and no transcript reads, so its cost does not grow with the number of
+sessions. Each row carries the same `pending_elicitations` event dicts a
+session snapshot reports. A prompt raised by a sub-agent is listed once,
+under the sub-agent that owns it (`session_id`); `parent_session_id` and
+`root_session_id` locate the top-level session, and the verdict goes to
+`POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve`
+with that child `session_id`. Rows are newest `updated_at` first.
+Visibility matches `GET /v1/sessions`: only sessions the caller can read,
+archived sessions omitted. Hidden from the generated OpenAPI spec like the
+other elicitation routes.
+
 ### Fork Session
 
 ```

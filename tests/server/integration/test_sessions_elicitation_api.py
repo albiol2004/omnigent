@@ -27,7 +27,9 @@ import contextlib
 import httpx
 import pytest
 
+from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_test_agent
 
 # Re-use the hook-parking helpers from the sibling module so we don't
@@ -38,6 +40,11 @@ from tests.server.integration.test_sessions_elicitation_resolve_url import (
     _create_session,
     _park_permission_hook,
     _park_permission_hook_on,
+)
+from tests.server.integration.test_sessions_permissions import (
+    _create_session_as,
+    _grant_permission,
+    _list_sessions_as,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -431,6 +438,171 @@ async def test_pending_discovery_hides_sessions_caller_cannot_see(
         )
         assert set(as_alice) == {alice_session, alice_child}
         assert set(as_bob) == {bob_session}
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+def _publish_prompt(session_id: str, elicitation_id: str = "elicit_x") -> None:
+    """Record one outstanding prompt for ``session_id`` in the pending index."""
+    from omnigent.runtime import pending_elicitations
+
+    pending_elicitations.record_publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"message": "rm -rf secret"},
+        },
+    )
+
+
+async def _pending_as(client: httpx.AsyncClient, user: str) -> dict[str, dict]:
+    """``GET /v1/elicitations/pending`` as ``user``, indexed by session id."""
+    return _pending_rows(
+        await client.get("/v1/elicitations/pending", headers={"X-Forwarded-Email": user})
+    )
+
+
+async def test_pending_discovery_matches_session_list_for_public_grant(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """
+    A ``__public__`` grant does not make another user's prompt appear, while
+    the owner and a directly granted user still see it.
+
+    Bug caught: gating rows on the READ access check (which a public grant
+    passes) listed other users' prompt text and session titles that
+    ``GET /v1/sessions`` hides; a relay then pushed them into the wrong
+    inbox and could not resolve them (403).
+    """
+    from omnigent.runtime import pending_elicitations
+
+    owner, friend, stranger = "user-a", "user-friend", "user-b"
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], owner, title="secret-title")
+    sid = session["id"]
+    for target in ("__public__", friend):
+        resp = await _grant_permission(
+            auth_client, sid, granter=owner, target_user=target, level=LEVEL_READ
+        )
+        assert resp.status_code == 200, resp.text
+    _publish_prompt(sid)
+    try:
+        # Premise: the list agrees (public grant lists nothing for the stranger).
+        assert sid not in {s["id"] for s in await _list_sessions_as(auth_client, stranger)}
+        assert sid in {s["id"] for s in await _list_sessions_as(auth_client, friend)}
+        assert sid not in await _pending_as(auth_client, stranger)
+        assert sid in await _pending_as(auth_client, owner)
+        assert sid in await _pending_as(auth_client, friend)
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+async def test_pending_discovery_admin_does_not_see_other_users_prompts(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    An admin caller lists only prompts on sessions the session list shows
+    them, not every user's prompts.
+
+    Bug caught: the admin bypass in the access check surfaced every user's
+    pending prompt to an admin-owned relay's inbox.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    admin = "admin-user"
+    SqlAlchemyPermissionStore(db_uri).ensure_user(admin, is_admin=True)
+    agent = await create_test_agent(auth_client, user="bryan")
+    other = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    mine = (await _create_session_as(auth_client, agent["id"], admin))["id"]
+    _publish_prompt(other, "elicit_other")
+    _publish_prompt(mine, "elicit_mine")
+    try:
+        assert other not in {s["id"] for s in await _list_sessions_as(auth_client, admin)}
+        assert set(await _pending_as(auth_client, admin)) == {mine}
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+async def test_pending_discovery_row_carries_root_metadata(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    Every row carries the ROOT session's labels, agent name and harness, also
+    for a sub-agent row.
+
+    Bug caught: clients needing a second per-root call for the task link and
+    agent labels; when that call failed the prompt was reported without them
+    and the hub kept it unlinked forever.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    agent = await create_test_agent(client, "test-pending-root-meta")
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(
+        title="root", agent_id=agent["id"], labels={"suite.task_run_id": "run-1"}
+    )
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="child:work",
+        parent_conversation_id=root.id,
+        agent_id=agent["id"],
+    )
+    _publish_prompt(root.id, "elicit_root")
+    _publish_prompt(child.id, "elicit_child")
+    try:
+        rows = _pending_rows(await client.get("/v1/elicitations/pending"))
+        assert set(rows) == {root.id, child.id}
+        snapshot = (await client.get(f"/v1/sessions/{root.id}")).json()
+        for row in rows.values():
+            assert row["root_session_id"] == root.id
+            assert row["root_labels"]["suite.task_run_id"] == "run-1"
+            assert row["root_agent_name"] == "test-pending-root-meta"
+            assert row["root_harness"] == snapshot["harness"]
+    finally:
+        pending_elicitations.reset_for_tests()
+
+
+async def test_pending_discovery_archived_is_judged_on_the_root(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A sub-agent of an archived root is hidden; an archived sub-agent under a
+    live root keeps its live prompt listed.
+
+    Bug caught: checking archived on the prompt's own session listed
+    sub-agents of archived roots (the list hides them) and dropped a
+    still-pending prompt of an archived child, so a reconciling client
+    wrongly marked it resolved elsewhere.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    agent = await create_test_agent(client, "test-pending-archived-root")
+    store = SqlAlchemyConversationStore(db_uri)
+    archived_root = store.create_conversation(title="archived-root", agent_id=agent["id"])
+    under_archived = store.create_conversation(
+        kind="sub_agent",
+        title="c:one",
+        parent_conversation_id=archived_root.id,
+        agent_id=agent["id"],
+    )
+    live_root = store.create_conversation(title="live-root", agent_id=agent["id"])
+    archived_child = store.create_conversation(
+        kind="sub_agent",
+        title="c:two",
+        parent_conversation_id=live_root.id,
+        agent_id=agent["id"],
+    )
+    for sid in (under_archived.id, archived_child.id):
+        _publish_prompt(sid, f"elicit_{sid}")
+    store.update_conversation(archived_root.id, archived=True)
+    store.update_conversation(archived_child.id, archived=True)
+    try:
+        rows = _pending_rows(await client.get("/v1/elicitations/pending"))
+        assert set(rows) == {archived_child.id}
     finally:
         pending_elicitations.reset_for_tests()
 

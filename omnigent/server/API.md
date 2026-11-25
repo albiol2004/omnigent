@@ -1297,6 +1297,9 @@ GET /v1/elicitations/pending
       "updated_at": 1795626206,
       "parent_session_id": "conv_root123",
       "root_session_id": "conv_root123",
+      "root_labels": {"suite.task_run_id": "run_123"},
+      "root_agent_name": "researcher",
+      "root_harness": "claude-native",
       "pending_elicitations": [
         {"type": "response.elicitation_request",
          "elicitation_id": "elicit_abc123",
@@ -1316,9 +1319,25 @@ under the sub-agent that owns it (`session_id`); `parent_session_id` and
 `root_session_id` locate the top-level session, and the verdict goes to
 `POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve`
 with that child `session_id`. Rows are newest `updated_at` first.
-Visibility matches `GET /v1/sessions`: only sessions the caller can read,
-archived sessions omitted. Hidden from the generated OpenAPI spec like the
-other elicitation routes.
+
+Every row also describes the ROOT session, so a client needs no second call:
+`root_labels` (the root's labels, `{}` when none), `root_agent_name` (the
+root's agent name, or `null`) and `root_harness` (the root's resolved
+harness, or `null`). They are identical for a root and its sub-agents.
+
+Visibility matches the *session list* (`GET /v1/sessions`), not the
+open-by-id access check: a prompt is listed only when the caller has a
+direct permission grant on the session's root (the owner has one). A
+`__public__` grant, or being an admin, lets a caller open a session by id
+but never lists another user's prompt here, exactly as the session list never
+lists such sessions. Archived is judged on the root: a sub-agent of an
+archived root is omitted, while an archived sub-agent under a live root keeps
+its live prompt listed so a reconciling client never wrongly treats it as
+gone. One deliberate difference: a session whose runner is offline is still
+listed (its prompt is still pending server-side), whereas the `WS
+/v1/sessions/updates` stream reports such a session's pending count as 0;
+`GET /v1/sessions` itself does not zero it. Hidden from the generated OpenAPI
+spec like the other elicitation routes.
 
 ### Fork Session
 

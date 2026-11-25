@@ -10,11 +10,12 @@ from fastapi import (
     Request,
 )
 
-from omnigent.errors import OmnigentError
+from omnigent.entities import Conversation
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
 )
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -26,11 +27,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
-    LEVEL_READ,
     AuthProvider,
-)
-from omnigent.server.routes._auth_helpers import (
-    _require_access_and_level_sync,
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -49,6 +46,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _apply_pending_policy_ask_writes,
+    _resolve_harness,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
@@ -115,6 +113,7 @@ def register_elicitations_routes(
     runner_router: RunnerRouter | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the elicitations routes on router."""
 
@@ -122,10 +121,18 @@ def register_elicitations_routes(
         """
         Build the ``GET /elicitations/pending`` rows the caller may see.
 
+        Visibility mirrors ``GET /v1/sessions`` (``accessible_by``): a row is
+        listed only when the caller has a DIRECT permission row on the
+        session's root (the owner has one) and the root is not archived. A ``__public__`` grant or admin status does
+        not make another user's prompt appear: those allow opening a session
+        by id, but the list never shows such sessions, so a client that
+        reconciles against this endpoint must not see them either.
+
         Cost is bounded by the number of sessions with a pending prompt
-        (a handful), never by the total session count: it takes one batched
-        conversation read, then per pending session one access check plus a
-        walk up its parent chain. No list scan, no item reads.
+        (a handful), never by the total session count: one batched
+        conversation read, a parent walk per pending session, then one
+        batched permission read and one agent read. No
+        list scan, no item reads.
 
         :param user_id: Authenticated caller, or ``None`` when auth is off.
         :returns: One row per visible owning session, newest ``updated_at``
@@ -135,20 +142,12 @@ def register_elicitations_routes(
         if not grouped:
             return []
         conversations = conversation_store.get_conversations(list(grouped))
-        rows: list[dict[str, Any]] = []
-        for owner_id, events in grouped.items():
+        # (owning conversation, its root) per candidate. An id the store no
+        # longer knows (deleted session with a stale index entry) is dropped.
+        candidates: list[tuple[Conversation, Conversation]] = []
+        for owner_id in grouped:
             conv = conversations.get(owner_id)
-            # An id the store no longer knows (deleted session with a stale
-            # index entry) or an archived one is dropped, like the session list.
-            if conv is None or conv.archived:
-                continue
-            try:
-                # Same READ bar as GET /v1/sessions/{id}; sub-agents delegate
-                # to their parent chain, so a viewer of the parent sees them.
-                _require_access_and_level_sync(
-                    user_id, owner_id, LEVEL_READ, permission_store, conversation_store
-                )
-            except OmnigentError:
+            if conv is None:
                 continue
             root = conv
             seen = {conv.id}
@@ -158,6 +157,50 @@ def register_elicitations_routes(
                     break
                 seen.add(parent.id)
                 root = parent
+            # Archived is judged on the ROOT, as the list does: a sub-agent of
+            # an archived root is hidden, while an archived sub-agent under a
+            # live root keeps its live prompt listed (dropping it would make a
+            # reconciling client wrongly treat a still-pending prompt as gone).
+            if root.archived:
+                continue
+            candidates.append((conv, root))
+        if not candidates:
+            return []
+        root_ids = list({root.id for _conv, root in candidates})
+        if permission_store is not None and user_id is not None:
+            grants_by_root = permission_store.list_for_sessions(root_ids)
+            allowed_roots = {
+                root_id
+                for root_id, grants in grants_by_root.items()
+                if any(grant.user_id == user_id for grant in grants)
+            }
+        else:
+            # Auth off (no store / no identity): the list applies no ACL either.
+            allowed_roots = set(root_ids)
+        visible = [(conv, root) for conv, root in candidates if root.id in allowed_roots]
+        if not visible:
+            return []
+        roots_by_id = {root.id: root for _conv, root in visible}
+        agents = agent_store.get_many(
+            list({root.agent_id for root in roots_by_id.values() if root.agent_id is not None})
+        )
+        root_harness: dict[str, str | None] = {}
+        for root in roots_by_id.values():
+            try:
+                root_harness[root.id] = _resolve_harness(
+                    root, agent_cache=agent_cache, agents_by_id=agents
+                )
+            except Exception as error:
+                # Optional metadata must not hide an otherwise readable prompt.
+                root_harness[root.id] = None
+                _logger.warning(
+                    "Could not resolve harness for session %s (%s)",
+                    root.id,
+                    type(error).__name__,
+                )
+        rows: list[dict[str, Any]] = []
+        for conv, root in visible:
+            root_agent = agents.get(root.agent_id) if root.agent_id is not None else None
             rows.append(
                 {
                     "session_id": conv.id,
@@ -166,7 +209,10 @@ def register_elicitations_routes(
                     "updated_at": conv.updated_at,
                     "parent_session_id": conv.parent_conversation_id,
                     "root_session_id": root.id,
-                    "pending_elicitations": events,
+                    "root_labels": dict(root.labels or {}),
+                    "root_agent_name": root_agent.name if root_agent is not None else None,
+                    "root_harness": root_harness[root.id],
+                    "pending_elicitations": grouped[conv.id],
                 }
             )
         rows.sort(key=lambda row: (-row["updated_at"], row["session_id"]))
@@ -191,15 +237,20 @@ def register_elicitations_routes(
         ``parent_session_id`` / ``root_session_id`` to find the top-level
         session; resolve them at
         ``POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve``.
-        Visibility matches ``GET /v1/sessions``: only sessions the caller can
-        read, archived sessions omitted.
+        Visibility matches ``GET /v1/sessions``: a prompt is listed only when
+        the caller has a direct permission grant on (or owns) the session's
+        root and the root is not archived. A
+        ``__public__`` grant or admin status does not list another user's
+        prompt here, though it still allows opening that session by id.
 
         :param request: The inbound request, used for identity extraction.
         :returns: ``{"object": "list", "data": [...]}`` where each row has
             ``session_id``, ``title``, ``agent_id``, ``updated_at``,
-            ``parent_session_id``, ``root_session_id`` and
-            ``pending_elicitations`` (the same event dicts a session snapshot
-            reports). Empty ``data`` when nothing is pending.
+            ``parent_session_id``, ``root_session_id``, ``root_labels``,
+            ``root_agent_name``, ``root_harness`` (the ROOT session's labels,
+            agent name and resolved harness, so clients need no second call)
+            and ``pending_elicitations`` (the same event dicts a session
+            snapshot reports). Empty ``data`` when nothing is pending.
         :raises OmnigentError: 401 when auth is enabled and the caller is
             unauthenticated.
         """

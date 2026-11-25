@@ -1009,6 +1009,7 @@ def create_sessions_router(
         runner_router=runner_router,
         auth_provider=auth_provider,
         permission_store=permission_store,
+        agent_cache=agent_cache,
     )
 
     register_events_routes(

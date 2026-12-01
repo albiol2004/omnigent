@@ -8,6 +8,7 @@ normal stream completion — never during ``aclose`` / ``GeneratorExit``.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -34,11 +35,11 @@ def _reset_presence_and_subscribers() -> Any:
     """Isolate module-global presence + session_stream state per test."""
     presence.reset_for_tests()
     shutdown_state.reset_for_tests()
-    session_stream._subscribers.clear()
+    session_stream.reset_for_tests()
     yield
     presence.reset_for_tests()
     shutdown_state.reset_for_tests()
-    session_stream._subscribers.clear()
+    session_stream.reset_for_tests()
 
 
 async def test_aclose_cleans_presence_and_subscribers_without_runtime_error(
@@ -128,3 +129,57 @@ async def test_normal_completion_emits_done_and_cleans_up(
             break
         await asyncio.sleep(0.02)
     assert presence.snapshot(SESSION_ID, SESSION_ID)["viewers"] == []
+
+
+def _sse_frame(chunk: str) -> tuple[str | None, dict[str, Any]]:
+    """Split one SSE chunk into its ``id`` (if any) and decoded data."""
+    event_id = None
+    data: dict[str, Any] = {}
+    for line in chunk.strip().splitlines():
+        if line.startswith("id: "):
+            event_id = line[len("id: ") :]
+        elif line.startswith("data: "):
+            data = json.loads(line[len("data: ") :])
+    return event_id, data
+
+
+async def test_frames_carry_ids_and_resume_or_resync_on_the_wire() -> None:
+    """Every SSE frame has an ``id:``; a resume replays, a bad cursor resyncs.
+
+    Bug caught: frames without ``id:`` give ``EventSource`` / Suite nothing to
+    send as ``Last-Event-ID``, and an unmodelled ``session.resync`` would fail
+    the wire-boundary validation instead of reaching the client.
+    """
+    status = {"type": "session.status", "conversation_id": SESSION_ID, "status": "running"}
+    first = _stream_live_events(_ConnectedRequest(), SESSION_ID)  # type: ignore[arg-type]
+    ready_id, ready = _sse_frame(await asyncio.wait_for(first.__anext__(), timeout=2.0))
+    assert ready["type"] == "session.heartbeat"
+    assert ready_id is not None and ready_id.endswith(":0")
+    session_stream.publish(SESSION_ID, status)
+    seen_id, seen = _sse_frame(await asyncio.wait_for(first.__anext__(), timeout=2.0))
+    assert seen["status"] == "running"
+    assert seen_id == ready_id.removesuffix(":0") + ":1"
+    await first.aclose()
+
+    session_stream.publish(SESSION_ID, {**status, "status": "waiting"})
+    resumed = _stream_live_events(_ConnectedRequest(), SESSION_ID, after=seen_id)  # type: ignore[arg-type]
+    try:
+        frames = [
+            _sse_frame(await asyncio.wait_for(resumed.__anext__(), timeout=2.0)) for _ in range(2)
+        ]
+    finally:
+        await resumed.aclose()
+    assert frames[0][0] == seen_id
+    assert frames[0][1]["type"] == "session.heartbeat"
+    assert frames[1][1]["status"] == "waiting"
+
+    bad = _stream_live_events(_ConnectedRequest(), SESSION_ID, after="bogus")  # type: ignore[arg-type]
+    try:
+        bad_ready = _sse_frame(await asyncio.wait_for(bad.__anext__(), timeout=2.0))
+        resync_id, resync = _sse_frame(await asyncio.wait_for(bad.__anext__(), timeout=2.0))
+    finally:
+        await bad.aclose()
+    assert bad_ready[0] is None
+    assert resync["type"] == "session.resync"
+    assert resync["reason"] == "invalid"
+    assert resync_id == resync["event_cursor"] == frames[1][0]

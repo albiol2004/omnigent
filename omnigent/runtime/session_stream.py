@@ -4,16 +4,20 @@ This module is a fan-out broadcaster keyed by ``conversation_id``.
 Every active call to :func:`subscribe` owns its own bounded ephemeral
 mailbox; :func:`publish` fans the event out to all mailboxes
 currently subscribed to that conversation_id. A subscriber that falls
-behind past the bound is disconnected so it can recover through the
-snapshot + live-tail reconnect contract. Events emitted before any
-subscriber is connected are LOST — there is no buffer and no replay.
-Clients that need to recover state across a disconnect fetch
-``GET /v1/sessions/{id}`` for the persisted history and dedupe by item id.
+behind past the bound is disconnected so it can recover through
+resume or the snapshot + live-tail reconnect contract.
 
-This module owns no per-conversation lifecycle. There is no
-``register`` / ``unregister`` step: the first ``subscribe`` call
-lazily creates a subscriber slot, and the last ``subscribe`` to
-exit removes the slot in its ``finally`` block.
+Resume: while a conversation has stream state (from a subscriber, or
+:func:`event_cursor`, and for ``_IDLE_RETENTION_S`` after the last
+subscriber leaves), each delivered event gets an id ``"<epoch>:<seq>"``
+and the event types whose policy is ``REPLAY`` (see
+:data:`omnigent.server.schemas.SESSION_STREAM_RESUME_POLICY`) are kept in
+a bounded ring. :func:`subscribe_frames` with ``after`` replays the ring
+past that id, or emits one ``session.resync`` when it cannot. Events
+published while a conversation has no stream state are not retained.
+
+The first ``subscribe`` call lazily creates a subscriber slot, and the
+last ``subscribe`` to exit removes the slot in its ``finally`` block.
 
 Producer (workflow thread, sync):
     publish(conversation_id, event)  — thread-safe broadcast
@@ -28,15 +32,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
+import json
 import logging
 import math
+import os
+import re
 import threading
-from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+import time
+import uuid
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     audit_event_logger,
@@ -48,6 +59,7 @@ from omnigent.debug_logging import (
 from omnigent.errors import ErrorImpact, ErrorPhase
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runtime import disconnect_outcome, inflight_text, pending_elicitations
+from omnigent.server.schemas import StreamResumePolicy, stream_resume_policy
 
 _logger = logging.getLogger(__name__)
 
@@ -66,17 +78,239 @@ class SubscriberOverflowError(RuntimeError):
 _lock = threading.Lock()
 
 
+def _env_number(name: str, default: float) -> float:
+    """Read a positive numeric override from the environment, else *default*."""
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Resume ring bounds per conversation, and how long stream state outlives
+# its last subscriber so a reconnect inside that window can resume.
+_RING_MAX_EVENTS = int(_env_number("OMNIGENT_SESSION_STREAM_RING_EVENTS", 256))
+_RING_MAX_BYTES = int(_env_number("OMNIGENT_SESSION_STREAM_RING_BYTES", 512 * 1024))
+_IDLE_RETENTION_S = _env_number("OMNIGENT_SESSION_STREAM_RETENTION_S", 90.0)
+_MAX_IDLE_STREAMS = int(_env_number("OMNIGENT_SESSION_STREAM_MAX_IDLE", 4096))
+
+_EVENT_ID_RE = re.compile(r"^(?P<epoch>[0-9a-f]{16}):(?P<seq>[0-9]{1,18})$")
+
+
+class StreamFrame(NamedTuple):
+    """One stream event plus the SSE id a client resumes from.
+
+    :param event_id: Stream position after this frame, e.g.
+        ``"3f9c2a7b1d4e5f60:42"``. Synthetic frames (heartbeats, snapshots)
+        repeat the current position. ``None`` only before a resync of a
+        malformed cursor.
+    :param event: The event dict, e.g. ``{"type": "session.status", ...}``.
+    """
+
+    event_id: str | None
+    event: dict[str, Any]
+
+
+class _RingEntry(NamedTuple):
+    """A retained event; ``event is None`` marks a gap that forces resync."""
+
+    seq: int
+    event: dict[str, Any] | None
+    size: int
+
+
+class _StreamState:
+    """Sequence counter and bounded replay ring for one conversation."""
+
+    def __init__(self) -> None:
+        # A fresh epoch per state, so a restart or expiry never reuses ids.
+        self.epoch = uuid.uuid4().hex[:16]
+        self.head = 0
+        # Lowest ``after`` seq that can still be replayed exactly.
+        self.floor = 0
+        self.entries: deque[_RingEntry] = deque()
+        self.bytes = 0
+        self.subscribers = 0
+
+    def event_id(self, seq: int) -> str:
+        """Format a stream id for *seq* in this epoch."""
+        return f"{self.epoch}:{seq}"
+
+    def record(
+        self,
+        retained: dict[str, Any] | None,
+        policy: StreamResumePolicy,
+        size: int,
+        max_events: int,
+        max_bytes: int,
+    ) -> str:
+        """Assign the next seq and retain the event according to *policy*."""
+        self.head += 1
+        if policy is not StreamResumePolicy.SKIP:
+            if retained is None or policy is StreamResumePolicy.RESYNC or size > max_bytes:
+                entry = _RingEntry(self.head, None, 0)
+            else:
+                entry = _RingEntry(self.head, retained, size)
+            self.entries.append(entry)
+            self.bytes += entry.size
+            while len(self.entries) > max_events or self.bytes > max_bytes:
+                evicted = self.entries.popleft()
+                self.bytes -= evicted.size
+                self.floor = evicted.seq
+        return self.event_id(self.head)
+
+    def replay_after(self, after: str) -> tuple[list[StreamFrame], str | None]:
+        """Return the frames after *after*, or a resync reason."""
+        match = _EVENT_ID_RE.match(after)
+        if match is None:
+            return [], "invalid"
+        if match["epoch"] != self.epoch:
+            return [], "epoch_changed"
+        seq = int(match["seq"])
+        if seq > self.head:
+            return [], "ahead"
+        if seq < self.floor:
+            return [], "too_old"
+        frames: list[StreamFrame] = []
+        for entry in self.entries:
+            if entry.seq <= seq:
+                continue
+            if entry.event is None:
+                return [], "not_retained"
+            frames.append(StreamFrame(self.event_id(entry.seq), copy.deepcopy(entry.event)))
+        return frames, None
+
+
+class _StreamRegistry:
+    """Per-conversation stream state with idle expiry. Guarded by ``_lock``.
+
+    Keys carry the workspace id explicitly, so one tenant can never read
+    another's ring.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        ring_max_events: int = _RING_MAX_EVENTS,
+        ring_max_bytes: int = _RING_MAX_BYTES,
+        retention_s: float = _IDLE_RETENTION_S,
+        max_idle: int = _MAX_IDLE_STREAMS,
+    ) -> None:
+        self.clock = clock
+        self.ring_max_events = max(1, ring_max_events)
+        self.ring_max_bytes = ring_max_bytes
+        self.retention_s = retention_s
+        self.max_idle = max(1, max_idle)
+        self._states: dict[tuple[int, str], _StreamState] = {}
+        # Idle keys in expiry order -> expiry time.
+        self._idle: OrderedDict[tuple[int, str], float] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._states)
+
+    def _sweep(self) -> None:
+        now = self.clock()
+        while self._idle:
+            key, expires_at = next(iter(self._idle.items()))
+            if expires_at > now and len(self._idle) <= self.max_idle:
+                return
+            del self._idle[key]
+            self._states.pop(key, None)
+
+    def _mark_idle(self, key: tuple[int, str]) -> None:
+        self._idle[key] = self.clock() + self.retention_s
+        self._idle.move_to_end(key)
+
+    def get(self, key: tuple[int, str]) -> _StreamState | None:
+        """Return the live state for *key*, dropping expired ones first."""
+        self._sweep()
+        return self._states.get(key)
+
+    def touch(self, key: tuple[int, str]) -> _StreamState:
+        """Return the state for *key*, creating it; idle states restart retention."""
+        state = self.get(key)
+        if state is None:
+            state = self._states[key] = _StreamState()
+        if state.subscribers == 0:
+            self._mark_idle(key)
+            self._sweep()
+        return state
+
+    def acquire(self, key: tuple[int, str]) -> _StreamState:
+        """Register one subscriber on *key*'s state, creating it if needed."""
+        state = self.touch(key)
+        state.subscribers += 1
+        self._idle.pop(key, None)
+        return state
+
+    def release(self, key: tuple[int, str], state: _StreamState) -> None:
+        """Drop one subscriber; the last one starts the retention window."""
+        if self._states.get(key) is not state:
+            return
+        state.subscribers -= 1
+        if state.subscribers <= 0:
+            state.subscribers = 0
+            self._mark_idle(key)
+            self._sweep()
+
+
+_registry = _StreamRegistry()
+
+
+def _state_key(conversation_id: str) -> tuple[int, str]:
+    """Namespace a conversation id by the active workspace."""
+    return (current_workspace_id(), conversation_id)
+
+
+def reset_for_tests(
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    ring_max_events: int = _RING_MAX_EVENTS,
+    ring_max_bytes: int = _RING_MAX_BYTES,
+    retention_s: float = _IDLE_RETENTION_S,
+    max_idle: int = _MAX_IDLE_STREAMS,
+) -> None:
+    """Drop all subscribers and stream state; optionally inject clock and bounds."""
+    global _registry
+    with _lock:
+        _subscribers.clear()
+        _registry = _StreamRegistry(
+            clock=clock,
+            ring_max_events=ring_max_events,
+            ring_max_bytes=ring_max_bytes,
+            retention_s=retention_s,
+            max_idle=max_idle,
+        )
+
+
+def event_cursor(conversation_id: str) -> str:
+    """
+    Return the current stream head id, keeping state for a later resume.
+
+    Read this BEFORE reading snapshot data: ``subscribe_frames(after=cursor)``
+    then delivers every event published after this call, so the pair has no
+    gap (it may repeat events already reflected in the snapshot).
+
+    :param conversation_id: The conversation, e.g. ``"conv_abc123"``.
+    :returns: The head id, e.g. ``"3f9c2a7b1d4e5f60:42"``.
+    """
+    with _lock:
+        state = _registry.touch(_state_key(conversation_id))
+        return state.event_id(state.head)
+
+
 @dataclass(eq=False)
 class _Subscriber:
     """A bounded mailbox shared by producer threads and one async consumer."""
 
     loop: asyncio.AbstractEventLoop
-    pending: deque[dict[str, Any] | object] = field(default_factory=deque)
+    pending: deque[StreamFrame | object] = field(default_factory=deque)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     notified: bool = False
     overflowed: bool = False
 
-    def enqueue(self, item: dict[str, Any] | object) -> None:
+    def enqueue(self, item: StreamFrame | object) -> None:
         """Append under ``_lock``; retain at most one loop wakeup per backlog."""
         if self.overflowed:
             return
@@ -90,7 +324,7 @@ class _Subscriber:
             self.loop.call_soon_threadsafe(self.ready.set)
             self.notified = True
 
-    async def receive(self) -> dict[str, Any] | object:
+    async def receive(self) -> StreamFrame | object:
         """Wait for a producer notification and consume the oldest item."""
         await self.ready.wait()
         with _lock:
@@ -107,25 +341,46 @@ _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache
 def _schedule_delivery(
     conversation_id: str,
     subscriber: _Subscriber,
-    item: dict[str, Any] | object,
+    item: StreamFrame | object,
 ) -> bool:
     """Schedule one delivery, dropping a slot whose loop has closed."""
-    # Re-check membership under the same lock subscribe cleanup uses. A slot
-    # removed after the caller's snapshot must not count as a live recipient.
     with _lock:
-        subs = _subscribers.get(conversation_id)
-        if subs is None or subscriber not in subs:
-            return False
-        try:
-            if subscriber.loop.is_closed():
-                raise RuntimeError("subscriber loop is closed")
-            subscriber.enqueue(item)
-        except RuntimeError:
-            subs.discard(subscriber)
-            if not subs:
-                _subscribers.pop(conversation_id, None)
-            return False
-        return True
+        return _schedule_delivery_locked(conversation_id, subscriber, item)
+
+
+def _schedule_delivery_locked(
+    conversation_id: str,
+    subscriber: _Subscriber,
+    item: StreamFrame | object,
+) -> bool:
+    """Schedule one delivery while holding ``_lock``.
+
+    Seq assignment and enqueueing share one lock hold, so concurrent
+    publishers reach every subscriber mailbox in id order.
+    """
+    # A slot removed after the caller's snapshot must not count as a recipient.
+    subs = _subscribers.get(conversation_id)
+    if subs is None or subscriber not in subs:
+        return False
+    try:
+        if subscriber.loop.is_closed():
+            raise RuntimeError("subscriber loop is closed")
+        subscriber.enqueue(item)
+    except RuntimeError:
+        subs.discard(subscriber)
+        if not subs:
+            _subscribers.pop(conversation_id, None)
+        return False
+    return True
+
+
+def _retained_copy(event: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
+    """Copy *event* for the ring and estimate its wire size in bytes."""
+    try:
+        size = len(json.dumps(event, default=str))
+    except (TypeError, ValueError):
+        return None, 0
+    return copy.deepcopy(event), size
 
 
 # ── SSE-event debug logging (ZeroBus table and/or local file; see
@@ -364,14 +619,11 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     """
     Broadcast an event to every active subscriber of the given
     conversation (called from sync workflow thread). The event
-    payload is delivered verbatim — no sequence number or other
-    ordering field is added on the wire. Events emitted while no
-    subscriber is connected are dropped silently; reconnecting
-    clients use the snapshot endpoint, not replay.
-
-    No-op when ``_subscribers`` has no entry for this
-    ``conversation_id`` (typical between turns when nothing is
-    listening).
+    payload is delivered verbatim; when the conversation has stream
+    state, the event is assigned the next stream id (carried beside
+    the payload, never inside it) and retained per its resume policy.
+    Events published while the conversation has no stream state are
+    not delivered or retained.
 
     :param conversation_id: The conversation to publish to,
         e.g. ``"conv_abc123"``.
@@ -407,12 +659,28 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     pending_elicitations.record_publish(conversation_id, event)
     if live_event is None:
         return 0
+    key = _state_key(conversation_id)
+    policy = stream_resume_policy(live_event.get("type"))
+    retained: dict[str, Any] | None = None
+    size = 0
+    if policy is StreamResumePolicy.REPLAY:
+        with _lock:
+            has_state = _registry.get(key) is not None
+        # Copy outside the lock; a state created meanwhile records a resync gap.
+        if has_state:
+            retained, size = _retained_copy(live_event)
     with _lock:
-        subs = list(_subscribers.get(conversation_id, ()))
-    scheduled = 0
-    for subscriber in subs:
-        if _schedule_delivery(conversation_id, subscriber, live_event):
-            scheduled += 1
+        state = _registry.get(key)
+        event_id = None
+        if state is not None:
+            event_id = state.record(
+                retained, policy, size, _registry.ring_max_events, _registry.ring_max_bytes
+            )
+        frame = StreamFrame(event_id, live_event)
+        scheduled = 0
+        for subscriber in list(_subscribers.get(conversation_id, ())):
+            if _schedule_delivery_locked(conversation_id, subscriber, frame):
+                scheduled += 1
     return scheduled
 
 
@@ -447,9 +715,8 @@ def close(conversation_id: str) -> None:
         should be signalled, e.g. ``"conv_abc123"``.
     """
     with _lock:
-        subs = list(_subscribers.get(conversation_id, ()))
-    for subscriber in subs:
-        _schedule_delivery(conversation_id, subscriber, _DONE)
+        for subscriber in list(_subscribers.get(conversation_id, ())):
+            _schedule_delivery_locked(conversation_id, subscriber, _DONE)
 
 
 def shutdown_all() -> None:
@@ -473,16 +740,17 @@ def shutdown_all() -> None:
                 subscriber.enqueue(_DONE)
 
 
-async def subscribe(
+async def subscribe_frames(
     conversation_id: str,
     *,
+    after: str | None = None,
     heartbeat_interval_s: float | None = None,
     ready_event: dict[str, Any] | None = None,
     pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
     on_subscribed: Callable[[], Awaitable[Iterable[dict[str, Any]]]] | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[StreamFrame, None]:
     """
-    Subscribe to live events for a conversation.
+    Subscribe to live events for a conversation, with stream ids and resume.
 
     Creates a fresh bounded ephemeral mailbox for this subscriber, registers
     it under ``conversation_id``, and yields events as they arrive
@@ -499,8 +767,11 @@ async def subscribe(
     dropped transport and reconnect through the persisted snapshot rather
     than retaining an unbounded in-memory backlog.
 
-    Live-tail only: events emitted before this call are NOT
-    replayed. Multiple concurrent subscribers to the same
+    Without *after*, events emitted before this call are NOT replayed.
+    With *after*, the retained events after that id are yielded before
+    the in-flight replay and the live tail, or one ``session.resync``
+    frame follows the ready frame when exact replay is impossible.
+    Multiple concurrent subscribers to the same
     conversation each see every event independently — there is
     no contention between them.
 
@@ -512,6 +783,9 @@ async def subscribe(
 
     :param conversation_id: The conversation to subscribe to,
         e.g. ``"conv_abc123"``.
+    :param after: Stream id the client last applied, e.g.
+        ``"3f9c2a7b1d4e5f60:42"`` (from SSE ``Last-Event-ID`` or the
+        snapshot's ``event_cursor``). ``None`` starts at the current head.
     :param heartbeat_interval_s: When set, yield a synthetic
         ``{"type": "session.heartbeat"}`` dict whenever the queue
         has been idle for this many seconds. Heartbeats are
@@ -544,16 +818,31 @@ async def subscribe(
         first guarantees no delta is dropped between snapshot and tail.
         Best-effort: exceptions are swallowed so a slow/failing snapshot
         never blocks live delivery. ``None`` skips the snapshot.
-    :returns: An async iterator of event dicts. Each event is
-        yielded verbatim as it was passed to :func:`publish`,
-        plus synthetic heartbeat dicts when *heartbeat_interval_s*
-        is set.
+    :returns: An async iterator of :class:`StreamFrame`. Each event is
+        yielded verbatim as it was passed to :func:`publish`, plus
+        synthetic heartbeat dicts when *heartbeat_interval_s* is set;
+        synthetic frames repeat the current stream position.
     :raises SubscriberOverflowError: If this subscriber falls behind the
         bounded event queue.
     """
     entry = _Subscriber(asyncio.get_running_loop())
+    key = _state_key(conversation_id)
+    # Register the slot and read the ring in one lock hold: every event is
+    # either replayed below or delivered to the mailbox, never both or neither.
     with _lock:
         _subscribers.setdefault(conversation_id, set()).add(entry)
+        state = _registry.acquire(key)
+        head_id = state.event_id(state.head)
+        replay: list[StreamFrame] = []
+        resync: dict[str, Any] | None = None
+        position: str | None = head_id
+        if after is not None:
+            replay, reason = state.replay_after(after)
+            # Until the resync frame lands, keep the client's cursor so a drop
+            # before it repeats the resync instead of skipping it.
+            position = after if _EVENT_ID_RE.match(after) else None
+            if reason is not None:
+                resync = {"type": "session.resync", "reason": reason, "event_cursor": head_id}
     # Read the pre-ready snapshot synchronously here — after slot
     # registration, before the ``yield`` below suspends. On the Omnigent event
     # loop (where the relay calls ``publish``) nothing runs in between, so
@@ -574,15 +863,21 @@ async def subscribe(
         pre_ready_events = []
     try:
         if ready_event is not None:
-            yield ready_event
+            yield StreamFrame(position, ready_event)
+        if resync is not None:
+            position = head_id
+            yield StreamFrame(position, resync)
+        for replayed in replay:
+            position = replayed.event_id
+            yield replayed
         for pre_ready_event in pre_ready_events:
-            yield pre_ready_event
+            yield StreamFrame(position, pre_ready_event)
         if on_subscribed is not None:
             # Gather the snapshot AFTER the slot is registered (above) so a
             # delta published during the gather lands on ``queue`` and is
             # yielded by the loop below — no missed events between snapshot
-            # and live tail (the broker has no buffer). Best-effort: a
-            # failing/slow hook must not block the live tail.
+            # and live tail. Best-effort: a failing/slow hook must not block
+            # the live tail.
             try:
                 snapshot_events = await on_subscribed()
             except Exception:
@@ -593,7 +888,7 @@ async def subscribe(
                 )
                 snapshot_events = ()
             for snapshot_event in snapshot_events:
-                yield snapshot_event
+                yield StreamFrame(position, snapshot_event)
         while True:
             if heartbeat_interval_s is None:
                 item = await entry.receive()
@@ -607,7 +902,7 @@ async def subscribe(
                     # the client's SSE read-timeout something to fire
                     # against if the socket has gone half-open (e.g.
                     # after a laptop sleep).
-                    yield {"type": "session.heartbeat"}
+                    yield StreamFrame(position, {"type": "session.heartbeat"})
                     continue
             if item is _DONE:
                 return
@@ -616,8 +911,10 @@ async def subscribe(
                     f"session stream subscriber for {conversation_id!r} "
                     f"exceeded {_SUBSCRIBER_QUEUE_MAX_EVENTS} queued events"
                 )
-            assert isinstance(item, dict)
-            yield item
+            assert isinstance(item, StreamFrame)
+            if item.event_id is not None:
+                position = item.event_id
+            yield StreamFrame(position, item.event)
     finally:
         with _lock:
             subs = _subscribers.get(conversation_id)
@@ -625,3 +922,36 @@ async def subscribe(
                 subs.discard(entry)
                 if not subs:
                     _subscribers.pop(conversation_id, None)
+            _registry.release(key, state)
+
+
+async def subscribe(
+    conversation_id: str,
+    *,
+    heartbeat_interval_s: float | None = None,
+    ready_event: dict[str, Any] | None = None,
+    pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
+    on_subscribed: Callable[[], Awaitable[Iterable[dict[str, Any]]]] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """
+    Subscribe to live events as bare dicts; see :func:`subscribe_frames`.
+
+    :param conversation_id: The conversation, e.g. ``"conv_abc123"``.
+    :param heartbeat_interval_s: Idle keepalive interval, or ``None``.
+    :param ready_event: Event yielded right after slot registration.
+    :param pre_ready_snapshot: Sync snapshot hook run at registration.
+    :param on_subscribed: Async snapshot hook run before the live tail.
+    :returns: An async iterator of event dicts.
+    :raises SubscriberOverflowError: If this subscriber falls behind.
+    """
+    async with contextlib.aclosing(
+        subscribe_frames(
+            conversation_id,
+            heartbeat_interval_s=heartbeat_interval_s,
+            ready_event=ready_event,
+            pre_ready_snapshot=pre_ready_snapshot,
+            on_subscribed=on_subscribed,
+        )
+    ) as frames:
+        async for frame in frames:
+            yield frame.event

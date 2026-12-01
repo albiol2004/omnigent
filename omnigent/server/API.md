@@ -1639,11 +1639,17 @@ the original selection. Non-managed sessions return an empty repository list.
 ### Stream Session
 
 ```
-GET /v1/sessions/{session_id}/stream
+GET /v1/sessions/{session_id}/stream[?after=<event id>]
+Last-Event-ID: <event id>          (optional; wins over ?after=)
 
 200 OK
 Content-Type: text/event-stream
 
+id: 3f9c2a7b1d4e5f60:41
+event: session.heartbeat
+data: {"type":"session.heartbeat"}
+
+id: 3f9c2a7b1d4e5f60:42
 event: session.status
 data: {"type":"session.status","data":{"status":"running"}}
 
@@ -1669,9 +1675,27 @@ data: [DONE]
 404 Not Found — no session with that id
 ```
 
-**Live tail only.** No `starting_after` parameter, no replay of past
-events, no sequence numbers exposed on the wire. Reconnecting clients
-reconcile via the snapshot endpoint — see "Reconnect Contract".
+**Live tail with short-window resume.** Every frame carries an SSE
+`id: <epoch>:<seq>`. `seq` increases by one per published event of this
+session; synthetic frames (the ready heartbeat, idle heartbeats,
+snapshot-on-connect frames) repeat the current position, so they never
+advance a client's cursor. The epoch changes when the server restarts, the
+stream moves replica, or the session's stream state expires.
+
+A request with `Last-Event-ID` (or `?after=`) set to an id the client
+already applied gets, after the ready heartbeat, the retained events after
+that id in order, then live events. The server keeps, per session, up to
+256 events / 512 KiB of the types whose policy is `replay`
+(`SESSION_STREAM_RESUME_POLICY` in `omnigent/server/schemas.py`) for 90 s
+after the last subscriber leaves (`OMNIGENT_SESSION_STREAM_RING_EVENTS`,
+`_RING_BYTES`, `_RETENTION_S`). When exact replay is impossible the stream
+instead sends one `session.resync`
+`{type, reason: "epoch_changed"|"too_old"|"ahead"|"not_retained"|"invalid", event_cursor}`
+and continues live; the client re-reads the snapshot and items, then
+continues from `event_cursor`. `not_retained` means the gap held an event
+that is never replayed (`response.output_item.done`). Text deltas are not
+replayed either; the in-flight text replay that follows every connect
+covers them. A request without a cursor behaves as before.
 
 The stream stays open until the client disconnects or the conversation
 is closed; events flow in publish order. Multiple subscribers to the
@@ -1755,8 +1779,16 @@ in the native terminal, where the verdict is not observable.
 
 ### Reconnect Contract
 
-The session API has **no replay machinery**. To reconnect to a
-session after a disconnect:
+**Resume (preferred).** Reconnect with `Last-Event-ID: <last applied id>`.
+Without a `session.resync` frame, no snapshot read is needed. On
+`session.resync`, follow the steps below. A first load can instead read
+`GET /v1/sessions/{id}` first and open the stream with
+`?after=<event_cursor>`: the cursor is read before the snapshot data, so no
+later event is missed; events already reflected in the snapshot may repeat
+(dedupe items by item id and `session.input.consumed` by `data.item_id`;
+apply `session.*` state events as the latest value).
+
+**Snapshot.** Without a cursor, or after `session.resync`:
 
 1. **Open the SSE stream** (`GET /v1/sessions/{id}/stream`). The
    stream is registered eagerly at session create and survives
@@ -1864,7 +1896,7 @@ matching decision; it does not prove that the named submission executed.
 ## Not Yet
 
 - `PUT /api/agents/{id}` — update agent (new bundle)
-- Stream resumption on GET (sequence_number-based reconnection)
+- Stream resumption across server restarts or replicas (resume is in-memory, per replica)
 - Authentication
 - Rate limiting
 - User filtering on conversation list (by metadata, dedicated user field, or auth identity)

@@ -5612,8 +5612,9 @@ class SessionResyncEvent(_SSEEventBase):
     :param reason: Why replay was refused: ``"epoch_changed"`` (server
         restart, replica move or expired stream state), ``"too_old"`` (cursor
         fell out of the replay ring), ``"ahead"`` (cursor beyond the head),
-        ``"not_retained"`` (the gap held an event that is never replayed, e.g.
-        ``response.output_item.done``) or ``"invalid"`` (malformed cursor).
+        ``"not_retained"`` (the gap held an event the ring does not keep, e.g.
+        a reasoning delta or a ``response.output_item.done`` over the size
+        cap) or ``"invalid"`` (malformed cursor).
     :param event_cursor: Current stream head, e.g. ``"3f9c2a7b1d4e5f60:42"``.
     """
 
@@ -6473,10 +6474,11 @@ class StreamResumePolicy(StrEnum):
     Every event gets a stream id. ``REPLAY`` events are kept in the
     per-session ring and re-sent to a client resuming from an earlier id.
     ``RESYNC`` events are not kept; a resume gap that contains one answers
-    with ``session.resync`` instead. ``SKIP`` events are not kept and losing
-    them in a gap is harmless (keepalives, full-state presence resent on
-    connect, text deltas covered by the in-flight replay, one-shot UI actions
-    that must not run twice).
+    with ``session.resync`` instead (a ``REPLAY`` event over the per-event
+    byte cap is treated the same way). ``SKIP`` events are not kept and
+    losing them in a gap is harmless (keepalives, full-state presence resent
+    on connect, output text covered by the in-flight replay, one-shot UI
+    actions that must not run twice).
     """
 
     REPLAY = "replay"
@@ -6538,13 +6540,14 @@ SESSION_STREAM_RESUME_POLICY: Mapping[str, StreamResumePolicy] = MappingProxyTyp
         "turn.completed": _REPLAY,
         "turn.failed": _REPLAY,
         "turn.cancelled": _REPLAY,
-        # Committed items can be large; a gap holding one re-reads the items.
-        "response.output_item.done": _RESYNC,
-        # Current text is replayed by the in-flight snapshot on every connect.
+        # Items over the per-event byte cap become a gap marker (resync).
+        "response.output_item.done": _REPLAY,
+        # The in-flight snapshot re-sends the whole current text on connect.
         "response.output_text.delta": _SKIP,
-        "response.function_call_output.delta": _SKIP,
-        "response.reasoning_text.delta": _SKIP,
-        "response.reasoning_summary_text.delta": _SKIP,
+        # Not rebuilt by the in-flight snapshot and too chatty for the ring.
+        "response.function_call_output.delta": _RESYNC,
+        "response.reasoning_text.delta": _RESYNC,
+        "response.reasoning_summary_text.delta": _RESYNC,
         # Full state is re-sent by the snapshot-on-connect.
         "session.presence": _SKIP,
         "session.changed_files.invalidated": _SKIP,

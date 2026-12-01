@@ -3117,7 +3117,7 @@ def register_core_routes(
         user_id = _get_user_id(request, auth_provider)
         # Before every data read (the access check fetches the conversation),
         # so streaming ``?after=event_cursor`` cannot miss a later event.
-        event_cursor = session_stream.event_cursor(session_id)
+        event_cursor, cursor_created = session_stream.event_cursor(session_id)
 
         # One read burst over a single pool checkout: authorization, the
         # conversation row, the bound agent row and the side-chat owner
@@ -3133,26 +3133,32 @@ def register_core_routes(
                 )
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
 
-        access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
-        snapshot = await _get_session_snapshot(
-            conversation_store,
-            session_id,
-            access.level,
-            agent_store,
-            agent_cache,
-            conversation=conv,
-            agent=agent,
-            liveness_lookup=liveness_lookup if include_liveness else None,
-            include_items=include_items,
-            include_live_status=include_live_status,
-            include_usage=include_usage,
-            runner_exit_reports=runner_exit_reports,
-            refresh_state=refresh_state,
-            host_store=getattr(request.app.state, "host_store", None),
-            sandbox_config=getattr(request.app.state, "sandbox_config", None),
-            viewer_id=user_id,
-            request=request,
-        )
+        try:
+            access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
+            snapshot = await _get_session_snapshot(
+                conversation_store,
+                session_id,
+                access.level,
+                agent_store,
+                agent_cache,
+                conversation=conv,
+                agent=agent,
+                liveness_lookup=liveness_lookup if include_liveness else None,
+                include_items=include_items,
+                include_live_status=include_live_status,
+                include_usage=include_usage,
+                runner_exit_reports=runner_exit_reports,
+                refresh_state=refresh_state,
+                host_store=getattr(request.app.state, "host_store", None),
+                sandbox_config=getattr(request.app.state, "sandbox_config", None),
+                viewer_id=user_id,
+                request=request,
+            )
+        except Exception:
+            # Unknown or forbidden ids must not occupy idle stream state.
+            if cursor_created:
+                session_stream.discard_event_cursor(session_id, event_cursor)
+            raise
         snapshot.side_chat_allowed = side_chat_ok
         from omnigent.factory.role_launch import (
             ROLE_CONTINUATION_SOURCE_LABEL_KEY,

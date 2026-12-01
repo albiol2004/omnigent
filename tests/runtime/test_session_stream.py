@@ -453,6 +453,11 @@ def _status(conv_id: str, status: str, **extra: Any) -> dict[str, Any]:
     return {"type": "session.status", "conversation_id": conv_id, "status": status, **extra}
 
 
+_FUNCTION_CALL_DONE = {
+    "type": "response.output_item.done",
+    "item": {"id": "fc_gap", "type": "function_call", "name": "shell", "arguments": "{}"},
+}
+
 _ELICITATION = {
     "type": "response.elicitation_request",
     "elicitation_id": "elicit_gap",
@@ -474,9 +479,10 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
     """
     A reconnect with the last seen id gets the gap's status and elicitation edges.
 
-    Bug caught: non-item events published while the client was reconnecting
-    (turn status, approval prompts) were lost because the stream was live-tail
-    only, or are replayed twice / out of order after the ring is added.
+    Bug caught: events published while the client was reconnecting (turn
+    status, the tool call that precedes an approval, the approval prompt) were
+    lost because the stream was live-tail only, forced a resync because a
+    committed item sat in the gap, or are replayed twice / out of order.
     """
     conv_id = "conv_resume_gap"
     first_stream = session_stream.subscribe_frames(conv_id, ready_event=_READY)
@@ -486,6 +492,7 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
     await first_stream.aclose()
 
     session_stream.publish(conv_id, _status(conv_id, "waiting"))
+    session_stream.publish(conv_id, _FUNCTION_CALL_DONE)
     session_stream.publish(conv_id, _ELICITATION)
     # A delta in the gap is covered by the in-flight replay, not the ring.
     session_stream.publish(conv_id, {"type": "response.output_text.delta", "delta": "x"})
@@ -496,9 +503,10 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
     try:
         ready = await _next_frame(resumed)
         assert ready == session_stream.StreamFrame(last_seen.event_id, _READY)
-        replayed = [await _next_frame(resumed), await _next_frame(resumed)]
+        replayed = [await _next_frame(resumed) for _ in range(3)]
         assert [frame.event for frame in replayed] == [
             _status(conv_id, "waiting"),
+            _FUNCTION_CALL_DONE,
             _ELICITATION,
         ]
         session_stream.publish(conv_id, _status(conv_id, "idle"))
@@ -512,7 +520,7 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
 
 @pytest.mark.parametrize(
     "case",
-    ["too_old", "epoch_changed", "ahead", "not_retained", "oversized", "invalid"],
+    ["too_old", "epoch_changed", "ahead", "reasoning_delta", "oversized_item", "invalid"],
 )
 @pytest.mark.asyncio
 async def test_unreplayable_cursor_sends_one_resync_then_live(case: str) -> None:
@@ -520,12 +528,13 @@ async def test_unreplayable_cursor_sends_one_resync_then_live(case: str) -> None
     A cursor the ring cannot serve exactly yields one ``session.resync`` and no replay.
 
     Bug caught: replaying from an evicted, foreign-epoch, future or malformed
-    cursor (or across a gap holding a non-retained item) silently skips events
-    the client never saw instead of telling it to re-snapshot.
+    cursor, or across a gap holding a reasoning delta (which the in-flight
+    replay does not rebuild) or an item over the per-event cap, silently skips
+    events the client never saw instead of telling it to re-snapshot.
     """
-    session_stream.reset_for_tests(ring_max_events=2, ring_max_bytes=400)
+    session_stream.reset_for_tests(ring_max_events=2, ring_max_event_bytes=400)
     conv_id = f"conv_resync_{case}"
-    cursor = session_stream.event_cursor(conv_id)
+    cursor, _created = session_stream.event_cursor(conv_id)
     epoch = cursor.split(":")[0]
     expected_reason = case
     if case == "too_old":
@@ -536,16 +545,16 @@ async def test_unreplayable_cursor_sends_one_resync_then_live(case: str) -> None
         session_stream.reset_for_tests()
     elif case == "ahead":
         cursor = f"{epoch}:99"
-    elif case == "not_retained":
-        session_stream.publish(
-            conv_id, {"type": "response.output_item.done", "item": {"id": "msg_1"}}
-        )
-    elif case == "oversized":
-        session_stream.publish(conv_id, _status(conv_id, "waiting", blocked_on="x" * 1000))
+    elif case == "reasoning_delta":
+        session_stream.publish(conv_id, {"type": "response.reasoning_text.delta", "delta": "x"})
+        expected_reason = "not_retained"
+    elif case == "oversized_item":
+        big_item = {"id": "msg_1", "type": "message", "content": "x" * 1000}
+        session_stream.publish(conv_id, {"type": "response.output_item.done", "item": big_item})
         expected_reason = "not_retained"
     else:
         cursor = "not-a-cursor"
-    head = session_stream.event_cursor(conv_id)
+    head, _created = session_stream.event_cursor(conv_id)
 
     stream = session_stream.subscribe_frames(conv_id, after=cursor, ready_event=_READY)
     try:
@@ -575,7 +584,8 @@ async def test_snapshot_cursor_then_after_delivers_every_later_event() -> None:
     held the conversation's stream state.
     """
     conv_id = "conv_cursor_join"
-    cursor = session_stream.event_cursor(conv_id)
+    cursor, created = session_stream.event_cursor(conv_id)
+    assert created
     session_stream.publish(conv_id, _status(conv_id, "running"))
     session_stream.publish(conv_id, _ELICITATION)
 
@@ -619,6 +629,50 @@ async def test_stream_state_is_released_after_retention_window() -> None:
         await resumed.aclose()
     assert resync.event["type"] == "session.resync"
     assert resync.event["reason"] == "epoch_changed"
+
+
+@pytest.mark.asyncio
+async def test_idle_byte_budget_drops_oldest_idle_state_first() -> None:
+    """
+    The global byte budget evicts the oldest idle ring and keeps newer ones.
+
+    Bug caught: many idle sessions each holding a full ring add up without a
+    process-wide bound (thousands x 512 KiB).
+    """
+    session_stream.reset_for_tests(total_max_bytes=200)
+    old_cursor, _ = session_stream.event_cursor("conv_budget_old")
+    session_stream.publish("conv_budget_old", _status("conv_budget_old", "running"))
+    new_cursor, _ = session_stream.event_cursor("conv_budget_new")
+    session_stream.publish("conv_budget_new", _status("conv_budget_new", "running"))
+    session_stream.publish("conv_budget_new", _status("conv_budget_new", "idle"))
+
+    old = session_stream.subscribe_frames("conv_budget_old", after=old_cursor)
+    new = session_stream.subscribe_frames("conv_budget_new", after=new_cursor)
+    try:
+        old_first = await _next_frame(old)
+        new_first = await _next_frame(new)
+    finally:
+        await old.aclose()
+        await new.aclose()
+    assert old_first.event["reason"] == "epoch_changed"
+    assert new_first.event == _status("conv_budget_new", "running")
+
+
+def test_discard_event_cursor_drops_only_the_unwatched_state_it_created() -> None:
+    """
+    A refused snapshot read releases the state its cursor read created.
+
+    Bug caught: reads of unknown or forbidden ids filled the idle cap and
+    evicted legitimate idle rings.
+    """
+    cursor, created = session_stream.event_cursor("conv_refused")
+    assert created
+    session_stream.discard_event_cursor("conv_refused", cursor)
+    assert len(session_stream._registry) == 0
+    # A state from a different epoch (recreated meanwhile) is kept.
+    session_stream.event_cursor("conv_refused")
+    session_stream.discard_event_cursor("conv_refused", cursor)
+    assert len(session_stream._registry) == 1
 
 
 # ── Side-channel: pending-elicitations index ─────────────────────────

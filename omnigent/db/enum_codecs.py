@@ -138,6 +138,12 @@ SCHEDULED_TASK_OVERLAP_MODE: dict[str, int] = {
     "queue": 3,
 }
 
+NATIVE_PENDING_INPUT_STATUS: dict[str, int] = {
+    "queued": 1,
+    "delivered": 2,
+    "undelivered": 3,
+}
+
 SCHEDULED_TASK_RUN_STATUS: dict[str, int] = {
     "scheduled": 1,
     "running": 2,
@@ -415,6 +421,16 @@ def encode_scheduled_task_overlap_mode(name: str) -> int:
 def decode_scheduled_task_overlap_mode(code: int) -> str:
     """Decode a ``scheduled_tasks.overlap_mode`` int code to its name."""
     return _decode(SCHEDULED_TASK_OVERLAP_MODE, code, field="scheduled_tasks.overlap_mode")
+
+
+def encode_native_pending_input_status(name: str) -> int:
+    """Encode a ``native_pending_inputs.status`` name to its int code."""
+    return _encode(NATIVE_PENDING_INPUT_STATUS, name, field="native_pending_inputs.status")
+
+
+def decode_native_pending_input_status(code: int) -> str:
+    """Decode a ``native_pending_inputs.status`` int code to its name."""
+    return _decode(NATIVE_PENDING_INPUT_STATUS, code, field="native_pending_inputs.status")
 
 
 def encode_scheduled_task_run_status(name: str) -> int:

@@ -75,8 +75,10 @@ Limitations (identical to :mod:`pending_elicitations`):
   slice. Session events are already process-affine (``session_stream``
   is in-process with no replay, and a session's runner relay + SSE
   subscribers live on one process), so this rides the same affinity.
-* Ordinary native entries do not survive a server restart. Durable startup
-  entries are restored from conversation items when a transcript arrives.
+* The index itself does not survive a server restart. Entries sent with a
+  ``stable_id`` are also kept by :mod:`omnigent.server.durable_inputs`, which
+  restores them here (without forwarding again) and records their outcome;
+  durable startup entries are restored from conversation items.
 * At most :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries per
   conversation; :func:`record` evicts the oldest unheld entries beyond that
   and never the entry it just recorded. Entries a persist in progress has

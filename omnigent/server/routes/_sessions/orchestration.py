@@ -139,7 +139,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import durable_inputs, session_live_state, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -3706,6 +3706,10 @@ async def _persist_external_conversation_item_unlocked(
             return existing.id
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
         await restore_pending_inputs(conversation_store, session_id)
+    durable = durable_inputs.for_store(conversation_store)
+    if drains_pending_inputs and durable is not None:
+        # After a restart, put the session's queued messages back before draining.
+        await durable.ensure_restored(session_id)
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
@@ -3876,7 +3880,12 @@ async def _persist_external_conversation_item_unlocked(
     # Landed: the drained entries are settled (uncertain ones leave without a
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and
-    # go back into play.
+    # go back into play. Durable state settles first, so a restore can never
+    # re-queue an entry that was released but not yet settled.
+    if durable is not None:
+        await _settle_drained_durably(
+            durable, session_id, conv, drained, skipped_pending, uncertain_pending
+        )
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
     # Typed in the terminal: no queued message, not even by position, matched it.
@@ -4347,6 +4356,14 @@ async def _settle_undelivered_native_input(
     matched_pending_id = mark_rejected_input()
     if conversation_store is None:
         return
+    durable = durable_inputs.for_store(conversation_store)
+    if durable is not None and input_stable_id is not None:
+        await durable.ensure_restored(session_id)
+        # Settled even when no queue entry is left: the agent refused this id.
+        await durable.settle_undelivered(
+            session_id, input_stable_id, durable_inputs.REJECTED_REASON
+        )
+        matched_pending_id = matched_pending_id or mark_rejected_input()
     if matched_pending_id is None and input_stable_id is not None:
         # A saved startup input submitted before a server restart is matched
         # only once restored.
@@ -4518,10 +4535,94 @@ def _release_drained_inputs(
             pending_inputs.release(session_id, entry)
 
 
+async def _settle_drained_durably(
+    durable: durable_inputs.DurableNativeInputs,
+    session_id: str,
+    conv: Conversation,
+    drained: pending_inputs.DrainedInput | None,
+    skipped: list[pending_inputs.DrainedInput],
+    uncertain: list[pending_inputs.DrainedInput],
+) -> None:
+    """Record the outcome of every entry a landed mirror settled."""
+    if drained is not None and drained.stable_id is not None:
+        await durable.settle_delivered(session_id, drained.stable_id)
+    if skipped:
+        _, skipped_reason = _skipped_native_error(conv)
+        for entry in skipped:
+            if entry.stable_id is not None:
+                await durable.settle_undelivered(session_id, entry.stable_id, skipped_reason)
+    for entry in uncertain:
+        if entry.stable_id is not None:
+            await durable.settle_undelivered(
+                session_id,
+                entry.stable_id,
+                (
+                    durable_inputs.INTERRUPTED_REASON
+                    if entry.interrupted
+                    else durable_inputs.UNCONFIRMED_REASON
+                ),
+            )
+
+
+async def _persist_undelivered_native_inputs(
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    entries: list[pending_inputs.DrainedInput],
+    reason: str,
+) -> None:
+    """Show messages settled undelivered outside a mirror in history, like skipped ones."""
+    items = _build_skipped_native_items(session_id, conv, entries, message=reason)
+    try:
+        persisted = await asyncio.to_thread(conversation_store.append, session_id, items)
+    except Exception:  # noqa: BLE001 — the status row already records the outcome
+        _logger.exception(
+            "Could not record undelivered native messages for session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return
+    for index, entry in enumerate(entries):
+        user_item, error_item = persisted[index * 2], persisted[index * 2 + 1]
+        if user_item.deduplicated:
+            continue
+        log_input_event(
+            _logger,
+            "native_input_settled",
+            session_id=session_id,
+            attributes=pending_inputs.delivery_attributes(entry),
+            outcome="undelivered",
+            item_id=user_item.id,
+            error_item_id=error_item.id,
+        )
+        _publish_input_consumed(session_id, user_item, cleared_pending_id=entry.pending_id)
+        _publish_external_conversation_item(session_id, error_item)
+
+
+def _skipped_native_error(conv: Conversation) -> tuple[str, str]:
+    """Return the error code and message for a web input the native TUI never recorded."""
+    if _is_kiro_native_session(conv):
+        return (
+            "kiro_native_prompt_not_recorded",
+            "Kiro did not accept this web message into its structured session "
+            "transcript. The native terminal may have shown the underlying error.",
+        )
+    native_agent = _native_coding_agent_for_session(conv)
+    display_name = native_agent.display_name if native_agent is not None else "The agent"
+    return (
+        "native_prompt_not_recorded",
+        f"{display_name} never recorded this message in its transcript before "
+        "accepting a later one, so it was not delivered. The native terminal may "
+        "have shown the underlying error.",
+    )
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
     skipped_entries: list[pending_inputs.DrainedInput],
+    *,
+    message: str | None = None,
 ) -> list[NewConversationItem]:
     """
     Build ``NewConversationItem`` pairs for web inputs the native TUI never recorded.
@@ -4537,27 +4638,17 @@ def _build_skipped_native_items(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row, used to name the harness in the error.
     :param skipped_entries: Older queue entries skipped by a text-matched drain.
+    :param message: Error text to use instead of the "never recorded" one.
     :returns: The item pairs in queue order, empty when nothing was skipped.
     """
     if not skipped_entries:
         return []
-    if _is_kiro_native_session(conv):
-        harness_key = "kiro"
-        code = "kiro_native_prompt_not_recorded"
-        message = (
-            "Kiro did not accept this web message into its structured session "
-            "transcript. The native terminal may have shown the underlying error."
-        )
+    harness_key = "kiro" if _is_kiro_native_session(conv) else "native"
+    code, default_message = _skipped_native_error(conv)
+    if message is None:
+        message = default_message
     else:
-        native_agent = _native_coding_agent_for_session(conv)
-        display_name = native_agent.display_name if native_agent is not None else "The agent"
-        harness_key = "native"
-        code = "native_prompt_not_recorded"
-        message = (
-            f"{display_name} never recorded this message in its transcript before "
-            "accepting a later one, so it was not delivered. The native terminal may "
-            "have shown the underlying error."
-        )
+        code = "native_input_undelivered"
     items: list[NewConversationItem] = []
     for skipped in skipped_entries:
         turn_id = generate_task_id()
@@ -9801,6 +9892,15 @@ async def _dispatch_session_event_to_runner_impl(
         queues_message = (
             isinstance(content, list) and bool(content) and not opens_side_chat and not is_btw
         )
+        # Managed startup inputs keep their own durable rows in the conversation.
+        durable = (
+            durable_inputs.for_store(conversation_store)
+            if queues_message and startup_input is None
+            else None
+        )
+        if durable is not None:
+            # After a restart, a resend must find the message queued before it.
+            await durable.ensure_restored(session_id)
         if queues_message and web_stable_id is not None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
@@ -9824,6 +9924,31 @@ async def _dispatch_session_event_to_runner_impl(
                     ),
                 )
                 return _SessionEventDispatchResult(item_id=None, pending_id=repeated_pending_id)
+        tracked_stable_id = web_stable_id if durable is not None else None
+        if durable is not None and tracked_stable_id is not None and isinstance(content, list):
+            # Only the request that records the id forwards it: a concurrent or
+            # post-restart resend never reaches the agent a second time.
+            admission = await durable.admit(
+                session_id,
+                tracked_stable_id,
+                content,
+                created_by=created_by,
+                background_titles_enabled=background_titles_enabled,
+            )
+            if admission.action == "queued":
+                _logger.info(
+                    "Native message %s is already queued for session=%s; not forwarding again",
+                    admission.pending_id,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                return _SessionEventDispatchResult(item_id=None, pending_id=admission.pending_id)
+            if admission.action == "delivered":
+                return _SessionEventDispatchResult(item_id=tracked_stable_id, pending_id=None)
+            if admission.action == "untracked":
+                # A different body under a settled id is a new message.
+                web_stable_id = None
+                tracked_stable_id = None
         if startup_input is not None and not await startup_input.claim(
             conversation_store, session_id
         ):
@@ -10034,6 +10159,9 @@ async def _dispatch_session_event_to_runner_impl(
         finally:
             if not forwarded and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
+            if not forwarded and durable is not None and tracked_stable_id is not None:
+                # The sender gets the error; the id stays free for its retry.
+                await durable.discard(session_id, tracked_stable_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.

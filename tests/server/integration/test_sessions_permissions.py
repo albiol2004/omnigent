@@ -1508,6 +1508,20 @@ async def test_grant_on_one_session_does_not_leak_to_another(
         f"GET on session B should return 404, got {resp.status_code}. "
         f"If 200, grants are leaking across sessions."
     )
+    # A message status read is denied the same way, so it cannot probe session B.
+    resp = await auth_client.get(
+        f"/v1/sessions/{s2['id']}/inputs/{'ab' * 16}",
+        headers={"X-Forwarded-Email": "user-b"},
+    )
+    assert resp.status_code == 404
+    assert (
+        resp.json()["error"]["message"]
+        == (
+            await auth_client.get(
+                f"/v1/sessions/{s2['id']}/items", headers={"X-Forwarded-Email": "user-b"}
+            )
+        ).json()["error"]["message"]
+    )
 
 
 # ── Non-manager cannot grant or revoke ───────────────────────

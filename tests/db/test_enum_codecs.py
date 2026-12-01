@@ -64,6 +64,11 @@ _CODECS = [
     (ec.JOURNAL_ENTRY_KIND, ec.encode_journal_entry_kind, ec.decode_journal_entry_kind),
     (ec.INBOX_ITEM_STATUS, ec.encode_inbox_item_status, ec.decode_inbox_item_status),
     (ec.MEMORY_ACTOR_TYPE, ec.encode_memory_actor_type, ec.decode_memory_actor_type),
+    (
+        ec.NATIVE_PENDING_INPUT_STATUS,
+        ec.encode_native_pending_input_status,
+        ec.decode_native_pending_input_status,
+    ),
 ]
 
 

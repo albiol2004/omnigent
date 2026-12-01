@@ -480,11 +480,6 @@ _RUNNER_TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
 # final long round covers a server that is reachable but slow to become ready;
 # rounds cost nothing once no parent is stranded (the loop exits early).
 _STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
-# A wake the parent refused (e.g. held behind a pending Claude question past the
-# executor's hold) is re-armed once the parent can take input again; checked at
-# this interval. Re-arms stop after this many consecutive refusals.
-_WAKE_REARM_POLL_S = 1.0
-_WAKE_REARM_MAX_REFUSALS = 3
 
 # Cadence for ``session.heartbeat`` keepalive events on the runner's
 # ``GET /v1/sessions/{id}/stream`` endpoint. Between turns the event
@@ -1570,11 +1565,9 @@ def create_runner_app(
     # Single-flight holder for the paced stranded-wake retry loop, so
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
-    # Parents whose wake turn was refused undelivered: one waiter each re-posts
-    # the wake once the parent takes input again (see _rearm_refused_wake).
-    _wake_rearm_waiters: dict[str, asyncio.Task[None]] = {}
-    app.state.wake_rearm_waiters = _wake_rearm_waiters
-    _wake_refusal_counts: dict[str, int] = {}
+    # Wake bodies the runner queued after the parent refused them (see
+    # _requeue_refused_wake); a coalesced later finisher refreshes the count.
+    _queued_wake_bodies: dict[str, _JsonObject] = {}
 
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
@@ -3668,9 +3661,7 @@ def create_runner_app(
         _subagent_wake_pending.discard(session_id)
         _stranded_wake_parents.discard(session_id)
         _last_rewake_notice.pop(session_id, None)
-        _wake_refusal_counts.pop(session_id, None)
-        if (_rearm := _wake_rearm_waiters.pop(session_id, None)) is not None:
-            _rearm.cancel()
+        _queued_wake_bodies.pop(session_id, None)
         _session_sub_agent_names.pop(session_id, None)
         unregister_child_session(session_id)
         unregister_subagent_work_for_session(session_id)
@@ -4174,7 +4165,7 @@ def create_runner_app(
             elif (hold := _sign_in_holds.get(conv_id)) is not None:
                 # The resend failed, so no resend is in flight any more.
                 hold.resent = False
-            _rearm_refused_wake(conv_id, error)
+            _requeue_refused_wake(conv_id, error)
             normalized_error = _normalize_turn_error(error)
             if not _suppress_status:
                 _publish_turn_status(
@@ -4192,11 +4183,6 @@ def create_runner_app(
             _sign_in_holds.pop(conv_id, None)
             if (watcher := _sign_in_watchers.pop(conv_id, None)) is not None:
                 watcher.cancel()
-            if _turn_carries_wake_notice(conv_id):
-                # The parent took a wake, so a re-arm for an earlier refusal is satisfied.
-                _wake_refusal_counts.pop(conv_id, None)
-                if (rearm := _wake_rearm_waiters.pop(conv_id, None)) is not None:
-                    rearm.cancel()
             if not has_buffered and not _suppress_status:
                 # Schedule unread inbox results before deciding the session is done.
                 # An intermediate idle lets headless clients stop the runner early.
@@ -4567,7 +4553,9 @@ def create_runner_app(
         if waiter is not None or _session_harness_name(session_id) == "claude-native":
             # Cancel queued work even if the terminal control fails; restoring it
             # could restart work the user explicitly asked to stop.
-            _session_message_buffers.pop(session_id, None)
+            if _session_message_buffers.pop(session_id, None):
+                # A discarded queued wake must not block wakes for later finishers.
+                _subagent_wake_pending.discard(session_id)
         if waiter is not None:
             waiter.cancel()
 
@@ -4923,6 +4911,7 @@ def create_runner_app(
             return
         if entry.parent_session_id in _subagent_wake_pending:
             _log_wake_skipped(entry, "a wake for this parent is already pending")
+            _refresh_queued_wake(entry, inbox.qsize())
             return
         try:
             loop = asyncio.get_running_loop()
@@ -4951,6 +4940,17 @@ def create_runner_app(
         _wake_task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_wake_task)
 
+    def _refresh_queued_wake(entry: _SubagentWorkEntry, pending: int) -> None:
+        """Name the latest finisher and inbox size in a wake still queued for its parent."""
+        queued = _queued_wake_bodies.get(entry.parent_session_id)
+        buffered = _session_message_buffers.get(entry.parent_session_id, [])
+        if queued is None or not any(body is queued for body in buffered):
+            return
+        notice = _format_subagent_wake_notice(
+            agent=entry.agent, title=entry.title, status=entry.status, pending=pending
+        )
+        queued["content"] = [{"type": "input_text", "text": notice}]
+
     def _turn_carries_wake_notice(conv_id: str) -> bool:
         """Return whether the turn ending for *conv_id* delivers a sub-agent wake notice."""
         body = _turn_message_bodies.get(conv_id)
@@ -4964,13 +4964,14 @@ def create_runner_app(
             for part in content
         )
 
-    def _rearm_refused_wake(parent_id: str, error: Mapping[str, Any]) -> None:
+    def _requeue_refused_wake(parent_id: str, error: Mapping[str, Any]) -> None:
         """
-        Keep a wake the parent refused undelivered from being lost.
+        Queue a wake the parent refused undelivered until it can take input again.
 
-        The wake's own turn already cleared ``_subagent_wake_pending``, so later
-        finishers still schedule their own wakes; this also re-posts one once
-        the parent takes input again, unless another wake reaches it first.
+        A claude-native parent refuses a wake held behind a pending question.
+        The wake is queued like a message held for that prompt, so the prompt
+        waiter sends it once the prompt is answered, and Stop or interrupt
+        discard it. Later finishers coalesce into it.
         """
         if not _turn_carries_wake_notice(parent_id) or not error.get("undelivered"):
             return
@@ -4981,88 +4982,58 @@ def create_runner_app(
         if inbox is None or inbox.empty() or latest is None:
             _logger.info(
                 "Sub-agent wake refused for parent=%s child=%s (%s); inbox already "
-                "drained, not re-arming",
+                "drained, not re-queueing",
                 parent_id,
                 child_id,
                 reason,
                 extra={"session_id": runner_primary_session_id()},
             )
             return
-        refusals = _wake_refusal_counts.get(parent_id, 0) + 1
-        _wake_refusal_counts[parent_id] = refusals
-        if refusals > _WAKE_REARM_MAX_REFUSALS:
+        if _session_harness_name(parent_id) != "claude-native":
             _stranded_wake_parents.add(parent_id)
             _logger.warning(
-                "Sub-agent wake refused for parent=%s child=%s (%s) %d times; "
-                "leaving it for the next reconnect or parent turn",
+                "Sub-agent wake refused for parent=%s child=%s (%s); left for the "
+                "next reconnect or parent turn",
                 parent_id,
                 child_id,
                 reason,
-                refusals,
                 extra={"session_id": runner_primary_session_id()},
             )
             return
         _logger.warning(
-            "Sub-agent wake refused for parent=%s child=%s (%s); re-arming until "
-            "the parent takes input again",
+            "Sub-agent wake refused for parent=%s child=%s (%s); queued until the "
+            "parent takes input again",
             parent_id,
             child_id,
             reason,
             extra={"session_id": runner_primary_session_id()},
         )
-        existing = _wake_rearm_waiters.get(parent_id)
-        if existing is not None and not existing.done():
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        waiter = loop.create_task(
-            _rewake_when_parent_takes_input(parent_id), name=f"wake-rearm-{parent_id}"
+        refused = _turn_message_bodies[parent_id]
+        history = _session_histories.get(parent_id)
+        if history and history[-1].get("content") == refused.get("content"):
+            # The queue records the wake again when it sends it.
+            history.pop()
+        notice = _format_subagent_wake_notice(
+            agent=latest.agent,
+            title=latest.title,
+            status=latest.status,
+            pending=inbox.qsize(),
         )
-        _wake_rearm_waiters[parent_id] = waiter
-        _background_tasks.add(waiter)
-        waiter.add_done_callback(_background_tasks.discard)
-
-    async def _rewake_when_parent_takes_input(parent_id: str) -> None:
-        """Post one wake once the refused parent is idle with no prompt pending."""
-        try:
-            while True:
-                await _subagent_work._wake_rearm_sleep(_WAKE_REARM_POLL_S)
-                inbox = _session_inboxes.get(parent_id)
-                if inbox is None or inbox.empty():
-                    return
-                if parent_id in _subagent_wake_pending:
-                    # A newer wake is already on its way; it names the same inbox.
-                    return
-                if parent_id in _active_turns or _session_message_buffers.get(parent_id):
-                    # Queued input goes first; a wake it carries ends this waiter.
-                    continue
-                try:
-                    if await _pending_claude_prompt_bridge_dir(parent_id) is not None:
-                        continue
-                except (httpx.HTTPError, RuntimeError, OSError):
-                    continue
-                latest = latest_wake_eligible_subagent_work(list_subagent_work(parent_id))
-                if latest is None:
-                    return
-                _logger.info(
-                    "Re-posting refused sub-agent wake for parent=%s child=%s",
-                    parent_id,
-                    latest.child_session_id,
-                    extra={"session_id": runner_primary_session_id()},
-                )
-                _schedule_subagent_wake(latest)
-                return
-        finally:
-            if _wake_rearm_waiters.get(parent_id) is asyncio.current_task():
-                _wake_rearm_waiters.pop(parent_id, None)
+        # A fresh body: the refused input's ids were already reported undelivered.
+        wake_body: _JsonObject = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": notice}],
+        }
+        _session_message_buffers.setdefault(parent_id, []).append(wake_body)
+        _queued_wake_bodies[parent_id] = wake_body
+        _subagent_wake_pending.add(parent_id)
+        _start_claude_prompt_waiter(parent_id)
 
     def _rewake_parent_if_inbox_stranded(parent_session_id: str) -> None:
         inbox = _session_inboxes.get(parent_session_id)
         drained = inbox is None or inbox.empty()
         if drained:
-            _wake_refusal_counts.pop(parent_session_id, None)
             # A drained inbox ends the stranding episode, so the recorded
             # re-wake no longer describes outstanding work; forget it or a
             # later episode's matching notice is wrongly deduped.

@@ -892,19 +892,6 @@ async def run_subagent_launch_reaper(
             _logger.warning("sub-agent launch reaper sweep failed", exc_info=True)
 
 
-async def _wake_rearm_sleep(seconds: float) -> None:
-    """
-    Sleep between checks of a parent that refused its sub-agent wake.
-
-    Indirection point so tests can drive the re-arm poll without wall-clock
-    waits (patching the global ``asyncio.sleep`` is banned by a lint hook).
-
-    :param seconds: Seconds to wait before checking the parent again, e.g. ``0.5``.
-    :returns: None.
-    """
-    await asyncio.sleep(seconds)
-
-
 async def _wake_retry_sleep(seconds: float) -> None:
     """
     Sleep between sub-agent wake-POST retries.

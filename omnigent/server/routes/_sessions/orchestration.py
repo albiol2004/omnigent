@@ -3194,6 +3194,15 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
+            if drained.stable_id is not None and isinstance(item.data, MessageData):
+                # Clients recognize their send by this id; the item id stays the mirror's.
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(
+                            update={"client_stable_id": drained.stable_id}
+                        )
+                    }
+                )
         elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
@@ -3266,9 +3275,7 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play. Durable state settles first, so a restore can never
     # re-queue an entry that was released but not yet settled.
     if durable is not None:
-        await _settle_drained_durably(
-            durable, session_id, conv, drained, skipped_pending, uncertain_pending
-        )
+        await _settle_drained_durably(durable, session_id, conv, drained, skipped_pending)
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
     if item.replaces_pending_id is not None and conv.host_id is not None:
@@ -3662,9 +3669,15 @@ async def _settle_drained_durably(
     conv: Conversation,
     drained: pending_inputs.DrainedInput | None,
     skipped: list[pending_inputs.DrainedInput],
-    uncertain: list[pending_inputs.DrainedInput],
 ) -> None:
-    """Record the outcome of every entry a landed mirror settled."""
+    """
+    Record what a landed mirror proved.
+
+    The drained entry was delivered. A skipped one was not: the transcript
+    recorded a later message ahead of it. Uncertain entries stay queued, since
+    a positional drain may already have taken their mirror; history evidence
+    or idle expiry settles them.
+    """
     if drained is not None and drained.stable_id is not None:
         await durable.settle_delivered(session_id, drained.stable_id)
     if skipped:
@@ -3672,17 +3685,6 @@ async def _settle_drained_durably(
         for entry in skipped:
             if entry.stable_id is not None:
                 await durable.settle_undelivered(session_id, entry.stable_id, skipped_reason)
-    for entry in uncertain:
-        if entry.stable_id is not None:
-            await durable.settle_undelivered(
-                session_id,
-                entry.stable_id,
-                (
-                    durable_inputs.INTERRUPTED_REASON
-                    if entry.interrupted
-                    else durable_inputs.UNCONFIRMED_REASON
-                ),
-            )
 
 
 async def _persist_undelivered_native_inputs(
@@ -6622,6 +6624,10 @@ def _build_native_terminal_message_event(
     return event
 
 
+class _NativeForwardNotSent(HTTPException):
+    """A native message forward the runner certainly never received or refused outright."""
+
+
 async def _forward_native_terminal_message(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -6744,7 +6750,13 @@ async def _forward_native_terminal_message(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
+        # Only a connection that never opened proves nothing was sent.
+        error_type = (
+            _NativeForwardNotSent
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            else HTTPException
+        )
+        raise error_type(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
@@ -6757,7 +6769,9 @@ async def _forward_native_terminal_message(
             resp.text,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
+        # The runner answers 4xx when it refuses the event without injecting it.
+        error_type = _NativeForwardNotSent if resp.status_code < 500 else HTTPException
+        raise error_type(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
         )
@@ -8346,7 +8360,7 @@ async def _dispatch_session_event_to_runner_impl(
         if durable is not None:
             # After a restart, a resend must find the message queued before it.
             await durable.ensure_restored(session_id)
-        if queues_message and web_stable_id is not None:
+        if queues_message and web_stable_id is not None and durable is None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
             )
@@ -8389,7 +8403,8 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 return _SessionEventDispatchResult(item_id=None, pending_id=admission.pending_id)
             if admission.action == "delivered":
-                return _SessionEventDispatchResult(item_id=tracked_stable_id, pending_id=None)
+                # Already in history (carrying this stable_id); nothing is pending.
+                return _SessionEventDispatchResult(item_id=None, pending_id=None)
             if admission.action == "untracked":
                 # A different body under a settled id is a new message.
                 web_stable_id = None
@@ -8405,6 +8420,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                durable=tracked_stable_id is not None,
             )
             if queues_message
             else None
@@ -8538,6 +8554,8 @@ async def _dispatch_session_event_to_runner_impl(
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
         forwarded = False
+        # Whether a failed forward certainly never reached the agent.
+        refused_before_send = True
         try:
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -8576,13 +8594,21 @@ async def _dispatch_session_event_to_runner_impl(
                 outcome="cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
                 exception_type=type(exc).__name__,
             )
+            # A timeout, cancellation or server error may come after the
+            # keystrokes reached the terminal.
+            refused_before_send = isinstance(exc, (_NativeForwardNotSent, OmnigentError))
             raise
         finally:
-            if not forwarded and pending_id is not None:
+            if not forwarded and tracked_stable_id is not None and durable is not None:
+                if refused_before_send:
+                    # Nothing reached the agent: the id stays free for the sender's retry.
+                    if pending_id is not None:
+                        pending_inputs.resolve(session_id, pending_id)
+                    await durable.discard(session_id, tracked_stable_id)
+                # Otherwise it stays queued: its mirror, history evidence or
+                # idle expiry settles it, and a retry is not forwarded again.
+            elif not forwarded and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
-            if not forwarded and durable is not None and tracked_stable_id is not None:
-                # The sender gets the error; the id stays free for its retry.
-                await durable.discard(session_id, tracked_stable_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.

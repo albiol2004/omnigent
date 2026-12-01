@@ -8290,6 +8290,30 @@ class SqlAlchemyConversationStore(ConversationStore):
         :raises SQLAlchemyError: When deleting the conversation rows fails, which
             leaves the conversation in place; a later cleanup failure is logged.
         """
+        # A subtree delete can hold SQLite's write lock for a while (or wait out
+        # another writer's busy timeout); keep that off the event loop.
+        from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+        # Once deletion commits, cancellation cannot turn its result into a failure.
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                self._delete_conversation_blocking,
+                conversation_id,
+                preserve_host_binding=preserve_host_binding,
+                run_delete_hooks=run_delete_hooks,
+            )
+        )
+        await await_cleanup_task(task)
+        return task.result()
+
+    def _delete_conversation_blocking(
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None,
+        run_delete_hooks: bool,
+    ) -> bool:
+        """Synchronous body of :meth:`delete_conversation`."""
         # Public deletion removes AP rows first so the conversation is immediately unreachable.
         # Metadata and journal cleanup runs after deletion; failures are logged because the
         # conversation is already gone.
@@ -8526,14 +8550,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 conversation_id,
             )
         if deleted_conversations:
-            from omnigent.inner._subprocess_lifecycle import await_cleanup_task
-
-            # Once deletion commits, cancellation cannot turn its result into a failure.
-            await await_cleanup_task(
-                asyncio.create_task(
-                    asyncio.to_thread(self._notify_deleted, tuple(deleted_conversations))
-                )
-            )
+            self._notify_deleted(tuple(deleted_conversations))
 
         return True
 

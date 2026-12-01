@@ -1537,6 +1537,21 @@ def _ensure_default_polly_agent(
     return owned
 
 
+def _build_durable_native_inputs(conversation_store: ConversationStore) -> Any:
+    """Persist native pending inputs in the conversation store's database, when it has one."""
+    from omnigent.server import durable_inputs
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.native_pending_input_store import NativePendingInputStore
+
+    if not isinstance(conversation_store, SqlAlchemyConversationStore):
+        return None
+    service = durable_inputs.DurableNativeInputs.from_environment(
+        NativePendingInputStore(conversation_store.storage_location), conversation_store
+    )
+    durable_inputs.install(service)
+    return service
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2184,10 +2199,20 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        durable_native_inputs = app_inst.state.durable_native_inputs
+        durable_inputs_sweeper = (
+            asyncio.create_task(durable_native_inputs.run(), name="native-input-sweeper")
+            if durable_native_inputs is not None
+            else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if durable_inputs_sweeper is not None:
+                durable_inputs_sweeper.cancel()
+                with suppress(asyncio.CancelledError):
+                    await durable_inputs_sweeper
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
             if scheduler_start_retry is not None:
@@ -2261,6 +2286,7 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
+    app.state.durable_native_inputs = _build_durable_native_inputs(conversation_store)
     app.state.host_store = host_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry

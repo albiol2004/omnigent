@@ -46,6 +46,11 @@ _CODECS = [
         ec.encode_scheduled_task_session_mode,
         ec.decode_scheduled_task_session_mode,
     ),
+    (
+        ec.NATIVE_PENDING_INPUT_STATUS,
+        ec.encode_native_pending_input_status,
+        ec.decode_native_pending_input_status,
+    ),
 ]
 
 

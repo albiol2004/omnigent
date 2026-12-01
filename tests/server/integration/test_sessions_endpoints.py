@@ -856,6 +856,223 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
                 pending_inputs.resolve(session_id, pending["pending_id"])
 
 
+@asynccontextmanager
+async def _native_session_with_runner(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[str, list[httpx.Request]]]:
+    """A claude-native session whose runner accepts and records every forward."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+
+    pending_inputs.reset_for_tests()
+    forwarded: list[httpx.Request] = []
+
+    def _runner(request: httpx.Request) -> httpx.Response:
+        forwarded.append(request)
+        return httpx.Response(202, json={})
+
+    monkeypatch.setattr(
+        sessions_module,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=None)),
+    )
+    monkeypatch.setattr(
+        sessions_module, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.orchestration._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        agent = await create_test_agent(client, name="claude-native-ui")
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "labels": {
+                    "omnigent.ui": "terminal",
+                    "omnigent.wrapper": "claude-code-native-ui",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        try:
+            yield created.json()["id"], forwarded
+        finally:
+            pending_inputs.reset_for_tests()
+
+
+def _native_message(text: str, stable_id: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "stable_id": stable_id,
+        },
+    }
+
+
+def _transcript_mirror(text: str) -> dict[str, Any]:
+    return {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        },
+    }
+
+
+def _message_forwards(forwarded: list[httpx.Request]) -> int:
+    return sum(1 for request in forwarded if request.url.path.endswith("/events"))
+
+
+async def test_native_message_queued_before_restart_is_delivered_once(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A native message queued before a server restart keeps its stable id across it.
+
+    Catches the in-memory-only queue: after a restart the transcript mirror was
+    persisted under a fresh id (the sender could never recognize its send), a
+    resend of the same stable id was forwarded to the agent a second time, and
+    nothing could say whether the message had been delivered.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    stable_id = "5e" * 16
+    text = "rebase the release branch"
+    async with _native_session_with_runner(client, monkeypatch) as (session_id, forwarded):
+        sent = await client.post(
+            f"/v1/sessions/{session_id}/events", json=_native_message(text, stable_id)
+        )
+        assert sent.status_code == 202, sent.text
+        assert _message_forwards(forwarded) == 1
+        queued = await client.get(f"/v1/sessions/{session_id}/inputs/{stable_id}")
+        assert queued.json()["status"] == "queued"
+
+        # Restart: the in-memory queue is gone; fresh app and stores share the database.
+        pending_inputs.reset_for_tests()
+        artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+        restarted = create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(
+                artifact_store=artifact_store, cache_dir=tmp_path / "restarted-cache"
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=restarted), base_url="http://test"
+        ) as after_restart:
+            events = f"/v1/sessions/{session_id}/events"
+            # A client whose acknowledgement was lost resends; the agent already has it.
+            resent = await after_restart.post(events, json=_native_message(text, stable_id))
+            assert resent.status_code == 202, resent.text
+            assert resent.json()["pending_id"] == sent.json()["pending_id"]
+            assert _message_forwards(forwarded) == 1
+
+            mirrored = await after_restart.post(events, json=_transcript_mirror(text))
+            assert mirrored.status_code == 202, mirrored.text
+            items = (await after_restart.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert [item["id"] for item in items if item["type"] == "message"] == [stable_id]
+            delivered = await after_restart.get(f"/v1/sessions/{session_id}/inputs/{stable_id}")
+            assert delivered.status_code == 200, delivered.text
+            assert delivered.json()["status"] == "delivered"
+            assert "reason" not in delivered.json()
+
+            # A resend after delivery is answered without reaching the agent again.
+            late = await after_restart.post(events, json=_native_message(text, stable_id))
+            assert late.status_code == 202, late.text
+            assert _message_forwards(forwarded) == 1
+            assert pending_inputs.snapshot_for(session_id) == []
+
+
+async def test_native_input_status_reports_queued_delivered_and_undelivered(
+    client: httpx.AsyncClient,
+    app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    ``GET /sessions/{id}/inputs/{stable_id}`` settles every native send.
+
+    Catches a message that could not be delivered (the agent never picked it
+    up, or its session was archived) disappearing without a status, staying
+    "queued" forever, or being delivered later after it was reported lost.
+    """
+    from omnigent.server import durable_inputs
+
+    durable = app.state.durable_native_inputs
+    now = [1_000_000.0]
+    monkeypatch.setattr(durable, "clock", lambda: now[0])
+    delivered_id, lost_id, archived_id = "1a" * 16, "2b" * 16, "3c" * 16
+    async with _native_session_with_runner(client, monkeypatch) as (session_id, forwarded):
+        events = f"/v1/sessions/{session_id}/events"
+        inputs = f"/v1/sessions/{session_id}/inputs"
+        for stable_id, text in ((delivered_id, "first"), (lost_id, "second")):
+            sent = await client.post(events, json=_native_message(text, stable_id))
+            assert sent.status_code == 202, sent.text
+        assert (await client.get(f"{inputs}/{lost_id}")).json() == {
+            "stable_id": lost_id,
+            "status": "queued",
+            "updated_at": 1_000_000,
+        }
+        assert (await client.get(f"{inputs}/{'9f' * 16}")).status_code == 404
+        assert (await client.get(f"{inputs}/not-an-id")).status_code == 404
+
+        mirrored = await client.post(events, json=_transcript_mirror("first"))
+        assert mirrored.status_code == 202, mirrored.text
+        assert (await client.get(f"{inputs}/{delivered_id}")).json()["status"] == "delivered"
+
+        # No mirror ever settles the second message: it expires instead of staying queued.
+        now[0] += durable.max_queued_age_s + 1
+        await durable.sweep()
+        lost = (await client.get(f"{inputs}/{lost_id}")).json()
+        assert lost["status"] == "undelivered"
+        assert "did not pick up the message" in lost["reason"]
+        items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item.get("message") for item in items if item["type"] == "error"] == [
+            lost["reason"]
+        ]
+        # Undelivered is final: the same message is refused, never forwarded later.
+        forwards = _message_forwards(forwarded)
+        retried = await client.post(events, json=_native_message("second", lost_id))
+        assert retried.status_code == 409, retried.text
+        assert _message_forwards(forwarded) == forwards
+
+        sent = await client.post(events, json=_native_message("third", archived_id))
+        assert sent.status_code == 202, sent.text
+        archived = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+        assert archived.status_code == 200, archived.text
+        await durable.sweep()
+        assert (await client.get(f"{inputs}/{archived_id}")).json()["reason"] == (
+            durable_inputs.ARCHIVED_REASON
+        )
+        # A late mirror cannot turn a lost message into a delivered one.
+        await client.post(events, json=_transcript_mirror("third"))
+        assert (await client.get(f"{inputs}/{archived_id}")).json()["status"] == "undelivered"
+
+        # Settled rows are pruned after retention; a delivered message still reads
+        # as delivered from its history item.
+        now[0] += durable.retention_s + 1
+        await durable.sweep()
+        for stable_id in (delivered_id, lost_id, archived_id):
+            assert await asyncio.to_thread(durable.store.get, session_id, stable_id) is None
+        assert (await client.get(f"{inputs}/{delivered_id}")).json()["status"] == "delivered"
+
+
 async def test_native_user_item_respects_background_title_header_opt_out(
     client: httpx.AsyncClient,
     app: Any,

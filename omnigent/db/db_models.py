@@ -1703,3 +1703,63 @@ class SqlScheduledTaskRun(OmnigentBase):
             "id",
         ),
     )
+
+
+class SqlNativePendingInput(OmnigentBase):
+    """
+    SQLAlchemy model for the ``native_pending_inputs`` table.
+
+    One row per web message sent to a native-terminal session under a client
+    ``stable_id``. The in-process queue in :mod:`omnigent.runtime.pending_inputs`
+    is lost on restart; this row survives it, gates a second forward of the same
+    ``stable_id``, and records the final delivery outcome for
+    ``GET /v1/sessions/{id}/inputs/{stable_id}``.
+
+    :param conversation_id: The session the message was sent to (relates to
+        ``conversations.id``; no DB foreign key, Rule R032).
+    :param stable_id: The web client's 32-hex message id.
+    :param status: Stable int code (see
+        :data:`omnigent.db.enum_codecs.NATIVE_PENDING_INPUT_STATUS`: queued=1,
+        delivered=2, undelivered=3).
+    :param content: The message content blocks as JSON, replayed on restore.
+    :param created_by: Authenticated sender, or ``None``.
+    :param background_titles_enabled: The sender's background-title preference.
+    :param reason: Human-readable sentence explaining an undelivered message.
+    :param created_at: Unix epoch milliseconds when the message was queued.
+    :param updated_at: Unix epoch milliseconds of the last status change.
+    """
+
+    __tablename__ = "native_pending_inputs"
+
+    # Tenant partition key: Databricks workspace id owning this row (0 = default). Part of the PK.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    stable_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    content: Mapped[str] = mapped_column(CompressedText(), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    background_titles_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=true()
+    )
+    reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("status IN (1, 2, 3)", name="ck_native_pending_inputs_status"),
+        # Serves the cross-workspace expiry and retention sweeps.
+        Index(
+            "ix_native_pending_inputs_due",
+            "status",
+            "updated_at",
+            "workspace_id",
+            "conversation_id",
+            "stable_id",
+        ),
+    )

@@ -340,7 +340,21 @@ _REFUSED_FRAMES = [
     _sse(
         {
             "type": "response.failed",
-            "error": {"message": "A Claude question is waiting", "undelivered": True},
+            "error": {
+                "message": "A Claude question is waiting",
+                "code": "claude_prompt_pending",
+                "undelivered": True,
+            },
+        }
+    ),
+]
+
+_DISK_FULL_FRAMES = [
+    _sse({"type": "response.created", "response": {"id": "resp_disk_full"}}),
+    _sse(
+        {
+            "type": "response.failed",
+            "error": {"message": "disk full", "code": "host_disk_full", "undelivered": True},
         }
     ),
 ]
@@ -492,5 +506,35 @@ async def test_stop_discards_refused_wake(
         await _until(waiter.done)
         # A later finisher is not blocked by the discarded wake.
         await wake.finish_child(client, 1)
+        await _until(lambda: len(wake.server.wake_notices) == 2)
+    assert len(wake.harness.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_wake_refused_without_a_prompt_waits_for_reconnect(
+    wake_parent: _WakeParent, _no_wake_backoff: list[float]
+) -> None:
+    """A wake refused for any reason but a pending prompt is not retried in a loop."""
+    wake = wake_parent
+
+    def refuse_disk_full() -> None:
+        wake.harness._sse_frames = _DISK_FULL_FRAMES
+
+    wake.harness.on_dispatch = refuse_disk_full
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        await wake.finish_child(client, 0)
+        await _until(lambda: len(wake.server.wake_notices) == 1)
+        await client.post(
+            f"/v1/sessions/{wake.parent}/events", json=_message(wake.server.wake_notices[0])
+        )
+        await _until(lambda: wake.parent not in wake.app.state.active_turns)
+        # Queued behind the failed turn's own continuation, so this runs after it.
+        await wake.app.state.check_and_start_next_turn(wake.parent)
+        assert len(wake.harness.posted_bodies) == 1
+        assert not wake.app.state.session_message_buffers.get(wake.parent)
+        assert len(wake.server.wake_notices) == 1
+
+        await wake.app.state.catch_up_scan()
         await _until(lambda: len(wake.server.wake_notices) == 2)
     assert len(wake.harness.posted_bodies) == 1

@@ -76,6 +76,9 @@ _AUTH_COMMAND_GUIDANCE_MANAGED_SANDBOX = (
 # input box reads clear. Inside the server's 600 s pending-input lifetime, so a
 # message still held at the end is reported.
 _MESSAGE_HOLD_S = 8 * 60.0
+# ExecutorError code for a message a pending question or permission prompt refused;
+# the runner queues a refused sub-agent wake behind that prompt on this code.
+CLAUDE_PROMPT_PENDING_CODE = "claude_prompt_pending"
 _MESSAGE_HOLD_POLL_S = 1.0
 # How often a message held for the input box asks Claude Code to repaint it.
 _INPUT_BOX_REPAINT_INTERVAL_S = 10.0
@@ -476,7 +479,11 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: pending Claude prompt blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(
+                message=describe_exception(exc),
+                code=CLAUDE_PROMPT_PENDING_CODE,
+                undelivered=True,
+            )
             return
         except (TmuxSessionNotAdvertised, ClaudeMessageNotAccepted) as exc:
             # The terminal may still launch, or its unsent draft may be recoverable.

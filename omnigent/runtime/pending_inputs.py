@@ -260,6 +260,7 @@ class DrainedInput:
     uncertain: bool = False
     created_at: float | None = None
     retired: bool = False
+    durable: bool = False
 
 
 @dataclass
@@ -336,6 +337,7 @@ class _Entry:
     held: bool = False
     uncertain: bool = False
     interrupted: bool = False
+    durable: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
     last_delivery_stage: str = "server_queued"
@@ -377,7 +379,7 @@ def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[st
     return (
         (pending_id, entry)
         for pending_id, entry in entries.items()
-        if not entry.retired and now - entry.created_at <= _TTL_S
+        if not entry.retired and (entry.durable or now - entry.created_at <= _TTL_S)
     )
 
 
@@ -396,10 +398,13 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     entries = _pending.get(conversation_id)
     if entries is None:
         return
+    # A durable entry's row bounds its life, so a long turn cannot age it out here.
     stale = [
         pid
         for pid, entry in entries.items()
-        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+        if not entry.durable
+        and now - entry.created_at > _TTL_S
+        and not _awaits_shell_mirror(entry)
     ]
     for pid in stale:
         entries.pop(pid, None)
@@ -425,6 +430,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    durable: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -451,6 +457,9 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param durable: The message also has a durable row
+        (:mod:`omnigent.server.durable_inputs`) that settles it, so the TTL
+        does not evict it.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -476,6 +485,7 @@ def record(
             origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            durable=durable,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -902,6 +912,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
         uncertain=drained.uncertain,
+        durable=drained.durable,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
         delivery_attempt_id=drained.delivery_attempt_id,
         last_delivery_stage=drained.last_delivery_stage,
@@ -1156,6 +1167,25 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ]
 
 
+def content_matches_mirror(content: list[dict[str, Any]], text: str) -> bool:
+    """
+    Whether a mirrored transcript text is the queued ``content``, as the drain matches.
+
+    Whitespace is collapsed, and the executor's attachment marker lines (one per
+    file block in ``content``) are dropped from the mirror first.
+    """
+    queued = _collapse_whitespace(_content_text(content))
+    if not queued:
+        return False
+    mirrored = _collapse_whitespace(text)
+    if mirrored == queued:
+        return True
+    attachments = _attachment_count(content)
+    return attachments > 0 and (
+        _collapse_whitespace(_strip_generated_markers(text, attachments)) == queued
+    )
+
+
 def _drained_input(entry: _Entry) -> DrainedInput:
     """Copy a pending entry into the public drained shape."""
     return DrainedInput(
@@ -1167,6 +1197,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
         uncertain=entry.uncertain,
+        durable=entry.durable,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
         delivery_attempt_id=entry.delivery_attempt_id,
         last_delivery_stage=entry.last_delivery_stage,

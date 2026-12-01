@@ -406,6 +406,8 @@ class MessageData(BaseModel):
         a recurring prompt. Client-settable presentation and acknowledgement
         metadata, never an authorization signal; ``None`` for ordinary input.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param client_stable_id: The web client's ``stable_id`` for the send this
+        user message delivered; serialized to clients as ``stable_id``.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``
@@ -425,6 +427,11 @@ class MessageData(BaseModel):
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
     startup_options: StartupInputOptions | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    # The sender's client stable id, set only by the server when this item is
+    # the delivered copy of that send; shown to clients as ``stable_id``.
+    client_stable_id: str | None = Field(
+        default=None, serialization_alias="stable_id", exclude_if=lambda value: value is None
     )
 
     @field_validator("content")

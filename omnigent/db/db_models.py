@@ -2891,6 +2891,8 @@ class SqlNativePendingInput(OmnigentBase):
     :param reason: Human-readable sentence explaining an undelivered message.
     :param created_at: Unix epoch milliseconds when the message was queued.
     :param updated_at: Unix epoch milliseconds of the last status change.
+    :param corrected_at: Unix epoch milliseconds when a message settled
+        undelivered was proven delivered, or ``None``.
     """
 
     __tablename__ = "native_pending_inputs"
@@ -2914,6 +2916,7 @@ class SqlNativePendingInput(OmnigentBase):
     reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    corrected_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint("status IN (1, 2, 3)", name="ck_native_pending_inputs_status"),

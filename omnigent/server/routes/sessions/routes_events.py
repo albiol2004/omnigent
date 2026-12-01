@@ -2967,9 +2967,6 @@ def register_events_routes(
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
             _publish_session_superseded(session_id, target_conversation_id.strip())
-            durable = durable_inputs.for_store(conversation_store)
-            if durable is not None:
-                await durable.settle_session_queued(session_id, durable_inputs.CLEARED_REASON)
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
             question = body.data.get("question")
@@ -4901,6 +4898,11 @@ def register_events_routes(
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
+        durable = durable_inputs.for_store(conversation_store)
+        if durable is not None:
+            # Messages still queued for a deleted session can never arrive.
+            for deleted_id in (session_id, *descendant_ids):
+                await durable.session_gone(deleted_id)
         # A relay still inside an offline runner's reconnect grace must not
         # fail the deleted turns when that grace expires.
         _cancel_runner_relays([session_id, *descendant_ids])

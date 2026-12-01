@@ -4,19 +4,19 @@ The in-process queue in :mod:`omnigent.runtime.pending_inputs` is lost on a
 server restart. Each message sent with a client ``stable_id`` also gets a row
 here, keyed by ``(session, stable_id)``: it is what a restart restores, the
 gate that keeps one ``stable_id`` from being forwarded twice, and the final
-delivery outcome clients read back. Rows move from ``queued`` to exactly one
-terminal status (``delivered`` or ``undelivered``) by compare-and-set, and
-terminal rows are pruned after a retention window.
+delivery outcome clients read back. Rows move from ``queued`` to ``delivered``
+or ``undelivered``; the only later change is a proven late delivery
+(``undelivered`` to ``delivered``). Settled rows are pruned after a retention
+window.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import delete, literal, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -37,10 +37,18 @@ PendingInputStatus = Literal["queued", "delivered", "undelivered"]
 MAX_REASON_CHARS = 512
 
 _QUEUED = encode_native_pending_input_status("queued")
-_TERMINAL = (
-    encode_native_pending_input_status("delivered"),
-    encode_native_pending_input_status("undelivered"),
-)
+_DELIVERED = encode_native_pending_input_status("delivered")
+_UNDELIVERED = encode_native_pending_input_status("undelivered")
+_TERMINAL = (_DELIVERED, _UNDELIVERED)
+
+
+class QueuedKey(NamedTuple):
+    """Key of one queued input, as the sweep pages them."""
+
+    queued_at_ms: int
+    workspace_id: int
+    session_id: str
+    stable_id: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +66,7 @@ class NativePendingInput:
     :ivar created_at_ms: Epoch milliseconds when it was queued.
     :ivar updated_at_ms: Epoch milliseconds of the last status change.
     :ivar workspace_id: Workspace owning the row.
+    :ivar corrected_at_ms: When an undelivered row was proven delivered, or ``None``.
     """
 
     session_id: str
@@ -70,6 +79,7 @@ class NativePendingInput:
     created_at_ms: int
     updated_at_ms: int
     workspace_id: int
+    corrected_at_ms: int | None = None
 
 
 def _to_entity(row: SqlNativePendingInput) -> NativePendingInput:
@@ -85,6 +95,7 @@ def _to_entity(row: SqlNativePendingInput) -> NativePendingInput:
         created_at_ms=row.created_at,
         updated_at_ms=row.updated_at,
         workspace_id=row.workspace_id,
+        corrected_at_ms=row.corrected_at,
     )
 
 
@@ -158,20 +169,38 @@ class NativePendingInputStore:
                 raise
             return existing, False
 
-    def settle(
-        self,
-        session_id: str,
-        stable_id: str,
-        status: Literal["delivered", "undelivered"],
-        *,
-        now_ms: int,
-        reason: str | None = None,
+    def settle_delivered(
+        self, session_id: str, stable_id: str, *, now_ms: int
+    ) -> Literal["delivered", "corrected"] | None:
+        """
+        Record that the transcript delivered ``stable_id``.
+
+        :returns: ``"delivered"`` from queued, ``"corrected"`` when a row settled
+            undelivered is proven delivered after all (the only transition out
+            of a settled state), or ``None`` when nothing changed.
+        """
+
+        def write(session: Session) -> Literal["delivered", "corrected"] | None:
+            row = session.get(SqlNativePendingInput, self._key(session_id, stable_id))
+            if row is None or row.status == _DELIVERED:
+                return None
+            corrected = row.status == _UNDELIVERED
+            row.status = _DELIVERED
+            row.updated_at = now_ms
+            if corrected:
+                row.corrected_at = now_ms
+            return "corrected" if corrected else "delivered"
+
+        return run_write_transaction(self._session_immediate, "settle_input_delivered", write)
+
+    def settle_undelivered(
+        self, session_id: str, stable_id: str, *, reason: str, now_ms: int
     ) -> bool:
         """
-        Move a queued input to a terminal status.
+        Record that a queued input will never be delivered.
 
         :returns: Whether this call made the transition; ``False`` when the row
-            is missing or already terminal, which never changes again.
+            is missing or already settled.
         """
 
         def write(session: Session) -> bool:
@@ -184,14 +213,14 @@ class NativePendingInputStore:
                     SqlNativePendingInput.status == _QUEUED,
                 )
                 .values(
-                    status=encode_native_pending_input_status(status),
-                    reason=reason[:MAX_REASON_CHARS] if reason else None,
+                    status=_UNDELIVERED,
+                    reason=reason[:MAX_REASON_CHARS],
                     updated_at=now_ms,
                 )
             )
             return bool(getattr(result, "rowcount", 0))
 
-        return run_write_transaction(self._session_immediate, "settle_pending_input", write)
+        return run_write_transaction(self._session_immediate, "settle_input_undelivered", write)
 
     def discard(self, session_id: str, stable_id: str) -> bool:
         """Delete a still-queued input whose send was refused before it reached the agent."""
@@ -224,81 +253,56 @@ class NativePendingInputStore:
             )
             return [_to_entity(row) for row in rows]
 
-    def list_all_queued(
-        self, *, after: tuple[int, int, str, str] | None = None, limit: int = 500
-    ) -> list[NativePendingInput]:
+    def list_queued_since(
+        self,
+        *,
+        queued_before_ms: int,
+        after: tuple[int, int, str, str] | None = None,
+        limit: int = 500,
+    ) -> list[QueuedKey]:
         """
-        Page queued inputs across every workspace, for the expiry sweep.
+        Page the keys of inputs queued before a cutoff, across every workspace.
 
-        :param after: The ``(updated_at, workspace_id, session_id, stable_id)``
-            of the last row of the previous page, or ``None`` to start.
+        Reads key columns only, so the periodic sweep never loads content.
+
+        :param after: The last key of the previous page, or ``None`` to start.
         """
-        query = select(SqlNativePendingInput).where(SqlNativePendingInput.status == _QUEUED)
+        columns = (
+            SqlNativePendingInput.updated_at,
+            SqlNativePendingInput.workspace_id,
+            SqlNativePendingInput.conversation_id,
+            SqlNativePendingInput.stable_id,
+        )
+        query = select(*columns).where(
+            SqlNativePendingInput.status == _QUEUED,
+            # A queued row is never updated, so updated_at is its queue time.
+            SqlNativePendingInput.updated_at < queued_before_ms,
+        )
         if after is not None:
-            updated_at, workspace_id, session_id, stable_id = after
-            query = query.where(
-                or_(
-                    SqlNativePendingInput.updated_at > updated_at,
-                    and_(
-                        SqlNativePendingInput.updated_at == updated_at,
-                        or_(
-                            SqlNativePendingInput.workspace_id > workspace_id,
-                            and_(
-                                SqlNativePendingInput.workspace_id == workspace_id,
-                                or_(
-                                    SqlNativePendingInput.conversation_id > session_id,
-                                    and_(
-                                        SqlNativePendingInput.conversation_id == session_id,
-                                        SqlNativePendingInput.stable_id > stable_id,
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                )
-            )
-        with self._session("list_queued_inputs_for_expiry") as session:
-            rows = session.scalars(
-                query.order_by(
-                    SqlNativePendingInput.updated_at,
-                    SqlNativePendingInput.workspace_id,
-                    SqlNativePendingInput.conversation_id,
-                    SqlNativePendingInput.stable_id,
-                ).limit(limit)
-            )
-            return [_to_entity(row) for row in rows]
+            bounds = [
+                literal(value, column.type) for column, value in zip(columns, after, strict=True)
+            ]
+            query = query.where(tuple_(*columns) > tuple_(*bounds))
+        with self._session("list_due_queued_inputs") as session:
+            return [
+                QueuedKey(*row)
+                for row in session.execute(query.order_by(*columns).limit(limit)).all()
+            ]
 
-    def prune_settled(self, *, settled_before_ms: int, limit: int = 1000) -> int:
+    def prune_settled(self, *, settled_before_ms: int) -> int:
         """
         Delete delivered and undelivered rows last changed before the cutoff.
 
-        :returns: How many rows were deleted (at most ``limit``).
+        :returns: How many rows were deleted.
         """
 
         def write(session: Session) -> int:
-            keys: Iterable[Any] = session.execute(
-                select(
-                    SqlNativePendingInput.workspace_id,
-                    SqlNativePendingInput.conversation_id,
-                    SqlNativePendingInput.stable_id,
-                )
-                .where(
+            result = session.execute(
+                delete(SqlNativePendingInput).where(
                     SqlNativePendingInput.status.in_(_TERMINAL),
                     SqlNativePendingInput.updated_at < settled_before_ms,
                 )
-                .limit(limit)
-            ).all()
-            deleted = 0
-            for workspace_id, session_id, stable_id in keys:
-                result = session.execute(
-                    delete(SqlNativePendingInput).where(
-                        SqlNativePendingInput.workspace_id == workspace_id,
-                        SqlNativePendingInput.conversation_id == session_id,
-                        SqlNativePendingInput.stable_id == stable_id,
-                        SqlNativePendingInput.status.in_(_TERMINAL),
-                    )
-                )
-                deleted += int(getattr(result, "rowcount", 0) or 0)
-            return deleted
+            )
+            return int(getattr(result, "rowcount", 0) or 0)
 
         return run_write_transaction(self._session_immediate, "prune_settled_inputs", write)

@@ -42,6 +42,7 @@ def upgrade() -> None:
         sa.Column("reason", sa.String(length=512), nullable=True),
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
+        sa.Column("corrected_at", sa.BigInteger(), nullable=True),
         sa.CheckConstraint("status IN (1, 2, 3)", name="ck_native_pending_inputs_status"),
         sa.PrimaryKeyConstraint("workspace_id", "conversation_id", "stable_id"),
     )

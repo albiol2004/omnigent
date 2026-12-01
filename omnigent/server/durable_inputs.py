@@ -2,23 +2,29 @@
 
 :mod:`omnigent.runtime.pending_inputs` matches a forwarded message to its
 transcript mirror in memory. This service keeps the same messages in
-:class:`~omnigent.stores.native_pending_input_store.NativePendingInputStore`
-so that:
+:class:`~omnigent.stores.native_pending_input_store.NativePendingInputStore`.
 
-* a ``stable_id`` is forwarded to the agent at most once, even across a server
-  restart: only the request that inserts the queued row forwards it;
-* after a restart a session's queued rows are put back into the in-memory
-  queue (without forwarding them again) the first time the session is touched,
-  so their mirror still settles them;
-* every row ends ``delivered`` or ``undelivered`` (terminal, with a reason)
-  and is never dropped silently: a session that is archived or deleted, or a
-  message no mirror settles within ``max_queued_age_s``, is recorded as
-  undelivered in the row and in the session history;
-* settled rows are pruned after ``retention_s``.
+Contract: ``undelivered`` means the message will never arrive and the sender
+may send the text again, so it is recorded only on proof of non-delivery:
 
-Like the in-memory queue, restore and matching ride the session's replica
-affinity; the row itself is shared, and its compare-and-set transitions keep
-replicas from settling one message twice.
+* the session was archived or deleted before any evidence of delivery;
+* the agent reported that it refused the message before running it;
+* the transcript recorded a later message ahead of it (the drain's skip);
+* the session has been idle for ``max_queued_age_s`` with no evidence of
+  delivery in its history. Idle time starts at the latest of the message's
+  queue time, this process's start or the session's restore (so server
+  downtime never counts), and the session's last history activity; a session
+  whose turn is running never expires.
+
+Before the first or last of these settle a row, the session history is
+checked for the delivered item (its ``stable_id``, or the same text the drain
+would match); found, the row is settled ``delivered`` instead. A delivery
+proven after an ``undelivered`` settlement corrects it once (``corrected_at``).
+
+Restore and matching ride the session's replica affinity, as the in-memory
+queue does. Expiry reads history and the session row, which every replica
+shares, and runs under the session's mirror lock; a mirror on another replica
+that still proves delivery afterwards corrects the row.
 """
 
 from __future__ import annotations
@@ -35,8 +41,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities.conversation import Conversation
+from omnigent.entities.conversation import Conversation, ErrorData, MessageData
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.native.input_diagnostics import log_input_event
 from omnigent.runtime import pending_inputs
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, ConversationStore
 from omnigent.stores.native_pending_input_store import (
@@ -46,32 +53,35 @@ from omnigent.stores.native_pending_input_store import (
 
 _logger = logging.getLogger(__name__)
 
-# A message no transcript mirror settles within this window is undelivered.
-# Native TUIs queue messages behind a running turn, so this must outlast a long turn.
+# Idle time after which a message with no evidence of delivery is undelivered.
 DEFAULT_MAX_QUEUED_AGE_S = 30 * 60.0
 # Settled rows stay readable this long, then are pruned.
 DEFAULT_RETENTION_S = 7 * 24 * 3600.0
 DEFAULT_SWEEP_INTERVAL_S = 60.0
 _MAX_QUEUED_AGE_ENV = "OMNIGENT_NATIVE_INPUT_MAX_QUEUED_S"
 _RETENTION_ENV = "OMNIGENT_NATIVE_INPUT_RETENTION_S"
-# Bounds the per-process "already restored" set; clearing it only costs a re-read.
+# Bounds the per-process restore bookkeeping; clearing it only costs a re-read.
 _MAX_RESTORED_SESSIONS = 50_000
+# Recent history items searched for evidence that a message was delivered.
+_EVIDENCE_SCAN_ITEMS = 500
+_SWEEP_PAGE = 500
+# A session in one of these live states may still deliver what it holds.
+_BUSY_STATUSES = frozenset({"running", "waiting"})
+# Error codes of the history pairs that record a message as not delivered.
+_UNDELIVERED_ERROR_CODES = frozenset(
+    {"native_prompt_not_recorded", "kiro_native_prompt_not_recorded", "native_input_undelivered"}
+)
 
 ARCHIVED_REASON = "Session was archived before the message could be delivered."
 DELETED_REASON = "Session was deleted before the message could be delivered."
-CLEARED_REASON = "The session was cleared before the message could be delivered."
-INTERRUPTED_REASON = "The message was cancelled when the turn was stopped."
-UNCONFIRMED_REASON = (
-    "The agent's transcript never confirmed this message, so it may not have been delivered."
-)
-REJECTED_REASON = "The agent could not accept the message."
+REJECTED_REASON = "The agent refused the message before running it."
 
 
 def _expired_reason(max_queued_age_s: float) -> str:
     minutes = max(1, round(max_queued_age_s / 60))
     return (
-        f"The agent did not pick up the message within {minutes} "
-        f"minute{'s' if minutes != 1 else ''}, so it was not delivered."
+        f"The session was idle for {minutes} minute{'s' if minutes != 1 else ''} "
+        "without the agent picking up the message, so it was not delivered."
     )
 
 
@@ -87,16 +97,27 @@ def _content_key(content: Any) -> str:
     return json.dumps(content, sort_keys=True, separators=(",", ":"))
 
 
+def _drained(session_id: str, row: NativePendingInput) -> pending_inputs.DrainedInput:
+    return pending_inputs.DrainedInput(
+        pending_id=pending_inputs.make_pending_id(session_id, row.stable_id),
+        content=row.content,
+        created_by=row.created_by,
+        stable_id=row.stable_id,
+        background_titles_enabled=row.background_titles_enabled,
+        durable=True,
+    )
+
+
 @dataclass(frozen=True)
 class Admission:
     """
     What the native send path does with a message carrying a ``stable_id``.
 
     :ivar action: ``"forward"`` (this request owns the send), ``"queued"`` (an
-        earlier send of the same id is in flight; answer with ``pending_id``),
-        ``"delivered"`` (already delivered; answer with the item id) or
-        ``"untracked"`` (a different body reusing a settled id; forward it
-        without durable tracking, as before ids were recorded).
+        earlier send of the same message is in flight; answer with
+        ``pending_id``), ``"delivered"`` (already delivered; answer without
+        forwarding) or ``"untracked"`` (a different body reusing a settled id;
+        forward it without durable tracking, as before ids were recorded).
     """
 
     action: Literal["forward", "queued", "delivered", "untracked"]
@@ -117,8 +138,8 @@ class DurableNativeInputs:
         sweep_interval_s: float = DEFAULT_SWEEP_INTERVAL_S,
     ) -> None:
         """
-        :param clock: Wall-clock seconds; injected by tests.
-        :param max_queued_age_s: Age after which a queued message is undelivered.
+        :param clock: Wall-clock seconds; tests replace it on the app's service.
+        :param max_queued_age_s: Idle time after which an unproven message is undelivered.
         :param retention_s: How long settled rows stay readable.
         :param sweep_interval_s: Delay between background sweeps.
         """
@@ -128,7 +149,8 @@ class DurableNativeInputs:
         self.max_queued_age_s = max_queued_age_s
         self.retention_s = retention_s
         self.sweep_interval_s = sweep_interval_s
-        self._restored: set[tuple[int, str]] = set()
+        self._started_ms: int | None = None
+        self._restored: dict[tuple[int, str], int] = {}
         self._restore_locks: dict[tuple[int, str], asyncio.Lock] = {}
 
     @classmethod
@@ -154,7 +176,11 @@ class DurableNativeInputs:
         )
 
     def _now_ms(self) -> int:
-        return int(self.clock() * 1000)
+        now = int(self.clock() * 1000)
+        if self._started_ms is None:
+            # Idle time never counts from before this process served the session.
+            self._started_ms = now
+        return now
 
     # ── Send path ────────────────────────────────────────────────
 
@@ -170,8 +196,8 @@ class DurableNativeInputs:
         """
         Claim the right to forward ``stable_id`` to the agent.
 
-        :raises OmnigentError: ``CONFLICT`` when the same message was already
-            recorded as undelivered; that outcome is final.
+        :raises OmnigentError: ``CONFLICT`` when a different message is still
+            queued under the id, or the same message was settled undelivered.
         """
         row, created = await asyncio.to_thread(
             self.store.insert_queued,
@@ -184,9 +210,15 @@ class DurableNativeInputs:
         )
         if created:
             return Admission("forward")
+        same_body = _content_key(row.content) == _content_key(content)
         if row.status == "queued":
+            if not same_body:
+                raise OmnigentError(
+                    "A different message is still waiting under this id. Send it with a new id.",
+                    code=ErrorCode.CONFLICT,
+                )
             return Admission("queued", pending_inputs.make_pending_id(session_id, stable_id))
-        if _content_key(row.content) != _content_key(content):
+        if not same_body:
             return Admission("untracked")
         if row.status == "delivered":
             return Admission("delivered")
@@ -197,7 +229,7 @@ class DurableNativeInputs:
         )
 
     async def discard(self, session_id: str, stable_id: str) -> None:
-        """Forget a send the server refused before it reached the agent."""
+        """Forget a send the agent definitely did not receive."""
         await self._best_effort(self.store.discard, session_id, stable_id)
 
     # ── Restore ──────────────────────────────────────────────────
@@ -207,8 +239,8 @@ class DurableNativeInputs:
         Put a session's queued rows back into the in-memory queue once per process.
 
         Runs before anything consults the queue for the session, so a mirror or
-        a resend after a restart finds the entry. Rows of an archived or
-        deleted session are settled undelivered instead.
+        a resend after a restart finds the entry. Nothing is forwarded again.
+        Rows of an archived or deleted session are settled instead.
         """
         key = (current_workspace_id(), session_id)
         if key in self._restored:
@@ -232,6 +264,7 @@ class DurableNativeInputs:
                                 created_by=row.created_by,
                                 stable_id=row.stable_id,
                                 background_titles_enabled=row.background_titles_enabled,
+                                durable=True,
                             )
             except Exception:
                 _logger.exception("Could not restore queued inputs for session %s", session_id)
@@ -240,36 +273,52 @@ class DurableNativeInputs:
                 self._restore_locks.pop(key, None)
             if len(self._restored) >= _MAX_RESTORED_SESSIONS:
                 self._restored.clear()
-            self._restored.add(key)
+            self._restored[key] = self._now_ms()
 
     # ── Settlement ───────────────────────────────────────────────
 
     async def settle_delivered(self, session_id: str, stable_id: str) -> None:
-        """Record that the transcript mirrored ``stable_id``."""
-        await self._best_effort(
-            self.store.settle, session_id, stable_id, "delivered", now_ms=self._now_ms()
-        )
+        """Record that the transcript delivered ``stable_id``."""
+        try:
+            outcome = await asyncio.to_thread(
+                self.store.settle_delivered, session_id, stable_id, now_ms=self._now_ms()
+            )
+        except Exception:
+            _logger.exception("Durable pending-input write failed")
+            return
+        if outcome == "corrected":
+            log_input_event(
+                _logger,
+                "native_input_late_delivery",
+                session_id=session_id,
+                attributes={"input_stable_id": stable_id},
+            )
 
     async def settle_undelivered(self, session_id: str, stable_id: str, reason: str) -> None:
-        """Record that ``stable_id`` will not be delivered; its history is the caller's."""
+        """Record proven non-delivery of ``stable_id``; its history is the caller's."""
         await self._best_effort(
-            self.store.settle,
+            self.store.settle_undelivered,
             session_id,
             stable_id,
-            "undelivered",
-            now_ms=self._now_ms(),
             reason=reason,
+            now_ms=self._now_ms(),
         )
 
-    async def settle_session_queued(self, session_id: str, reason: str) -> None:
-        """Settle every queued message of a session undelivered, without history items."""
+    async def session_gone(self, session_id: str) -> None:
+        """Settle a session's queued messages after it was archived or deleted."""
+        from omnigent.server.routes._sessions.orchestration import _native_mirror_lock
+
         try:
-            rows = await asyncio.to_thread(self.store.list_queued, session_id)
+            async with _native_mirror_lock(session_id):
+                rows = await asyncio.to_thread(self.store.list_queued, session_id)
+                if not rows:
+                    return
+                conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                reason = _gone_reason(conv)
+                if reason is not None:
+                    await self._settle_lost(session_id, conv, rows, reason)
         except Exception:
-            _logger.exception("Could not read queued inputs for session %s", session_id)
-            return
-        for row in rows:
-            await self.settle_undelivered(session_id, row.stable_id, reason)
+            _logger.exception("Could not settle queued inputs of session %s", session_id)
 
     async def _settle_lost(
         self,
@@ -278,23 +327,27 @@ class DurableNativeInputs:
         rows: list[NativePendingInput],
         reason: str,
     ) -> None:
-        """Settle rows undelivered and, when the session still exists, show them in history."""
-        settled: list[NativePendingInput] = []
+        """Settle rows with no delivery evidence undelivered, and show them in history."""
+        delivered = await self._delivered_in_history(session_id, rows) if conv else set()
+        lost: list[NativePendingInput] = []
         for row in rows:
+            if row.stable_id in delivered:
+                await self.settle_delivered(session_id, row.stable_id)
+                continue
             won = await asyncio.to_thread(
-                self.store.settle,
+                self.store.settle_undelivered,
                 session_id,
                 row.stable_id,
-                "undelivered",
-                now_ms=self._now_ms(),
                 reason=reason,
+                now_ms=self._now_ms(),
             )
             if won:
-                pending_inputs.resolve(
-                    session_id, pending_inputs.make_pending_id(session_id, row.stable_id)
-                )
-                settled.append(row)
-        if settled and conv is not None:
+                lost.append(row)
+        for row in [*lost, *(row for row in rows if row.stable_id in delivered)]:
+            pending_inputs.resolve(
+                session_id, pending_inputs.make_pending_id(session_id, row.stable_id)
+            )
+        if lost and conv is not None:
             from omnigent.server.routes._sessions.orchestration import (
                 _persist_undelivered_native_inputs,
             )
@@ -303,18 +356,57 @@ class DurableNativeInputs:
                 session_id,
                 conv,
                 self.conversations,
-                [
-                    pending_inputs.DrainedInput(
-                        pending_id=pending_inputs.make_pending_id(session_id, row.stable_id),
-                        content=row.content,
-                        created_by=row.created_by,
-                        stable_id=row.stable_id,
-                        background_titles_enabled=row.background_titles_enabled,
-                    )
-                    for row in settled
-                ],
+                [_drained(session_id, row) for row in lost],
                 reason,
             )
+
+    async def _delivered_in_history(
+        self, session_id: str, rows: list[NativePendingInput]
+    ) -> set[str]:
+        """
+        Return the stable ids among ``rows`` that recent history proves delivered.
+
+        Proof is a user message carrying the id, or an unclaimed user message
+        sent no earlier than the row whose text the drain would have matched.
+        Messages history records as not delivered never count.
+        """
+        from omnigent.server.routes._sessions.helpers import _message_text
+
+        page = await asyncio.to_thread(
+            self.conversations.list_items, session_id, limit=_EVIDENCE_SCAN_ITEMS, order="desc"
+        )
+        lost_turns = {
+            item.response_id
+            for item in page.data
+            if isinstance(item.data, ErrorData) and item.data.code in _UNDELIVERED_ERROR_CODES
+        }
+        messages: list[tuple[str, int, MessageData]] = [
+            (item.id, item.created_at, item.data)
+            for item in reversed(page.data)
+            if isinstance(item.data, MessageData)
+            and item.data.role == "user"
+            and not item.data.is_meta
+            and item.response_id not in lost_turns
+        ]
+        claimed = {data.client_stable_id for _, _, data in messages}
+        proven = {row.stable_id for row in rows if row.stable_id in claimed}
+        used: set[str] = set()
+        for row in sorted(rows, key=lambda candidate: candidate.created_at_ms):
+            if row.stable_id in proven:
+                continue
+            for item_id, created_at, data in messages:
+                if (
+                    item_id not in used
+                    and data.client_stable_id is None
+                    and created_at * 1000 >= row.created_at_ms - 1000
+                    and pending_inputs.content_matches_mirror(
+                        row.content, _message_text(data.content) or ""
+                    )
+                ):
+                    used.add(item_id)
+                    proven.add(row.stable_id)
+                    break
+        return proven
 
     async def _best_effort(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         # The in-memory queue still works when the durable write fails.
@@ -329,80 +421,124 @@ class DurableNativeInputs:
         """
         Return ``{"stable_id", "status", "updated_at"[, "reason"]}`` or ``None``.
 
-        Falls back to the session history for ids without a row (managed
-        startup inputs, or rows pruned after retention).
+        A queued row is first settled if its session's state already decides
+        it, so a reader never waits for the background sweep. Ids without a
+        row (managed startup inputs, or rows pruned after retention) are
+        answered from the session history.
         """
         row = await asyncio.to_thread(self.store.get, session_id, stable_id)
-        if row is not None:
-            result: dict[str, Any] = {
-                "stable_id": stable_id,
-                "status": row.status,
-                "updated_at": row.updated_at_ms // 1000,
-            }
-            if row.status == "undelivered" and row.reason:
-                result["reason"] = row.reason
-            return result
-        return await status_from_history(self.conversations, session_id, stable_id)
+        if row is not None and row.status == "queued":
+            await self._expire_session(session_id, [row.stable_id])
+            row = await asyncio.to_thread(self.store.get, session_id, stable_id)
+        if row is None:
+            return await status_from_history(self.conversations, session_id, stable_id)
+        result: dict[str, Any] = {
+            "stable_id": stable_id,
+            "status": row.status,
+            "updated_at": row.updated_at_ms // 1000,
+        }
+        if row.status == "undelivered" and row.reason:
+            result["reason"] = row.reason
+        return result
 
     # ── Expiry and retention ─────────────────────────────────────
 
     async def sweep(self) -> None:
-        """Settle lost queued rows, then prune settled rows past retention."""
+        """Settle queued rows their session state decides, then prune past retention."""
         now_ms = self._now_ms()
-        expired_before = now_ms - int(self.max_queued_age_s * 1000)
+        # Idle time is at most the time since queueing, so younger rows cannot be due.
+        queued_before = now_ms - int(self.max_queued_age_s * 1000)
         after: tuple[int, int, str, str] | None = None
         while True:
-            rows = await asyncio.to_thread(self.store.list_all_queued, after=after)
-            groups: dict[tuple[int, str], list[NativePendingInput]] = {}
-            for row in rows:
-                groups.setdefault((row.workspace_id, row.session_id), []).append(row)
-            for (workspace_id, session_id), group in groups.items():
+            keys = await asyncio.to_thread(
+                self.store.list_queued_since,
+                queued_before_ms=queued_before,
+                after=after,
+                limit=_SWEEP_PAGE,
+            )
+            groups: dict[tuple[int, str], list[str]] = {}
+            for key in keys:
+                groups.setdefault((key.workspace_id, key.session_id), []).append(key.stable_id)
+            for (workspace_id, session_id), stable_ids in groups.items():
                 with workspace_scope(workspace_id):
-                    try:
-                        await self._sweep_session(session_id, group, expired_before)
-                    except Exception:
-                        _logger.exception("Could not expire queued inputs for %s", session_id)
-            if len(rows) < 500:
+                    await self._expire_session(session_id, stable_ids)
+            if len(keys) < _SWEEP_PAGE:
                 break
-            last = rows[-1]
-            after = (last.updated_at_ms, last.workspace_id, last.session_id, last.stable_id)
-        settled_before = now_ms - int(self.retention_s * 1000)
-        while (
-            await asyncio.to_thread(self.store.prune_settled, settled_before_ms=settled_before)
-            >= 1000
-        ):
-            pass
+            last = keys[-1]
+            after = (last.queued_at_ms, last.workspace_id, last.session_id, last.stable_id)
+        await asyncio.to_thread(
+            self.store.prune_settled,
+            settled_before_ms=now_ms - int(self.retention_s * 1000),
+        )
 
-    async def _sweep_session(
-        self, session_id: str, rows: list[NativePendingInput], expired_before_ms: int
-    ) -> None:
+    async def _expire_session(self, session_id: str, stable_ids: list[str]) -> None:
+        """Settle the given queued rows of one session if its state decides them."""
         from omnigent.server.routes._sessions.orchestration import _native_mirror_lock
 
-        # A mirror being persisted holds this lock, so it settles its own entry first.
-        async with _native_mirror_lock(session_id):
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-            reason = _gone_reason(conv)
-            if reason is None:
-                rows = [row for row in rows if row.created_at_ms <= expired_before_ms]
-                reason = _expired_reason(self.max_queued_age_s)
-            if rows:
-                await self._settle_lost(session_id, conv, rows, reason)
+        try:
+            # A mirror being persisted holds this lock, so it settles its own entry first.
+            async with _native_mirror_lock(session_id):
+                rows: list[NativePendingInput] = []
+                for stable_id in stable_ids:
+                    row = await asyncio.to_thread(self.store.get, session_id, stable_id)
+                    if row is not None and row.status == "queued":
+                        rows.append(row)
+                if not rows:
+                    return
+                conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                reason = _gone_reason(conv)
+                if conv is not None and reason is None:
+                    rows = self._idle_past_max_age(session_id, conv, rows)
+                    reason = _expired_reason(self.max_queued_age_s)
+                if rows and reason is not None:
+                    await self._settle_lost(session_id, conv, rows, reason)
+        except Exception:
+            _logger.exception("Could not expire queued inputs of session %s", session_id)
+
+    def _idle_past_max_age(
+        self, session_id: str, conv: Conversation, rows: list[NativePendingInput]
+    ) -> list[NativePendingInput]:
+        """Return the rows whose session has been idle for the max age since they queued."""
+        if conv.live_status in _BUSY_STATUSES:
+            return []
+        now_ms = self._now_ms()
+        active_since = max(
+            self._started_ms or now_ms,
+            self._restored.get((current_workspace_id(), session_id), 0),
+            conv.updated_at * 1000,
+        )
+        max_age_ms = int(self.max_queued_age_s * 1000)
+        return [row for row in rows if now_ms - max(row.created_at_ms, active_since) >= max_age_ms]
 
     async def run(self) -> None:
         """Sweep forever at ``sweep_interval_s``; cancelled on shutdown."""
+        self._now_ms()
         while True:
+            await asyncio.sleep(self.sweep_interval_s)
             try:
                 await self.sweep()
             except Exception:
                 _logger.exception("Native pending-input sweep failed")
-            await asyncio.sleep(self.sweep_interval_s)
 
 
 async def status_from_history(
     conversations: ConversationStore, session_id: str, stable_id: str
 ) -> dict[str, Any] | None:
-    """Derive an input's status from the persisted item with its id, if any."""
+    """Derive an input's status from the history item that carries its id, if any."""
     item = await asyncio.to_thread(conversations.get_item, session_id, stable_id)
+    if item is None:
+        page = await asyncio.to_thread(
+            conversations.list_items, session_id, limit=_EVIDENCE_SCAN_ITEMS, order="desc"
+        )
+        item = next(
+            (
+                candidate
+                for candidate in page.data
+                if isinstance(candidate.data, MessageData)
+                and candidate.data.client_stable_id == stable_id
+            ),
+            None,
+        )
     if item is None or item.type not in ("message", "slash_command"):
         return None
     result: dict[str, Any] = {"stable_id": stable_id, "updated_at": item.created_at}

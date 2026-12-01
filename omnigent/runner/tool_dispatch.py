@@ -125,6 +125,7 @@ from omnigent.tools.builtins.timer import (
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import UploadFileTool, safe_resolve
+from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -3352,11 +3353,12 @@ def _build_session_create_body(
     message becomes the child's first queued user turn via
     ``initial_items``.
 
-    ``model`` and ``reasoning_effort`` are passed through unvalidated:
-    this path never resolves the child's harness (the agent is named by
-    id and resolved server-side), so neither can be checked against the
-    harness's capabilities here. The server validates both against their
-    vocabularies at create.
+    ``model`` is passed through unvalidated: this path never resolves the
+    child's harness (the agent is named by id and resolved server-side),
+    so it cannot be checked against the harness's capabilities here; the
+    server validates it at create. ``reasoning_effort`` is checked against
+    the shared effort vocabulary so a typo fails before any request is
+    sent; per-harness support is still enforced server-side.
 
     :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``.
     :param conversation_id: The caller's session id — the forced parent.
@@ -3369,6 +3371,7 @@ def _build_session_create_body(
     :param reasoning_effort: Optional reasoning level, e.g. ``"high"``;
         written as ``reasoning_effort`` on the session.
     :returns: The JSON request body.
+    :raises ValueError: If ``reasoning_effort`` is not a known effort level.
     """
     body: _JsonObject = {
         "agent_id": agent_id,
@@ -3378,8 +3381,9 @@ def _build_session_create_body(
         body["title"] = title
     if isinstance(model, str) and model:
         body["model_override"] = model
-    if isinstance(reasoning_effort, str) and reasoning_effort:
-        body["reasoning_effort"] = reasoning_effort
+    effort = validate_effort(reasoning_effort, "session", EFFORT_VALUES)
+    if effort is not None:
+        body["reasoning_effort"] = effort
     if isinstance(message, str) and message:
         body["initial_items"] = [
             {
@@ -3558,14 +3562,17 @@ async def _execute_session_create(
             agent_spec=agent_spec,
             runner_workspace=runner_workspace,
         )
-    body = _build_session_create_body(
-        str(agent_id),
-        conversation_id,
-        args.get("title"),
-        message,
-        model=args.get("model"),
-        reasoning_effort=args.get("reasoning_effort"),
-    )
+    try:
+        body = _build_session_create_body(
+            str(agent_id),
+            conversation_id,
+            args.get("title"),
+            message,
+            model=args.get("model"),
+            reasoning_effort=args.get("reasoning_effort"),
+        )
+    except ValueError as exc:
+        return json.dumps({"error": f"invalid reasoning_effort: {exc}"})
     headers: dict[str, str] = {}
     if placement != "child":
         from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER

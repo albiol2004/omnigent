@@ -167,7 +167,11 @@ from omnigent.tools.builtins.upload_file import (
     safe_open,
     safe_resolve,
 )
-from omnigent.util.reasoning_effort import validate_effort_for_harness
+from omnigent.util.reasoning_effort import (
+    EFFORT_VALUES,
+    validate_effort,
+    validate_effort_for_harness,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -3632,11 +3636,12 @@ def _build_session_create_body(
     message is not part of the body: callers send it after the create, except
     that a managed placement carries it as ``initial_input``.
 
-    ``model`` and ``reasoning_effort`` are passed through unvalidated:
-    this path never resolves the child's harness (the agent is named by
-    id and resolved server-side), so neither can be checked against the
-    harness's capabilities here. The server validates both against their
-    vocabularies at create.
+    ``model`` is passed through unvalidated: this path never resolves the
+    child's harness (the agent is named by id and resolved server-side),
+    so it cannot be checked against the harness's capabilities here; the
+    server validates it at create. ``reasoning_effort`` is checked against
+    the shared effort vocabulary so a typo fails before any request is
+    sent; per-harness support is still enforced server-side.
 
     :param agent_id: The existing agent to launch, e.g. ``"ag_abc123"``.
     :param conversation_id: The caller's session id — the forced parent.
@@ -3649,7 +3654,9 @@ def _build_session_create_body(
     :param permission_mode: Optional native permission mode, e.g.
         ``"approve-for-me"``; the server maps it to the harness's launch args.
     :returns: The JSON request body.
+    :raises ValueError: If ``reasoning_effort`` is not a known effort level.
     """
+    effort = validate_effort(reasoning_effort, "session", EFFORT_VALUES)
     return {
         "agent_id": agent_id,
         "parent_session_id": conversation_id,
@@ -3657,7 +3664,7 @@ def _build_session_create_body(
             {
                 "title": title,
                 "model": model,
-                "reasoning_effort": reasoning_effort,
+                "reasoning_effort": effort,
                 "permission_mode": permission_mode,
             }
         ),
@@ -3987,14 +3994,17 @@ async def _execute_session_create(
             agent_spec=agent_spec,
             runner_workspace=runner_workspace,
         )
-    body = _build_session_create_body(
-        str(agent_id),
-        conversation_id,
-        args.get("title"),
-        model=args.get("model"),
-        reasoning_effort=args.get("reasoning_effort"),
-        permission_mode=permission_mode,
-    )
+    try:
+        body = _build_session_create_body(
+            str(agent_id),
+            conversation_id,
+            args.get("title"),
+            model=args.get("model"),
+            reasoning_effort=args.get("reasoning_effort"),
+            permission_mode=permission_mode,
+        )
+    except ValueError as exc:
+        return json.dumps({"error": f"invalid reasoning_effort: {exc}"})
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
     headers: dict[str, str] = {}

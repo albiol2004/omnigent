@@ -11653,6 +11653,43 @@ async def _remove_session_worktree_best_effort(
         )
 
 
+def _resolve_agent_spec(
+    *,
+    agent: Agent,
+    agent_cache: AgentCache | None,
+) -> AgentSpec | None:
+    """
+    Load an already-registered agent's trusted root spec.
+
+    The server-loaded bundle is the only trusted source for launch wiring
+    (native permission flags, labels) derived at session create. This is
+    the name trioctl's installer probe imports; it is also the loader
+    :func:`_resolve_subagent_spec` builds on.
+
+    :param agent: The registered agent row, e.g. ``ag_abc123``.
+    :param agent_cache: Cache for loading the parsed bundle. ``None``
+        disables resolution (returns ``None``).
+    :returns: The agent's root :class:`AgentSpec`, or ``None`` when the
+        cache is absent or the bundle fails to load.
+    """
+    if agent_cache is None:
+        return None
+    try:
+        return agent_cache.load(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        ).spec
+    except Exception:  # noqa: BLE001
+        # A bundle that fails to load here must not break session
+        # creation; the session still works, just without the
+        # derived labels / launch args.
+        _logger.warning(
+            "Could not load bundle for agent %s to derive launch config",
+            agent.id,
+            exc_info=True,
+        )
+        return None
+
+
 def _resolve_subagent_spec(
     *,
     agent: Agent,
@@ -14162,6 +14199,7 @@ __all__ = [
     "_require_filesystem_attachment_harness",
     "_require_host_conn_for_worktree",
     "_require_permission_mode_forward",
+    "_resolve_agent_spec",
     "_resolve_harness",
     "_resolve_llm_model",
     "_resolve_session_spec_model",

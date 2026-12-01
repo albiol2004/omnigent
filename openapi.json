@@ -9047,7 +9047,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "Why replay was refused: `\"epoch_changed\"` (server restart, replica move or expired stream state), `\"too_old\"` (cursor fell out of the replay ring), `\"ahead\"` (cursor beyond the head), `\"not_retained\"` (the gap held an event that is never replayed, e.g. `response.output_item.done`) or `\"invalid\"` (malformed cursor).",
+            "description": "Why replay was refused: `\"epoch_changed\"` (server restart, replica move or expired stream state), `\"too_old\"` (cursor fell out of the replay ring), `\"ahead\"` (cursor beyond the head), `\"not_retained\"` (the gap held an event the ring does not keep, e.g. a reasoning delta or a `response.output_item.done` over the size cap) or `\"invalid\"` (malformed cursor).",
             "enum": [
               "epoch_changed",
               "too_old",

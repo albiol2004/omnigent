@@ -82,9 +82,13 @@ def _env_number(name: str, default: float) -> float:
 
 
 # Resume ring bounds per conversation, and how long stream state outlives
-# its last subscriber so a reconnect inside that window can resume.
+# its last subscriber so a reconnect inside that window can resume. A retained
+# event over the per-event cap becomes a gap marker (resync on resume). The
+# total budget evicts the oldest idle states first.
 _RING_MAX_EVENTS = int(_env_number("OMNIGENT_SESSION_STREAM_RING_EVENTS", 256))
 _RING_MAX_BYTES = int(_env_number("OMNIGENT_SESSION_STREAM_RING_BYTES", 512 * 1024))
+_RING_MAX_EVENT_BYTES = int(_env_number("OMNIGENT_SESSION_STREAM_EVENT_BYTES", 32 * 1024))
+_TOTAL_MAX_BYTES = int(_env_number("OMNIGENT_SESSION_STREAM_TOTAL_BYTES", 64 * 1024 * 1024))
 _IDLE_RETENTION_S = _env_number("OMNIGENT_SESSION_STREAM_RETENTION_S", 90.0)
 _MAX_IDLE_STREAMS = int(_env_number("OMNIGENT_SESSION_STREAM_MAX_IDLE", 4096))
 
@@ -137,11 +141,13 @@ class _StreamState:
         size: int,
         max_events: int,
         max_bytes: int,
+        max_event_bytes: int,
     ) -> str:
         """Assign the next seq and retain the event according to *policy*."""
         self.head += 1
         if policy is not StreamResumePolicy.SKIP:
-            if retained is None or policy is StreamResumePolicy.RESYNC or size > max_bytes:
+            too_big = size > min(max_bytes, max_event_bytes)
+            if retained is None or policy is StreamResumePolicy.RESYNC or too_big:
                 entry = _RingEntry(self.head, None, 0)
             else:
                 entry = _RingEntry(self.head, retained, size)
@@ -154,7 +160,10 @@ class _StreamState:
         return self.event_id(self.head)
 
     def replay_after(self, after: str) -> tuple[list[StreamFrame], str | None]:
-        """Return the frames after *after*, or a resync reason."""
+        """Return the frames after *after*, or a resync reason.
+
+        Frames share the ring's event dicts; callers copy them outside ``_lock``.
+        """
         match = _EVENT_ID_RE.match(after)
         if match is None:
             return [], "invalid"
@@ -171,7 +180,7 @@ class _StreamState:
                 continue
             if entry.event is None:
                 return [], "not_retained"
-            frames.append(StreamFrame(self.event_id(entry.seq), copy.deepcopy(entry.event)))
+            frames.append(StreamFrame(self.event_id(entry.seq), entry.event))
         return frames, None
 
 
@@ -188,14 +197,19 @@ class _StreamRegistry:
         clock: Callable[[], float] = time.monotonic,
         ring_max_events: int = _RING_MAX_EVENTS,
         ring_max_bytes: int = _RING_MAX_BYTES,
+        ring_max_event_bytes: int = _RING_MAX_EVENT_BYTES,
+        total_max_bytes: int = _TOTAL_MAX_BYTES,
         retention_s: float = _IDLE_RETENTION_S,
         max_idle: int = _MAX_IDLE_STREAMS,
     ) -> None:
         self.clock = clock
         self.ring_max_events = max(1, ring_max_events)
         self.ring_max_bytes = ring_max_bytes
+        self.ring_max_event_bytes = ring_max_event_bytes
+        self.total_max_bytes = total_max_bytes
         self.retention_s = retention_s
         self.max_idle = max(1, max_idle)
+        self.total_bytes = 0
         self._states: dict[tuple[int, str], _StreamState] = {}
         # Idle keys in expiry order -> expiry time.
         self._idle: OrderedDict[tuple[int, str], float] = OrderedDict()
@@ -203,14 +217,23 @@ class _StreamRegistry:
     def __len__(self) -> int:
         return len(self._states)
 
+    def _drop(self, key: tuple[int, str]) -> None:
+        self._idle.pop(key, None)
+        state = self._states.pop(key, None)
+        if state is not None:
+            self.total_bytes -= state.bytes
+
     def _sweep(self) -> None:
         now = self.clock()
         while self._idle:
             key, expires_at = next(iter(self._idle.items()))
-            if expires_at > now and len(self._idle) <= self.max_idle:
+            if (
+                expires_at > now
+                and len(self._idle) <= self.max_idle
+                and self.total_bytes <= self.total_max_bytes
+            ):
                 return
-            del self._idle[key]
-            self._states.pop(key, None)
+            self._drop(key)
 
     def _mark_idle(self, key: tuple[int, str]) -> None:
         self._idle[key] = self.clock() + self.retention_s
@@ -221,19 +244,51 @@ class _StreamRegistry:
         self._sweep()
         return self._states.get(key)
 
-    def touch(self, key: tuple[int, str]) -> _StreamState:
-        """Return the state for *key*, creating it; idle states restart retention."""
+    def touch(self, key: tuple[int, str]) -> tuple[_StreamState, bool]:
+        """Return *key*'s state and whether this call created it.
+
+        Idle states restart their retention window.
+        """
         state = self.get(key)
+        created = state is None
         if state is None:
             state = self._states[key] = _StreamState()
         if state.subscribers == 0:
             self._mark_idle(key)
             self._sweep()
-        return state
+        return state, created
+
+    def record(
+        self,
+        state: _StreamState,
+        retained: dict[str, Any] | None,
+        policy: StreamResumePolicy,
+        size: int,
+    ) -> str:
+        """Record one event on *state*, keeping the global byte total in step."""
+        before = state.bytes
+        event_id = state.record(
+            retained,
+            policy,
+            size,
+            self.ring_max_events,
+            self.ring_max_bytes,
+            self.ring_max_event_bytes,
+        )
+        self.total_bytes += state.bytes - before
+        if self.total_bytes > self.total_max_bytes:
+            self._sweep()
+        return event_id
+
+    def discard(self, key: tuple[int, str], epoch: str) -> None:
+        """Drop *key*'s state if it is still the unwatched one with *epoch*."""
+        state = self._states.get(key)
+        if state is not None and state.epoch == epoch and state.subscribers == 0:
+            self._drop(key)
 
     def acquire(self, key: tuple[int, str]) -> _StreamState:
         """Register one subscriber on *key*'s state, creating it if needed."""
-        state = self.touch(key)
+        state, _created = self.touch(key)
         state.subscribers += 1
         self._idle.pop(key, None)
         return state
@@ -262,6 +317,8 @@ def reset_for_tests(
     clock: Callable[[], float] = time.monotonic,
     ring_max_events: int = _RING_MAX_EVENTS,
     ring_max_bytes: int = _RING_MAX_BYTES,
+    ring_max_event_bytes: int = _RING_MAX_EVENT_BYTES,
+    total_max_bytes: int = _TOTAL_MAX_BYTES,
     retention_s: float = _IDLE_RETENTION_S,
     max_idle: int = _MAX_IDLE_STREAMS,
 ) -> None:
@@ -273,12 +330,14 @@ def reset_for_tests(
             clock=clock,
             ring_max_events=ring_max_events,
             ring_max_bytes=ring_max_bytes,
+            ring_max_event_bytes=ring_max_event_bytes,
+            total_max_bytes=total_max_bytes,
             retention_s=retention_s,
             max_idle=max_idle,
         )
 
 
-def event_cursor(conversation_id: str) -> str:
+def event_cursor(conversation_id: str) -> tuple[str, bool]:
     """
     Return the current stream head id, keeping state for a later resume.
 
@@ -287,11 +346,27 @@ def event_cursor(conversation_id: str) -> str:
     gap (it may repeat events already reflected in the snapshot).
 
     :param conversation_id: The conversation, e.g. ``"conv_abc123"``.
-    :returns: The head id, e.g. ``"3f9c2a7b1d4e5f60:42"``.
+    :returns: The head id, e.g. ``"3f9c2a7b1d4e5f60:42"``, and whether this
+        call created the stream state (pass the id to
+        :func:`discard_event_cursor` if the read is then refused).
     """
     with _lock:
-        state = _registry.touch(_state_key(conversation_id))
-        return state.event_id(state.head)
+        state, created = _registry.touch(_state_key(conversation_id))
+        return state.event_id(state.head), created
+
+
+def discard_event_cursor(conversation_id: str, cursor: str) -> None:
+    """
+    Drop stream state that :func:`event_cursor` created for a refused read.
+
+    Keeps state that a subscriber holds or that a later restart replaced, so
+    unauthorized or unknown ids cannot crowd out legitimate idle states.
+
+    :param conversation_id: The conversation, e.g. ``"conv_abc123"``.
+    :param cursor: The id :func:`event_cursor` returned.
+    """
+    with _lock:
+        _registry.discard(_state_key(conversation_id), cursor.split(":", 1)[0])
 
 
 # Subscriber registry: conversation_id -> set of
@@ -610,9 +685,7 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         state = _registry.get(key)
         event_id = None
         if state is not None:
-            event_id = state.record(
-                retained, policy, size, _registry.ring_max_events, _registry.ring_max_bytes
-            )
+            event_id = _registry.record(state, retained, policy, size)
         frame = StreamFrame(event_id, live_event)
         scheduled = 0
         for subscriber in list(_subscribers.get(conversation_id, ())):
@@ -781,6 +854,8 @@ async def subscribe_frames(
             position = after if _EVENT_ID_RE.match(after) else None
             if reason is not None:
                 resync = {"type": "session.resync", "reason": reason, "event_cursor": head_id}
+    # Ring entries are never mutated; copy them without holding the publish lock.
+    replay = [StreamFrame(frame.event_id, copy.deepcopy(frame.event)) for frame in replay]
     # Read the pre-ready snapshot synchronously here — after slot
     # registration, before the ``yield`` below suspends. On the Omnigent event
     # loop (where the relay calls ``publish``) nothing runs in between, so

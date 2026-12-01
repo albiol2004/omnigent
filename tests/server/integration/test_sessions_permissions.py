@@ -3288,6 +3288,22 @@ async def test_snapshot_event_cursor_resumes_stream_by_after_and_last_event_id(
         assert [e["status"] for e in replayed] == ["waiting"]
 
 
+async def test_snapshot_of_unknown_session_keeps_no_stream_state(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A 404 snapshot read leaves no idle stream state behind.
+
+    Bug caught: the cursor read before the access check created stream state
+    for any id, so GETs on random ids could evict legitimate idle rings.
+    """
+    session_stream.reset_for_tests()
+    resp = await auth_client.get(
+        "/v1/sessions/conv_does_not_exist", headers={"X-Forwarded-Email": "alice@example.com"}
+    )
+    assert resp.status_code == 404
+    assert len(session_stream._registry) == 0
+
+
 async def test_stream_disconnect_broadcasts_leave_after_grace(
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

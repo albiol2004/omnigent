@@ -1455,16 +1455,24 @@ A request with `Last-Event-ID` (or `?after=`) set to an id the client
 already applied gets, after the ready heartbeat, the retained events after
 that id in order, then live events. The server keeps, per session, up to
 256 events / 512 KiB of the types whose policy is `replay`
-(`SESSION_STREAM_RESUME_POLICY` in `omnigent/server/schemas.py`) for 90 s
-after the last subscriber leaves (`OMNIGENT_SESSION_STREAM_RING_EVENTS`,
-`_RING_BYTES`, `_RETENTION_S`). When exact replay is impossible the stream
+(`SESSION_STREAM_RESUME_POLICY` in `omnigent/server/schemas.py`), each at
+most 32 KiB, for 90 s after the last subscriber leaves. All idle sessions
+share a 64 MiB budget; the oldest idle state is dropped first
+(`OMNIGENT_SESSION_STREAM_RING_EVENTS`, `_RING_BYTES`, `_EVENT_BYTES`,
+`_TOTAL_BYTES`, `_RETENTION_S`). When exact replay is impossible the stream
 instead sends one `session.resync`
 `{type, reason: "epoch_changed"|"too_old"|"ahead"|"not_retained"|"invalid", event_cursor}`
 and continues live; the client re-reads the snapshot and items, then
 continues from `event_cursor`. `not_retained` means the gap held an event
-that is never replayed (`response.output_item.done`). Text deltas are not
-replayed either; the in-flight text replay that follows every connect
-covers them. A request without a cursor behaves as before.
+the ring does not keep: a reasoning or tool-output delta, or a retained
+type over 32 KiB (typically a large `response.output_item.done`).
+
+`response.output_text.delta` is never replayed. Instead, every connect
+(fresh or resumed) is followed by the in-flight text replay: the turn's
+`response.created` (when captured), then one `response.output_text.delta`
+per in-progress message carrying **the whole text so far**. It replaces the in-progress bubble; appending it to text
+already shown duplicates that text. A request without a cursor behaves as
+before.
 
 The stream stays open until the client disconnects or the conversation
 is closed; events flow in publish order. Multiple subscribers to the

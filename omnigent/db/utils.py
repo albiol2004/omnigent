@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-from sqlalchemy import Engine, create_engine, event, inspect, text
+from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, NoSuchModuleError
 
@@ -1221,6 +1221,21 @@ _CREATE_FTS = text(
     "item_id UNINDEXED, conversation_id UNINDEXED, search_text)"
 )
 
+# FTS5 cannot index ``conversation_id`` (UNINDEXED), so deleting by it scans
+# every row. This sidecar maps each FTS rowid to its conversation, indexed, so a
+# conversation's FTS rows are deleted by rowid lookups instead.
+_FTS_ROWID_TABLE = "conversation_items_fts_rowids"
+
+_CREATE_FTS_ROWIDS = text(
+    f"CREATE TABLE IF NOT EXISTS {_FTS_ROWID_TABLE} ("
+    "fts_rowid INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL)"
+)
+
+_CREATE_FTS_ROWIDS_INDEX = text(
+    f"CREATE INDEX IF NOT EXISTS ix_{_FTS_ROWID_TABLE}_conversation_id "
+    f"ON {_FTS_ROWID_TABLE} (conversation_id)"
+)
+
 # Dialects that support SQLite's FTS5 extension. Cloudflare D1 is SQLite
 # served over HTTP, so it gets full-text search too — gate FTS on the dialect
 # *family*, not the literal name "sqlite". (The engine-level WAL/PRAGMA path in
@@ -1241,20 +1256,48 @@ def _supports_fts5(dialect_name: str) -> bool:
     return dialect_name in _FTS5_DIALECTS
 
 
+def _sqlite_table_exists(conn: Connection, table_name: str) -> bool:
+    """Whether *table_name* exists in a SQLite-family database."""
+    row = conn.execute(
+        text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name"),
+        {"name": table_name},
+    ).first()
+    return row is not None
+
+
 def ensure_fts_table(engine: Engine) -> None:
     """
-    Create the FTS5 virtual table on SQLite-family dialects. Idempotent.
+    Create the FTS5 virtual table and its rowid sidecar on SQLite-family
+    dialects. Idempotent.
 
-    On dialects without FTS5 (e.g. PostgreSQL) this is a no-op.
+    When the sidecar is first created it is backfilled from the existing FTS
+    rows in the same transaction (one scan, once per database). On dialects
+    without FTS5 (e.g. PostgreSQL) this is a no-op.
 
     :param engine: The SQLAlchemy engine whose dialect is inspected.
         On a SQLite-family dialect (SQLite or Cloudflare D1) the
-        ``conversation_items_fts`` virtual table is created if absent.
+        ``conversation_items_fts`` virtual table and the
+        ``conversation_items_fts_rowids`` table are created if absent.
     """
-    if _supports_fts5(engine.dialect.name):
-        with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
-            conn.execute(_CREATE_FTS)
-            conn.commit()
+    if not _supports_fts5(engine.dialect.name):
+        return
+    with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
+        conn.execute(_CREATE_FTS)
+        conn.commit()
+        if _sqlite_table_exists(conn, _FTS_ROWID_TABLE):
+            return
+        if engine.dialect.name == "sqlite":
+            # Create and backfill atomically; D1 auto-commits each statement.
+            conn.execute(text("BEGIN IMMEDIATE"))
+        conn.execute(_CREATE_FTS_ROWIDS)
+        conn.execute(_CREATE_FTS_ROWIDS_INDEX)
+        conn.execute(
+            text(
+                f"INSERT OR IGNORE INTO {_FTS_ROWID_TABLE} (fts_rowid, conversation_id) "
+                f"SELECT rowid, conversation_id FROM {_FTS_TABLE}"
+            )
+        )
+        conn.commit()
 
 
 def insert_fts(
@@ -1277,15 +1320,7 @@ def insert_fts(
     :param search_text: Plain-text content to store in the FTS
         index for this item.
     """
-    if session.bind and _supports_fts5(session.bind.dialect.name):
-        session.execute(
-            text(
-                f"INSERT INTO {_FTS_TABLE}"
-                "(item_id, conversation_id, search_text) "
-                "VALUES (:item_id, :cid, :st)"
-            ),
-            {"item_id": item_id, "cid": conversation_id, "st": search_text},
-        )
+    insert_fts_bulk(session, [(item_id, conversation_id, search_text)])
 
 
 def insert_fts_bulk(
@@ -1305,23 +1340,43 @@ def insert_fts_bulk(
         return
     if not (session.bind and _supports_fts5(session.bind.dialect.name)):
         return
-    # 3 params per row; keep total < 999 (SQLite's safe SQLITE_MAX_VARIABLE_NUMBER
+    # Rowids are assigned here so the sidecar can record them; the caller's
+    # write transaction (BEGIN IMMEDIATE on SQLite) serializes the allocation.
+    next_rowid = session.execute(
+        text(
+            "SELECT max("
+            f"coalesce((SELECT max(fts_rowid) FROM {_FTS_ROWID_TABLE}), 0), "
+            f"coalesce((SELECT max(rowid) FROM {_FTS_TABLE}), 0)) + 1"
+        )
+    ).scalar_one()
+    # 4 params per row; keep total < 999 (SQLite's safe SQLITE_MAX_VARIABLE_NUMBER
     # on pre-3.32 builds). Newer SQLite raised the limit to 32766, but chunking at
-    # 300 is safe on all versions.
-    _CHUNK_SIZE = 300
+    # 200 is safe on all versions.
+    _CHUNK_SIZE = 200
     for chunk_start in range(0, len(rows), _CHUNK_SIZE):
         chunk = rows[chunk_start : chunk_start + _CHUNK_SIZE]
-        placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk)))
-        params: dict[str, str] = {}
+        fts_placeholders = ", ".join(
+            f"(:rowid_{i}, :item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk))
+        )
+        rowid_placeholders = ", ".join(f"(:rowid_{i}, :cid_{i})" for i in range(len(chunk)))
+        params: dict[str, str | int] = {}
         for i, (item_id, conversation_id, search_text) in enumerate(chunk):
+            params[f"rowid_{i}"] = next_rowid + chunk_start + i
             params[f"item_id_{i}"] = item_id
             params[f"cid_{i}"] = conversation_id
             params[f"st_{i}"] = search_text
         session.execute(
             text(
                 f"INSERT INTO {_FTS_TABLE}"
-                f"(item_id, conversation_id, search_text) "
-                f"VALUES {placeholders}"
+                f"(rowid, item_id, conversation_id, search_text) "
+                f"VALUES {fts_placeholders}"
+            ),
+            params,
+        )
+        session.execute(
+            text(
+                f"INSERT INTO {_FTS_ROWID_TABLE} (fts_rowid, conversation_id) "
+                f"VALUES {rowid_placeholders}"
             ),
             params,
         )
@@ -1338,11 +1393,7 @@ def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     :param conversation_id: The conversation whose FTS rows should be
         removed, e.g. ``"conv_e4f5a6b7..."``.
     """
-    if session.bind and _supports_fts5(session.bind.dialect.name):
-        session.execute(
-            text(f"DELETE FROM {_FTS_TABLE} WHERE conversation_id = :cid"),
-            {"cid": conversation_id},
-        )
+    delete_fts_by_conversation_ids(session, [conversation_id])
 
 
 def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> None:
@@ -1359,8 +1410,18 @@ def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> Non
     if session.bind and _supports_fts5(session.bind.dialect.name):
         placeholders = ", ".join(f":cid{i}" for i in range(len(conv_ids)))
         params = {f"cid{i}": cid for i, cid in enumerate(conv_ids)}
+        # Rowid lookups via the indexed sidecar; filtering the FTS table on its
+        # UNINDEXED conversation_id would scan every indexed item.
         session.execute(
-            text(f"DELETE FROM {_FTS_TABLE} WHERE conversation_id IN ({placeholders})"),
+            text(
+                f"DELETE FROM {_FTS_TABLE} WHERE rowid IN ("
+                f"SELECT fts_rowid FROM {_FTS_ROWID_TABLE} "
+                f"WHERE conversation_id IN ({placeholders}))"
+            ),
+            params,
+        )
+        session.execute(
+            text(f"DELETE FROM {_FTS_ROWID_TABLE} WHERE conversation_id IN ({placeholders})"),
             params,
         )
 

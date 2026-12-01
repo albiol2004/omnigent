@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import itertools
 import json
+import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -16,7 +21,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.utils import _supports_fts5, get_or_create_engine, insert_fts_bulk
 from omnigent.entities import (
     CompactionData,
     Conversation,
@@ -40,6 +45,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from tests.budgets import budget
 
 # ── CRUD ──────────────────────────────────────────────
 
@@ -2410,6 +2416,142 @@ async def test_delete_conversation_with_items(
     )
     assert await conversation_store.delete_conversation(conv.id) is True
     assert conversation_store.get_conversation(conv.id) is None
+
+
+_FTS_FILLER_ROWS = 50_000
+
+
+def _index_fts_filler(conversation_store: SqlAlchemyConversationStore) -> str:
+    """Index enough FTS rows under one bystander conversation to make a scan measurable."""
+    filler = conversation_store.create_conversation()
+    body = "lorem ipsum dolor sit amet " * 48
+    with Session(conversation_store._conv_engine) as session:
+        insert_fts_bulk(session, [(f"{n:032x}", filler.id, body) for n in range(_FTS_FILLER_ROWS)])
+        session.commit()
+    return filler.id
+
+
+def _fts_rows_by_conversation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> dict[str, set[tuple[int, str]]]:
+    rows: dict[str, set[tuple[int, str]]] = {}
+    with conversation_store._conv_engine.connect() as conn:
+        for rowid, item_id, conv_id in conn.execute(
+            text("SELECT rowid, item_id, conversation_id FROM conversation_items_fts")
+        ):
+            rows.setdefault(conv_id, set()).add((rowid, item_id))
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_keeps_event_loop_responsive(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """A delete waiting on SQLite's write lock must not freeze the event loop.
+
+    Catches the delete transaction running on the loop thread, where its FTS work
+    and busy-timeout wait stall every other coroutine (runner tunnels drop).
+    """
+    if conversation_store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite write-lock contention")
+    _index_fts_filler(conversation_store)
+    victim = conversation_store.create_conversation()
+    conversation_store.append(
+        victim.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_del",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "bye"}]),
+            )
+        ],
+    )
+    # Another writer holds the lock until the loop has visibly ticked during the
+    # delete; the timeout only bounds how long a blocked loop stays blocked.
+    lock_holder = sqlite3.connect(
+        db_uri.removeprefix("sqlite:///"), isolation_level=None, check_same_thread=False
+    )
+    lock_holder.execute("BEGIN IMMEDIATE")
+    release_lock = threading.Event()
+
+    def hold_write_lock() -> None:
+        release_lock.wait(timeout=budget(2))
+        lock_holder.execute("ROLLBACK")
+        lock_holder.close()
+
+    holder = threading.Thread(target=hold_write_lock)
+    holder.start()
+    ticks: list[float] = []
+    ticking = asyncio.Event()
+
+    async def tick() -> None:
+        while True:
+            ticks.append(monotonic())
+            ticking.set()
+            if len(ticks) > 10:
+                release_lock.set()
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(tick())
+    await ticking.wait()
+    try:
+        assert await conversation_store.delete_conversation(victim.id) is True
+        ticks.append(monotonic())
+    finally:
+        ticker.cancel()
+        release_lock.set()
+        holder.join()
+    assert max(later - earlier for earlier, later in itertools.pairwise(ticks)) < 0.25
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_removes_only_its_subtree_fts_rows(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each delete drops exactly its subtree's FTS rows; search elsewhere is unchanged.
+
+    Catches an indexed FTS delete that misses rows (deleted text stays searchable)
+    or removes another conversation's rows.
+    """
+    if not _supports_fts5(conversation_store._conv_engine.dialect.name):
+        pytest.skip("FTS5 is SQLite-family only")
+    filler_id = _index_fts_filler(conversation_store)
+    parents = [conversation_store.create_conversation() for _ in range(3)]
+    children = [
+        conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+        for parent in parents
+    ]
+    words = {}
+    for index, conv in enumerate(parents + children):
+        words[conv.id] = f"word{index}"
+        conversation_store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"resp_{index}_{n}",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": f"{words[conv.id]} shared"}],
+                    ),
+                )
+                for n in range(3)
+            ],
+        )
+
+    remaining = {conv.id for conv in parents + children} | {filler_id}
+    for parent, child in [(parents[1], children[1]), (parents[0], children[0])]:
+        before = _fts_rows_by_conversation(conversation_store)
+        assert await conversation_store.delete_conversation(parent.id) is True
+        remaining -= {parent.id, child.id}
+        after = _fts_rows_by_conversation(conversation_store)
+        assert set(after) == remaining
+        assert all(after[conv_id] == before[conv_id] for conv_id in remaining)
+        assert conversation_store.search(words[parent.id]) == []
+        assert conversation_store.search(words[child.id]) == []
+        for conv_id in remaining - {filler_id}:
+            hits = conversation_store.search(words[conv_id])
+            assert {item.id for item in hits} == {item_id for _, item_id in after[conv_id]}
 
 
 # ── List conversations pagination ────────────────────

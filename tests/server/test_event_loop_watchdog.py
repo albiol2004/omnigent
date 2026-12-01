@@ -66,8 +66,9 @@ async def test_captures_blocking_stack_rate_limits_and_recovers(
             assert row["session_id"] == "conv-watchdog-test"
         assert "test_captures_blocking_stack_rate_limits_and_recovers" in row["stack_trace"]
         assert "in _capture_stack" not in row["stack_trace"]
-        assert "\n" not in row["message"]
-        assert row["stack_trace"] not in row["message"]
+        # File/stderr logs only render the message, so it must name the blocking frame.
+        assert row["stack_trace"] in row["message"]
+        assert "test_captures_blocking_stack_rate_limits_and_recovers" in first.getMessage()
         assert private_request_content not in str(row)
         assert first.attributes["loop_thread_id"] == threading.get_ident()
         assert first.attributes["stalled_s"] >= budget(0.5) - 0.001

@@ -102,10 +102,12 @@ def monitor_event_loop(
                 if recovered or stopped.is_set():
                     continue
                 last_report = monotonic()
+                # The stack goes in the message too: file and stderr handlers drop extras.
                 _logger.warning(
-                    "%s event loop has not advanced for %.3fs",
+                    "%s event loop has not advanced for %.3fs\n%s",
                     process_role.capitalize(),
                     stalled_s,
+                    stack,
                     extra={
                         **debug_event(
                             f"{process_role}_event_loop_stalled",

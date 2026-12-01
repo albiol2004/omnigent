@@ -3928,6 +3928,11 @@ class SessionListItem(BaseModel):
         e.g. ``"research-agent"``. ``None`` when the agent row
         cannot be found.
     :param harness: Canonical effective harness, including per-session overrides.
+    :param llm_model: The model this session is actually on, resolved
+        exactly as :attr:`SessionResponse.llm_model` (harness report, else
+        the spec model), e.g. ``"claude-opus-4-8[1m]"``.
+    :param model_override: Per-session requested model, as stored; same
+        as :attr:`SessionResponse.model_override`.
     :param status: Derived session lifecycle status.
     :param created_at: Unix epoch seconds of creation.
     :param updated_at: Unix epoch seconds of last update.
@@ -4047,6 +4052,8 @@ class SessionListItem(BaseModel):
     agent_id: str
     agent_name: str | None = None
     harness: str | None = None
+    llm_model: str | None = None
+    model_override: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     created_at: int
     updated_at: int

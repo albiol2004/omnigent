@@ -43,6 +43,7 @@ _holds_lock = threading.Lock()
 _TOUCH_INTERVAL = 3600
 _heartbeat_lock = threading.Lock()
 _heartbeat_pid: int | None = None
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by local cache-dir path
 _heartbeat_roots: dict[
     Path, tuple[set[weakref.ReferenceType[AgentCache]], Callable[[], float]]
 ] = {}

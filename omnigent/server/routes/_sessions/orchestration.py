@@ -391,6 +391,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
+    _session_display_model,
     _session_model_and_context_window,
     _session_status_from_cache,
     _session_status_with_child_rollup,
@@ -1405,6 +1406,7 @@ def _build_session_list_item(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
+    spec_model: str | None = None,
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
@@ -1455,6 +1457,8 @@ def _build_session_list_item(
         ``comments_updated_at=None`` so the two states look identical
         on the wire.
     :param harness: Resolved session harness from the batch's cached agent specs.
+    :param spec_model: :attr:`SessionSpecModel.model` from the batch's cached
+        agent specs, or ``None`` when the spec could not be loaded.
     :param pull_request: The conversation's first linked pull request,
         from the server's PR store; ``None`` when it has none.
     :param pull_requests_synced: Whether the server has imported the
@@ -1480,11 +1484,20 @@ def _build_session_list_item(
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
     viewer_last_seen, viewer_unread = _read_state_entry(user_id, conv.id)
+    # The saved catalog stands in for the snapshot's live one: a list poll
+    # must not reach the inference provider.
+    stored_catalog = (conv.inference_snapshot or {}).get("catalog") or {}
     return SessionListItem(
         id=conv.id,
         agent_id=conv.agent_id,
         agent_name=agent_names_by_id.get(conv.agent_id),
         harness=harness,
+        llm_model=_session_display_model(
+            conv,
+            spec_model,
+            inference_default_model=stored_catalog.get("default_model"),
+        ),
+        model_override=conv.model_override,
         status=_list_status_with_starting(
             _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
             conv.id,

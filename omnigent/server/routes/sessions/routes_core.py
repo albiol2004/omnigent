@@ -229,6 +229,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_cost_control_label_authority,
     _require_permission_mode_forward,
     _resolve_harness,
+    _resolve_session_spec_model,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _same_provider_family,
@@ -312,6 +313,7 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
+from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -3219,16 +3221,45 @@ def register_core_routes(
     def _session_agent_metadata(
         conversations: Sequence[Conversation],
         agents: dict[str, Agent] | None = None,
-    ) -> tuple[dict[str, str], dict[str, str | None]]:
+    ) -> tuple[dict[str, str], dict[str, str | None], dict[str, str | None]]:
         """Resolve list metadata off the event loop with one batched agent read.
 
         Pass already-read *agents* to skip the store read; spec loads for the
         harness may still fetch bundles, so keep this outside a read scope.
+
+        :returns: Agent names by agent id, then harness and spec model by
+            conversation id.
         """
+        from omnigent.runtime import get_agent_cache
+
         if agents is None:
             agents = _session_agents(conversations)
         harnesses_by_id: dict[str, str | None] = {}
+        spec_models_by_id: dict[str, str | None] = {}
+        # One cached spec load per distinct agent, not per row.
+        root_specs: dict[str, AgentSpec | None] = {}
         for conv in conversations:
+            agent = agents.get(conv.agent_id) if conv.agent_id is not None else None
+            if agent is not None and agent.bundle_location is not None:
+                try:
+                    if agent.id not in root_specs:
+                        root_specs[agent.id] = None
+                        cache = agent_cache or get_agent_cache()
+                        root_specs[agent.id] = cache.load_spec(
+                            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                        )
+                    root_spec = root_specs[agent.id]
+                    if root_spec is not None:
+                        spec_models_by_id[conv.id] = _resolve_session_spec_model(
+                            conv, root_spec
+                        ).model
+                except Exception as error:
+                    # Optional model metadata must not hide a readable session.
+                    _logger.warning(
+                        "Could not resolve list model for session %s (%s)",
+                        conv.id,
+                        type(error).__name__,
+                    )
             try:
                 harnesses_by_id[conv.id] = _resolve_harness(
                     conv, agent_cache=agent_cache, agents_by_id=agents
@@ -3244,6 +3275,7 @@ def register_core_routes(
         return (
             {agent.id: agent.name for agent in agents.values()},
             harnesses_by_id,
+            spec_models_by_id,
         )
 
     @router.get(
@@ -3513,7 +3545,7 @@ def register_core_routes(
             child_ids_by_parent = batch.child_ids_by_parent
             comments_fingerprints = batch.comments_fingerprints
             # Harness resolution may load agent bundles, so it runs after the scope closes.
-            agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
+            agent_names_by_id, harnesses_by_id, spec_models_by_id = await asyncio.to_thread(
                 _session_agent_metadata, list_batch, batch.agents_by_id
             )
             # In-memory lookup — no I/O, so batching avoids re-acquiring
@@ -3548,6 +3580,7 @@ def register_core_routes(
                         conv,
                         agent_names_by_id=agent_names_by_id,
                         harness=harnesses_by_id.get(conv.id),
+                        spec_model=spec_models_by_id.get(conv.id),
                         grants=perms_by_conv.get(conv.id, []),
                         user_id=user_id,
                         user_is_admin=user_is_admin,
@@ -3786,13 +3819,14 @@ def register_core_routes(
             _comments_fingerprints_for(conv_ids),
             _pull_requests_for(conv_ids),
         )
-        agent_names_by_id, harnesses_by_id = agent_metadata
+        agent_names_by_id, harnesses_by_id, spec_models_by_id = agent_metadata
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
             _build_session_list_item(
                 conv,
                 agent_names_by_id=agent_names_by_id,
                 harness=harnesses_by_id.get(conv.id),
+                spec_model=spec_models_by_id.get(conv.id),
                 grants=perms_by_conv.get(conv.id, []),
                 user_id=user_id,
                 user_is_admin=user_is_admin,

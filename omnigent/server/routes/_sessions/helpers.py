@@ -2382,6 +2382,86 @@ def _resolve_harness_impl(
         return None
 
 
+@dataclass(frozen=True)
+class SessionSpecModel:
+    """
+    The spec-declared model of a session, before runtime reports apply.
+
+    :param spec: The session's own spec: its sub-agent spec when
+        ``sub_agent_name`` resolves, else the root spec.
+    :param harness_owns_model: Whether the effective harness picks its own
+        model (own-auth ACP), so the spec's pin is not what it runs.
+    :param model: The spec's model, e.g. ``"databricks-gpt-5-5"``, or
+        ``None`` when the harness owns the model or the spec declares none.
+    :param sub_agent_unresolved: ``sub_agent_name`` is set but absent from
+        the root spec, so ``spec`` fell back to the root.
+    """
+
+    spec: AgentSpec
+    harness_owns_model: bool
+    model: str | None
+    sub_agent_unresolved: bool
+
+
+def _resolve_session_spec_model(conv: Conversation, root_spec: AgentSpec) -> SessionSpecModel:
+    """
+    Resolve a session's spec-declared model from its bound agent's root spec.
+
+    Shared by the session snapshot and the session list rows so both report
+    the same ``llm_model``.
+
+    :param conv: The session's conversation row.
+    :param root_spec: The bound agent's parsed root spec.
+    :returns: The resolved :class:`SessionSpecModel`.
+    """
+    from omnigent.onboarding.provider_config import harness_owns_its_credential
+    from omnigent.runtime.workflow import _find_spec_by_name
+
+    spec = root_spec
+    sub_agent_unresolved = False
+    if conv.sub_agent_name:
+        sub_spec = _find_spec_by_name(root_spec, conv.sub_agent_name)
+        if sub_spec is None:
+            sub_agent_unresolved = True
+        else:
+            spec = sub_spec
+    effective_harness = conv.harness_override or _spec_harness(spec)
+    harness_owns_model = harness_owns_its_credential(effective_harness)
+    return SessionSpecModel(
+        spec=spec,
+        harness_owns_model=harness_owns_model,
+        model=None if harness_owns_model else spec.executor.model,
+        sub_agent_unresolved=sub_agent_unresolved,
+    )
+
+
+def _session_display_model(
+    conv: Conversation,
+    spec_model: str | None,
+    *,
+    inference_default_model: str | None,
+) -> str | None:
+    """
+    Return the wire ``llm_model`` for a session: what it is actually on.
+
+    The harness's verbatim ``reported_model`` wins; a session with a
+    configured inference binding and no report shows its request or the
+    binding default; otherwise the spec model applies.
+
+    :param conv: The session's conversation row.
+    :param spec_model: :attr:`SessionSpecModel.model`, or ``None``.
+    :param inference_default_model: The inference catalog's default model,
+        used only when the session's inference binding is configured.
+    :returns: The display model, e.g. ``"claude-opus-4-8[1m]"``, or ``None``.
+    """
+    from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+    llm_model = concrete_reported_model(conv.reported_model) or spec_model
+    if configured_snapshot(conv.inference_snapshot) and not conv.reported_model:
+        llm_model = conv.model_override or inference_default_model
+    return llm_model
+
+
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     """
     Validate + canonicalize a session-create ``harness_override``.
@@ -13803,6 +13883,7 @@ __all__ = [
     "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
     "SessionLiveness",
+    "SessionSpecModel",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",
     "_RunnerForwardResult",
@@ -13997,6 +14078,7 @@ __all__ = [
     "_require_permission_mode_forward",
     "_resolve_harness",
     "_resolve_llm_model",
+    "_resolve_session_spec_model",
     "_resolve_skill_meta_text_via_runner",
     "_resolve_subagent_spec",
     "_resource_event_item_from_sse",
@@ -14006,6 +14088,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_display_model",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",

@@ -1276,6 +1276,19 @@ async def run_subagent_launch_reaper(
             _logger.warning("sub-agent launch reaper sweep failed", exc_info=True)
 
 
+async def _wake_rearm_sleep(seconds: float) -> None:
+    """
+    Sleep between checks of a parent that refused its sub-agent wake.
+
+    Indirection point so tests can drive the re-arm poll without wall-clock
+    waits (patching the global ``asyncio.sleep`` is banned by a lint hook).
+
+    :param seconds: Seconds to wait before checking the parent again, e.g. ``0.5``.
+    :returns: None.
+    """
+    await asyncio.sleep(seconds)
+
+
 async def _wake_retry_sleep(seconds: float) -> None:
     """
     Sleep between sub-agent wake-POST retries.
@@ -1510,6 +1523,21 @@ def _format_async_result_wake_notice(
         f"[System: background task {handle_id} ({tool_name}) finished ({status}) — "
         f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
+
+
+_WAKE_NOTICE_PREFIX = "[System: sub-agent "
+_WAKE_NOTICE_MARKER = " waiting in inbox. Call sys_read_inbox to collect.]"
+
+
+def is_subagent_wake_notice(text: str) -> bool:
+    """
+    Whether *text* is a wake notice built by :func:`_format_subagent_wake_notice`.
+
+    :param text: User message text, e.g. ``"[System: sub-agent r/t finished ..."``.
+    :returns: ``True`` for a sub-agent wake notice.
+    """
+    stripped = text.strip()
+    return stripped.startswith(_WAKE_NOTICE_PREFIX) and stripped.endswith(_WAKE_NOTICE_MARKER)
 
 
 # Max length of a child message preview mirrored to the parent stream.

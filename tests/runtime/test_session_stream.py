@@ -658,6 +658,37 @@ async def test_idle_byte_budget_drops_oldest_idle_state_first() -> None:
     assert new_first.event == _status("conv_budget_new", "running")
 
 
+@pytest.mark.asyncio
+async def test_watched_rings_over_budget_do_not_orphan_a_new_subscriber() -> None:
+    """
+    A new subscriber keeps registered stream state when watched rings exceed the budget.
+
+    Bug caught: the idle byte budget also counted rings with live subscribers,
+    so the sweep evicted the state a new subscriber had just created; its
+    frames then all repeated the ready id and its cursor resumed into
+    ``epoch_changed``.
+    """
+    session_stream.reset_for_tests(total_max_bytes=200)
+    watched = session_stream.subscribe_frames("conv_watched", ready_event=_READY)
+    second = session_stream.subscribe_frames("conv_second", ready_event=_READY)
+    try:
+        await _next_frame(watched)
+        for status in ("running", "waiting", "idle", "running"):
+            session_stream.publish("conv_watched", _status("conv_watched", status))
+            await _next_frame(watched)
+
+        ready = await _next_frame(second)
+        session_stream.publish("conv_second", _status("conv_second", "running"))
+        session_stream.publish("conv_second", _status("conv_second", "idle"))
+        frames = [await _next_frame(second), await _next_frame(second)]
+        seqs = [_seq(frame.event_id) for frame in (ready, *frames)]
+        assert seqs == [0, 1, 2]
+        assert len(session_stream._registry) == 2
+    finally:
+        await watched.aclose()
+        await second.aclose()
+
+
 def test_discard_event_cursor_drops_only_the_unwatched_state_it_created() -> None:
     """
     A refused snapshot read releases the state its cursor read created.

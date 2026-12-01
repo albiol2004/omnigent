@@ -24,6 +24,7 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent.server.schemas import (
+    SESSION_STREAM_RESUME_POLICY,
     PolicyDeniedEvent,
     ServerStreamEvent,
     SessionCreatedEvent,
@@ -77,6 +78,25 @@ def test_is_known_event_accepts_every_union_variant() -> None:
             f"(class {cls.__name__}). _KNOWN_EVENT_TYPES drifted from "
             f"the union."
         )
+
+
+def test_every_event_type_has_an_explicit_resume_policy() -> None:
+    """
+    Each union wire type has exactly one entry in the resume-policy table.
+
+    Bug caught: a new stream event added without choosing REPLAY / RESYNC /
+    SKIP would default to forcing a resync (or a stale entry would linger
+    after an event is removed), silently changing reconnect behaviour.
+    """
+    union = ServerStreamEvent.__args__[0]  # type: ignore[attr-defined]
+    wire_types = {
+        cls.model_fields["type"].annotation.__args__[0]  # type: ignore[union-attr]
+        for cls in union.__args__
+    }
+    missing = wire_types - SESSION_STREAM_RESUME_POLICY.keys()
+    stale = SESSION_STREAM_RESUME_POLICY.keys() - wire_types
+    assert not missing, f"add a SESSION_STREAM_RESUME_POLICY entry for: {sorted(missing)}"
+    assert not stale, f"remove SESSION_STREAM_RESUME_POLICY entries for: {sorted(stale)}"
 
 
 def test_is_known_event_rejects_unknown_strings() -> None:
@@ -445,7 +465,7 @@ async def test_stream_overflow_closes_without_done_for_reconnect(
     from omnigent.server.routes.sessions import _stream_live_events
 
     async def overflowing_subscribe(*_args: Any, **_kwargs: Any):
-        yield {"type": "session.heartbeat"}
+        yield session_stream.StreamFrame(None, {"type": "session.heartbeat"})
         raise session_stream.SubscriberOverflowError("conv_slow overflowed")
 
     class ConnectedRequest:
@@ -455,7 +475,7 @@ async def test_stream_overflow_closes_without_done_for_reconnect(
             """Return ``False`` so overflow, not disconnect, ends the stream."""
             return False
 
-    monkeypatch.setattr(session_stream, "subscribe", overflowing_subscribe)
+    monkeypatch.setattr(session_stream, "subscribe_frames", overflowing_subscribe)
     request: Any = ConnectedRequest()
     frames = [frame async for frame in _stream_live_events(request, "conv_slow")]
 

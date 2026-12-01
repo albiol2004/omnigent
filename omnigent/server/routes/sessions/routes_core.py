@@ -56,6 +56,7 @@ from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
+    session_stream,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -1690,11 +1691,15 @@ def register_core_routes(
             stale AP-process caches. Browser reload/bind requests use
             this to recover from fixed bugs without restarting the AP
             server.
-        :returns: The matching :class:`SessionResponse`.
+        :returns: The matching :class:`SessionResponse`, with
+            ``event_cursor`` read before any snapshot data.
         :raises OmnigentError: 404 if no session exists.
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _get_user_id(request, auth_provider)
+        # Before every data read (the access check fetches the conversation),
+        # so streaming ``?after=event_cursor`` cannot miss a later event.
+        event_cursor = session_stream.event_cursor(session_id)
         # Single permission pass: authorize + resolve the display level +
         # fetch the conversation once, then reuse the conversation in the
         # snapshot (the snapshot's read is skipped). Replaces the former
@@ -1703,7 +1708,7 @@ def register_core_routes(
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
-        return await _get_session_snapshot(
+        snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
             access.level,
@@ -1721,6 +1726,8 @@ def register_core_routes(
             viewer_id=user_id,
             request=request,
         )
+        snapshot.event_cursor = event_cursor
+        return snapshot
 
     @router.get(
         "/sessions/{session_id}/labels",

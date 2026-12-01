@@ -12,6 +12,9 @@ delineator further down:
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from enum import StrEnum
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, Self, get_args
 
 from pydantic import (
@@ -2422,6 +2425,10 @@ class SessionResponse(BaseModel):
         therefore resets the clock, so an orchestrator treating this as a pure
         item-append heartbeat should account for that. Can be compared across
         snapshots independently of lifecycle status.
+    :param event_cursor: Session-stream position read before the rest of the
+        snapshot, e.g. ``"3f9c2a7b1d4e5f60:42"``. Open
+        ``GET /v1/sessions/{id}/stream?after=<event_cursor>`` to receive every
+        event published after this read. Set only by ``GET /v1/sessions/{id}``.
     """
 
     id: str
@@ -2489,6 +2496,7 @@ class SessionResponse(BaseModel):
     # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
+    event_cursor: str | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -4386,6 +4394,29 @@ class SessionHeartbeatEvent(_SSEEventBase):
     server_time: str | None = None
 
 
+class SessionResyncEvent(_SSEEventBase):
+    """
+    Tells a resuming ``GET /v1/sessions/{id}/stream`` client to re-snapshot.
+
+    Sent once, right after the ready heartbeat, when the requested
+    ``Last-Event-ID`` / ``?after=`` cursor cannot be replayed exactly. The
+    client reloads ``GET /v1/sessions/{id}`` and its items, then continues
+    from this frame's ``event_cursor``; live events follow on the same stream.
+
+    :param type: Always ``"session.resync"``.
+    :param reason: Why replay was refused: ``"epoch_changed"`` (server
+        restart, replica move or expired stream state), ``"too_old"`` (cursor
+        fell out of the replay ring), ``"ahead"`` (cursor beyond the head),
+        ``"not_retained"`` (the gap held an event that is never replayed, e.g.
+        ``response.output_item.done``) or ``"invalid"`` (malformed cursor).
+    :param event_cursor: Current stream head, e.g. ``"3f9c2a7b1d4e5f60:42"``.
+    """
+
+    type: Literal["session.resync"]
+    reason: Literal["epoch_changed", "too_old", "ahead", "not_retained", "invalid"]
+    event_cursor: str
+
+
 class PresenceViewer(BaseModel):
     """
     One user currently viewing a session (holding its SSE stream open).
@@ -5144,6 +5175,7 @@ ServerStreamEvent = Annotated[
     | SessionSupersededEvent
     | SessionBtwSidechatEvent
     | SessionPresenceEvent
+    | SessionResyncEvent
     # ── Transient (SSE-only) — session resource lifecycle ─────
     | SessionResourceCreatedEvent
     | SessionResourceDeletedEvent
@@ -5208,6 +5240,111 @@ _KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
     cls.model_fields["type"].annotation.__args__[0]
     for cls in get_args(get_args(ServerStreamEvent)[0])
 )
+
+
+class StreamResumePolicy(StrEnum):
+    """
+    How a session-stream event type behaves across a resumed connection.
+
+    Every event gets a stream id. ``REPLAY`` events are kept in the
+    per-session ring and re-sent to a client resuming from an earlier id.
+    ``RESYNC`` events are not kept; a resume gap that contains one answers
+    with ``session.resync`` instead. ``SKIP`` events are not kept and losing
+    them in a gap is harmless (keepalives, full-state presence resent on
+    connect, text deltas covered by the in-flight replay, one-shot UI actions
+    that must not run twice).
+    """
+
+    REPLAY = "replay"
+    RESYNC = "resync"
+    SKIP = "skip"
+
+
+_REPLAY = StreamResumePolicy.REPLAY
+_RESYNC = StreamResumePolicy.RESYNC
+_SKIP = StreamResumePolicy.SKIP
+
+# Resume policy for every :data:`ServerStreamEvent` type. A new event type
+# needs an entry here (enforced by ``tests/server/test_stream_events.py``).
+SESSION_STREAM_RESUME_POLICY: Mapping[str, StreamResumePolicy] = MappingProxyType(
+    {
+        "session.status": _REPLAY,
+        "session.usage": _REPLAY,
+        "session.model": _REPLAY,
+        "session.title": _REPLAY,
+        "session.reasoning_effort": _REPLAY,
+        "session.collaboration_mode": _REPLAY,
+        "session.permission_mode": _REPLAY,
+        "session.codex_approval_mode": _REPLAY,
+        "session.agent_changed": _REPLAY,
+        "session.todos": _REPLAY,
+        "session.terminal_pending": _REPLAY,
+        "session.sandbox_status": _REPLAY,
+        "session.mcp_startup": _REPLAY,
+        "session.model_options": _REPLAY,
+        "session.input.consumed": _REPLAY,
+        "session.interrupted": _REPLAY,
+        "session.created": _REPLAY,
+        "session.superseded": _REPLAY,
+        "session.btw_sidechat": _REPLAY,
+        "session.resource.created": _REPLAY,
+        "session.resource.deleted": _REPLAY,
+        "session.child_session.updated": _REPLAY,
+        "response.elicitation_request": _REPLAY,
+        "response.elicitation_resolved": _REPLAY,
+        "response.policy_denied": _REPLAY,
+        "response.created": _REPLAY,
+        "response.queued": _REPLAY,
+        "response.in_progress": _REPLAY,
+        "response.completed": _REPLAY,
+        "response.failed": _REPLAY,
+        "response.cancelled": _REPLAY,
+        "response.incomplete": _REPLAY,
+        "response.retry": _REPLAY,
+        "response.error": _REPLAY,
+        "response.compaction.in_progress": _REPLAY,
+        "response.compaction.completed": _REPLAY,
+        "response.compaction.failed": _REPLAY,
+        "response.client_task.cancel": _REPLAY,
+        "response.output_file.done": _REPLAY,
+        "response.reasoning.started": _REPLAY,
+        "turn.started": _REPLAY,
+        "turn.completed": _REPLAY,
+        "turn.failed": _REPLAY,
+        "turn.cancelled": _REPLAY,
+        # Committed items can be large; a gap holding one re-reads the items.
+        "response.output_item.done": _RESYNC,
+        # Current text is replayed by the in-flight snapshot on every connect.
+        "response.output_text.delta": _SKIP,
+        "response.function_call_output.delta": _SKIP,
+        "response.reasoning_text.delta": _SKIP,
+        "response.reasoning_summary_text.delta": _SKIP,
+        # Full state is re-sent by the snapshot-on-connect.
+        "session.presence": _SKIP,
+        "session.changed_files.invalidated": _SKIP,
+        # Keepalives and stream control.
+        "session.heartbeat": _SKIP,
+        "response.heartbeat": _SKIP,
+        "session.terminal.activity": _SKIP,
+        "session.resync": _SKIP,
+        # One-shot UI actions must not run again after a reconnect.
+        "browser.action_request": _SKIP,
+        "ui.open_file": _SKIP,
+    }
+)
+
+
+def stream_resume_policy(event_type: object) -> StreamResumePolicy:
+    """
+    Return the resume policy for a session-stream event type.
+
+    :param event_type: The event's ``type`` value, e.g. ``"session.status"``.
+    :returns: The table entry; unknown types resolve to ``RESYNC`` so an
+        unmodelled event can never be silently skipped on resume.
+    """
+    if isinstance(event_type, str):
+        return SESSION_STREAM_RESUME_POLICY.get(event_type, _RESYNC)
+    return _RESYNC
 
 
 def is_known_event(name: str) -> bool:

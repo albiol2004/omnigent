@@ -16,7 +16,9 @@ from typing import Any, Literal, cast
 import httpx
 from fastapi import (
     APIRouter,
+    Header,
     HTTPException,
+    Query,
     Request,
 )
 from fastapi.responses import StreamingResponse
@@ -3661,9 +3663,8 @@ def register_events_routes(
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 
-    # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
-    # for snapshot, then open a new stream; events that fire
-    # between are deduped client-side by item id (see API.md).
+    # Live tail, resumable from ``Last-Event-ID`` / ``?after=`` within the
+    # in-memory ring; otherwise one ``session.resync`` (see API.md).
     @router.get(
         "/sessions/{session_id}/stream",
         # response_model=None: returns StreamingResponse, not a model.
@@ -3690,12 +3691,16 @@ def register_events_routes(
         request: Request,
         session_id: str,
         idle: bool = False,
+        after: str | None = Query(default=None),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
         """
         Subscribe to the session's live SSE event stream.
 
-        Does NOT replay history; clients reconcile via the snapshot
-        endpoint. The generator emits ``[DONE]`` on normal completion
+        Every frame carries an SSE ``id``. A reconnect with
+        ``Last-Event-ID`` (or ``?after=``) replays the retained events after
+        that id, or sends one ``session.resync`` so the client re-snapshots.
+        The generator emits ``[DONE]`` on normal completion
         and uses ``finally`` only for presence cleanup — see
         :func:`_stream_live_events`.
 
@@ -3716,6 +3721,10 @@ def register_events_routes(
             at connect time (tab backgrounded ≥ its debounce). An
             idle *flip* mid-view arrives as a reconnect carrying the
             new value — there is no separate update endpoint.
+        :param after: Resume cursor, e.g. ``"3f9c2a7b1d4e5f60:42"``, from a
+            prior frame id or the snapshot's ``event_cursor``.
+        :param last_event_id: The SSE reconnect header. Wins over *after*,
+            because an ``EventSource`` reconnect resends the original URL.
         :returns: An SSE :class:`StreamingResponse`.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -3838,6 +3847,7 @@ def register_events_routes(
                 # the CHILD conversation's stream, and per-conversation
                 # scoping would hide co-viewers on other agents.
                 presence_root_id=conv.root_conversation_id,
+                after=last_event_id or after,
             ),
             media_type="text/event-stream",
             headers={

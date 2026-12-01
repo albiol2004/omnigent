@@ -1883,3 +1883,19 @@ async def test_patch_rejects_forged_server_owned_labels(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert label_key not in conv.labels
+
+
+def test_sessions_module_exports_root_agent_spec_loader_for_installer_probe() -> None:
+    """The trioctl installer imports ``_resolve_agent_spec`` from this module.
+
+    Catches the export being dropped or rebound to the sub-agent resolver,
+    which takes a different signature.
+    """
+    import inspect
+
+    resolve_agent_spec = sessions_module._resolve_agent_spec
+
+    assert list(inspect.signature(resolve_agent_spec).parameters) == [
+        "agent",
+        "agent_cache",
+    ]

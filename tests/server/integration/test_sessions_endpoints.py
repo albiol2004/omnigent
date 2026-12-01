@@ -4049,6 +4049,121 @@ async def test_list_sessions_includes_external_session_id(
     assert found["external_session_id"] == "sid-1"
 
 
+async def test_list_session_model_fields_match_single_session_get(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    List rows report the same ``llm_model`` / ``model_override`` as the
+    single-session GET, across spec, override, report and sub-agent states.
+
+    Catches drift between the list-row and snapshot model resolution.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(
+        client, name="parity-spec-model", sub_agents=[{"name": "parity-worker"}]
+    )
+
+    async def new_session(
+        *,
+        model_override: str | None = None,
+        reported_model: str | None = None,
+        sub_agent_name: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {"agent_id": agent["id"]}
+        if sub_agent_name is not None:
+            payload.update(sub_agent_name=sub_agent_name, parent_session_id=parent_session_id)
+        response = await client.post("/v1/sessions", json=payload)
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+        store.update_conversation(
+            session_id, model_override=model_override, reported_model=reported_model
+        )
+        return session_id
+
+    spec_only = await new_session()
+    # (session id, expected llm_model, expected model_override)
+    cases = [
+        (spec_only, "parity-spec-model", None),
+        (await new_session(model_override="requested"), "parity-spec-model", "requested"),
+        (
+            await new_session(model_override="requested", reported_model="reported[1m]"),
+            "reported[1m]",
+            "requested",
+        ),
+        (await new_session(reported_model="<synthetic>"), "parity-spec-model", None),
+        (
+            await new_session(sub_agent_name="parity-worker", parent_session_id=spec_only),
+            "parity-worker",
+            None,
+        ),
+    ]
+
+    listed = await client.get("/v1/sessions", params={"kind": "any", "limit": 100})
+    assert listed.status_code == 200, listed.text
+    rows = {row["id"]: row for row in listed.json()["data"]}
+    for session_id, expected_model, expected_override in cases:
+        snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+        row = rows[session_id]
+        # The list omits nulls (exclude_none); the snapshot sends them.
+        assert (row.get("llm_model"), row.get("model_override")) == (
+            snapshot["llm_model"],
+            snapshot["model_override"],
+        ), session_id
+        assert (snapshot["llm_model"], snapshot["model_override"]) == (
+            expected_model,
+            expected_override,
+        ), session_id
+
+
+async def test_list_sessions_query_count_does_not_grow_with_page_size(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    ``GET /v1/sessions`` runs the same number of SQL queries for one
+    session as for several, each bound to its own agent.
+
+    Catches a per-row agent or model lookup (N+1) on the hot list route.
+    """
+    from sqlalchemy import event as sa_event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    # The PR import the list queues runs after the response; keep it out of the count.
+    monkeypatch.setattr(PullRequestRefresher, "request", lambda self, session_id: None)
+    for index in range(4):
+        agent = await create_test_agent(client, name=f"count-agent-{index}")
+        await _create_session(client, agent["id"])
+
+    queries: list[str] = []
+
+    def record(*args: Any) -> None:
+        # PRAGMAs are per-connection setup, not list queries.
+        if not args[2].startswith("PRAGMA"):
+            queries.append(args[2])
+
+    async def count_for(limit: int) -> int:
+        queries.clear()
+        response = await client.get("/v1/sessions", params={"limit": limit})
+        assert response.status_code == 200, response.text
+        assert len(response.json()["data"]) == limit
+        return len(queries)
+
+    engine = get_or_create_engine(db_uri)
+    sa_event.listen(engine, "before_cursor_execute", record)
+    try:
+        # Warm the agent cache so both requests read specs from memory.
+        await count_for(8)
+        one, many = await count_for(1), await count_for(8)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", record)
+    assert many == one, (one, many)
+
+
 # ── claude-native session discovery (list + snapshot) ────────────
 
 

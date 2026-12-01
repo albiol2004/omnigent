@@ -86,7 +86,6 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -126,7 +125,6 @@ from omnigent.runtime.policies.builder import (
     load_session_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.server import session_live_state, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -346,12 +344,14 @@ from omnigent.server.routes._sessions.helpers import (
     _require_external_status_forward,
     _resolve_harness,
     _resolve_llm_model,
+    _resolve_session_spec_model,
     _resolve_subagent_spec,
     _resource_event_item_from_sse,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _seed_missing_title_from_user_message,
+    _session_display_model,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -1198,6 +1198,7 @@ def _build_session_list_item(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
+    spec_model: str | None = None,
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
 ) -> SessionListItem:
@@ -1242,6 +1243,8 @@ def _build_session_list_item(
         ``comments_updated_at=None`` so the two states look identical
         on the wire.
     :param harness: Resolved session harness from the batch's cached agent specs.
+    :param spec_model: :attr:`SessionSpecModel.model` from the batch's cached
+        agent specs, or ``None`` when the spec could not be loaded.
     :param pull_request: The conversation's first linked pull request,
         from the server's PR store; ``None`` when it has none.
     :param pull_requests_synced: Whether the server has imported the
@@ -1257,11 +1260,20 @@ def _build_session_list_item(
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
     viewer_last_seen, viewer_unread = _read_state_entry(user_id, conv.id)
+    # The saved catalog stands in for the snapshot's live one: a list poll
+    # must not reach the inference provider.
+    stored_catalog = (conv.inference_snapshot or {}).get("catalog") or {}
     return SessionListItem(
         id=conv.id,
         agent_id=conv.agent_id,
         agent_name=agent_names_by_id.get(conv.agent_id),
         harness=harness,
+        llm_model=_session_display_model(
+            conv,
+            spec_model,
+            inference_default_model=stored_catalog.get("default_model"),
+        ),
+        model_override=conv.model_override,
         status=_list_status_with_starting(
             _session_status_with_child_rollup(conv.id, child_session_ids, conv.live_status),
             conv.id,
@@ -13706,10 +13718,9 @@ async def _get_session_snapshot(
                 "message": exit_error,
             }
             status = "failed"
-    llm_model: str | None = None
+    spec_model: str | None = None
     context_window: int | None = None
     agent_name: str | None = None
-    harness_owns_model = False
     if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
         try:
             agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
@@ -13726,55 +13737,43 @@ async def _get_session_snapshot(
                         agent.bundle_location,
                         expand_env=agent.operator_authored,
                     )
-                    resolved_spec: AgentSpec | None = loaded.spec
-                    if conv.sub_agent_name:
-                        _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
-                        if _sub_spec is None:
-                            # Unresolvable sub_agent_name — fall back to parent spec. A native
-                            # sub-agent (e.g. Claude Code's general-purpose) is named by the
-                            # CLI and never appears in the spec, so only warn for spec names.
-                            wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
-                            if not wrapper.endswith("-subagent"):
-                                _logger.warning(
-                                    "Sub-agent %r for session %s did not resolve in the parent "
-                                    "spec; snapshot reports the parent's identity. Likely a "
-                                    "renamed/removed sub-agent or stale session metadata.",
-                                    conv.sub_agent_name,
-                                    session_id,
-                                    extra={"session_id": session_id},
-                                )
-                        else:
-                            resolved_spec = _sub_spec
-                    if resolved_spec is not None:
-                        # A self-authenticated harness (own-auth ACP) picks its
-                        # own model: the spec's pin is not what the session
-                        # runs, so claim neither it nor its context window.
-                        effective_harness = conv.harness_override or _spec_harness(resolved_spec)
-                        harness_owns_model = harness_owns_its_credential(effective_harness)
-                        # Prefer the spec's name over the agent row's: a
-                        # switch-created session-scoped clone is named
-                        # "<builtin> (switch ag_…)" for row disambiguation,
-                        # but clients display agent_name verbatim — the spec
-                        # carries the clean identity (e.g. "claude-native-ui").
-                        if resolved_spec.name:
-                            agent_name = resolved_spec.name
-                        llm_model = None if harness_owns_model else resolved_spec.executor.model
-
-                        # Offload: may fetch a provider catalog (blocking IO).
-                        context_window = await asyncio.to_thread(
-                            resolve_effective_context_window,
-                            None if harness_owns_model else resolved_spec.executor.context_window,
-                            llm_model,
-                            model_override=conv.model_override,
-                        )
+                    spec_model_info = _resolve_session_spec_model(conv, loaded.spec)
+                    if spec_model_info.sub_agent_unresolved:
+                        # Unresolvable sub_agent_name — fall back to parent spec. A native
+                        # sub-agent (e.g. Claude Code's general-purpose) is named by the
+                        # CLI and never appears in the spec, so only warn for spec names.
+                        wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
+                        if not wrapper.endswith("-subagent"):
+                            _logger.warning(
+                                "Sub-agent %r for session %s did not resolve in the parent "
+                                "spec; snapshot reports the parent's identity. Likely a "
+                                "renamed/removed sub-agent or stale session metadata.",
+                                conv.sub_agent_name,
+                                session_id,
+                                extra={"session_id": session_id},
+                            )
+                    resolved_spec = spec_model_info.spec
+                    # Prefer the spec's name over the agent row's: a
+                    # switch-created session-scoped clone is named
+                    # "<builtin> (switch ag_…)" for row disambiguation,
+                    # but clients display agent_name verbatim — the spec
+                    # carries the clean identity (e.g. "claude-native-ui").
+                    if resolved_spec.name:
+                        agent_name = resolved_spec.name
+                    spec_model = spec_model_info.model
+                    # A self-authenticated harness (own-auth ACP) picks its own
+                    # model, so it claims no spec context window either.
+                    # Offload: may fetch a provider catalog (blocking IO).
+                    context_window = await asyncio.to_thread(
+                        resolve_effective_context_window,
+                        None
+                        if spec_model_info.harness_owns_model
+                        else resolved_spec.executor.context_window,
+                        spec_model,
+                        model_override=conv.model_override,
+                    )
         except Exception:  # noqa: BLE001
             pass
-    # The harness's own report is the display authority: when a session has
-    # a verbatim ``reported_model``, it supersedes the spec-derived value on
-    # the wire's ``llm_model`` field (the web renders and highlights only
-    # from this).
-    if reported_model := concrete_reported_model(conv.reported_model):
-        llm_model = reported_model
     # Codex model options are also runner-owned: they come from the
     # session's live Codex app-server ``model/list`` response. Best-effort
     # and cache-backed so a snapshot poll cannot wedge the
@@ -13783,6 +13782,7 @@ async def _get_session_snapshot(
 
     inference_configured = configured_snapshot(conv.inference_snapshot)
     inference_error = None
+    inference_default_model: str | None = None
     if inference_configured and conv.inference_snapshot is not None:
         catalog = (
             await inference_service(request).catalog(conv.inference_snapshot)
@@ -13791,10 +13791,14 @@ async def _get_session_snapshot(
         )
         model_options = catalog["models"]
         inference_error = catalog.get("error")
-        if not conv.reported_model:
-            llm_model = conv.model_override or catalog.get("default_model")
+        inference_default_model = catalog.get("default_model")
     else:
         model_options = await _fetch_model_options(runner_client, session_id, conv, agent_store)
+    # The harness's own report is the display authority on the wire's
+    # ``llm_model`` (the web renders and highlights only from this).
+    llm_model = _session_display_model(
+        conv, spec_model, inference_default_model=inference_default_model
+    )
     # Dynamic override from the forwarder (real Claude Code window).
     # Only present after the first statusLine tick; before that the
     # spec default applies.

@@ -209,7 +209,9 @@ class _StreamRegistry:
         self.total_max_bytes = total_max_bytes
         self.retention_s = retention_s
         self.max_idle = max(1, max_idle)
-        self.total_bytes = 0
+        # Ring bytes of states without subscribers; only these can be evicted.
+        self.idle_bytes = 0
+        self._last_budget_warning: float | None = None
         self._states: dict[tuple[int, str], _StreamState] = {}
         # Idle keys in expiry order -> expiry time.
         self._idle: OrderedDict[tuple[int, str], float] = OrderedDict()
@@ -220,28 +222,46 @@ class _StreamRegistry:
     def _drop(self, key: tuple[int, str]) -> None:
         self._idle.pop(key, None)
         state = self._states.pop(key, None)
-        if state is not None:
-            self.total_bytes -= state.bytes
+        if state is not None and state.subscribers == 0:
+            self.idle_bytes -= state.bytes
 
-    def _sweep(self) -> None:
+    def _sweep(self, keep: tuple[int, str] | None = None) -> None:
+        """Evict expired idle states, then the oldest while over a bound.
+
+        *keep* is the key being touched, acquired or recorded; it is never evicted.
+        """
         now = self.clock()
         while self._idle:
-            key, expires_at = next(iter(self._idle.items()))
-            if (
-                expires_at > now
-                and len(self._idle) <= self.max_idle
-                and self.total_bytes <= self.total_max_bytes
-            ):
+            oldest = iter(self._idle.items())
+            key, expires_at = next(oldest)
+            if key == keep:
+                following = next(oldest, None)
+                if following is None:
+                    return
+                key, expires_at = following
+            over_budget = self.idle_bytes > self.total_max_bytes
+            if expires_at > now and len(self._idle) <= self.max_idle and not over_budget:
                 return
+            if over_budget and expires_at > now:
+                self._warn_budget(now)
             self._drop(key)
+
+    def _warn_budget(self, now: float) -> None:
+        if self._last_budget_warning is not None and now - self._last_budget_warning < 60.0:
+            return
+        self._last_budget_warning = now
+        _logger.warning(
+            "session stream idle rings exceed %d bytes; evicting the oldest idle state",
+            self.total_max_bytes,
+        )
 
     def _mark_idle(self, key: tuple[int, str]) -> None:
         self._idle[key] = self.clock() + self.retention_s
         self._idle.move_to_end(key)
 
     def get(self, key: tuple[int, str]) -> _StreamState | None:
-        """Return the live state for *key*, dropping expired ones first."""
-        self._sweep()
+        """Return the live state for *key*, dropping other expired ones first."""
+        self._sweep(keep=key)
         return self._states.get(key)
 
     def touch(self, key: tuple[int, str]) -> tuple[_StreamState, bool]:
@@ -255,17 +275,18 @@ class _StreamRegistry:
             state = self._states[key] = _StreamState()
         if state.subscribers == 0:
             self._mark_idle(key)
-            self._sweep()
+            self._sweep(keep=key)
         return state, created
 
     def record(
         self,
+        key: tuple[int, str],
         state: _StreamState,
         retained: dict[str, Any] | None,
         policy: StreamResumePolicy,
         size: int,
     ) -> str:
-        """Record one event on *state*, keeping the global byte total in step."""
+        """Record one event on *key*'s *state*, keeping the idle byte total in step."""
         before = state.bytes
         event_id = state.record(
             retained,
@@ -275,9 +296,10 @@ class _StreamRegistry:
             self.ring_max_bytes,
             self.ring_max_event_bytes,
         )
-        self.total_bytes += state.bytes - before
-        if self.total_bytes > self.total_max_bytes:
-            self._sweep()
+        if state.subscribers == 0:
+            self.idle_bytes += state.bytes - before
+            if self.idle_bytes > self.total_max_bytes:
+                self._sweep(keep=key)
         return event_id
 
     def discard(self, key: tuple[int, str], epoch: str) -> None:
@@ -289,6 +311,8 @@ class _StreamRegistry:
     def acquire(self, key: tuple[int, str]) -> _StreamState:
         """Register one subscriber on *key*'s state, creating it if needed."""
         state, _created = self.touch(key)
+        if state.subscribers == 0:
+            self.idle_bytes -= state.bytes
         state.subscribers += 1
         self._idle.pop(key, None)
         return state
@@ -300,8 +324,9 @@ class _StreamRegistry:
         state.subscribers -= 1
         if state.subscribers <= 0:
             state.subscribers = 0
+            self.idle_bytes += state.bytes
             self._mark_idle(key)
-            self._sweep()
+            self._sweep(keep=key)
 
 
 _registry = _StreamRegistry()
@@ -685,7 +710,7 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         state = _registry.get(key)
         event_id = None
         if state is not None:
-            event_id = _registry.record(state, retained, policy, size)
+            event_id = _registry.record(key, state, retained, policy, size)
         frame = StreamFrame(event_id, live_event)
         scheduled = 0
         for subscriber in list(_subscribers.get(conversation_id, ())):

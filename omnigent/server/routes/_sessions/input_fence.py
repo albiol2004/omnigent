@@ -89,11 +89,15 @@ _DRAIN_POLL_S = 0.05
 _RUNNER_FENCE_TIMEOUT_S = 10.0
 _EXPECT_INT_FIELDS = ("epoch", "turn_seq", "inject_count", "turn_end_count")
 
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session id
 _admission_locks: dict[str, asyncio.Lock] = {}
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session id
 _admitted_inputs: dict[str, int] = {}
 #: Sessions whose fence this process is closing or has closed; consulted with
 #: the request-start label snapshot so a concurrent close has no TOCTOU gap.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session id
 _fenced_sessions: set[str] = set()
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session id
 _receipt_locks: dict[str, asyncio.Lock] = {}
 
 

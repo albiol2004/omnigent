@@ -380,6 +380,31 @@ def test_harness_override_is_streamed_and_cleared(app: FastAPI, stores, fast_res
         assert item["harness"] is None
 
 
+def test_external_model_change_pushes_changed_frame(
+    app: FastAPI, stores, fast_rescan: None
+) -> None:
+    """A harness model report reaches watched list rows without a refetch."""
+    session_id = _seed_session(stores, owner=ALICE, title="model report")
+    stores[0].update_conversation(session_id, model_override="requested-model")
+    client = TestClient(app)
+    headers = {"X-Forwarded-Email": ALICE}
+    with client.websocket_connect("/v1/sessions/updates", headers=headers) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [session_id]}))
+        snapshot = _recv_until(ws, {"snapshot"})
+        assert snapshot["items"][0]["llm_model"] is None
+        assert snapshot["items"][0]["model_override"] == "requested-model"
+        response = client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_model_change", "data": {"model": "reported-model[1m]"}},
+            headers=headers,
+        )
+        assert response.status_code == 202, response.text
+        changed = _recv_until(ws, {"changed"})
+        item = {item["id"]: item for item in changed["items"]}[session_id]
+        assert item["llm_model"] == "reported-model[1m]"
+        assert item["model_override"] == "requested-model"
+
+
 def test_no_change_emits_no_changed_frame(app: FastAPI, stores, fast_rescan: None) -> None:
     """An idle watched session produces no ``changed`` frames — only
     heartbeats — so a static list generates no diff traffic."""

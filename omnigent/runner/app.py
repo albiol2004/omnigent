@@ -1855,6 +1855,10 @@ def create_runner_app(
     # Wake bodies the runner queued after the parent refused them (see
     # _requeue_refused_wake); a coalesced later finisher refreshes the count.
     _queued_wake_bodies: dict[str, _JsonObject] = {}
+    # Parents that refused a wake for a reason other than a pending prompt. They
+    # join _stranded_wake_parents on the parent's next delivered turn or a tunnel
+    # reconnect, not on the failed turn's own continuation (that would loop).
+    _refused_wake_parents: set[str] = set()
 
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
@@ -4519,6 +4523,7 @@ def create_runner_app(
         _latest_async_results.pop(session_id, None)
         _deferred_async_result_wakes.discard(session_id)
         _queued_wake_bodies.pop(session_id, None)
+        _refused_wake_parents.discard(session_id)
         _session_sub_agent_names.pop(session_id, None)
         unregister_child_session(session_id)
         unregister_subagent_work_for_session(session_id)
@@ -5148,6 +5153,10 @@ def create_runner_app(
             _sign_in_holds.pop(conv_id, None)
             if (watcher := _sign_in_watchers.pop(conv_id, None)) is not None:
                 watcher.cancel()
+            if conv_id in _refused_wake_parents:
+                # The parent takes input again: retry its refused wake.
+                _refused_wake_parents.discard(conv_id)
+                _stranded_wake_parents.add(conv_id)
             if not has_buffered and not _suppress_status:
                 # Schedule unread inbox results before deciding the session is done.
                 # An intermediate idle lets headless clients stop the runner early.
@@ -6033,13 +6042,16 @@ def create_runner_app(
 
     def _requeue_refused_wake(parent_id: str, error: Mapping[str, Any]) -> None:
         """
-        Queue a wake the parent refused undelivered until it can take input again.
+        Keep a wake the parent refused undelivered from being lost, without a retry loop.
 
         A claude-native parent refuses a wake held behind a pending question.
         The wake is queued like a message held for that prompt, so the prompt
         waiter sends it once the prompt is answered, and Stop or interrupt
-        discard it. Later finishers coalesce into it.
+        discard it. Later finishers coalesce into it. Any other refusal is
+        retried on the parent's next delivered turn or a tunnel reconnect.
         """
+        from omnigent.inner.claude_native_executor import CLAUDE_PROMPT_PENDING_CODE
+
         if not _turn_carries_wake_notice(parent_id) or not error.get("undelivered"):
             return
         latest = latest_wake_eligible_subagent_work(list_subagent_work(parent_id))
@@ -6056,8 +6068,11 @@ def create_runner_app(
                 extra={"session_id": runner_primary_session_id()},
             )
             return
-        if _session_harness_name(parent_id) != "claude-native":
-            _stranded_wake_parents.add(parent_id)
+        if (
+            _session_harness_name(parent_id) != "claude-native"
+            or error.get("code") != CLAUDE_PROMPT_PENDING_CODE
+        ):
+            _refused_wake_parents.add(parent_id)
             _logger.warning(
                 "Sub-agent wake refused for parent=%s child=%s (%s); left for the "
                 "next reconnect or parent turn",
@@ -6103,6 +6118,7 @@ def create_runner_app(
         deferred_async_wake = parent_session_id in _deferred_async_result_wakes
         _deferred_async_result_wakes.discard(parent_session_id)
         if drained:
+            _refused_wake_parents.discard(parent_session_id)
             # A drained inbox ends the stranding episode, so the recorded
             # re-wake no longer describes outstanding work; forget it or a
             # later episode's matching notice is wrongly deduped.
@@ -6157,7 +6173,9 @@ def create_runner_app(
         # nothing scheduled to re-deliver it — the wake is the sole delivery
         # signal for an idle parent. The tunnel just reconnected, so the
         # server is reachable again: re-attempt one wake per stranded parent
-        # whose inbox still holds results.
+        # whose inbox still holds results, including parents that refused one.
+        _stranded_wake_parents.update(_refused_wake_parents)
+        _refused_wake_parents.clear()
         if not _stranded_wake_parents:
             return
         if _stranded_wake_retry_task and not _stranded_wake_retry_task[0].done():
@@ -6600,6 +6618,7 @@ def create_runner_app(
         conv: str,
     ) -> None:
         _subagent_wake_pending.discard(conv)
+        _queued_wake_bodies.pop(conv, None)
         # Capture our own task so the finally floor can identity-compare before
         # clearing the slot (see below).
         _own_task = asyncio.current_task()

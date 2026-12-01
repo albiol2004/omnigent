@@ -239,6 +239,8 @@ async def test_the_hold_ends_with_the_refusal_when_nobody_answers(
     assert len(events) == 1 and isinstance(events[0], ExecutorError)
     assert events[0].message == _REFUSAL
     assert events[0].undelivered is True
+    # The runner holds a refused sub-agent wake behind the prompt only on this code.
+    assert events[0].code == claude_native_executor.CLAUDE_PROMPT_PENDING_CODE
     assert pane.deliveries == 1
     assert pane.delivered == []
 

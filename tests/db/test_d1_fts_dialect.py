@@ -18,7 +18,7 @@ import sqlite3
 import httpx
 import pytest
 import respx
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import (
@@ -87,7 +87,17 @@ def test_fts5_gate_includes_d1():
 
 def test_fts_lifecycle_on_d1(d1_engine):
     """End-to-end FTS on a D1 engine: create the index, write to it, search it,
-    clear it — all through the real dialect over the mocked REST API."""
+    clear it — all through the real dialect over the mocked REST API.
+
+    Also catches D1 using the SQLite rowid sidecar: its max+1 rowid allocation
+    needs BEGIN IMMEDIATE, so concurrent auto-committed D1 appends would collide.
+    """
+    statements: list[str] = []
+    event.listen(
+        d1_engine,
+        "before_cursor_execute",
+        lambda _conn, _cursor, statement, *_rest: statements.append(statement),
+    )
     # 1. ensure_fts_table now fires on cloudflare_d1 (it no-op'd before the fix).
     ensure_fts_table(d1_engine)
     with d1_engine.connect() as conn:  # the virtual table must now exist
@@ -124,3 +134,9 @@ def test_fts_lifecycle_on_d1(d1_engine):
     with d1_engine.connect() as conn:
         remaining = conn.execute(text(f"SELECT count(*) FROM {_FTS_TABLE}")).scalar()
     assert remaining == 0
+
+    # 5. D1 keeps FTS5's own rowids and the conversation_id delete; no sidecar.
+    assert not [stmt for stmt in statements if "conversation_items_fts_rowids" in stmt]
+    fts_writes = [stmt for stmt in statements if stmt.startswith(("INSERT", "DELETE"))]
+    assert fts_writes[0].startswith(f"INSERT INTO {_FTS_TABLE}(item_id, conversation_id,")
+    assert fts_writes[-1].startswith(f"DELETE FROM {_FTS_TABLE} WHERE conversation_id IN")

@@ -2454,7 +2454,6 @@ async def test_delete_conversation_keeps_event_loop_responsive(
     """
     if conversation_store._conv_engine.dialect.name != "sqlite":
         pytest.skip("SQLite write-lock contention")
-    _index_fts_filler(conversation_store)
     victim = conversation_store.create_conversation()
     conversation_store.append(
         victim.id,

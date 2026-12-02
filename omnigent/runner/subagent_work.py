@@ -888,11 +888,12 @@ async def _recover_subagent_results_from_server(
         if status not in _SUBAGENT_TERMINAL_STATUSES and not interrupted:
             continue
         existing = get_subagent_work(child_id)
-        # The server's terminal status wins over a local entry that never got
-        # the completion (still launching or running).
+        # The server's terminal status wins over a running entry that missed the
+        # completion. Not launching: a re-dispatch to an idle child still shows
+        # the previous turn as completed.
         server_terminal_wins = (
             existing is not None
-            and existing.status in ("launching", "running")
+            and existing.status == "running"
             and not interrupted
             and status in ("completed", "failed")
         )
@@ -918,7 +919,7 @@ async def _recover_subagent_results_from_server(
             or (
                 existing is not None
                 and existing.status != "waiting"
-                and not (server_terminal_wins and existing.status in ("launching", "running"))
+                and not (server_terminal_wins and existing.status == "running")
             )
             or child_id in _drained_delivered_subagent_children
         ):

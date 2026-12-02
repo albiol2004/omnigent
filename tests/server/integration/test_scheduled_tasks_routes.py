@@ -1551,6 +1551,74 @@ async def test_concurrent_schedule_edits_keep_timer_in_commit_order(
     assert response.json()["state"] == "active"
 
 
+async def test_delete_waits_for_inflight_schedule_update(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting during an edit must not leave the deleted task armed."""
+    import asyncio
+    import threading
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    scheduler = auth_app.state.scheduled_task_scheduler
+    started = asyncio.Event()
+    delete_reached = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original_update = SqlAlchemyScheduledTaskStore.update
+    original_remove = scheduler.remove
+
+    def held_update(self: SqlAlchemyScheduledTaskStore, task_id: str, **fields: object) -> object:
+        result = original_update(self, task_id, **fields)
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        return result
+
+    def observed_remove(task_id: str) -> None:
+        original_remove(task_id)
+        delete_reached.set()
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", held_update)
+    monkeypatch.setattr(scheduler, "remove", observed_remove)
+    patch_task = asyncio.create_task(
+        auth_client.patch(url, json={"name": "updated"}, headers=_headers())
+    )
+    await started.wait()
+    route = next(
+        route
+        for route in auth_app.routes
+        if getattr(route, "path", None) == "/v1/scheduled-tasks/{scheduled_task_id}"
+        and "DELETE" in getattr(route, "methods", set())
+    )
+    closure = dict(
+        zip(route.endpoint.__code__.co_freevars, route.endpoint.__closure__ or (), strict=True)
+    )
+    if "update_locks" in closure:
+        lock = closure["update_locks"].cell_contents[task_id]
+        acquire = lock.acquire
+
+        async def observed_acquire() -> bool:
+            if lock.locked():
+                delete_reached.set()
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", observed_acquire)
+    delete_task = asyncio.create_task(auth_client.delete(url, headers=_headers()))
+    try:
+        await delete_reached.wait()
+    finally:
+        release.set()
+    patch_response, delete_response = await asyncio.gather(patch_task, delete_task)
+    assert patch_response.status_code == 200
+    assert delete_response.status_code == 200
+    assert scheduler.job_count == 0
+    assert (await auth_client.get(url, headers=_headers())).status_code == 404
+
+
 async def test_scheduler_synced_on_create_and_delete(
     auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
 ) -> None:

@@ -1039,13 +1039,19 @@ def create_scheduled_tasks_router(
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        _require_owned(scheduled_task_id, owner_id)
-        await asyncio.to_thread(store.delete, scheduled_task_id)
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.remove(scheduled_task_id)
+
+        async def delete_and_remove() -> None:
+            lock = update_locks.setdefault(scheduled_task_id, asyncio.Lock())
+            async with lock:
+                _require_owned(scheduled_task_id, owner_id)
+                await asyncio.to_thread(store.delete, scheduled_task_id)
+                scheduler = _scheduler(request)
+                if scheduler is not None and not getattr(
+                    request.app.state, "scheduled_task_dispatch_enabled", False
+                ):
+                    scheduler.remove(scheduled_task_id)
+
+        await asyncio.shield(delete_and_remove())
         return {"deleted": True, "id": scheduled_task_id}
 
     return router

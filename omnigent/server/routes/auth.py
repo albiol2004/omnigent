@@ -928,29 +928,46 @@ def create_auth_router(
             )
 
         ticket.approving = True
+
+        async def finish_approval(ticket: _CliTicket) -> None:
+            try:
+                token = mint_session_cookie(
+                    user_id=user_id,
+                    cookie_secret=config.cookie_secret,
+                    ttl_hours=config.session_ttl_hours,
+                    provider=config.provider_type,
+                )
+                refresh_token = None
+                if device_grant_store is not None:
+                    try:
+                        refresh_token = await asyncio.to_thread(
+                            issue_login_grant,
+                            device_grant_store,
+                            user_id=user_id,
+                            cookie_secret=config.cookie_secret,
+                        )
+                    except Exception:
+                        _logger.exception("cli-login: refresh grant issuance failed")
+                ticket.user_id = user_id
+                ticket.refresh_token = refresh_token
+                ticket.token = token
+            finally:
+                ticket.approving = False
+
+        approval = asyncio.create_task(finish_approval(ticket))
         try:
-            token = mint_session_cookie(
-                user_id=user_id,
-                cookie_secret=config.cookie_secret,
-                ttl_hours=config.session_ttl_hours,
-                provider=config.provider_type,
-            )
-            refresh_token = None
-            if device_grant_store is not None:
+            await asyncio.shield(approval)
+        except asyncio.CancelledError:
+            while not approval.done():
                 try:
-                    refresh_token = await asyncio.to_thread(
-                        issue_login_grant,
-                        device_grant_store,
-                        user_id=user_id,
-                        cookie_secret=config.cookie_secret,
-                    )
-                except Exception:
-                    _logger.exception("cli-login: refresh grant issuance failed")
-            ticket.user_id = user_id
-            ticket.refresh_token = refresh_token
-            ticket.token = token
-        finally:
-            ticket.approving = False
+                    await asyncio.shield(approval)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001 — preserve cancellation after task failure
+                    break
+            if not approval.cancelled():
+                approval.exception()
+            raise
         _logger.info("cli-approve: %s approved CLI login", user_id)
         return HTMLResponse(
             _cli_consent_html(approved_as=user_id),

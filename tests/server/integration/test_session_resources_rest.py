@@ -136,6 +136,54 @@ async def test_cancelled_upload_never_leaves_file_without_content(
         assert response.content == b"content"
 
 
+async def test_in_progress_upload_is_readable_and_delete_leaves_no_blob(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A visible upload has bytes and deleting it cannot leave an orphan blob."""
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    created = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = SqlAlchemyFileStore.create
+    ids: list[str] = []
+
+    def held_create(self: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> Any:
+        row = original(self, *args, **kwargs)
+        ids.append(row.id)
+        loop.call_soon_threadsafe(created.set)
+        release.wait()
+        return row
+
+    monkeypatch.setattr(SqlAlchemyFileStore, "create", held_create)
+    task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{sid}/resources/files",
+            files={"file": ("pending.txt", b"content", "text/plain")},
+        )
+    )
+    try:
+        await created.wait()
+        listing = await client.get(f"/v1/sessions/{sid}/resources/files")
+        assert ids[0] in [item["id"] for item in listing.json()["data"]]
+        try:
+            content = await client.get(f"/v1/sessions/{sid}/resources/files/{ids[0]}/content")
+            assert content.status_code == 200
+            assert content.content == b"content"
+        except KeyError:
+            pytest.fail("a visible upload has no content")
+        deleted = await client.delete(f"/v1/sessions/{sid}/resources/files/{ids[0]}")
+        assert deleted.status_code == 200
+    finally:
+        release.set()
+        await task
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    assert not LocalArtifactStore(str(tmp_path / "artifacts")).exists(ids[0])
+
+
 async def test_file_upload_and_download(client: httpx.AsyncClient) -> None:
     """POST then GET content round-trips file bytes correctly."""
     agent = await create_test_agent(client)

@@ -192,16 +192,41 @@ def _cookie_header(cookies: dict[str, str]) -> dict[str, str]:
 
 
 async def test_concurrent_setup_only_creates_one_admin(
-    setup_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    setup_client: httpx.AsyncClient, setup_app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Concurrent first-run claims cannot create two admins."""
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
     started = asyncio.Event()
-    second_started = asyncio.Event()
+    second_checked = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
     original = SqlAlchemyAccountStore.create_user_with_password
+    original_list = SqlAlchemyAccountStore.list_users
+
+    def observe_list(self: SqlAlchemyAccountStore) -> Any:
+        users = original_list(self)
+        if started.is_set():
+            loop.call_soon_threadsafe(second_checked.set)
+        return users
+
+    route = next(
+        route for route in setup_app.routes if getattr(route, "path", None) == "/auth/setup"
+    )
+    closure = dict(
+        zip(route.endpoint.__code__.co_freevars, route.endpoint.__closure__ or (), strict=True)
+    )
+    if "setup_lock" in closure:
+        lock = closure["setup_lock"].cell_contents
+        acquire = lock.acquire
+
+        async def observed_acquire() -> bool:
+            if lock.locked():
+                second_checked.set()
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", observed_acquire)
+    monkeypatch.setattr(SqlAlchemyAccountStore, "list_users", observe_list)
 
     def held_create(self: SqlAlchemyAccountStore, user_id: str, *args: Any, **kwargs: Any) -> Any:
         if user_id == "first":
@@ -217,7 +242,6 @@ async def test_concurrent_setup_only_creates_one_admin(
     )
 
     async def second_request() -> httpx.Response:
-        second_started.set()
         return await setup_client.post(
             "/auth/setup", json={"username": "second", "password": "password123"}
         )
@@ -226,8 +250,7 @@ async def test_concurrent_setup_only_creates_one_admin(
     try:
         await started.wait()
         second = asyncio.create_task(second_request())
-        await second_started.wait()
-        await asyncio.to_thread(lambda: None)
+        await second_checked.wait()
     finally:
         release.set()
     responses = await asyncio.gather(first, second)

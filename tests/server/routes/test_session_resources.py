@@ -2980,14 +2980,14 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
 
 
 @pytest.mark.asyncio
-async def test_copy_files_rollback_deletes_blobs_when_row_delete_fails(
+async def test_copy_files_rollback_preserves_blob_when_row_delete_fails(
     file_client: httpx.AsyncClient,
     file_store: Any,
     artifact_store: _InMemoryArtifactStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Rollback still attempts blob cleanup if row cleanup fails."""
+    """A row surviving failed rollback must retain its readable blob."""
     f1 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "a.txt", b"aa")
     f2 = await _upload_file(file_client, "b460374fc8e697b296708f52dc9d8179", "b.txt", b"bb")
 
@@ -3022,7 +3022,10 @@ async def test_copy_files_rollback_deletes_blobs_when_row_delete_fails(
     )
 
     assert resp.status_code == 500, resp.text
-    assert len(deleted_blobs) == 2
+    rows = file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data
+    assert len(rows) == 1
+    assert rows[0].id not in deleted_blobs
+    assert artifact_store.get(rows[0].id) == b"aa"
     assert "Failed to delete copied file row during rollback" in caplog.text
 
 
@@ -3069,7 +3072,8 @@ async def test_copy_files_rollback_logs_blob_delete_failures(
     )
 
     assert resp.status_code == 500, resp.text
-    assert len(deleted_rows) == 2
+    assert len(deleted_rows) == 1
+    assert file_store.list(session_id="405bfe154d5c0e795a2b87021bc897bf").data == []
     assert "Failed to delete copied file blob during rollback" in caplog.text
 
 

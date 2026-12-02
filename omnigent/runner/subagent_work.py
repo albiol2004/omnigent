@@ -892,6 +892,11 @@ async def run_subagent_launch_reaper(
             _logger.warning("sub-agent launch reaper sweep failed", exc_info=True)
 
 
+def _wake_clock() -> float:
+    """Return the monotonic time used to age pending wakes; tests stub this."""
+    return time.monotonic()
+
+
 async def _wake_retry_sleep(seconds: float) -> None:
     """
     Sleep between sub-agent wake-POST retries.

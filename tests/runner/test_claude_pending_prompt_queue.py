@@ -37,7 +37,9 @@ class _SnapshotHarnessClient(_ScriptedHarnessClient):
         return super().stream(method, url, json=copy.deepcopy(json), timeout=timeout)
 
 
-def _build_app() -> tuple[FastAPI, _SnapshotHarnessClient]:
+def _build_app(
+    server_client: NullServerClient | None = None,
+) -> tuple[FastAPI, _SnapshotHarnessClient]:
     spec = AgentSpec(
         spec_version=1,
         name="t",
@@ -56,7 +58,7 @@ def _build_app() -> tuple[FastAPI, _SnapshotHarnessClient]:
     app = create_runner_app(
         process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
         spec_resolver=resolver,
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=server_client or NullServerClient(),  # type: ignore[arg-type]
     )
     return app, harness
 
@@ -316,3 +318,258 @@ async def test_stop_during_drain_probe_does_not_restart_session(
         assert sid not in app.state.claude_prompt_waiters
         assert sid not in app.state.session_message_buffers
         assert harness.posted_bodies == []
+
+
+class _WakeRecordingServerClient(NullServerClient):
+    """Record wake notices the runner posts to a parent's ``/events``."""
+
+    def __init__(self) -> None:
+        self.wake_notices: list[str] = []
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        body = kwargs.get("json")
+        if url.endswith("/events") and isinstance(body, dict):
+            data = body.get("data") or {}
+            for part in data.get("content", []):
+                self.wake_notices.append(part["text"])
+        return await super().post(url, **kwargs)
+
+
+_REFUSED_FRAMES = [
+    _sse({"type": "response.created", "response": {"id": "resp_refused"}}),
+    _sse(
+        {
+            "type": "response.failed",
+            "error": {
+                "message": "A Claude question is waiting",
+                "code": "claude_prompt_pending",
+                "undelivered": True,
+            },
+        }
+    ),
+]
+
+_DISK_FULL_FRAMES = [
+    _sse({"type": "response.created", "response": {"id": "resp_disk_full"}}),
+    _sse(
+        {
+            "type": "response.failed",
+            "error": {"message": "disk full", "code": "host_disk_full", "undelivered": True},
+        }
+    ),
+]
+
+
+class _WakeParent:
+    """A claude-native parent with three registered children and a recording server."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, pending_prompt: dict[str, bool]) -> None:
+        self.server = _WakeRecordingServerClient()
+        self.app, self.harness = _build_app(self.server)
+        self.parent = uuid.uuid4().hex
+        self.children = [uuid.uuid4().hex for _ in range(3)]
+        self.prompt_checks = 0
+        completed_frames = self.harness._sse_frames
+
+        def inspect(_: Path) -> bool:
+            self.prompt_checks += 1
+            return pending_prompt["pending"]
+
+        def refuse_first_wake_with_question() -> None:
+            # The first wake meets a question opened while it was typed and is refused
+            # after the executor's hold; later turns are delivered.
+            if len(self.harness.posted_bodies) == 0:
+                pending_prompt["pending"] = True
+                self.harness._sse_frames = _REFUSED_FRAMES
+            else:
+                self.harness._sse_frames = completed_frames
+
+        monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", inspect)
+        monkeypatch.setattr(claude_native_bridge, "inject_interrupt", lambda *_a, **_k: None)
+        monkeypatch.setattr(claude_native_bridge, "kill_session", lambda *_a, **_k: None)
+        self.harness.on_dispatch = refuse_first_wake_with_question
+
+    def delivered_texts(self) -> list[str]:
+        return [body["content"][-1]["content"][0]["text"] for body in self.harness.posted_bodies]
+
+    async def finish_child(self, client: Any, index: int) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{self.children[index]}/events",
+            json={"type": "external_session_status", "data": {"status": "idle", "output": "OK"}},
+        )
+        assert resp.status_code == 204, resp.text
+
+    async def refuse_first_wake(self, client: Any) -> None:
+        """Finish child 0 and forward its wake as the server would; the parent refuses it."""
+        await self.finish_child(client, 0)
+        await _until(lambda: len(self.server.wake_notices) == 1)
+        await client.post(
+            f"/v1/sessions/{self.parent}/events", json=_message(self.server.wake_notices[0])
+        )
+        await _until(lambda: len(self.harness.posted_bodies) == 1)
+        checks = self.prompt_checks
+        # The queued wake waits while the question is still open.
+        await _until(lambda: self.prompt_checks >= checks + 2)
+
+
+@pytest.fixture
+def wake_parent(monkeypatch: pytest.MonkeyPatch, pending_prompt: dict[str, bool]) -> Any:
+    from omnigent.runner import subagent_work
+
+    wake = _WakeParent(monkeypatch, pending_prompt)
+    pending_prompt["pending"] = False
+    subagent_work._session_inboxes_ref[wake.parent] = asyncio.Queue()
+    for index, child in enumerate(wake.children):
+        subagent_work.register_subagent_work(
+            parent_session_id=wake.parent,
+            child_session_id=child,
+            agent="builder",
+            title=f"slice-{index}",
+        )
+    yield wake
+    for child in wake.children:
+        subagent_work.unregister_subagent_work(child)
+    subagent_work._session_inboxes_ref.pop(wake.parent, None)
+
+
+async def _create_session(client: Any, session_id: str) -> None:
+    created = await client.post(
+        "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+    )
+    assert created.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_refused_wake_is_delivered_once_question_is_answered(
+    wake_parent: _WakeParent,
+    pending_prompt: dict[str, bool],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A wake refused behind a question reaches the parent once, after the answer."""
+    wake = wake_parent
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        with caplog.at_level("WARNING", logger="omnigent.runner.app"):
+            await wake.refuse_first_wake(client)
+        refusals = [r.getMessage() for r in caplog.records if "wake refused" in r.getMessage()]
+        assert len(refusals) == 1
+        assert wake.parent in refusals[0] and wake.children[0] in refusals[0]
+        # A child finishing during the question joins the queued wake.
+        await wake.finish_child(client, 1)
+        assert len(wake.harness.posted_bodies) == 1
+
+        pending_prompt["pending"] = False
+        await _until(
+            lambda: (
+                len(wake.harness.posted_bodies) == 2
+                and wake.parent not in wake.app.state.active_turns
+                and wake.parent not in wake.app.state.claude_prompt_waiters
+            )
+        )
+    assert len(wake.server.wake_notices) == 1, "no second wake POST: one notice per episode"
+    assert "2 results waiting in inbox" in wake.delivered_texts()[1]
+
+
+@pytest.mark.asyncio
+async def test_coalesced_wake_logs_skip_with_parent_and_child(
+    wake_parent: _WakeParent, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A finisher whose parent already has a wake pending is logged, not silently dropped."""
+    wake = wake_parent
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        await wake.finish_child(client, 0)
+        await _until(lambda: len(wake.server.wake_notices) == 1)
+        with caplog.at_level("INFO", logger="omnigent.runner.app"):
+            await wake.finish_child(client, 1)
+    skipped = [r.getMessage() for r in caplog.records if "wake skipped" in r.getMessage()]
+    assert len(skipped) == 1
+    assert wake.parent in skipped[0] and wake.children[1] in skipped[0]
+    assert "already pending" in skipped[0]
+    assert len(wake.server.wake_notices) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["interrupt", "stop_session"])
+async def test_stop_discards_refused_wake(
+    action: str, wake_parent: _WakeParent, pending_prompt: dict[str, bool]
+) -> None:
+    """Stop or interrupt discards a queued refused wake; answering later restarts nothing."""
+    wake = wake_parent
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        await wake.refuse_first_wake(client)
+        waiter = wake.app.state.claude_prompt_waiters[wake.parent]
+        response = await client.post(f"/v1/sessions/{wake.parent}/events", json={"type": action})
+        assert response.status_code == 204
+        pending_prompt["pending"] = False
+        await _until(waiter.done)
+        # A later finisher is not blocked by the discarded wake.
+        await wake.finish_child(client, 1)
+        await _until(lambda: len(wake.server.wake_notices) == 2)
+    assert len(wake.harness.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_wake_refused_without_a_prompt_waits_for_reconnect(
+    wake_parent: _WakeParent, _no_wake_backoff: list[float]
+) -> None:
+    """A wake refused for any reason but a pending prompt is not retried in a loop."""
+    wake = wake_parent
+
+    def refuse_disk_full() -> None:
+        wake.harness._sse_frames = _DISK_FULL_FRAMES
+
+    wake.harness.on_dispatch = refuse_disk_full
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        await wake.finish_child(client, 0)
+        await _until(lambda: len(wake.server.wake_notices) == 1)
+        await client.post(
+            f"/v1/sessions/{wake.parent}/events", json=_message(wake.server.wake_notices[0])
+        )
+        await _until(lambda: wake.parent not in wake.app.state.active_turns)
+        # Queued behind the failed turn's own continuation, so this runs after it.
+        await wake.app.state.check_and_start_next_turn(wake.parent)
+        assert len(wake.harness.posted_bodies) == 1
+        assert not wake.app.state.session_message_buffers.get(wake.parent)
+        assert len(wake.server.wake_notices) == 1
+
+        await wake.app.state.catch_up_scan()
+        await _until(lambda: len(wake.server.wake_notices) == 2)
+    assert len(wake.harness.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivered_wake_after_a_refused_one_is_not_posted_again(
+    wake_parent: _WakeParent, _no_wake_backoff: list[float]
+) -> None:
+    """A delivered wake already names the inbox, so the earlier refusal posts nothing more."""
+    wake = wake_parent
+
+    def refuse_first_disk_full() -> None:
+        refused = len(wake.harness.posted_bodies) == 0
+        wake.harness._sse_frames = _DISK_FULL_FRAMES if refused else completed_frames
+
+    completed_frames = wake.harness._sse_frames
+    wake.harness.on_dispatch = refuse_first_disk_full
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        for index in range(2):
+            await wake.finish_child(client, index)
+            await _until(lambda index=index: len(wake.server.wake_notices) == index + 1)
+            await client.post(
+                f"/v1/sessions/{wake.parent}/events",
+                json=_message(wake.server.wake_notices[index]),
+            )
+            await _until(
+                lambda index=index: (
+                    len(wake.harness.posted_bodies) == index + 1
+                    and wake.parent not in wake.app.state.active_turns
+                )
+            )
+        # The next finisher's wake shows whether a duplicate is still pending ahead of it.
+        await wake.finish_child(client, 2)
+        await _until(lambda: len(wake.server.wake_notices) == 3)
+    counts = [notice.split(" result")[0].rsplit(" ", 1)[-1] for notice in wake.server.wake_notices]
+    assert counts == ["1", "2", "3"]

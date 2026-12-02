@@ -1098,6 +1098,21 @@ def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending
     )
 
 
+_WAKE_NOTICE_PREFIX = "[System: sub-agent "
+_WAKE_NOTICE_MARKER = " waiting in inbox. Call sys_read_inbox to collect.]"
+
+
+def is_subagent_wake_notice(text: str) -> bool:
+    """
+    Whether *text* is a wake notice built by :func:`_format_subagent_wake_notice`.
+
+    :param text: User message text, e.g. ``"[System: sub-agent r/t finished ..."``.
+    :returns: ``True`` for a sub-agent wake notice.
+    """
+    stripped = text.strip()
+    return stripped.startswith(_WAKE_NOTICE_PREFIX) and stripped.endswith(_WAKE_NOTICE_MARKER)
+
+
 # Max length of a child message preview mirrored to the parent stream.
 # Matches the server-side ``_latest_message_preview`` truncation so the
 # live runner-pushed preview and the snapshot preview look the same.

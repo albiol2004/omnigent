@@ -576,6 +576,26 @@ def compaction_to_history_items(
     return [user_item, assistant_item]
 
 
+def publish_compaction_completed(conversation_id: str, task_id: str, total_tokens: int) -> None:
+    """
+    Publish ``response.compaction.completed`` to the session stream.
+
+    :param conversation_id: Session to publish to, e.g. ``"conv_abc123"``.
+    :param task_id: Compaction task id.
+    :param total_tokens: Token count after compaction.
+    """
+    from omnigent.runtime import session_stream as _session_stream
+
+    _session_stream.publish(
+        conversation_id,
+        {
+            "type": "response.compaction.completed",
+            "task_id": task_id,
+            "total_tokens": total_tokens,
+        },
+    )
+
+
 async def compact(
     messages: list[dict[str, Any]],
     history: list[ConversationItem],
@@ -591,6 +611,7 @@ async def compact(
     force: bool = False,
     fail_on_summary_error: bool = False,
     conversation_id: str | None = None,
+    defer_completed_event: bool = False,
 ) -> CompactionResult:
     """
     Apply layered compaction to a messages list to fit within the
@@ -641,6 +662,10 @@ async def compact(
         stream so the REPL and web UI show the compaction indicator.
         ``None`` for explicit ``/compact`` — sessions.py handles those
         events directly, e.g. ``"conv_abc123"``.
+    :param defer_completed_event: When ``True`` the caller publishes
+        ``response.compaction.completed`` itself (via
+        :func:`publish_compaction_completed`) once the compaction item is
+        durable, so a subscriber never sees the event before the item.
     :returns: A :class:`CompactionResult` with the compacted messages
         and optional summary metadata.
     """
@@ -709,17 +734,8 @@ async def compact(
                 compacted_tokens,
                 budget,
             )
-            if conversation_id:
-                from omnigent.runtime import session_stream as _session_stream
-
-                _session_stream.publish(
-                    conversation_id,
-                    {
-                        "type": "response.compaction.completed",
-                        "task_id": task_id,
-                        "total_tokens": compacted_tokens,
-                    },
-                )
+            if conversation_id and not defer_completed_event:
+                publish_compaction_completed(conversation_id, task_id, compacted_tokens)
             return CompactionResult(
                 messages=compacted,
                 summary_metadata=summary_metadata,
@@ -737,17 +753,8 @@ async def compact(
     l3_tokens = count_tokens(truncated, model)
     # Emit completed on the Layer 3 path so "Compacting…" spinners
     # resolve even when Layer 2 failed or its output exceeded budget.
-    if conversation_id:
-        from omnigent.runtime import session_stream as _session_stream
-
-        _session_stream.publish(
-            conversation_id,
-            {
-                "type": "response.compaction.completed",
-                "task_id": task_id,
-                "total_tokens": l3_tokens,
-            },
-        )
+    if conversation_id and not defer_completed_event:
+        publish_compaction_completed(conversation_id, task_id, l3_tokens)
     return CompactionResult(
         messages=truncated,
         summary_metadata=summary_metadata,

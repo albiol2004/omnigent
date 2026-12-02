@@ -78,6 +78,7 @@ from omnigent.runtime import (
     get_artifact_store,
     get_conversation_store,
     get_file_store,
+    session_stream,
 )
 from omnigent.runtime.compaction import (
     CompactionResult,
@@ -86,6 +87,7 @@ from omnigent.runtime.compaction import (
     compact,
     compaction_to_history_items,
     count_tokens,
+    publish_compaction_completed,
 )
 from omnigent.runtime.content_resolver import resolve_content_references
 from omnigent.runtime.prompt import build_instructions, history_to_input_items
@@ -3136,19 +3138,29 @@ async def compact_conversation_now(
         force=True,
         fail_on_summary_error=True,
         conversation_id=conversation_id,
+        defer_completed_event=True,
     )
-    if result.summary_metadata is None:
-        raise OmnigentError(
-            "Compaction did not produce a persisted summary. The conversation was "
-            "left unchanged; check server logs for the summarization failure.",
-            code=ErrorCode.INTERNAL_ERROR,
+    try:
+        if result.summary_metadata is None:
+            raise OmnigentError(
+                "Compaction did not produce a persisted summary. The conversation was "
+                "left unchanged; check server logs for the summarization failure.",
+                code=ErrorCode.INTERNAL_ERROR,
+            )
+        _maybe_persist_compaction_item(
+            result.summary_metadata,
+            task_id,
+            conversation_id,
+            conv_store,
         )
-    _maybe_persist_compaction_item(
-        result.summary_metadata,
-        task_id,
-        conversation_id,
-        conv_store,
-    )
+    except Exception:
+        # Resolve the spinner without announcing an item that never committed.
+        if conversation_id:
+            session_stream.publish(conversation_id, {"type": "response.compaction.failed"})
+        raise
+    # Announce only after the compaction item is committed.
+    if conversation_id:
+        publish_compaction_completed(conversation_id, task_id, result.total_tokens or 0)
     return result
 
 

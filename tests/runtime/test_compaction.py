@@ -2010,3 +2010,111 @@ def test_route_bare_model_preserves_databricks_and_prefixed_ids() -> None:
         assert _route_bare_model_for_compaction(LLMConfig(model=prefixed)).model == prefixed
     # Bare gpt-* is correctly OpenAI already — unchanged.
     assert _route_bare_model_for_compaction(LLMConfig(model="gpt-4o")).model == "gpt-4o"
+
+
+@pytest.mark.asyncio
+async def test_compaction_completed_event_follows_durable_compaction_item(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """A subscriber that sees ``response.compaction.completed`` can already read the item.
+
+    Catches publishing the event inside ``compact()`` before the caller
+    persists the compaction item (a reconciling client reads /items and misses it).
+    """
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.runtime import session_stream, workflow
+    from omnigent.spec import AgentSpec
+    from omnigent.spec.types import ExecutorSpec
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    for item in [_user_msg("u1"), _assistant_msg("a1"), _user_msg("u2"), _assistant_msg("a2")]:
+        store.append(
+            conv.id, [NewConversationItem(type="message", response_id="turn", data=item.data)]
+        )
+    monkeypatch.setattr(workflow, "get_conversation_store", lambda: store)
+
+    async def _stub_summarize(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"text": "summary", "token_count": 5}
+
+    monkeypatch.setattr("omnigent.runtime.compaction.summarize_history", _stub_summarize)
+
+    items_seen_at_completed: list[list[str]] = []
+    real_publish = session_stream.publish
+
+    def _recording_publish(session_id: str, event: dict[str, Any]) -> None:
+        if event.get("type") == "response.compaction.completed":
+            items_seen_at_completed.append(
+                [i.type for i in store.list_items(conv.id, type="compaction").data]
+            )
+        real_publish(session_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", _recording_publish)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test",
+        skills_filter="none",
+        executor=ExecutorSpec(config={"harness": "openai-agents-sdk"}),
+    )
+    await workflow.compact_conversation_now(
+        task_id="task_compact_order",
+        conversation_id=conv.id,
+        spec=spec,
+        llm_config=LLMConfig(model="test-model"),
+        preserve_recent_window=1,
+    )
+    assert items_seen_at_completed == [["compaction"]]
+
+
+@pytest.mark.asyncio
+async def test_compaction_persist_failure_publishes_failed_not_completed(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """A failed compaction-item persist resolves the spinner with ``failed``.
+
+    Catches announcing ``response.compaction.completed`` for an item that never committed.
+    """
+    from omnigent.entities.conversation import NewConversationItem
+    from omnigent.runtime import session_stream, workflow
+    from omnigent.spec import AgentSpec
+    from omnigent.spec.types import ExecutorSpec
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    for item in [_user_msg("u1"), _assistant_msg("a1"), _user_msg("u2"), _assistant_msg("a2")]:
+        store.append(
+            conv.id, [NewConversationItem(type="message", response_id="turn", data=item.data)]
+        )
+    monkeypatch.setattr(workflow, "get_conversation_store", lambda: store)
+
+    async def _stub_summarize(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"text": "summary", "token_count": 5}
+
+    monkeypatch.setattr("omnigent.runtime.compaction.summarize_history", _stub_summarize)
+
+    def _failing_persist(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(workflow, "_maybe_persist_compaction_item", _failing_persist)
+    published: list[str] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda session_id, event: published.append(event["type"])
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="test",
+        skills_filter="none",
+        executor=ExecutorSpec(config={"harness": "openai-agents-sdk"}),
+    )
+    with pytest.raises(RuntimeError, match="store down"):
+        await workflow.compact_conversation_now(
+            task_id="task_compact_fail",
+            conversation_id=conv.id,
+            spec=spec,
+            llm_config=LLMConfig(model="test-model"),
+            preserve_recent_window=1,
+        )
+    assert "response.compaction.completed" not in published
+    assert published[-1] == "response.compaction.failed"

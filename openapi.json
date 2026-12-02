@@ -7433,6 +7433,30 @@
             "title": "Labels",
             "type": "object"
           },
+          "llm_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model this session is actually on, resolved exactly as `SessionResponse.llm_model` (harness report, else the spec model), e.g. `\"claude-opus-4-8[1m]\"`.",
+            "title": "Llm Model"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-session requested model, as stored; same as `SessionResponse.model_override`.",
+            "title": "Model Override"
+          },
           "owner": {
             "anyOf": [
               {

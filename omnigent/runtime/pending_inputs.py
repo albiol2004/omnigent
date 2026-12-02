@@ -431,6 +431,7 @@ def record(
     background_titles_enabled: bool = True,
     origin: str | None = None,
     durable: bool = False,
+    uncertain: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -460,6 +461,8 @@ def record(
     :param durable: The message also has a durable row
         (:mod:`omnigent.server.durable_inputs`) that settles it, so the TTL
         does not evict it.
+    :param uncertain: Restored with the uncertainty its durable row kept (see
+        :func:`mark_uncertain`).
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -486,6 +489,7 @@ def record(
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
             durable=durable,
+            uncertain=uncertain,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -821,7 +825,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         return _drained_input(entry)
 
 
-def mark_uncertain(conversation_id: str) -> None:
+def mark_uncertain(conversation_id: str) -> list[str]:
     """
     Flag every queued, unheld entry as possibly already mirrored.
 
@@ -832,11 +836,16 @@ def mark_uncertain(conversation_id: str) -> None:
     jumps over them drains them as ``uncertain`` instead of ``skipped``.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: The ``stable_id`` of each flagged durable entry, for its row.
     """
+    flagged: list[str] = []
     with _lock:
         for entry in _pending.get(conversation_id, {}).values():
             if not entry.held:
                 entry.uncertain = True
+                if entry.durable and entry.stable_id is not None:
+                    flagged.append(entry.stable_id)
+    return flagged
 
 
 def pending_ids(conversation_id: str) -> list[str]:
@@ -860,7 +869,7 @@ def pending_ids(conversation_id: str) -> list[str]:
         ]
 
 
-def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
+def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> list[str]:
     """
     Flag entries the person cancelled by interrupting the session's turn.
 
@@ -874,13 +883,18 @@ def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param ids: Ids read with :func:`pending_ids` before the interrupt was
         forwarded, e.g. ``["pending_a1b2c3"]``.
+    :returns: The ``stable_id`` of each flagged durable entry, for its row.
     """
+    flagged: list[str] = []
     with _lock:
         entries = _pending.get(conversation_id, {})
         for pending_id in ids:
             entry = entries.get(pending_id)
             if entry is not None and not entry.held:
                 entry.interrupted = True
+                if entry.durable and entry.stable_id is not None:
+                    flagged.append(entry.stable_id)
+    return flagged
 
 
 def restore(conversation_id: str, drained: DrainedInput) -> None:

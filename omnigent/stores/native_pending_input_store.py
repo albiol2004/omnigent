@@ -4,10 +4,11 @@ The in-process queue in :mod:`omnigent.runtime.pending_inputs` is lost on a
 server restart. Each message sent with a client ``stable_id`` also gets a row
 here, keyed by ``(session, stable_id)``: it is what a restart restores, the
 gate that keeps one ``stable_id`` from being forwarded twice, and the final
-delivery outcome clients read back. Rows move from ``queued`` to ``delivered``
-or ``undelivered``; the only later change is a proven late delivery
-(``undelivered`` to ``delivered``). Settled rows are pruned after a retention
-window.
+delivery outcome clients read back. Rows move from ``queued`` to
+``delivered``, ``undelivered`` (proven not delivered) or ``unconfirmed``
+(delivery cannot be proven either way); the only later change is a proven late
+delivery (``undelivered`` or ``unconfirmed`` to ``delivered``). Settled rows
+are pruned after a retention window.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import json
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
-from sqlalchemy import delete, literal, select, tuple_, update
+from sqlalchemy import case, delete, literal, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -31,7 +32,8 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 
-PendingInputStatus = Literal["queued", "delivered", "undelivered"]
+PendingInputStatus = Literal["queued", "delivered", "undelivered", "unconfirmed"]
+NotDeliveredStatus = Literal["undelivered", "unconfirmed"]
 
 # Matches the column width; longer reasons are truncated, never rejected.
 MAX_REASON_CHARS = 512
@@ -39,7 +41,8 @@ MAX_REASON_CHARS = 512
 _QUEUED = encode_native_pending_input_status("queued")
 _DELIVERED = encode_native_pending_input_status("delivered")
 _UNDELIVERED = encode_native_pending_input_status("undelivered")
-_TERMINAL = (_DELIVERED, _UNDELIVERED)
+_UNCONFIRMED = encode_native_pending_input_status("unconfirmed")
+_TERMINAL = (_DELIVERED, _UNDELIVERED, _UNCONFIRMED)
 
 
 class QueuedKey(NamedTuple):
@@ -58,15 +61,18 @@ class NativePendingInput:
 
     :ivar session_id: Session the message was sent to.
     :ivar stable_id: The web client's 32-hex message id.
-    :ivar status: ``"queued"``, ``"delivered"`` or ``"undelivered"``.
+    :ivar status: ``"queued"``, ``"delivered"``, ``"undelivered"`` or ``"unconfirmed"``.
     :ivar content: Message content blocks as sent.
     :ivar created_by: Authenticated sender, or ``None``.
     :ivar background_titles_enabled: The sender's background-title preference.
-    :ivar reason: Why the message was not delivered, or ``None``.
+    :ivar reason: Why the message was not (or not provably) delivered, or ``None``.
     :ivar created_at_ms: Epoch milliseconds when it was queued.
     :ivar updated_at_ms: Epoch milliseconds of the last status change.
     :ivar workspace_id: Workspace owning the row.
-    :ivar corrected_at_ms: When an undelivered row was proven delivered, or ``None``.
+    :ivar corrected_at_ms: When a row settled without delivery was proven
+        delivered, or ``None``.
+    :ivar uncertain: A positional drain may already have mirrored it, so it
+        can never be proven undelivered.
     """
 
     session_id: str
@@ -80,6 +86,7 @@ class NativePendingInput:
     updated_at_ms: int
     workspace_id: int
     corrected_at_ms: int | None = None
+    uncertain: bool = False
 
 
 def _to_entity(row: SqlNativePendingInput) -> NativePendingInput:
@@ -96,6 +103,7 @@ def _to_entity(row: SqlNativePendingInput) -> NativePendingInput:
         updated_at_ms=row.updated_at,
         workspace_id=row.workspace_id,
         corrected_at_ms=row.corrected_at,
+        uncertain=bool(row.uncertain),
     )
 
 
@@ -176,15 +184,15 @@ class NativePendingInputStore:
         Record that the transcript delivered ``stable_id``.
 
         :returns: ``"delivered"`` from queued, ``"corrected"`` when a row settled
-            undelivered is proven delivered after all (the only transition out
-            of a settled state), or ``None`` when nothing changed.
+            undelivered or unconfirmed is proven delivered after all (the only
+            transition out of a settled state), or ``None`` when nothing changed.
         """
 
         def write(session: Session) -> Literal["delivered", "corrected"] | None:
             row = session.get(SqlNativePendingInput, self._key(session_id, stable_id))
             if row is None or row.status == _DELIVERED:
                 return None
-            corrected = row.status == _UNDELIVERED
+            corrected = row.status in (_UNDELIVERED, _UNCONFIRMED)
             row.status = _DELIVERED
             row.updated_at = now_ms
             if corrected:
@@ -193,15 +201,25 @@ class NativePendingInputStore:
 
         return run_write_transaction(self._session_immediate, "settle_input_delivered", write)
 
-    def settle_undelivered(
-        self, session_id: str, stable_id: str, *, reason: str, now_ms: int
+    def settle_not_delivered(
+        self,
+        session_id: str,
+        stable_id: str,
+        *,
+        status: NotDeliveredStatus,
+        reason: str,
+        now_ms: int,
     ) -> bool:
         """
-        Record that a queued input will never be delivered.
+        Settle a queued input as proven ``undelivered`` or as ``unconfirmed``.
+
+        The caller decides from the row's ``uncertain`` flag; this is a plain
+        compare-and-set from ``queued``.
 
         :returns: Whether this call made the transition; ``False`` when the row
             is missing or already settled.
         """
+        code = encode_native_pending_input_status(status)
 
         def write(session: Session) -> bool:
             result = session.execute(
@@ -212,15 +230,72 @@ class NativePendingInputStore:
                     SqlNativePendingInput.stable_id == stable_id,
                     SqlNativePendingInput.status == _QUEUED,
                 )
-                .values(
-                    status=_UNDELIVERED,
-                    reason=reason[:MAX_REASON_CHARS],
-                    updated_at=now_ms,
-                )
+                .values(status=code, reason=reason[:MAX_REASON_CHARS], updated_at=now_ms)
             )
             return bool(getattr(result, "rowcount", 0))
 
-        return run_write_transaction(self._session_immediate, "settle_input_undelivered", write)
+        return run_write_transaction(self._session_immediate, "settle_input_not_delivered", write)
+
+    def settle_sessions_gone(
+        self, session_ids: list[str], *, reason: str, unconfirmed_reason: str, now_ms: int
+    ) -> int:
+        """
+        Settle every queued input of deleted sessions in one statement.
+
+        Uncertain rows become ``unconfirmed`` with ``unconfirmed_reason``; the
+        rest ``undelivered`` with ``reason``.
+
+        :returns: How many rows were settled.
+        """
+        if not session_ids:
+            return 0
+
+        def write(session: Session) -> int:
+            uncertain = SqlNativePendingInput.uncertain
+            result = session.execute(
+                update(SqlNativePendingInput)
+                .where(
+                    SqlNativePendingInput.workspace_id == current_workspace_id(),
+                    SqlNativePendingInput.conversation_id.in_(session_ids),
+                    SqlNativePendingInput.status == _QUEUED,
+                )
+                .values(
+                    status=case((uncertain, _UNCONFIRMED), else_=_UNDELIVERED),
+                    reason=case(
+                        (uncertain, unconfirmed_reason[:MAX_REASON_CHARS]),
+                        else_=reason[:MAX_REASON_CHARS],
+                    ),
+                    updated_at=now_ms,
+                )
+            )
+            return int(getattr(result, "rowcount", 0) or 0)
+
+        return run_write_transaction(
+            self._session_immediate, "settle_deleted_session_inputs", write
+        )
+
+    def mark_uncertain(self, session_id: str, stable_ids: list[str]) -> None:
+        """
+        Flag queued inputs whose mirror a positional drain may already have taken.
+
+        ``updated_at`` is left alone: for a queued row it is the queue time.
+        """
+        if not stable_ids:
+            return
+
+        def write(session: Session) -> None:
+            session.execute(
+                update(SqlNativePendingInput)
+                .where(
+                    SqlNativePendingInput.workspace_id == current_workspace_id(),
+                    SqlNativePendingInput.conversation_id == session_id,
+                    SqlNativePendingInput.stable_id.in_(stable_ids),
+                    SqlNativePendingInput.status == _QUEUED,
+                )
+                .values(uncertain=True)
+            )
+
+        run_write_transaction(self._session_immediate, "mark_inputs_uncertain", write)
 
     def discard(self, session_id: str, stable_id: str) -> bool:
         """Delete a still-queued input whose send was refused before it reached the agent."""
@@ -291,7 +366,7 @@ class NativePendingInputStore:
 
     def prune_settled(self, *, settled_before_ms: int) -> int:
         """
-        Delete delivered and undelivered rows last changed before the cutoff.
+        Delete settled rows last changed before the cutoff.
 
         :returns: How many rows were deleted.
         """

@@ -6299,6 +6299,7 @@
             "session.reasoning_effort": "#/components/schemas/SessionReasoningEffortEvent",
             "session.resource.created": "#/components/schemas/SessionResourceCreatedEvent",
             "session.resource.deleted": "#/components/schemas/SessionResourceDeletedEvent",
+            "session.resync": "#/components/schemas/SessionResyncEvent",
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
@@ -6375,6 +6376,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionPresenceEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionResyncEvent"
           },
           {
             "$ref": "#/components/schemas/SessionResourceCreatedEvent"
@@ -8549,6 +8553,18 @@
             "title": "Created At",
             "type": "integer"
           },
+          "event_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Session-stream position read before the rest of the snapshot, e.g. `\"3f9c2a7b1d4e5f60:42\"`. Open `GET /v1/sessions/{id}/stream?after=<event_cursor>` to receive every event published after this read. Set only by `GET /v1/sessions/{id}`.",
+            "title": "Event Cursor"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -9020,6 +9036,54 @@
           "created_at"
         ],
         "title": "SessionResponse",
+        "type": "object"
+      },
+      "SessionResyncEvent": {
+        "description": "Tells a resuming `GET /v1/sessions/{id}/stream` client to re-snapshot.\n\nSent once, right after the ready heartbeat, when the requested\n`Last-Event-ID` / `?after=` cursor cannot be replayed exactly. The\nclient reloads `GET /v1/sessions/{id}` and its items, then continues\nfrom this frame's `event_cursor`; live events follow on the same stream.",
+        "properties": {
+          "event_cursor": {
+            "description": "Current stream head, e.g. `\"3f9c2a7b1d4e5f60:42\"`.",
+            "title": "Event Cursor",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why replay was refused: `\"epoch_changed\"` (server restart, replica move or expired stream state), `\"too_old\"` (cursor fell out of the replay ring), `\"ahead\"` (cursor beyond the head), `\"not_retained\"` (the gap held an event the ring does not keep, e.g. a reasoning delta or a `response.output_item.done` over the size cap) or `\"invalid\"` (malformed cursor).",
+            "enum": [
+              "epoch_changed",
+              "too_old",
+              "ahead",
+              "not_retained",
+              "invalid"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.resync",
+            "description": "Always `\"session.resync\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "reason",
+          "event_cursor"
+        ],
+        "title": "SessionResyncEvent",
         "type": "object"
       },
       "SessionSandboxStatusEvent": {
@@ -14579,7 +14643,7 @@
         ]
       },
       "get": {
-        "description": "Return a session snapshot: identity, status, and committed\nitems.\n\n**Returns:** The matching `SessionResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return a session snapshot: identity, status, and committed\nitems.\n\n**Returns:** The matching `SessionResponse`, with `event_cursor` read before any snapshot data.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
         "operationId": "get_session_v1_sessions__session_id__get",
         "parameters": [
           {
@@ -19343,7 +19407,7 @@
     },
     "/v1/sessions/{session_id}/stream": {
       "get": {
-        "description": "Subscribe to the session's live SSE event stream.\n\nDoes NOT replay history; clients reconcile via the snapshot\nendpoint. The generator emits `[DONE]` on normal completion\nand uses `finally` only for presence cleanup \u2014 see\n`_stream_live_events`.\n\nHolding this stream open registers the caller as a session\n*viewer* (presence): co-viewers' streams receive\n`session.presence` events on join/leave/idle edges, and\nthis stream's snapshot-on-connect includes the current\nviewer list. Presence is scoped to the session tree's root\nconversation, so viewers of different agents/sub-agents in\none session see each other. See\n`omnigent/server/presence.py`.\n\n**Returns:** An SSE `StreamingResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Subscribe to the session's live SSE event stream.\n\nEvery frame carries an SSE `id`. A reconnect with\n`Last-Event-ID` (or `?after=`) replays the retained events after\nthat id, or sends one `session.resync` so the client re-snapshots.\nThe generator emits `[DONE]` on normal completion\nand uses `finally` only for presence cleanup \u2014 see\n`_stream_live_events`.\n\nHolding this stream open registers the caller as a session\n*viewer* (presence): co-viewers' streams receive\n`session.presence` events on join/leave/idle edges, and\nthis stream's snapshot-on-connect includes the current\nviewer list. Presence is scoped to the session tree's root\nconversation, so viewers of different agents/sub-agents in\none session see each other. See\n`omnigent/server/presence.py`.\n\n**Parameters**\n\n- `last_event_id` \u2014 The SSE reconnect header. Wins over *after*, because an `EventSource` reconnect resends the original URL.\n\n**Returns:** An SSE `StreamingResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
         "operationId": "stream_session_v1_sessions__session_id__stream_get",
         "parameters": [
           {
@@ -19365,6 +19429,39 @@
               "default": false,
               "title": "Idle",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Resume cursor, e.g. `\"3f9c2a7b1d4e5f60:42\"`, from a prior frame id or the snapshot's `event_cursor`.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
             }
           }
         ],

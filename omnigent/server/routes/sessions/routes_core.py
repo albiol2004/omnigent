@@ -56,6 +56,7 @@ from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
+    session_stream,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -1690,37 +1691,47 @@ def register_core_routes(
             stale AP-process caches. Browser reload/bind requests use
             this to recover from fixed bugs without restarting the AP
             server.
-        :returns: The matching :class:`SessionResponse`.
+        :returns: The matching :class:`SessionResponse`, with
+            ``event_cursor`` read before any snapshot data.
         :raises OmnigentError: 404 if no session exists.
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _get_user_id(request, auth_provider)
+        # Before every data read (the access check fetches the conversation),
+        # so streaming ``?after=event_cursor`` cannot miss a later event.
+        event_cursor, cursor_created = session_stream.event_cursor(session_id)
         # Single permission pass: authorize + resolve the display level +
         # fetch the conversation once, then reuse the conversation in the
-        # snapshot (the snapshot's read is skipped). Replaces the former
-        # require_access + get_permission_level + snapshot-get_conversation
-        # sequence, which made ~5-6 separate store round-trips.
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
-        )
-        return await _get_session_snapshot(
-            conversation_store,
-            session_id,
-            access.level,
-            agent_store,
-            agent_cache,
-            conversation=access.conversation,
-            liveness_lookup=liveness_lookup if include_liveness else None,
-            include_items=include_items,
-            include_live_status=include_live_status,
-            include_usage=include_usage,
-            runner_exit_reports=runner_exit_reports,
-            refresh_state=refresh_state,
-            host_store=getattr(request.app.state, "host_store", None),
-            sandbox_config=getattr(request.app.state, "sandbox_config", None),
-            viewer_id=user_id,
-            request=request,
-        )
+        # snapshot (the snapshot's read is skipped).
+        try:
+            access = await _require_access_and_level(
+                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            )
+            snapshot = await _get_session_snapshot(
+                conversation_store,
+                session_id,
+                access.level,
+                agent_store,
+                agent_cache,
+                conversation=access.conversation,
+                liveness_lookup=liveness_lookup if include_liveness else None,
+                include_items=include_items,
+                include_live_status=include_live_status,
+                include_usage=include_usage,
+                runner_exit_reports=runner_exit_reports,
+                refresh_state=refresh_state,
+                host_store=getattr(request.app.state, "host_store", None),
+                sandbox_config=getattr(request.app.state, "sandbox_config", None),
+                viewer_id=user_id,
+                request=request,
+            )
+        except Exception:
+            # Unknown or forbidden ids must not occupy idle stream state.
+            if cursor_created:
+                session_stream.discard_event_cursor(session_id, event_cursor)
+            raise
+        snapshot.event_cursor = event_cursor
+        return snapshot
 
     @router.get(
         "/sessions/{session_id}/labels",

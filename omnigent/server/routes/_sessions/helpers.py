@@ -1254,16 +1254,19 @@ def _signal_harness_elicitation_resolved_by_id(
     parked.resolved_elsewhere.set()
 
 
-def _format_sse(event_type: str, data: dict[str, Any]) -> str:
+def _format_sse(event_type: str, data: dict[str, Any], event_id: str | None = None) -> str:
     """
     Format an SSE event string for the wire.
 
     :param event_type: SSE event name, e.g.
         ``"response.output_text.delta"``.
     :param data: The event payload dict.
+    :param event_id: Optional SSE ``id`` (resume cursor), e.g.
+        ``"3f9c2a7b1d4e5f60:42"``.
     :returns: A formatted SSE message string ending in two newlines.
     """
-    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    id_line = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{id_line}event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
 def _permission_level_from_grants(
@@ -9866,14 +9869,16 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    after: str | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
 
-    Events are delivered live from the moment :func:`session_stream.subscribe`
-    is invoked forward — there is no buffer and no replay. Events
-    published before this generator subscribed are lost; clients
-    reconcile pre-subscribe state via the snapshot endpoint
+    Every frame carries an SSE ``id`` (see :func:`session_stream.subscribe_frames`);
+    *after* resumes from such an id or yields one ``session.resync``.
+
+    Without *after*, events are delivered live from subscription forward;
+    clients reconcile earlier state via the snapshot endpoint
     (``GET /v1/sessions/{id}``) and dedupe by item id.
 
     An intentional session close emits ``[DONE]``. Server shutdown and
@@ -9929,6 +9934,8 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
+    :param after: Resume cursor from ``Last-Event-ID`` or ``?after=``,
+        e.g. ``"3f9c2a7b1d4e5f60:42"``; ``None`` starts at the head.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -9949,8 +9956,9 @@ async def _stream_live_events(
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
         async with contextlib.aclosing(
-            session_stream.subscribe(
+            session_stream.subscribe_frames(
                 session_id,
+                after=after,
                 heartbeat_interval_s=_SESSION_STREAM_HEARTBEAT_INTERVAL_S,
                 ready_event={"type": "session.heartbeat"},
                 # In-flight text replay must be captured synchronously at slot
@@ -9961,8 +9969,8 @@ async def _stream_live_events(
                 pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
                 on_subscribed=on_subscribed,
             )
-        ) as live_events:
-            async for event in live_events:
+        ) as live_frames:
+            async for event_id, event in live_frames:
                 if await request.is_disconnected():
                     break
                 event_type = event.get("type")
@@ -9971,7 +9979,7 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-                yield _format_sse(event_type, validated.model_dump())
+                yield _format_sse(event_type, validated.model_dump(), event_id)
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",

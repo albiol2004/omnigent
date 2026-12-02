@@ -3234,6 +3234,76 @@ async def test_stream_presence_join_broadcast_and_snapshot(
         await collector.stop()
 
 
+async def test_snapshot_event_cursor_resumes_stream_by_after_and_last_event_id(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """An event published after the snapshot's ``event_cursor`` read reaches a
+    stream opened with ``?after=`` or ``Last-Event-ID`` exactly once.
+
+    Bug caught: the snapshot carried no cursor, or the stream route dropped the
+    resume header/param, so the edge published between the snapshot read and
+    the stream open was lost. The header wins over a stale ``?after=`` because
+    an ``EventSource`` reconnect resends its original URL.
+    """
+    headers = {"X-Forwarded-Email": "alice@example.com"}
+    agent = await create_test_agent(auth_client, user="alice@example.com")
+    session_id = (await _create_session_as(auth_client, agent["id"], "alice@example.com"))["id"]
+    snapshot = await auth_client.get(
+        f"/v1/sessions/{session_id}", headers=headers, params={"include_items": "false"}
+    )
+    assert snapshot.status_code == 200
+    cursor = snapshot.json()["event_cursor"]
+    session_stream.publish(
+        session_id,
+        {
+            "type": "session.status",
+            "conversation_id": session_id,
+            "status": "waiting",
+            "response_id": "resp_after_snapshot",
+        },
+    )
+
+    for params, request_headers in (
+        ({"after": cursor}, headers),
+        ({"after": "stale"}, {**headers, "Last-Event-ID": cursor}),
+    ):
+        task = asyncio.create_task(
+            auth_client.get(
+                f"/v1/sessions/{session_id}/stream", params=params, headers=request_headers
+            )
+        )
+        try:
+            resp = await _end_stream_via_close(session_id, task)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert resp.status_code == 200
+        events = [
+            json.loads(line[len("data: ") :])
+            for line in resp.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert not [e for e in events if e["type"] == "session.resync"], resp.text[:500]
+        replayed = [e for e in events if e.get("response_id") == "resp_after_snapshot"]
+        assert [e["status"] for e in replayed] == ["waiting"]
+
+
+async def test_snapshot_of_unknown_session_keeps_no_stream_state(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A 404 snapshot read leaves no idle stream state behind.
+
+    Bug caught: the cursor read before the access check created stream state
+    for any id, so GETs on random ids could evict legitimate idle rings.
+    """
+    session_stream.reset_for_tests()
+    resp = await auth_client.get(
+        "/v1/sessions/conv_does_not_exist", headers={"X-Forwarded-Email": "alice@example.com"}
+    )
+    assert resp.status_code == 404
+    assert len(session_stream._registry) == 0
+
+
 async def test_stream_disconnect_broadcasts_leave_after_grace(
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

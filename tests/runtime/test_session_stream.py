@@ -42,9 +42,9 @@ def _clean_session_stream_registry() -> None:
     test that leaks a subscriber would silently change the behavior
     of every later test by retaining the leak's slot.
     """
-    session_stream._subscribers.clear()
+    session_stream.reset_for_tests()
     yield
-    session_stream._subscribers.clear()
+    session_stream.reset_for_tests()
 
 
 async def _collect(conv_id: str, expected: int) -> list[dict[str, Any]]:
@@ -387,6 +387,278 @@ async def test_slow_subscriber_overflow_is_bounded_and_disconnects(
     with pytest.raises(session_stream.SubscriberOverflowError, match=conv_id):
         await asyncio.wait_for(gen.__anext__(), timeout=1.0)
     assert conv_id not in session_stream._subscribers
+
+
+# ── Resume: event ids, replay ring, resync ───────────────────────────
+
+_READY = {"type": "session.heartbeat"}
+
+
+class _FakeClock:
+    """Injected monotonic clock for retention tests."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _status(conv_id: str, status: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "session.status", "conversation_id": conv_id, "status": status, **extra}
+
+
+_FUNCTION_CALL_DONE = {
+    "type": "response.output_item.done",
+    "item": {"id": "fc_gap", "type": "function_call", "name": "shell", "arguments": "{}"},
+}
+
+_ELICITATION = {
+    "type": "response.elicitation_request",
+    "elicitation_id": "elicit_gap",
+    "params": {"message": "Allow?"},
+}
+
+
+def _seq(event_id: str | None) -> int:
+    assert event_id is not None
+    return int(event_id.rsplit(":", 1)[1])
+
+
+async def _next_frame(gen: Any) -> session_stream.StreamFrame:
+    return await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> None:
+    """
+    A reconnect with the last seen id gets the gap's status and elicitation edges.
+
+    Bug caught: events published while the client was reconnecting (turn
+    status, the tool call that precedes an approval, the approval prompt) were
+    lost because the stream was live-tail only, forced a resync because a
+    committed item sat in the gap, or are replayed twice / out of order.
+    """
+    conv_id = "conv_resume_gap"
+    first_stream = session_stream.subscribe_frames(conv_id, ready_event=_READY)
+    await _next_frame(first_stream)
+    session_stream.publish(conv_id, _status(conv_id, "running"))
+    last_seen = await _next_frame(first_stream)
+    await first_stream.aclose()
+
+    session_stream.publish(conv_id, _status(conv_id, "waiting"))
+    session_stream.publish(conv_id, _FUNCTION_CALL_DONE)
+    session_stream.publish(conv_id, _ELICITATION)
+    # A delta in the gap is covered by the in-flight replay, not the ring.
+    session_stream.publish(conv_id, {"type": "response.output_text.delta", "delta": "x"})
+
+    resumed = session_stream.subscribe_frames(
+        conv_id, after=last_seen.event_id, ready_event=_READY
+    )
+    try:
+        ready = await _next_frame(resumed)
+        assert ready == session_stream.StreamFrame(last_seen.event_id, _READY)
+        replayed = [await _next_frame(resumed) for _ in range(3)]
+        assert [frame.event for frame in replayed] == [
+            _status(conv_id, "waiting"),
+            _FUNCTION_CALL_DONE,
+            _ELICITATION,
+        ]
+        session_stream.publish(conv_id, _status(conv_id, "idle"))
+        live = await _next_frame(resumed)
+        assert live.event == _status(conv_id, "idle")
+        seqs = [_seq(frame.event_id) for frame in (last_seen, *replayed, live)]
+        assert seqs == sorted(set(seqs)), f"ids must strictly increase: {seqs}"
+    finally:
+        await resumed.aclose()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["too_old", "epoch_changed", "ahead", "reasoning_delta", "oversized_item", "invalid"],
+)
+@pytest.mark.asyncio
+async def test_unreplayable_cursor_sends_one_resync_then_live(case: str) -> None:
+    """
+    A cursor the ring cannot serve exactly yields one ``session.resync`` and no replay.
+
+    Bug caught: replaying from an evicted, foreign-epoch, future or malformed
+    cursor, or across a gap holding a reasoning delta (which the in-flight
+    replay does not rebuild) or an item over the per-event cap, silently skips
+    events the client never saw instead of telling it to re-snapshot.
+    """
+    session_stream.reset_for_tests(ring_max_events=2, ring_max_event_bytes=400)
+    conv_id = f"conv_resync_{case}"
+    cursor, _created = session_stream.event_cursor(conv_id)
+    epoch = cursor.split(":")[0]
+    expected_reason = case
+    if case == "too_old":
+        for status in ("running", "waiting", "idle"):
+            session_stream.publish(conv_id, _status(conv_id, status))
+    elif case == "epoch_changed":
+        # A server restart drops all stream state and starts a new epoch.
+        session_stream.reset_for_tests()
+    elif case == "ahead":
+        cursor = f"{epoch}:99"
+    elif case == "reasoning_delta":
+        session_stream.publish(conv_id, {"type": "response.reasoning_text.delta", "delta": "x"})
+        expected_reason = "not_retained"
+    elif case == "oversized_item":
+        big_item = {"id": "msg_1", "type": "message", "content": "x" * 1000}
+        session_stream.publish(conv_id, {"type": "response.output_item.done", "item": big_item})
+        expected_reason = "not_retained"
+    else:
+        cursor = "not-a-cursor"
+    head, _created = session_stream.event_cursor(conv_id)
+
+    stream = session_stream.subscribe_frames(conv_id, after=cursor, ready_event=_READY)
+    try:
+        ready = await _next_frame(stream)
+        assert ready.event == _READY
+        assert ready.event_id == (None if case == "invalid" else cursor)
+        resync = await _next_frame(stream)
+        assert resync == session_stream.StreamFrame(
+            head,
+            {"type": "session.resync", "reason": expected_reason, "event_cursor": head},
+        )
+        session_stream.publish(conv_id, _status(conv_id, "running", response_id="live"))
+        live = await _next_frame(stream)
+        assert live.event == _status(conv_id, "running", response_id="live")
+        assert _seq(live.event_id) == _seq(head) + 1
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_cursor_then_after_delivers_every_later_event() -> None:
+    """
+    Events published between a snapshot's cursor read and the stream open arrive.
+
+    Bug caught: a client that reads ``GET /v1/sessions/{id}`` first and then
+    opens the stream loses the edges published in between when no subscriber
+    held the conversation's stream state.
+    """
+    conv_id = "conv_cursor_join"
+    cursor, created = session_stream.event_cursor(conv_id)
+    assert created
+    session_stream.publish(conv_id, _status(conv_id, "running"))
+    session_stream.publish(conv_id, _ELICITATION)
+
+    stream = session_stream.subscribe_frames(conv_id, after=cursor, ready_event=_READY)
+    try:
+        frames = [await _next_frame(stream) for _ in range(3)]
+    finally:
+        await stream.aclose()
+    assert [frame.event for frame in frames] == [_READY, _status(conv_id, "running"), _ELICITATION]
+
+
+@pytest.mark.asyncio
+async def test_stream_state_is_released_after_retention_window() -> None:
+    """
+    Stream state outlives its last subscriber only for the retention window.
+
+    Bug caught: rings for conversations nobody watches accumulate forever, or
+    are dropped immediately so a reconnect gap can never resume.
+    """
+    clock = _FakeClock()
+    session_stream.reset_for_tests(clock=clock, retention_s=60.0)
+    conv_id = "conv_retention"
+    stream = session_stream.subscribe_frames(conv_id, ready_event=_READY)
+    await _next_frame(stream)
+    session_stream.publish(conv_id, _status(conv_id, "running"))
+    last_seen = await _next_frame(stream)
+    await stream.aclose()
+
+    clock.now += 59.0
+    session_stream.publish(conv_id, _status(conv_id, "idle"))
+    assert len(session_stream._registry) == 1, "state must survive inside the window"
+
+    clock.now += 2.0
+    session_stream.publish("conv_other", _status("conv_other", "idle"))
+    assert len(session_stream._registry) == 0, "state must be released after the window"
+
+    resumed = session_stream.subscribe_frames(conv_id, after=last_seen.event_id)
+    try:
+        resync = await _next_frame(resumed)
+    finally:
+        await resumed.aclose()
+    assert resync.event["type"] == "session.resync"
+    assert resync.event["reason"] == "epoch_changed"
+
+
+@pytest.mark.asyncio
+async def test_idle_byte_budget_drops_oldest_idle_state_first() -> None:
+    """
+    The global byte budget evicts the oldest idle ring and keeps newer ones.
+
+    Bug caught: many idle sessions each holding a full ring add up without a
+    process-wide bound (thousands x 512 KiB).
+    """
+    session_stream.reset_for_tests(total_max_bytes=200)
+    old_cursor, _ = session_stream.event_cursor("conv_budget_old")
+    session_stream.publish("conv_budget_old", _status("conv_budget_old", "running"))
+    new_cursor, _ = session_stream.event_cursor("conv_budget_new")
+    session_stream.publish("conv_budget_new", _status("conv_budget_new", "running"))
+    session_stream.publish("conv_budget_new", _status("conv_budget_new", "idle"))
+
+    old = session_stream.subscribe_frames("conv_budget_old", after=old_cursor)
+    new = session_stream.subscribe_frames("conv_budget_new", after=new_cursor)
+    try:
+        old_first = await _next_frame(old)
+        new_first = await _next_frame(new)
+    finally:
+        await old.aclose()
+        await new.aclose()
+    assert old_first.event["reason"] == "epoch_changed"
+    assert new_first.event == _status("conv_budget_new", "running")
+
+
+@pytest.mark.asyncio
+async def test_watched_rings_over_budget_do_not_orphan_a_new_subscriber() -> None:
+    """
+    A new subscriber keeps registered stream state when watched rings exceed the budget.
+
+    Bug caught: the idle byte budget also counted rings with live subscribers,
+    so the sweep evicted the state a new subscriber had just created; its
+    frames then all repeated the ready id and its cursor resumed into
+    ``epoch_changed``.
+    """
+    session_stream.reset_for_tests(total_max_bytes=200)
+    watched = session_stream.subscribe_frames("conv_watched", ready_event=_READY)
+    second = session_stream.subscribe_frames("conv_second", ready_event=_READY)
+    try:
+        await _next_frame(watched)
+        for status in ("running", "waiting", "idle", "running"):
+            session_stream.publish("conv_watched", _status("conv_watched", status))
+            await _next_frame(watched)
+
+        ready = await _next_frame(second)
+        session_stream.publish("conv_second", _status("conv_second", "running"))
+        session_stream.publish("conv_second", _status("conv_second", "idle"))
+        frames = [await _next_frame(second), await _next_frame(second)]
+        seqs = [_seq(frame.event_id) for frame in (ready, *frames)]
+        assert seqs == [0, 1, 2]
+        assert len(session_stream._registry) == 2
+    finally:
+        await watched.aclose()
+        await second.aclose()
+
+
+def test_discard_event_cursor_drops_only_the_unwatched_state_it_created() -> None:
+    """
+    A refused snapshot read releases the state its cursor read created.
+
+    Bug caught: reads of unknown or forbidden ids filled the idle cap and
+    evicted legitimate idle rings.
+    """
+    cursor, created = session_stream.event_cursor("conv_refused")
+    assert created
+    session_stream.discard_event_cursor("conv_refused", cursor)
+    assert len(session_stream._registry) == 0
+    # A state from a different epoch (recreated meanwhile) is kept.
+    session_stream.event_cursor("conv_refused")
+    session_stream.discard_event_cursor("conv_refused", cursor)
+    assert len(session_stream._registry) == 1
 
 
 # ── Side-channel: pending-elicitations index ─────────────────────────

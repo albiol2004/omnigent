@@ -212,3 +212,160 @@ async def test_reconnect_skips_stranded_wake_for_drained_inbox(
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+class _ParkingServerClient(NullServerClient):
+    """Parks the first wake POST until released; later POSTs succeed at once.
+
+    Also serves one finished child with a missing delivery receipt on the
+    parent's ``child_sessions`` listing when ``undelivered_child`` is set.
+    """
+
+    def __init__(self, parent_id: str) -> None:
+        self._events_path = f"/v1/sessions/{parent_id}/events"
+        self._children_path = f"/v1/sessions/{parent_id}/child_sessions"
+        self.release_first = asyncio.Event()
+        self.first_started = asyncio.Event()
+        self.delivered_posts: list[str] = []
+        self.child_listing: list[dict[str, Any]] = []
+        self._calls = 0
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        if url != self._events_path:
+            return await super().post(url, **kwargs)
+        self._calls += 1
+        request = httpx.Request("POST", f"http://runner.test{url}")
+        if self._calls == 1:
+            self.first_started.set()
+            await self.release_first.wait()
+        self.delivered_posts.append(kwargs["json"]["data"]["content"][0]["text"])
+        return httpx.Response(200, request=request, json={})
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        request = httpx.Request("GET", f"http://runner.test{url}")
+        if url == self._children_path:
+            return httpx.Response(200, request=request, json={"data": self.child_listing})
+        if url.endswith("/items"):
+            return httpx.Response(200, request=request, json={"data": []})
+        return await super().get(url, **kwargs)
+
+
+async def _complete(client: Any, child_id: str) -> None:
+    resp = await client.post(
+        f"/v1/sessions/{child_id}/events",
+        json={"type": "external_session_status", "data": {"status": "idle", "output": "DONE"}},
+    )
+    assert resp.status_code == 204, resp.text
+
+
+@pytest.mark.asyncio
+async def test_stale_pending_wake_is_reposted_once_with_both_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A parked wake POST must not swallow later finishers forever.
+
+    Bug caught: the first child's wake POST never completes, so
+    ``_subagent_wake_pending`` stays set and a second finisher is skipped; the
+    parent is never told about either result. After the staleness threshold the
+    second finisher must re-post exactly one wake naming both results, and the
+    parked POST finally landing must add no duplicate.
+    """
+    parent_id = "aa0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    first_child = "bb8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    second_child = "cc8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    now = [1000.0]
+    monkeypatch.setattr("omnigent.runner.subagent_work._wake_clock", lambda: now[0])
+    server_client = _ParkingServerClient(parent_id)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
+    for child_id in (first_child, second_child):
+        subagent_work.register_subagent_work(
+            parent_session_id=parent_id, child_session_id=child_id, agent="r", title=child_id[:2]
+        )
+    try:
+        async with _runner_client(app) as client:
+            await _complete(client, first_child)
+            await asyncio.wait_for(server_client.first_started.wait(), timeout=5.0)
+
+            now[0] += 301.0
+            await _complete(client, second_child)
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not server_client.delivered_posts:
+                assert asyncio.get_running_loop().time() < deadline, "no re-post after stale"
+                await asyncio.sleep(0)
+
+            server_client.release_first.set()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+            assert "r/cc finished" in server_client.delivered_posts[0]
+    finally:
+        for child_id in (first_child, second_child):
+            subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+def _finished_child(child_id: str, *, delivered: bool) -> dict[str, Any]:
+    labels = {"omnigent.subagent.dispatch_id": "subagent_aaaaaaaaaaaa"}
+    if delivered:
+        labels["omnigent.subagent.delivered_id"] = "subagent_aaaaaaaaaaaa"
+    return {
+        "id": child_id,
+        "current_task_status": "completed",
+        "labels": labels,
+        "agent_name": "builder",
+        "session_name": "slice",
+    }
+
+
+@pytest.mark.asyncio
+async def test_parent_idle_wakes_once_for_undelivered_child_only() -> None:
+    """A parent going idle must collect a result its child's runner never delivered.
+
+    Bug caught: when the child's runner is gone, nothing re-wakes the parent, so
+    a child whose ``dispatch_id`` differs from ``delivered_id`` stays stranded.
+    Delivered children must not wake it, and repeating the idle edge must not
+    wake it twice.
+    """
+    parent_id = "dd0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    stranded = "ee8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    delivered = "ff8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    server_client = _ParkingServerClient(parent_id)
+    server_client.release_first.set()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
+    server_client.child_listing = [
+        _finished_child(delivered, delivered=True),
+        _finished_child(stranded, delivered=False),
+    ]
+    try:
+        async with _runner_client(app):
+
+            async def idle_edge() -> None:
+                app.state.on_proxy_stream_end(parent_id)
+                for _ in range(30):
+                    await asyncio.sleep(0)
+
+            await idle_edge()
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+            # The parent drains the inbox, which stamps the receipt on the child.
+            subagent_work._session_inboxes_ref[parent_id].get_nowait()
+            server_client.child_listing = [
+                _finished_child(stranded, delivered=True),
+                _finished_child(delivered, delivered=True),
+            ]
+            await idle_edge()
+            await idle_edge()
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+            assert "waiting in inbox" in server_client.delivered_posts[0]
+    finally:
+        for child_id in (stranded, delivered):
+            subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+        subagent_work._subagent_recovery_done.discard(parent_id)

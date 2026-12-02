@@ -912,5 +912,6 @@ async def test_delivered_wake_after_a_refused_one_is_not_posted_again(
         # The next finisher's wake shows whether a duplicate is still pending ahead of it.
         await wake.finish_child(client, 2)
         await _until(lambda: len(wake.server.wake_notices) == 3)
-    counts = [notice.split(" result")[0].rsplit(" ", 1)[-1] for notice in wake.server.wake_notices]
-    assert counts == ["1", "2", "3"]
+    # One POST per finisher, in order: a duplicate would repeat a title.
+    titles = [notice.split("builder/")[1].split(" ")[0] for notice in wake.server.wake_notices]
+    assert titles == ["slice-0", "slice-1", "slice-2"]

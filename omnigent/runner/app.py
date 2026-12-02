@@ -622,6 +622,9 @@ _RUNNER_TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
 # final long round covers a server that is reachable but slow to become ready;
 # rounds cost nothing once no parent is stranded (the loop exits early).
 _STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
+# A pending wake whose POST has not completed within this many seconds is
+# re-posted (with the current inbox count) when another child finishes.
+_SUBAGENT_WAKE_STALE_S = 300.0
 
 # Cadence for ``session.heartbeat`` keepalive events on the runner's
 # ``GET /v1/sessions/{id}/stream`` endpoint. Between turns the event
@@ -1838,6 +1841,9 @@ def create_runner_app(
     _sign_in_watchers: dict[str, asyncio.Task[None]] = {}
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]] = {}
     _subagent_wake_pending: set[str] = set()
+    # In-flight wake POST per parent with its start time, so a POST parked past
+    # _SUBAGENT_WAKE_STALE_S can be replaced when a later child finishes.
+    _subagent_wake_posts: dict[str, tuple[asyncio.Task[None], float]] = {}
     _last_rewake_notice: dict[str, str] = {}
     # Parents whose wake POST exhausted its bounded retries while their inbox
     # still held a sub-agent result (typically: the server was down when the
@@ -4517,6 +4523,8 @@ def create_runner_app(
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
+        if (stale_wake := _subagent_wake_posts.pop(session_id, None)) is not None:
+            stale_wake[0].cancel()
         _stranded_wake_parents.discard(session_id)
         _stranded_wake_kinds.pop(session_id, None)
         _last_rewake_notice.pop(session_id, None)
@@ -5164,6 +5172,7 @@ def create_runner_app(
                 # An intermediate idle lets headless clients stop the runner early.
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
+                _rescan_undelivered_children(conv_id)
                 children = _subagent_work_by_parent.get(conv_id, set())
                 has_running_children = any(
                     (entry := _subagent_work_by_child.get(child_id)) is not None
@@ -5844,6 +5853,9 @@ def create_runner_app(
         delivered = await _deliver_subagent_wake_post(
             server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
         )
+        posted = _subagent_wake_posts.get(parent_id)
+        if posted is not None and posted[0] is asyncio.current_task():
+            del _subagent_wake_posts[parent_id]
         # A delayed reply from an older episode must not clear its recovery wake.
         if _stranded_wake_kinds.get(parent_id) is not delivery:
             return
@@ -5888,8 +5900,26 @@ def create_runner_app(
             _log_wake_skipped(session_id, source_id, "parent inbox is missing on this runner")
             return
         if session_id in _subagent_wake_pending:
-            _log_wake_skipped(session_id, source_id, "a wake for this parent is already pending")
-            return
+            posted = _subagent_wake_posts.get(session_id)
+            age_s = _subagent_work._wake_clock() - posted[1] if posted is not None else 0.0
+            if posted is None or age_s < _SUBAGENT_WAKE_STALE_S:
+                _log_wake_skipped(
+                    session_id,
+                    source_id,
+                    f"a wake for this parent is already pending (posted {age_s:.0f}s ago)",
+                )
+                return
+            # Parked POST: replace it so the parent hears about both children.
+            _logger.warning(
+                "Sub-agent wake for parent=%s pending %.0fs; re-posting with %d result(s)",
+                session_id,
+                age_s,
+                inbox.qsize(),
+                extra={"session_id": runner_primary_session_id()},
+            )
+            posted[0].cancel()
+            _subagent_wake_posts.pop(session_id, None)
+            _subagent_wake_pending.discard(session_id)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -5930,6 +5960,7 @@ def create_runner_app(
         )
         _wake_task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_wake_task)
+        _subagent_wake_posts[session_id] = (_wake_task, _subagent_work._wake_clock())
 
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
@@ -6141,6 +6172,24 @@ def create_runner_app(
         if drained:
             return
         _schedule_latest_inbox_wake(parent_session_id, is_rewake=True)
+
+    def _rescan_undelivered_children(parent_id: str) -> None:
+        """
+        Re-run server-side recovery so a finished child never stays uncollected.
+
+        Called when the parent goes idle or the tunnel reconnects. Recovery
+        rebuilds results for direct children whose ``dispatch_id`` differs from
+        ``delivered_id`` and wakes the parent through the normal wake path; an
+        already-queued result is skipped, so repeats add no second wake.
+        """
+        if parent_id in _subagent_wake_pending or parent_id not in _session_inboxes:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        _subagent_recovery_done.discard(parent_id)
+        _start_subagent_recovery(parent_id)
 
     async def _retry_stranded_wakes_soon() -> None:
         # Paced rounds: a failed re-attempt lands the parent back in
@@ -10161,6 +10210,8 @@ def create_runner_app(
         # bounded retries; the server is reachable again now, so re-deliver
         # those stranded wakes or the parent never learns its child finished.
         _retry_stranded_wakes()
+        for parent_id in list(_session_inboxes):
+            _rescan_undelivered_children(parent_id)
         for session_id in list(_session_histories):
             if _is_native_harness(session_id):
                 continue

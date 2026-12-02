@@ -602,9 +602,18 @@ async def _recover_subagent_results_from_server(
         if status not in _SUBAGENT_TERMINAL_STATUSES and not interrupted:
             continue
         existing = get_subagent_work(child_id)
-        if (existing is not None and existing.status != "waiting") or (
-            child_id in _drained_delivered_subagent_children
-        ):
+        # The server's terminal status wins over a running entry that missed the
+        # completion. Not launching: a re-dispatch to an idle child still shows
+        # the previous turn as completed.
+        server_terminal_wins = (
+            existing is not None
+            and existing.status == "running"
+            and not interrupted
+            and status in ("completed", "failed")
+        )
+        if (
+            existing is not None and existing.status != "waiting" and not server_terminal_wins
+        ) or (child_id in _drained_delivered_subagent_children):
             continue
         raw_labels = child.get("labels")
         labels = raw_labels if isinstance(raw_labels, dict) else {}
@@ -621,7 +630,11 @@ async def _recover_subagent_results_from_server(
         # A forwarded completion or newer dispatch may arrive during the history read.
         if (
             get_subagent_work(child_id) is not existing
-            or (existing is not None and existing.status != "waiting")
+            or (
+                existing is not None
+                and existing.status != "waiting"
+                and not (server_terminal_wins and existing.status == "running")
+            )
             or child_id in _drained_delivered_subagent_children
         ):
             continue
@@ -892,6 +905,11 @@ async def run_subagent_launch_reaper(
             _logger.warning("sub-agent launch reaper sweep failed", exc_info=True)
 
 
+def _wake_clock() -> float:
+    """Return the monotonic time used to age pending wakes; tests stub this."""
+    return time.monotonic()
+
+
 async def _wake_retry_sleep(seconds: float) -> None:
     """
     Sleep between sub-agent wake-POST retries.
@@ -930,6 +948,15 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
     return status_code in _WAKE_POST_TRANSIENT_4XX
 
 
+def _wake_post_was_denied(resp: httpx.Response) -> bool:
+    """Return whether a 2xx wake reply says the server refused it (``denied: true``)."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("denied") is True
+
+
 async def _deliver_subagent_wake_post(
     server_client: httpx.AsyncClient,
     parent_id: str,
@@ -954,7 +981,8 @@ async def _deliver_subagent_wake_post(
     :param created_by: Human actor that dispatched the completed child
         turn, if known.
     :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
-        failed (transport error, timeout, or non-2xx response).
+        failed (transport error, timeout, or non-2xx response) or the server
+        answered 200 with ``denied: true`` (not retried).
     """
     attribution_created_by = created_by
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
@@ -988,6 +1016,9 @@ async def _deliver_subagent_wake_post(
             # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
+            if _wake_post_was_denied(resp):
+                # The ask was declined or timed out; the parent never got the notice.
+                return False
             return True
         except (TimeoutError, httpx.HTTPError) as exc:
             if (

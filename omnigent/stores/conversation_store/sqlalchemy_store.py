@@ -90,6 +90,8 @@ from omnigent.db.utils import (
     schema_options,
     shared_read_scope,
     strip_nul_bytes,
+    trigram_candidate_conversation_ids,
+    trigram_index_ready,
 )
 from omnigent.entities import (
     Conversation,
@@ -253,6 +255,9 @@ def _encode_session_state(
 # to the connection's next pooled use. Longer than the client's own
 # ``SEARCH_FETCH_TIMEOUT_MS`` so the browser gives up first on the happy path.
 _SEARCH_STATEMENT_TIMEOUT_MS = 15_000
+
+# Fewest characters a content search needs to use the trigram index.
+_TRIGRAM_MIN_QUERY_CHARS = 3
 
 # ``list_conversations(search_scope=...)`` values; see its docstring.
 _SEARCH_SCOPES = frozenset({"all", "title", "content"})
@@ -4958,6 +4963,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     .exists()
                 )
+                # SQLite with a complete trigram index: narrow candidate
+                # conversations through it (a superset of the substring
+                # matches) and keep the exact ILIKE check above on that set.
+                # Shorter queries have no trigrams, so they keep the plain path.
+                lowered_query = search_query.lower()
+                if len(lowered_query) >= _TRIGRAM_MIN_QUERY_CHARS and trigram_index_ready(session):
+                    content_match = and_(
+                        SqlConversation.id.in_(trigram_candidate_conversation_ids(lowered_query)),
+                        content_match,
+                    )
                 if search_scope == "title":
                     stmt = stmt.where(title_match)
                 elif search_scope == "content":

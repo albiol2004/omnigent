@@ -22,7 +22,13 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from omnigent.db.utils import _supports_fts5, get_or_create_engine, insert_fts_bulk
+from omnigent.db.utils import (
+    _supports_fts5,
+    backfill_trigram_fts,
+    get_or_create_engine,
+    insert_fts_bulk,
+    trigram_candidate_conversation_ids,
+)
 from omnigent.entities import (
     CompactionData,
     Conversation,
@@ -11440,3 +11446,254 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+# ── Trigram-narrowed content search ───────────────────────────────────────────
+
+_TRIGRAM_ALPHABET = list("abcAB xyzXYZ-_%/\\\"':*()日本語テキストéÉ.")
+
+
+def _require_trigram_search(store: SqlAlchemyConversationStore) -> None:
+    if store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("trigram search index is local-SQLite only")
+
+
+def _append_text_item(
+    store: SqlAlchemyConversationStore, conversation_id: str, body: str, tag: str
+) -> None:
+    store.append(
+        conversation_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"resp_{tag}",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": body}]),
+            )
+        ],
+    )
+
+
+def _search_pages(
+    store: SqlAlchemyConversationStore, query: str, scope: str, limit: int
+) -> list[list[str]]:
+    """Every page of ``list_conversations(search_query=query)``, as id lists."""
+    pages: list[list[str]] = []
+    after = None
+    while True:
+        page = store.list_conversations(
+            search_query=query, search_scope=scope, limit=limit, after=after
+        )
+        pages.append([c.id for c in page.data])
+        if not page.has_more:
+            return pages
+        after = page.last_id
+
+
+def _legacy_search_pages(
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    scope: str,
+    limit: int,
+) -> list[list[str]]:
+    """The same pages with the trigram index disabled, i.e. the ILIKE-only path."""
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.trigram_index_ready",
+            lambda session: False,
+        )
+        return _search_pages(store, query, scope, limit)
+
+
+def test_trigram_content_search_matches_ilike_path(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Narrowing through the trigram index returns the same pages as plain ILIKE.
+
+    Catches a trigram candidate set that is not a superset of the substring
+    matches (mid-word, case, CJK, punctuation, LIKE wildcards ``% _ \\``),
+    which would silently drop sessions from search results. A seeded generator
+    stands in for a property test (Hypothesis is not a project dependency).
+    """
+    import random
+
+    _require_trigram_search(conversation_store)
+    rng = random.Random(20261202)
+    bodies: list[str] = []
+    for index in range(14):
+        conv = conversation_store.create_conversation()
+        conversation_store.update_conversation(conv.id, title=f"t{index} {rng.choice('abXY')}")
+        for item in range(rng.randint(0, 3)):
+            body = "".join(rng.choice(_TRIGRAM_ALPHABET) for _ in range(rng.randint(3, 18)))
+            bodies.append(body)
+            _append_text_item(conversation_store, conv.id, body, f"p{index}_{item}")
+
+    queries = {"日本語", "%_/", "A_B", "x%z", "é.", "ABC", "a b", "t1 "}
+    for _ in range(40):
+        body = rng.choice(bodies)
+        start = rng.randrange(len(body))
+        queries.add(body[start : start + rng.randint(3, 7)])
+    queries.update("".join(rng.choice(_TRIGRAM_ALPHABET) for _ in range(4)) for _ in range(20))
+
+    narrowed_calls = 0
+    real = trigram_candidate_conversation_ids
+
+    def counting(query: str):
+        nonlocal narrowed_calls
+        narrowed_calls += 1
+        return real(query)
+
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.trigram_candidate_conversation_ids",
+        counting,
+    )
+    for query in sorted(queries):
+        if len(query.lower()) < 3:
+            continue
+        for scope in ("content", "all"):
+            for limit in (2, 50):
+                got = _search_pages(conversation_store, query, scope, limit)
+                want = _legacy_search_pages(conversation_store, monkeypatch, query, scope, limit)
+                assert got == want, (query, scope, limit)
+    assert narrowed_calls > 0, "trigram path never taken"
+    # A hit-bearing query must actually return results, so equality is not vacuous.
+    assert any(_search_pages(conversation_store, body[:3], "content", 50)[0] for body in bodies)
+
+
+@pytest.mark.parametrize(
+    "hostile", ['"foo" OR bar*', "a:b", "-x", "NEAR(a b)", 'a"b', "(((", "foo*"]
+)
+def test_trigram_content_search_treats_fts_syntax_as_text(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    hostile: str,
+) -> None:
+    """
+    FTS operators in the user query are literal text: no error, same hits.
+
+    Catches an unquoted MATCH string, where ``OR``, ``*``, ``:``, ``-`` or
+    ``NEAR(...)`` would raise a syntax error or match unrelated sessions.
+    """
+    _require_trigram_search(conversation_store)
+    literal = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+    _append_text_item(conversation_store, literal.id, f"before {hostile} after", "lit")
+    _append_text_item(conversation_store, other.id, "foo bar a b x plain words", "oth")
+    query = hostile if len(hostile) >= 3 else f"{hostile} af"
+    got = _search_pages(conversation_store, query, "content", 10)
+    want = _legacy_search_pages(conversation_store, monkeypatch, query, "content", 10)
+    assert got == want
+    assert got == [[literal.id]]
+
+
+def test_trigram_search_falls_back_for_short_and_unbackfilled(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Two-character queries and an incomplete index use ILIKE and drop nothing.
+
+    Catches a partial backfill hiding existing sessions behind the trigram
+    index, and a short query that has no trigrams returning nothing.
+    """
+    _require_trigram_search(conversation_store)
+    conv = conversation_store.create_conversation()
+    _append_text_item(conversation_store, conv.id, "needle in a haystack", "n1")
+    engine = conversation_store._conv_engine
+    calls: list[str] = []
+    real = trigram_candidate_conversation_ids
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.trigram_candidate_conversation_ids",
+        lambda query: calls.append(query) or real(query),
+    )
+    assert _search_pages(conversation_store, "ne", "content", 10) == [[conv.id]]
+    assert calls == []
+    # Simulate a backfill that has not run: empty index, state incomplete.
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM conversation_items_fts_trigram"))
+        conn.execute(
+            text(
+                "UPDATE conversation_items_fts_trigram_state SET complete = 0, next_rowid = 0, "
+                "target_rowid = (SELECT max(rowid) FROM conversation_items_fts)"
+            )
+        )
+    assert _search_pages(conversation_store, "needle", "content", 10) == [[conv.id]]
+    assert calls == []
+    backfill_trigram_fts(engine, batch_rows=1)
+    assert _search_pages(conversation_store, "needle", "content", 10) == [[conv.id]]
+    assert calls == ["needle"]
+
+
+@pytest.mark.asyncio
+async def test_trigram_index_has_no_stale_or_missing_hits_across_writers(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Appends, forks and delete_conversation keep trigram hits exact.
+
+    Catches a writer or delete path that skips the trigram table: deleted text
+    staying searchable (stale) or new text not found (missing).
+    """
+    _require_trigram_search(conversation_store)
+    keeper = conversation_store.create_conversation()
+    doomed = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=doomed.id
+    )
+    _append_text_item(conversation_store, keeper.id, "persistent zebra text", "k")
+    _append_text_item(conversation_store, doomed.id, "vanishing zebra text", "d")
+    _append_text_item(conversation_store, child.id, "child zebra text", "c")
+    assert {c.id for c in conversation_store.list_conversations(search_query="zebra").data} == {
+        keeper.id,
+        doomed.id,
+    }
+    assert await conversation_store.delete_conversation(doomed.id) is True
+    assert [c.id for c in conversation_store.list_conversations(search_query="zebra").data] == [
+        keeper.id
+    ]
+    with conversation_store._conv_engine.connect() as conn:
+        indexed = conn.execute(
+            text(
+                "SELECT count(*) FROM conversation_items_fts_trigram "
+                "WHERE conversation_items_fts_trigram MATCH '\"zebra\"'"
+            )
+        ).scalar_one()
+    assert indexed == 1
+
+
+def test_trigram_content_search_plan_uses_the_trigram_index(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A 3+ character content search is driven by the trigram virtual table.
+
+    Catches a regression to scanning ``conversations`` or ``conversation_items``
+    (the multi-second ILIKE scan this index replaces).
+    """
+    _require_trigram_search(conversation_store)
+    conv = conversation_store.create_conversation()
+    _append_text_item(conversation_store, conv.id, "deploy the pipeline", "pl")
+    seen: list[tuple[str, Any]] = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        if "conversation_items_fts_trigram" in statement and statement.lstrip().startswith(
+            "SELECT"
+        ):
+            seen.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", _capture)
+    try:
+        conversation_store.list_conversations(search_query="deploy", search_scope="content")
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", _capture)
+    assert seen, "trigram path not taken"
+    statement, parameters = seen[-1]
+    with conversation_store._conv_engine.connect() as conn:
+        plan = [
+            row[3] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+    print("\n".join(plan))
+    assert any("conversation_items_fts_trigram VIRTUAL TABLE INDEX" in step for step in plan), plan
+    assert not any(
+        re.match(r"SCAN (conversations|conversation_items)\b", step) for step in plan
+    ), plan

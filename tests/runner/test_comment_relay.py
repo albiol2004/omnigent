@@ -19,6 +19,7 @@ import contextlib
 import json
 import shutil
 import subprocess
+import threading
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass

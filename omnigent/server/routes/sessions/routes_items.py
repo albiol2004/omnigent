@@ -13,6 +13,7 @@ from fastapi import (
 )
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import durable_inputs
 from omnigent.server._elicitation_registry import (
@@ -58,6 +59,7 @@ def register_items_routes(
     *,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
+    agent_cache: AgentCache | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
 ) -> None:
@@ -250,6 +252,8 @@ def register_items_routes(
             page.data,
             session_id,
             conversation_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
         )
         return PaginatedList(
             data=data,

@@ -4997,20 +4997,19 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
             return
         parent_id = conv.parent_conversation_id
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
-        _, harnesses, spec_models = _session_model_metadata_batch([conv], None, None)
         summary = _child_session_summary_from_conversation(
             conv,
             parent_id,
             _latest_message_preview(items_by_child.get(conv.id, [])),
             cached_status=status,
-            harness=harnesses.get(conv.id),
-            spec_model=spec_models.get(conv.id),
         )
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
             conversation_id=parent_id,
             child_session_id=conv.id,
-            child=summary.model_dump(mode="json"),
+            # Spec-derived fields are omitted: resolving them would do spec I/O on
+            # the shared worker, and a null would overwrite the client's value.
+            child=summary.model_dump(mode="json", exclude={"harness", "llm_model"}),
         )
         session_stream.publish(parent_id, event.model_dump())
 

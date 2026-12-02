@@ -167,10 +167,10 @@ from omnigent.server.routes._sessions.helpers import (
     _require_cost_control_label_authority,
     _require_permission_mode_forward,
     _resolve_harness,
-    _resolve_session_spec_model,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _same_provider_family,
+    _session_model_metadata_batch,
     _session_status_cache,
     _set_read_state,
     _start_managed_launch_task,
@@ -223,7 +223,6 @@ from omnigent.server.schemas import (
     UpdateSessionRequest,
 )
 from omnigent.server.session_orchestration import require_orchestration_source
-from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -1784,49 +1783,9 @@ def register_core_routes(
         :returns: Agent names by agent id, then harness and spec model by
             conversation id.
         """
-        from omnigent.runtime import get_agent_cache
-
-        agents = agent_store.get_many(
-            list({conv.agent_id for conv in conversations if conv.agent_id is not None})
+        agents, harnesses_by_id, spec_models_by_id = _session_model_metadata_batch(
+            conversations, agent_store, agent_cache
         )
-        harnesses_by_id: dict[str, str | None] = {}
-        spec_models_by_id: dict[str, str | None] = {}
-        # One cached spec load per distinct agent, not per row.
-        root_specs: dict[str, AgentSpec | None] = {}
-        for conv in conversations:
-            agent = agents.get(conv.agent_id) if conv.agent_id is not None else None
-            if agent is not None and agent.bundle_location is not None:
-                try:
-                    if agent.id not in root_specs:
-                        root_specs[agent.id] = None
-                        cache = agent_cache or get_agent_cache()
-                        root_specs[agent.id] = cache.load(
-                            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-                        ).spec
-                    root_spec = root_specs[agent.id]
-                    if root_spec is not None:
-                        spec_models_by_id[conv.id] = _resolve_session_spec_model(
-                            conv, root_spec
-                        ).model
-                except Exception as error:
-                    # Optional model metadata must not hide a readable session.
-                    _logger.warning(
-                        "Could not resolve list model for session %s (%s)",
-                        conv.id,
-                        type(error).__name__,
-                    )
-            try:
-                harnesses_by_id[conv.id] = _resolve_harness(
-                    conv, agent_cache=agent_cache, agents_by_id=agents
-                )
-            except Exception as error:
-                # Optional artifact metadata must not hide an otherwise readable session.
-                harnesses_by_id[conv.id] = None
-                _logger.warning(
-                    "Could not resolve list harness for session %s (%s)",
-                    conv.id,
-                    type(error).__name__,
-                )
         return (
             {agent.id: agent.name for agent in agents.values()},
             harnesses_by_id,

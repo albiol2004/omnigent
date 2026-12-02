@@ -2222,7 +2222,8 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = file_store.list(
+        page = await asyncio.to_thread(
+            file_store.list,
             session_id=session_id,
             limit=limit,
             after=after,
@@ -2394,7 +2395,8 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            stored = file_store.create(
+            stored = await asyncio.to_thread(
+                file_store.create,
                 session_id=session_id,
                 filename=filename,
                 bytes=len(content),
@@ -2402,11 +2404,11 @@ def register_resources_routes(
                 source_metadata=source_metadata,
             )
             try:
-                artifact_store.put(stored.id, content)
+                await asyncio.to_thread(artifact_store.put, stored.id, content)
             except Exception as exc:
                 # Release quota before another upload can acquire the session lock.
                 try:
-                    file_store.delete(stored.id, session_id=session_id)
+                    await asyncio.to_thread(file_store.delete, stored.id, session_id=session_id)
                 except Exception:
                     _logger.warning(
                         "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
@@ -2415,7 +2417,7 @@ def register_resources_routes(
                         exc_info=True,
                     )
                 try:
-                    artifact_store.delete(stored.id)
+                    await asyncio.to_thread(artifact_store.delete, stored.id)
                 except Exception:
                     _logger.warning(
                         "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
@@ -2684,10 +2686,14 @@ def register_resources_routes(
         sources: list[StoredFile] = []
         total_bytes = 0
         for file_id in body.file_ids:
-            stored = file_store.get(file_id, session_id=body.source_session_id)
+            stored = await asyncio.to_thread(
+                file_store.get, file_id, session_id=body.source_session_id
+            )
             # The source row may itself share a blob (blob_key != id), so probe
             # existence under the effective blob key, not the row id.
-            if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
+            if stored is None or not (
+                await asyncio.to_thread(artifact_store.exists, stored.blob_key or stored.id)
+            ):
                 raise OmnigentError(
                     f"File '{file_id}' not found in source session",
                     code=ErrorCode.NOT_FOUND,
@@ -2739,8 +2745,11 @@ def register_resources_routes(
             copied: list[StoredFile] = []
             try:
                 for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
-                    new = file_store.create(
+                    content = await asyncio.to_thread(
+                        artifact_store.get, stored.blob_key or stored.id
+                    )
+                    new = await asyncio.to_thread(
+                        file_store.create,
                         session_id=session_id,
                         filename=stored.filename,
                         bytes=stored.bytes,
@@ -2749,7 +2758,7 @@ def register_resources_routes(
                         source_metadata=stored.source_metadata,
                     )
                     created.append(new.id)
-                    artifact_store.put(new.id, content)
+                    await asyncio.to_thread(artifact_store.put, new.id, content)
                     # Carry the preserved filename + content_type back so the
                     # caller can attach the copy without a follow-up metadata GET.
                     mapping[stored.id] = CopiedFile(
@@ -2761,7 +2770,7 @@ def register_resources_routes(
             except Exception as exc:
                 for new_id in created:
                     try:
-                        file_store.delete(new_id, session_id=session_id)
+                        await asyncio.to_thread(file_store.delete, new_id, session_id=session_id)
                     except Exception:
                         _logger.warning(
                             "Failed to delete copied file row during rollback: session=%s file_id=%s",
@@ -2770,7 +2779,7 @@ def register_resources_routes(
                             exc_info=True,
                         )
                     try:
-                        artifact_store.delete(new_id)
+                        await asyncio.to_thread(artifact_store.delete, new_id)
                     except Exception:
                         _logger.warning(
                             "Failed to delete copied file blob during rollback: session=%s file_id=%s",

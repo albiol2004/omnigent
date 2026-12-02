@@ -14711,7 +14711,8 @@ async def _create_session_from_existing_agent(
             }
         )
         with creation_stage("create_persistence_ms"):
-            conv = conversation_store.create_conversation(
+            conv = await asyncio.to_thread(
+                conversation_store.create_conversation,
                 agent_id=agent.id,
                 title=_created_session_title(body, workflow),
                 parent_conversation_id=body.parent_session_id,

@@ -446,7 +446,8 @@ def create_accounts_auth_router(
 
         token_id = secrets.token_urlsafe(32)
         now = int(time.time())
-        account_store.create_token(
+        await asyncio.to_thread(
+            account_store.create_token,
             token_id,
             kind="invite",
             user_id=None,
@@ -682,7 +683,8 @@ def create_accounts_auth_router(
 
         token_id = secrets.token_urlsafe(32)
         now = int(time.time())
-        account_store.create_token(
+        await asyncio.to_thread(
+            account_store.create_token,
             token_id,
             kind="magic",
             user_id=user_id,
@@ -713,7 +715,9 @@ def create_accounts_auth_router(
             return RedirectResponse(url=f"{config.base_url}/login?magic=missing", status_code=302)
 
         now = int(time.time())
-        token = account_store.redeem_token(token_id, kind="magic", now_epoch_seconds=now)
+        token = await asyncio.to_thread(
+            account_store.redeem_token, token_id, kind="magic", now_epoch_seconds=now
+        )
         if token is None or token.user_id is None:
             return RedirectResponse(url=f"{config.base_url}/login?magic=expired", status_code=302)
 
@@ -725,9 +729,9 @@ def create_accounts_auth_router(
         if token.account_generation is not None:
             bind_account_authority(token.user_id, token.account_generation)
 
-        account_store.mark_logged_in(token.user_id, now)
+        await asyncio.to_thread(account_store.mark_logged_in, token.user_id, now)
         # Admin list applies on magic-link sign-in too (additive).
-        promote_if_listed(admin_list, account_store, token.user_id)
+        await asyncio.to_thread(promote_if_listed, admin_list, account_store, token.user_id)
         session_jwt = mint_session_cookie(
             user_id=token.user_id,
             cookie_secret=config.cookie_secret,
@@ -755,7 +759,7 @@ def create_accounts_auth_router(
         if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
-        users = account_store.list_users()
+        users = await asyncio.to_thread(account_store.list_users)
         return JSONResponse(
             status_code=200,
             content={
@@ -801,9 +805,14 @@ def create_accounts_auth_router(
         persistent = getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
         owned_task_ids: list[str] = []
         if scheduled_task_store is not None and scheduler is not None and not persistent:
-            owned_task_ids = [t.id for t in scheduled_task_store.list(owner_user_id=user_id)]
+            owned_task_ids = [
+                t.id
+                for t in (
+                    await asyncio.to_thread(scheduled_task_store.list, owner_user_id=user_id)
+                )
+            ]
 
-        result = account_store.delete_user(user_id)
+        result = await asyncio.to_thread(account_store.delete_user, user_id)
         if result is None:
             return JSONResponse(status_code=404, content={"error": "not found"})
         if result is False:
@@ -841,8 +850,11 @@ def create_accounts_auth_router(
 
         new_password = secrets.token_urlsafe(16)
         with target_account_scope(user_id, user.account_generation):
-            generation = account_store.update_password(
-                user_id, hash_password(new_password), revoke_sessions=True
+            generation = await asyncio.to_thread(
+                account_store.update_password,
+                user_id,
+                hash_password(new_password),
+                revoke_sessions=True,
             )
         auth_provider.revoke_user_sessions(user_id)
         _logger.info(
@@ -886,8 +898,11 @@ def create_accounts_auth_router(
         except InvalidPasswordError:
             return JSONResponse(status_code=401, content={"error": "old password incorrect"})
 
-        generation = account_store.update_password(
-            user_id, hash_password(body.new_password), revoke_sessions=True
+        generation = await asyncio.to_thread(
+            account_store.update_password,
+            user_id,
+            hash_password(body.new_password),
+            revoke_sessions=True,
         )
         auth_provider.revoke_user_sessions(user_id)
         _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))

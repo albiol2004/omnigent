@@ -2154,6 +2154,7 @@ def _scripted_client(
     *,
     script: list[tuple[str, float]],
     monkeypatch: pytest.MonkeyPatch,
+    sleep_advances_clock: bool = False,
 ) -> type:
     """Build an httpx.Client stub whose POSTs fail per a scripted plan.
 
@@ -2175,9 +2176,15 @@ def _scripted_client(
     """
     clock = {"t": 0.0}
     calls: list[str] = []
+    call_times: list[float] = []
 
     monkeypatch.setattr(claude_native_hook.time, "monotonic", lambda: clock["t"])
-    monkeypatch.setattr(claude_native_hook.time, "sleep", lambda _s: None)
+
+    def sleep(seconds: float) -> None:
+        if sleep_advances_clock:
+            clock["t"] += seconds
+
+    monkeypatch.setattr(claude_native_hook.time, "sleep", sleep)
 
     class _ScriptedClient:
         calls: list[str] = []
@@ -2195,6 +2202,7 @@ def _scripted_client(
             del json
             i = len(calls)
             calls.append(url)
+            call_times.append(clock["t"])
             kind, held_s = script[i] if i < len(script) else script[-1]
             clock["t"] += held_s  # this attempt "took" held_s before failing
             req = httpx.Request("POST", url)
@@ -2209,6 +2217,8 @@ def _scripted_client(
             raise AssertionError(f"unknown scripted kind {kind!r}")
 
     _ScriptedClient.calls = calls
+    _ScriptedClient.call_times = call_times
+    _ScriptedClient.clock = clock
     return _ScriptedClient
 
 
@@ -2277,7 +2287,7 @@ def test_reattach_rides_out_a_brief_5xx_outage(monkeypatch: pytest.MonkeyPatch) 
     )
 
     assert resp is not None and resp.status_code == 200
-    assert client.calls[-1] >= 11 * 60, "the last retry must land after an 11-minute outage"
+    assert client.call_times[-1] >= 11 * 60, "the last retry must land after an 11-minute outage"
 
 
 def test_reattach_5xx_retries_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:

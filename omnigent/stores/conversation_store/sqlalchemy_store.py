@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterator, Mapping
@@ -5936,6 +5937,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """
+        # A subtree delete can hold SQLite's write lock for a while (or wait out
+        # another writer's busy timeout); keep that off the event loop.
+        return await asyncio.to_thread(self._delete_conversation_blocking, conversation_id)
+
+    def _delete_conversation_blocking(self, conversation_id: str) -> bool:
+        """Synchronous body of :meth:`delete_conversation`."""
         # AP rows are deleted first so the conversation is immediately unreachable;
         # Omnigent-side rows (metadata/comments/policies/permissions) are cleaned up
         # second. A failure of the second transaction leaves orphaned Omnigent rows

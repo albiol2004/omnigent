@@ -17,6 +17,7 @@ import re
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import event, text
@@ -314,9 +315,39 @@ class TestFtsHelpers:
                 "aacdf565fffe01a05b5f40d6c4ac83d7",
                 "also searchable",
             )
+            # A stale sidecar row (an older binary reused this rowid) claims the
+            # bystander's FTS row for the deleted conversation; it must survive.
+            session.execute(
+                text(
+                    "UPDATE conversation_items_fts_rowids "
+                    "SET conversation_id = '553a265445caf1cdb034abe0b449485d' "
+                    "WHERE fts_rowid = (SELECT rowid FROM conversation_items_fts "
+                    "WHERE item_id = '0917d69fc9d16f420210e37ed3ef5f31')"
+                )
+            )
 
-        with managed() as session:
-            delete_fts_by_conversation(session, "553a265445caf1cdb034abe0b449485d")
+        fts_statements: list[tuple[str, Any]] = []
+
+        def capture(_conn, _cursor, statement, parameters, _context, _many) -> None:
+            if statement.startswith("DELETE FROM conversation_items_fts "):
+                fts_statements.append((statement, parameters))
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with managed() as session:
+                delete_fts_by_conversation(session, "553a265445caf1cdb034abe0b449485d")
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+        # FTS5 reports every access as "SCAN ... VIRTUAL TABLE INDEX n:<idxStr>";
+        # an empty idxStr means no rowid/MATCH constraint, i.e. a full-table scan.
+        assert len(fts_statements) == 1
+        statement, parameters = fts_statements[0]
+        with engine.connect() as conn:
+            plan = conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters).fetchall()
+        fts_steps = [row[3] for row in plan if "conversation_items_fts VIRTUAL TABLE" in row[3]]
+        assert fts_steps
+        assert all(not re.search(r"INDEX \d+:$", step) for step in fts_steps), plan
 
         with managed() as session:
             deleted = session.execute(
@@ -334,6 +365,32 @@ class TestFtsHelpers:
                 )
             ).fetchall()
             assert len(kept) == 1
+
+    def test_ensure_fts_table_indexes_rows_written_before_the_rowid_table(
+        self, db_uri: str
+    ) -> None:
+        """Catches an upgrade that skips the backfill: deleted text would stay searchable."""
+        engine = get_or_create_engine(db_uri)
+        if engine.dialect.name != "sqlite":
+            pytest.skip("FTS5 virtual table is SQLite-only; no-op on other backends")
+        ensure_fts_table(engine)
+        with engine.begin() as conn:  # a database indexed before the rowid table existed
+            conn.execute(text("DROP TABLE conversation_items_fts_rowids"))
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts (item_id, conversation_id, search_text) "
+                    "VALUES ('a1', 'c1', 'old text'), ('a2', 'c2', 'old text')"
+                )
+            )
+        ensure_fts_table(engine)
+        managed = make_managed_session_maker(engine)
+        with managed() as session:
+            delete_fts_by_conversation(session, "c1")
+        with engine.connect() as conn:
+            remaining = conn.execute(
+                text("SELECT item_id FROM conversation_items_fts WHERE search_text MATCH 'old'")
+            ).fetchall()
+        assert [row[0] for row in remaining] == ["a2"]
 
 
 # ── Timestamp helpers ─────────────────────────────────

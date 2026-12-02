@@ -926,6 +926,13 @@ class ChildSessionSummary(BaseModel):
         ``RoutingDecisionData.decision_id``. Read from the child's
         ``omnigent.routing.decision_id`` label, stamped when routing pins
         the model. ``None`` when the child was not routed.
+    :param harness: Canonical harness the child runs, e.g. ``"claude-native"``;
+        same resolution and semantics as :attr:`SessionListItem.harness`.
+    :param llm_model: Model the child is actually on; same precedence as
+        :attr:`SessionListItem.llm_model` (harness report, inference binding,
+        then spec model).
+    :param model_override: The child's pinned model, same as
+        :attr:`SessionListItem.model_override`.
     """
 
     id: str
@@ -949,6 +956,9 @@ class ChildSessionSummary(BaseModel):
     pending_elicitations_count: int = 0
     routed_model: str | None = None
     routing_decision_id: str | None = None
+    harness: str | None = None
+    llm_model: str | None = None
+    model_override: str | None = None
 
 
 # ── Responses ───────────────────────────────────────────────────

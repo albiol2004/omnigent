@@ -352,6 +352,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _seed_missing_title_from_user_message,
     _session_display_model,
+    _session_model_metadata_batch,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -12743,6 +12744,8 @@ async def _child_session_summaries_from_conversations(
     children: list[Conversation],
     parent_session_id: str,
     conv_store: ConversationStore,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> list[ChildSessionSummary]:
     """
     Build child summaries with one batched message-preview lookup.
@@ -12758,6 +12761,9 @@ async def _child_session_summaries_from_conversations(
         ``list_conversations(kind="sub_agent")``.
     :param parent_session_id: Parent session id, e.g. ``"conv_parent987"``.
     :param conv_store: Conversation store used for the batched message read.
+    :param agent_store: Store for the batched harness/model resolution;
+        the runtime global when ``None``.
+    :param agent_cache: Spec cache; the runtime global when ``None``.
     :returns: One :class:`ChildSessionSummary` per input child, preserving
         input order.
     """
@@ -12773,11 +12779,16 @@ async def _child_session_summaries_from_conversations(
         child_id: _latest_message_preview(message_items)
         for child_id, message_items in message_items_by_child.items()
     }
+    _, harnesses_by_id, spec_models_by_id = await asyncio.to_thread(
+        _session_model_metadata_batch, children, agent_store, agent_cache
+    )
     return [
         _child_session_summary_from_conversation(
             child,
             parent_session_id,
             previews.get(child.id),
+            harness=harnesses_by_id.get(child.id),
+            spec_model=spec_models_by_id.get(child.id),
         )
         for child in children
     ]

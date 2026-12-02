@@ -2650,3 +2650,62 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()["side_chat_settings_supported"] is True
     assert recovered.json()["reasoning_effort"] == "low"
+
+
+# ── Provider fields parity with the session list ─────────
+
+
+async def test_child_sessions_model_fields_match_session_list_row(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    ``harness`` / ``llm_model`` / ``model_override`` on a child row equal the
+    same session's ``/v1/sessions`` list row.
+
+    Catches the child summary dropping provider identity (the sub-agents pane
+    would render no provider mark) or resolving it by different rules than
+    the list: spec model, a pinned override, and a harness-reported model.
+    """
+    agent = await create_test_agent(
+        client, name="parity-agent", executor={"model": "spec-model-x"}
+    )
+    parent = (await client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    store = SqlAlchemyConversationStore(db_uri)
+    spec_child = _seed_child(
+        conv_store=store, parent_id=parent["id"], title="tool:spec", agent_id=agent["id"]
+    )
+    pinned_child = store.create_conversation(
+        kind="sub_agent",
+        title="tool:pinned",
+        parent_conversation_id=parent["id"],
+        agent_id=agent["id"],
+        model_override="pinned-model-y",
+    )
+    reported_child = store.create_conversation(
+        kind="sub_agent",
+        title="tool:reported",
+        parent_conversation_id=parent["id"],
+        agent_id=agent["id"],
+        harness_override="claude-native",
+    )
+    store.update_conversation(reported_child.id, reported_model="claude-opus-4-8[1m]")
+
+    children = (await client.get(f"/v1/sessions/{parent['id']}/child_sessions")).json()["data"]
+    listed = (await client.get("/v1/sessions?kind=sub_agent&limit=1000")).json()["data"]
+    child_by_id = {row["id"]: row for row in children}
+    list_by_id = {row["id"]: row for row in listed}
+
+    for conv in (spec_child, pinned_child, reported_child):
+        for field in ("harness", "llm_model", "model_override"):
+            assert child_by_id[conv.id].get(field) == list_by_id[conv.id].get(field), (
+                conv.title,
+                field,
+            )
+    # Pin the expected values so parity cannot hold vacuously on all-None.
+    assert child_by_id[spec_child.id]["llm_model"] == "spec-model-x"
+    assert child_by_id[spec_child.id]["model_override"] is None
+    assert child_by_id[spec_child.id]["harness"] == "claude-sdk"
+    assert child_by_id[pinned_child.id]["model_override"] == "pinned-model-y"
+    assert child_by_id[reported_child.id]["harness"] == "claude-native"
+    assert child_by_id[reported_child.id]["llm_model"] == "claude-opus-4-8[1m]"

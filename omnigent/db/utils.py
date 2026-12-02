@@ -1442,17 +1442,22 @@ def trigram_candidate_conversation_ids(query: str) -> Select[tuple[bytes]]:
     Subquery of conversation ids (as BLOB ids) whose items may contain *query*.
 
     A superset of the substring matches: callers keep their exact predicate on
-    the narrowed set. *query* is quoted as one FTS5 string literal (inner
-    quotes doubled), so operators like ``OR``, ``*``, ``:`` and ``NEAR`` are
-    plain text. Callers must first check :func:`trigram_index_ready` and that
-    *query* has at least 3 characters.
+    the narrowed set. Neither the original text nor Python's ``lower()`` form
+    is guaranteed to fold like the indexed text (``lower()`` can split ``İ``
+    into two characters; the tokenizer's fold differs), so both are matched,
+    OR-ed. Each is quoted as one FTS5 string literal (inner quotes doubled), so
+    operators like ``*``, ``:`` and ``NEAR`` in the user text are plain text.
+    Callers must first check :func:`trigram_index_ready` and that *query* has
+    at least 3 characters (original and lowered).
 
-    :param query: Already-lowercased user text, e.g. ``'"foo" OR bar*'``.
+    :param query: The user's original text, e.g. ``'"foo" OR bar*'``.
     :returns: A ``SELECT`` usable inside ``conversations.id IN (...)``.
     """
     sidecar = table(_FTS_ROWID_TABLE, column("fts_rowid"), column("conversation_id"))
     trigram = table(_FTS_TRIGRAM_TABLE, column("rowid"))
-    phrase = '"' + query.replace('"', '""') + '"'
+    phrase = " OR ".join(
+        '"' + variant.replace('"', '""') + '"' for variant in dict.fromkeys((query, query.lower()))
+    )
     return select(func.unhex(sidecar.c.conversation_id)).where(
         sidecar.c.fts_rowid.in_(
             select(trigram.c.rowid).where(literal_column(_FTS_TRIGRAM_TABLE).op("MATCH")(phrase))

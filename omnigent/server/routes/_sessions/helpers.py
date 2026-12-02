@@ -1744,9 +1744,12 @@ def _publish_input_consumed(
         data=SessionInputConsumedPayload(
             item_id=item.id,
             type=item.type,
-            data=item.data.model_dump() if item.data is not None else {},
+            data=item.data.model_dump(exclude={"client_stable_id"})
+            if item.data is not None
+            else {},
             created_by=item.created_by,
             cleared_pending_id=cleared_pending_id,
+            stable_id=(item.data.client_stable_id if isinstance(item.data, MessageData) else None),
         ),
     )
     session_stream.publish(session_id, event.model_dump())
@@ -3542,6 +3545,9 @@ def _parse_external_conversation_item(
         ) from exc
     if message_id is not None and isinstance(data, MessageData) and data.role == "assistant":
         data = data.model_copy(update={"stream_message_id": message_id})
+    if isinstance(data, MessageData) and data.client_stable_id is not None:
+        # Only the server links a mirror to the send it delivered.
+        data = data.model_copy(update={"client_stable_id": None})
     if isinstance(data, ErrorData):
         data = _diagnose_external_error(data)
     return NewConversationItem(
@@ -7817,6 +7823,9 @@ def _build_new_item(
         ) from exc
     if isinstance(data, MessageData) and data.role == "user" and not data.is_meta:
         data = data.model_copy(update={"user_authored": True})
+    if isinstance(data, MessageData) and data.client_stable_id is not None:
+        # Only the server links an item to the send it delivered.
+        data = data.model_copy(update={"client_stable_id": None})
     return NewConversationItem(
         type=body.type,
         response_id=response_id,

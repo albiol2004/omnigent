@@ -4174,7 +4174,7 @@
         "type": "object"
       },
       "MessageData": {
-        "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
+        "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.\n- `client_stable_id` \u2014 The web client's `stable_id` for the send this user message delivered; serialized to clients as `stable_id`.",
         "properties": {
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
@@ -4228,6 +4228,17 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stable Id"
           },
           "startup_options": {
             "anyOf": [
@@ -7165,6 +7176,19 @@
             "title": "Item Id",
             "type": "string"
           },
+          "stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The sender's client `stable_id` when this item is the delivered copy of that send, as `GET /items` shows it; else `None`.",
+            "title": "Stable Id"
+          },
           "type": {
             "description": "The item type discriminator \u2014 `\"message\"` for user messages, `\"function_call_output\"` for tool results, etc. Mirrors `omnigent.server.schemas.SessionEventInput`'s `type` field.",
             "title": "Type",
@@ -7177,6 +7201,52 @@
           "data"
         ],
         "title": "SessionInputConsumedPayload",
+        "type": "object"
+      },
+      "SessionInputStatus": {
+        "description": "Delivery status of a native-terminal message sent under a client `stable_id`.\n\n`queued` moves once to `delivered`, `undelivered` (proven not\ndelivered, e.g. the session was deleted or the agent refused it) or\n`unconfirmed` (delivery cannot be proven either way). Either of the last\ntwo may later become `delivered` once, when the transcript proves it.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A short sentence for people; present only when the status is `undelivered` or `unconfirmed`.",
+            "title": "Reason"
+          },
+          "stable_id": {
+            "description": "The client's 32-hex message id.",
+            "title": "Stable Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "`\"queued\"`, `\"delivered\"`, `\"undelivered\"` or `\"unconfirmed\"`.",
+            "enum": [
+              "queued",
+              "delivered",
+              "undelivered",
+              "unconfirmed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "Epoch seconds of the last status change.",
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stable_id",
+          "status",
+          "updated_at"
+        ],
+        "title": "SessionInputStatus",
         "type": "object"
       },
       "SessionInterruptedEvent": {
@@ -15881,6 +15951,60 @@
         "summary": "Update Comment",
         "tags": [
           "comments"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/inputs/{stable_id}": {
+      "get": {
+        "description": "Report the delivery status of a message sent under a client `stable_id`.\n\nLets a sender whose POST acknowledgement was lost settle the send.\n\n**Returns:** The input's `SessionInputStatus`; `reason` only when `undelivered` or `unconfirmed`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 without READ on the session; 404 when the session or the id is unknown, the send was refused before reaching the agent, or its settled row was pruned after retention.",
+        "operationId": "get_session_input_status_v1_sessions__session_id__inputs__stable_id__get",
+        "parameters": [
+          {
+            "description": "Session the message was sent to.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The client's 32-hex message id.",
+            "in": "path",
+            "name": "stable_id",
+            "required": true,
+            "schema": {
+              "title": "Stable Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInputStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Input Status",
+        "tags": [
+          "sessions"
         ]
       }
     },

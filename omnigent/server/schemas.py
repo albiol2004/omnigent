@@ -3905,6 +3905,28 @@ class SessionModelOptionsEvent(_SSEEventBase):
     conversation_id: str
 
 
+class SessionInputStatus(BaseModel):
+    """
+    Delivery status of a native-terminal message sent under a client ``stable_id``.
+
+    ``queued`` moves once to ``delivered``, ``undelivered`` (proven not
+    delivered, e.g. the session was deleted or the agent refused it) or
+    ``unconfirmed`` (delivery cannot be proven either way). Either of the last
+    two may later become ``delivered`` once, when the transcript proves it.
+
+    :param stable_id: The client's 32-hex message id.
+    :param status: ``"queued"``, ``"delivered"``, ``"undelivered"`` or ``"unconfirmed"``.
+    :param updated_at: Epoch seconds of the last status change.
+    :param reason: A short sentence for people; present only when the status is
+        ``undelivered`` or ``unconfirmed``.
+    """
+
+    stable_id: str
+    status: Literal["queued", "delivered", "undelivered", "unconfirmed"]
+    updated_at: int
+    reason: str | None = None
+
+
 class SessionInputConsumedPayload(BaseModel):
     """
     Inner payload of a :class:`SessionInputConsumedEvent`.
@@ -3935,6 +3957,8 @@ class SessionInputConsumedPayload(BaseModel):
         client drop the matching optimistic bubble by id instead of
         by position. ``None`` for non-native messages and for messages
         that matched no pending entry (e.g. typed directly in the TUI).
+    :param stable_id: The sender's client ``stable_id`` when this item is the
+        delivered copy of that send, as ``GET /items`` shows it; else ``None``.
     """
 
     item_id: str
@@ -3944,6 +3968,7 @@ class SessionInputConsumedPayload(BaseModel):
     data: dict[str, Any]
     created_by: str | None = None
     cleared_pending_id: str | None = None
+    stable_id: str | None = None
 
     model_config = ConfigDict(extra="ignore")
 

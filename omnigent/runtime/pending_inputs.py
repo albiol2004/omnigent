@@ -75,8 +75,10 @@ Limitations (identical to :mod:`pending_elicitations`):
   slice. Session events are already process-affine (``session_stream``
   is in-process with no replay, and a session's runner relay + SSE
   subscribers live on one process), so this rides the same affinity.
-* Ordinary native entries do not survive a server restart. Durable startup
-  entries are restored from conversation items when a transcript arrives.
+* The index itself does not survive a server restart. Entries sent with a
+  ``stable_id`` are also kept by :mod:`omnigent.server.durable_inputs`, which
+  restores them here (without forwarding again) and records their outcome;
+  durable startup entries are restored from conversation items.
 * At most :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries per
   conversation; :func:`record` evicts the oldest unheld entries beyond that
   and never the entry it just recorded. Entries a persist in progress has
@@ -250,6 +252,7 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
+    durable: bool = False
 
 
 @dataclass
@@ -320,6 +323,7 @@ class _Entry:
     held: bool = False
     uncertain: bool = False
     interrupted: bool = False
+    durable: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
     last_delivery_stage: str = "server_queued"
@@ -352,7 +356,12 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     entries = _pending.get(conversation_id)
     if entries is None:
         return
-    stale = [pid for pid, entry in entries.items() if now - entry.created_at > _TTL_S]
+    # A durable entry's row bounds its life, so a long turn cannot age it out here.
+    stale = [
+        pid
+        for pid, entry in entries.items()
+        if not entry.durable and now - entry.created_at > _TTL_S
+    ]
     for pid in stale:
         entries.pop(pid, None)
     if not entries:
@@ -376,6 +385,8 @@ def record(
     stable_id: str | None = None,
     *,
     background_titles_enabled: bool = True,
+    durable: bool = False,
+    uncertain: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -399,6 +410,11 @@ def record(
         directly as the persisted item's id so the store-level append is
         idempotent across client retries. ``None`` for clients that do not
         send one.
+    :param durable: The message also has a durable row
+        (:mod:`omnigent.server.durable_inputs`) that settles it, so the TTL
+        does not evict it.
+    :param uncertain: Restored with the uncertainty its durable row kept (see
+        :func:`mark_uncertain`).
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -422,6 +438,8 @@ def record(
             created_by=created_by,
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            durable=durable,
+            uncertain=uncertain,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -697,7 +715,7 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         return _drained_input(entry)
 
 
-def mark_uncertain(conversation_id: str) -> None:
+def mark_uncertain(conversation_id: str) -> list[str]:
     """
     Flag every queued, unheld entry as possibly already mirrored.
 
@@ -708,11 +726,16 @@ def mark_uncertain(conversation_id: str) -> None:
     jumps over them drains them as ``uncertain`` instead of ``skipped``.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: The ``stable_id`` of each flagged durable entry, for its row.
     """
+    flagged: list[str] = []
     with _lock:
         for entry in _pending.get(conversation_id, {}).values():
             if not entry.held:
                 entry.uncertain = True
+                if entry.durable and entry.stable_id is not None:
+                    flagged.append(entry.stable_id)
+    return flagged
 
 
 def pending_ids(conversation_id: str) -> list[str]:
@@ -735,7 +758,7 @@ def pending_ids(conversation_id: str) -> list[str]:
         ]
 
 
-def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
+def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> list[str]:
     """
     Flag entries the person cancelled by interrupting the session's turn.
 
@@ -749,13 +772,18 @@ def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param ids: Ids read with :func:`pending_ids` before the interrupt was
         forwarded, e.g. ``["pending_a1b2c3"]``.
+    :returns: The ``stable_id`` of each flagged durable entry, for its row.
     """
+    flagged: list[str] = []
     with _lock:
         entries = _pending.get(conversation_id, {})
         for pending_id in ids:
             entry = entries.get(pending_id)
             if entry is not None and not entry.held:
                 entry.interrupted = True
+                if entry.durable and entry.stable_id is not None:
+                    flagged.append(entry.stable_id)
+    return flagged
 
 
 def restore(conversation_id: str, drained: DrainedInput) -> None:
@@ -786,6 +814,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
         uncertain=drained.uncertain,
+        durable=drained.durable,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
         delivery_attempt_id=drained.delivery_attempt_id,
         last_delivery_stage=drained.last_delivery_stage,
@@ -1002,6 +1031,25 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ]
 
 
+def content_matches_mirror(content: list[dict[str, Any]], text: str) -> bool:
+    """
+    Whether a mirrored transcript text is the queued ``content``, as the drain matches.
+
+    Whitespace is collapsed, and the executor's attachment marker lines (one per
+    file block in ``content``) are dropped from the mirror first.
+    """
+    queued = _collapse_whitespace(_content_text(content))
+    if not queued:
+        return False
+    mirrored = _collapse_whitespace(text)
+    if mirrored == queued:
+        return True
+    attachments = _attachment_count(content)
+    return attachments > 0 and (
+        _collapse_whitespace(_strip_generated_markers(text, attachments)) == queued
+    )
+
+
 def _drained_input(entry: _Entry) -> DrainedInput:
     """Copy a pending entry into the public drained shape."""
     return DrainedInput(
@@ -1012,6 +1060,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
         uncertain=entry.uncertain,
+        durable=entry.durable,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
         delivery_attempt_id=entry.delivery_attempt_id,
         last_delivery_stage=entry.last_delivery_stage,

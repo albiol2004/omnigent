@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -10,7 +12,9 @@ from fastapi import (
     Request,
 )
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import durable_inputs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -43,6 +47,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ChildSessionList,
     PaginatedList,
+    SessionInputStatus,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -113,6 +118,54 @@ def register_items_routes(
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    # ── GET /sessions/{session_id}/inputs/{stable_id} ────────────
+
+    @router.get(
+        "/sessions/{session_id}/inputs/{stable_id}",
+        response_model=SessionInputStatus,
+        response_model_exclude_none=True,
+    )
+    async def get_session_input_status(
+        request: Request, session_id: str, stable_id: str
+    ) -> SessionInputStatus:
+        """
+        Report the delivery status of a message sent under a client ``stable_id``.
+
+        Lets a sender whose POST acknowledgement was lost settle the send.
+
+        :param session_id: Session the message was sent to.
+        :param stable_id: The client's 32-hex message id.
+        :returns: The input's :class:`SessionInputStatus`; ``reason`` only when
+            ``undelivered`` or ``unconfirmed``.
+        :raises OmnigentError: 403 without READ on the session; 404 when the
+            session or the id is unknown, the send was refused before reaching
+            the agent, or its settled row was pruned after retention.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        access = await _require_access_and_level(
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        )
+        if access.conversation is None:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is None:
+                raise _session_not_found()
+        status = None
+        if re.fullmatch(r"[0-9a-f]{32}", stable_id):
+            durable = durable_inputs.for_store(conversation_store)
+            status = (
+                await durable.status(session_id, stable_id)
+                if durable is not None
+                else await durable_inputs.status_from_history(
+                    conversation_store, session_id, stable_id
+                )
+            )
+        if status is None:
+            raise OmnigentError(
+                f"No input {stable_id!r} was sent to this session",
+                code=ErrorCode.NOT_FOUND,
+            )
+        return SessionInputStatus(**status)
 
     # ── GET /sessions/{session_id}/child_sessions ────────────────
 

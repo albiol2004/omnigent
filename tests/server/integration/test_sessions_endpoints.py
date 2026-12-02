@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -854,6 +855,483 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
         finally:
             for pending in pending_inputs.snapshot_for(session_id):
                 pending_inputs.resolve(session_id, pending["pending_id"])
+
+
+@dataclass
+class _NativeRunner:
+    """A stub runner that records forwards and answers message forwards with ``statuses``."""
+
+    session_id: str
+    forwarded: list[httpx.Request]
+    statuses: list[int]
+
+    def message_forwards(self) -> int:
+        return sum(1 for request in self.forwarded if request.url.path.endswith("/events"))
+
+
+@asynccontextmanager
+async def _native_session_with_runner(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_NativeRunner]:
+    """A claude-native session whose runner accepts every forward unless told otherwise."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+
+    pending_inputs.reset_for_tests()
+    forwarded: list[httpx.Request] = []
+    statuses: list[int] = []
+
+    def _runner(request: httpx.Request) -> httpx.Response:
+        forwarded.append(request)
+        status = statuses.pop(0) if statuses and request.url.path.endswith("/events") else 202
+        return httpx.Response(status, json={})
+
+    monkeypatch.setattr(
+        sessions_module,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=None)),
+    )
+    monkeypatch.setattr(
+        sessions_module, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_runner), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.orchestration._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        agent = await create_test_agent(client, name="claude-native-ui")
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "labels": {
+                    "omnigent.ui": "terminal",
+                    "omnigent.wrapper": "claude-code-native-ui",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        try:
+            yield _NativeRunner(created.json()["id"], forwarded, statuses)
+        finally:
+            pending_inputs.reset_for_tests()
+
+
+def _native_message(text: str, stable_id: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "stable_id": stable_id,
+        },
+    }
+
+
+def _transcript_mirror(tmp_path: Path, text: str) -> dict[str, Any]:
+    """The event the claude-native forwarder posts for one user transcript record."""
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+    from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
+
+    transcript = tmp_path / f"transcript-{uuid.uuid4().hex}.jsonl"
+    record = {
+        "uuid": uuid.uuid4().hex,
+        "type": "user",
+        "message": {"role": "user", "content": text},
+    }
+    transcript.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    [parsed] = read_transcript_items_since(transcript, 0, agent_name="Claude")[2]
+    event = _external_conversation_item_event(parsed)
+    assert event["data"]["source_id"]
+    return event
+
+
+class _Clocks:
+    """Wall clock for durable expiry and monotonic clock for the in-memory queue TTL."""
+
+    def __init__(self, app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        from omnigent.runtime import pending_inputs
+
+        self.wall = time.time()
+        self.monotonic = 0.0
+        monkeypatch.setattr(app.state.durable_native_inputs, "clock", lambda: self.wall)
+        monkeypatch.setattr(pending_inputs, "_now", lambda: self.monotonic)
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.monotonic += seconds
+
+
+def _restarted_app(db_uri: str, tmp_path: Path) -> Any:
+    """A fresh app on the same database, as after a server restart (memory queue reset)."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    pending_inputs.reset_for_tests()
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(
+            artifact_store=artifact_store, cache_dir=tmp_path / f"cache-{uuid.uuid4().hex}"
+        ),
+    )
+
+
+async def _input_status(client: httpx.AsyncClient, session_id: str, stable_id: str) -> Any:
+    response = await client.get(f"/v1/sessions/{session_id}/inputs/{stable_id}")
+    return response.json() if response.status_code == 200 else response.status_code
+
+
+async def _user_messages(client: httpx.AsyncClient, session_id: str) -> list[dict[str, Any]]:
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    return [item for item in items if item["type"] == "message" and item["role"] == "user"]
+
+
+async def test_native_message_queued_before_restart_is_delivered_once(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A native message queued before a server restart keeps its stable id across it.
+
+    Catches the in-memory-only queue: after a restart the transcript mirror lost
+    the sender's stable id (the sender could never recognize its send), a resend
+    of the same stable id was forwarded to the agent a second time, and nothing
+    could say whether the message had been delivered.
+    """
+    from omnigent.runtime import pending_inputs
+
+    stable_id = "5e" * 16
+    text = "rebase the release branch"
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        sent = await client.post(
+            f"/v1/sessions/{session_id}/events", json=_native_message(text, stable_id)
+        )
+        assert sent.status_code == 202, sent.text
+        assert runner.message_forwards() == 1
+        assert (await _input_status(client, session_id, stable_id))["status"] == "queued"
+
+        # Restart: the in-memory queue is gone; fresh app and stores share the database.
+        restarted = _restarted_app(db_uri, tmp_path)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=restarted), base_url="http://test"
+        ) as after_restart:
+            events = f"/v1/sessions/{session_id}/events"
+            # A client whose acknowledgement was lost resends; the agent already has it.
+            resent = await after_restart.post(events, json=_native_message(text, stable_id))
+            assert resent.status_code == 202, resent.text
+            assert resent.json()["pending_id"] == sent.json()["pending_id"]
+            assert runner.message_forwards() == 1
+
+            mirrored = await after_restart.post(events, json=_transcript_mirror(tmp_path, text))
+            assert mirrored.status_code == 202, mirrored.text
+            [message] = await _user_messages(after_restart, session_id)
+            assert message["stable_id"] == stable_id
+            delivered = await _input_status(after_restart, session_id, stable_id)
+            assert delivered["status"] == "delivered"
+            assert "reason" not in delivered
+
+            # A resend after delivery is answered without reaching the agent again.
+            late = await after_restart.post(events, json=_native_message(text, stable_id))
+            assert late.status_code == 202, late.text
+            assert runner.message_forwards() == 1
+            assert pending_inputs.snapshot_for(session_id) == []
+
+
+async def test_native_message_queued_behind_a_long_turn_is_matched_to_its_own_mirror(
+    client: httpx.AsyncClient,
+    app: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message queued for longer than the in-memory TTL still settles by its own text.
+
+    Catches the TTL evicting a durable entry during a long turn: a page reload
+    dropped X from the queue, X's mirror then drained the later Y by position
+    (Y read as delivered while still waiting) and X expired as undelivered.
+    """
+    clocks = _Clocks(app, monkeypatch)
+    first, second = "aa" * 16, "bb" * 16
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        events = f"/v1/sessions/{session_id}/events"
+        sent = await client.post(events, json=_native_message("refactor the parser", first))
+        assert sent.status_code == 202, sent.text
+        clocks.advance(11 * 60)  # the agent is busy with a long turn
+        sent = await client.post(events, json=_native_message("also add tests", second))
+        assert sent.status_code == 202, sent.text
+        snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()  # a page reload
+        assert len(snapshot["pending_inputs"]) == 2
+
+        mirrored = await client.post(
+            events, json=_transcript_mirror(tmp_path, "refactor the parser")
+        )
+        assert mirrored.status_code == 202, mirrored.text
+
+        assert (await _input_status(client, session_id, first))["status"] == "delivered"
+        assert (await _input_status(client, session_id, second))["status"] == "queued"
+        [message] = await _user_messages(client, session_id)
+        assert message["stable_id"] == first
+
+
+async def test_native_message_status_needs_proof_before_settling(
+    client: httpx.AsyncClient,
+    app: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A queued message settles by age only after the session idled, and then as unconfirmed.
+
+    Catches messages settled by age alone: during a turn longer than the max
+    age, or when history already shows the message arrived; and an idle
+    expiry reported as undelivered, which tells Suite the agent never got it
+    when nothing proves that, so the user sent it twice.
+    """
+    from omnigent.runtime import pending_inputs
+
+    clocks = _Clocks(app, monkeypatch)
+    durable = app.state.durable_native_inputs
+    max_age = durable.max_queued_age_s
+    long_turn, mirrored_elsewhere, never_picked_up = "1a" * 16, "2b" * 16, "3c" * 16
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        events = f"/v1/sessions/{session_id}/events"
+        # A mirror the in-memory queue never matched (another replica took it) is
+        # still found in history before the message could be called lost.
+        sent = await client.post(
+            events, json=_native_message("check the logs", mirrored_elsewhere)
+        )
+        assert sent.status_code == 202, sent.text
+        pending_inputs.reset_for_tests()
+        mirrored = await client.post(events, json=_transcript_mirror(tmp_path, "check the logs"))
+        assert mirrored.status_code == 202, mirrored.text
+        sent = await client.post(events, json=_native_message("ship it", never_picked_up))
+        assert sent.status_code == 202, sent.text
+        clocks.advance(max_age - 60)
+        assert (await _input_status(client, session_id, never_picked_up))["status"] == "queued"
+        clocks.advance(120)
+        assert (await _input_status(client, session_id, mirrored_elsewhere))["status"] == (
+            "delivered"
+        )
+        lost = await _input_status(client, session_id, never_picked_up)
+        assert lost["status"] == "unconfirmed"
+        assert "couldn't confirm" in lost["reason"]
+        items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item.get("message") for item in items if item["type"] == "error"] == [
+            lost["reason"]
+        ]
+        # Unconfirmed is final: the same message is refused, never forwarded later.
+        forwards = runner.message_forwards()
+        retried = await client.post(events, json=_native_message("ship it", never_picked_up))
+        assert retried.status_code == 409, retried.text
+        assert runner.message_forwards() == forwards
+
+        # A turn running past the max age keeps its queued message queued.
+        sent = await client.post(events, json=_native_message("long one", long_turn))
+        assert sent.status_code == 202, sent.text
+        await asyncio.to_thread(
+            durable.conversations.set_session_live_status, session_id, "running"
+        )
+        clocks.advance(max_age + 60)
+        assert (await _input_status(client, session_id, long_turn))["status"] == "queued"
+        mirrored = await client.post(events, json=_transcript_mirror(tmp_path, "long one"))
+        assert mirrored.status_code == 202, mirrored.text
+        assert (await _input_status(client, session_id, long_turn))["status"] == "delivered"
+
+
+async def test_native_input_status_reports_each_outcome(
+    client: httpx.AsyncClient,
+    app: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    ``GET /sessions/{id}/inputs/{stable_id}`` settles every native send.
+
+    Catches a send whose fate could not be read back: an unknown id that looked
+    queued, a refused forward that kept its id busy, an ambiguous failure that
+    freed the id so the retry ran the prompt twice, a different body silently
+    swallowed under a queued id, an archived session's message called
+    undelivered while Undo could still keep the agent running, and a pruned
+    id answered by scanning history.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    clocks = _Clocks(app, monkeypatch)
+    durable = app.state.durable_native_inputs
+    refused, ambiguous, archived_id = "4d" * 16, "5e" * 16, "6f" * 16
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        events = f"/v1/sessions/{session_id}/events"
+        assert await _input_status(client, session_id, "9f" * 16) == 404
+        assert await _input_status(client, session_id, "not-an-id") == 404
+
+        # The runner refused it outright: nothing was sent, so the id stays free.
+        runner.statuses.append(409)
+        failed = await client.post(events, json=_native_message("first try", refused))
+        assert failed.status_code == 502, failed.text
+        assert await _input_status(client, session_id, refused) == 404
+        retried = await client.post(events, json=_native_message("first try", refused))
+        assert retried.status_code == 202, retried.text
+        assert runner.message_forwards() == 2
+
+        # A runner error after the forward may follow the keystrokes: never resent.
+        runner.statuses.append(503)
+        failed = await client.post(events, json=_native_message("maybe sent", ambiguous))
+        assert failed.status_code == 502, failed.text
+        assert (await _input_status(client, session_id, ambiguous))["status"] == "queued"
+        retried = await client.post(events, json=_native_message("maybe sent", ambiguous))
+        assert retried.status_code == 202, retried.text
+        assert runner.message_forwards() == 3
+        conflict = await client.post(events, json=_native_message("something else", ambiguous))
+        assert conflict.status_code == 409, conflict.text
+
+        mirrored = await client.post(events, json=_transcript_mirror(tmp_path, "first try"))
+        assert mirrored.status_code == 202, mirrored.text
+        assert await _input_status(client, session_id, refused) == {
+            "stable_id": refused,
+            "status": "delivered",
+            "updated_at": int(clocks.wall),
+        }
+
+        sent = await client.post(events, json=_native_message("third", archived_id))
+        assert sent.status_code == 202, sent.text
+        # Archive stops the agent only after Undo's window; until then it may still deliver.
+        stop_allowed = asyncio.Event()
+        real_stop = sessions_module._best_effort_stop
+
+        async def stop_after_undo_window(*args: Any, **kwargs: Any) -> Any:
+            await stop_allowed.wait()
+            return await real_stop(*args, **kwargs)
+
+        monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+        monkeypatch.setattr(sessions_module, "_best_effort_stop", stop_after_undo_window)
+        archived = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+        assert archived.status_code == 200, archived.text
+        assert (await _input_status(client, session_id, archived_id))["status"] == "queued"
+        stop_allowed.set()
+        await asyncio.gather(*list(orchestration._detached_stop_tasks))
+        lost = await _input_status(client, session_id, archived_id)
+        assert lost["status"] == "undelivered"
+        assert lost["reason"] == (
+            "Session was archived and stopped before the message could be delivered."
+        )
+
+        # Settled rows are pruned after retention, and their ids are then unknown.
+        clocks.advance(durable.retention_s + 1)
+        await durable.sweep()  # the background task; no request drives retention
+        for stable_id in (refused, archived_id):
+            assert await asyncio.to_thread(durable.store.get, session_id, stable_id) is None
+            assert await _input_status(client, session_id, stable_id) == 404
+
+
+async def test_native_message_with_unprovable_delivery_is_unconfirmed_across_restart(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A positional drain leaves every message it might have taken unconfirmed, after a restart too.
+
+    Catches the uncertainty living only in memory: a reformatted mirror
+    drained the oldest message by position (read as delivered though the
+    agent never accepted it), and after a restart a later mirror that jumped
+    over the message the reformatted mirror really was marked it undelivered,
+    so the user sent it again.
+    """
+    ghost, pasted, later = "a1" * 16, "b2" * 16, "c3" * 16
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        events = f"/v1/sessions/{session_id}/events"
+        for text, stable_id in (
+            ("ghost the TUI never accepted", ghost),
+            ("line one\n[Pasted text #1 +40 lines]", pasted),
+        ):
+            sent = await client.post(events, json=_native_message(text, stable_id))
+            assert sent.status_code == 202, sent.text
+        # The pasted message comes back expanded: no text match, so the oldest is drained.
+        mirrored = await client.post(
+            events, json=_transcript_mirror(tmp_path, "line one\n<40 pasted lines>")
+        )
+        assert mirrored.status_code == 202, mirrored.text
+
+        restarted = _restarted_app(db_uri, tmp_path)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=restarted), base_url="http://test"
+        ) as after_restart:
+            events = f"/v1/sessions/{session_id}/events"
+            sent = await after_restart.post(events, json=_native_message("deploy now", later))
+            assert sent.status_code == 202, sent.text
+            mirrored = await after_restart.post(
+                events, json=_transcript_mirror(tmp_path, "deploy now")
+            )
+            assert mirrored.status_code == 202, mirrored.text
+
+            assert (await _input_status(after_restart, session_id, later))["status"] == (
+                "delivered"
+            )
+            for stable_id in (ghost, pasted):
+                status = await _input_status(after_restart, session_id, stable_id)
+                assert status["status"] == "unconfirmed", stable_id
+                assert status["reason"] == (
+                    "Omnigent couldn't confirm whether the agent received this message."
+                )
+
+
+async def test_native_message_failing_before_its_forward_frees_its_id(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A send that fails after it is queued but before the forward starts can be retried.
+
+    Catches the id staying queued when routing failed ahead of the forward:
+    nothing had reached the agent, yet every retry was answered as already
+    queued and the message was never sent.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    stable_id = "d4" * 16
+    async with _native_session_with_runner(client, monkeypatch) as runner:
+        session_id = runner.session_id
+        events = f"/v1/sessions/{session_id}/events"
+        patched = await client.patch(
+            f"/v1/sessions/{session_id}", json={"cost_control_mode_override": "on"}
+        )
+        assert patched.status_code == 200, patched.text
+        routing_host = AsyncMock(side_effect=RuntimeError("host lookup failed"))
+        monkeypatch.setattr(orchestration, "_session_routing_host", routing_host)
+        with pytest.raises(RuntimeError):
+            await client.post(events, json=_native_message("route me", stable_id))
+        assert routing_host.await_count == 1
+        assert runner.message_forwards() == 0
+        assert await _input_status(client, session_id, stable_id) == 404
+
+        patched = await client.patch(
+            f"/v1/sessions/{session_id}", json={"cost_control_mode_override": "off"}
+        )
+        assert patched.status_code == 200, patched.text
+        retried = await client.post(events, json=_native_message("route me", stable_id))
+        assert retried.status_code == 202, retried.text
+        assert runner.message_forwards() == 1
+        assert (await _input_status(client, session_id, stable_id))["status"] == "queued"
 
 
 async def test_native_user_item_respects_background_title_header_opt_out(

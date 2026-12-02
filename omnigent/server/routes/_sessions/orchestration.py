@@ -125,7 +125,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import durable_inputs, session_live_state, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -1012,6 +1012,10 @@ async def _archive_stop(
     _pending_archive_stops.pop(session_id, None)
 
     await _facade._best_effort_stop(session_id, conversation_store, runner_router)
+    durable = durable_inputs.for_store(conversation_store)
+    if durable is not None:
+        # The agent is stopped: what it never recorded can no longer arrive.
+        await durable.session_stopped(session_id, durable_inputs.ARCHIVED_REASON)
     if conv.host_id and conv.runner_id:
         try:
             # A sub-agent riding an ancestor's runner leaves it up for the owner.
@@ -3113,6 +3117,10 @@ async def _persist_external_conversation_item_unlocked(
             return existing.id
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
         await restore_pending_inputs(conversation_store, session_id)
+    durable = durable_inputs.for_store(conversation_store)
+    if drains_pending_inputs and durable is not None:
+        # After a restart, put the session's queued messages back before draining.
+        await durable.ensure_restored(session_id)
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
@@ -3133,6 +3141,8 @@ async def _persist_external_conversation_item_unlocked(
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
+    # A positional drain while other messages were queued: its owner is unproven.
+    fifo_ambiguous = False
     if drains_pending_inputs and item.type == "message" and isinstance(item.data, MessageData):
         # Match the mirror to its entry by text: a pasted message the TUI never
         # recorded leaves a stale head entry, and draining by position would
@@ -3171,9 +3181,12 @@ async def _persist_external_conversation_item_unlocked(
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
+                fifo_ambiguous = bool(pending_inputs.pending_ids(session_id))
                 # The mirror's true owner may be any entry still queued, so none
-                # of them can be declared undelivered later.
-                pending_inputs.mark_uncertain(session_id)
+                # of them can be declared undelivered later, even after a restart.
+                flagged = pending_inputs.mark_uncertain(session_id)
+                if durable is not None:
+                    await durable.mark_uncertain(session_id, flagged)
         if drained is not None:
             cleared_pending_id = drained.pending_id
             item = _merge_pending_file_blocks(item, drained.content)
@@ -3190,6 +3203,15 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
+            if drained.stable_id is not None and isinstance(item.data, MessageData):
+                # Clients recognize their send by this id; the item id stays the mirror's.
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(
+                            update={"client_stable_id": drained.stable_id}
+                        )
+                    }
+                )
         elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
@@ -3259,7 +3281,18 @@ async def _persist_external_conversation_item_unlocked(
     # Landed: the drained entries are settled (uncertain ones leave without a
     # record — their mirror may already have been attributed by position);
     # older messages a slash command jumped over are still on their way and
-    # go back into play.
+    # go back into play. Durable state settles first, so a restore can never
+    # re-queue an entry that was released but not yet settled.
+    if durable is not None:
+        await _settle_drained_durably(
+            durable,
+            session_id,
+            conv,
+            drained,
+            skipped_pending,
+            uncertain_pending,
+            drained_proven=not fifo_ambiguous,
+        )
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
     if item.replaces_pending_id is not None and conv.host_id is not None:
@@ -3560,6 +3593,13 @@ async def _settle_undelivered_native_input(
     )
     if conversation_store is None:
         return
+    durable = durable_inputs.for_store(conversation_store)
+    if durable is not None:
+        await durable.ensure_restored(session_id)
+        # Settled even when no queue entry is left: the agent refused this id.
+        await durable.settle_not_delivered(
+            session_id, input_stable_id, "undelivered", durable_inputs.REJECTED_REASON
+        )
     pending_id = pending_inputs.pending_id_for_stable_id(session_id, input_stable_id)
     if pending_id is None:
         # A saved startup input submitted before a server restart is matched
@@ -3640,10 +3680,108 @@ def _release_drained_inputs(
             pending_inputs.release(session_id, entry)
 
 
+async def _settle_drained_durably(
+    durable: durable_inputs.DurableNativeInputs,
+    session_id: str,
+    conv: Conversation,
+    drained: pending_inputs.DrainedInput | None,
+    skipped: list[pending_inputs.DrainedInput],
+    uncertain: list[pending_inputs.DrainedInput],
+    *,
+    drained_proven: bool,
+) -> None:
+    """
+    Record what a landed mirror proved.
+
+    The drained entry was delivered, unless it was drained by position while
+    other messages were queued (any of them may own the mirror): then it is
+    unconfirmed. A skipped entry was not delivered: the transcript recorded a
+    later message ahead of it. A jumped-over uncertain entry is unconfirmed,
+    since a positional drain may already have taken its mirror.
+    """
+    if drained is not None and drained.stable_id is not None:
+        if drained_proven:
+            await durable.settle_delivered(session_id, drained.stable_id)
+        else:
+            await durable.settle_not_delivered(
+                session_id, drained.stable_id, "unconfirmed", durable_inputs.UNCONFIRMED_REASON
+            )
+    for entry in uncertain:
+        if entry.stable_id is not None:
+            await durable.settle_not_delivered(
+                session_id, entry.stable_id, "unconfirmed", durable_inputs.UNCONFIRMED_REASON
+            )
+    if skipped:
+        _, skipped_reason = _skipped_native_error(conv)
+        for entry in skipped:
+            if entry.stable_id is not None:
+                await durable.settle_not_delivered(
+                    session_id, entry.stable_id, "undelivered", skipped_reason
+                )
+
+
+async def _persist_undelivered_native_inputs(
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    entries: list[pending_inputs.DrainedInput],
+    reason: str,
+    *,
+    code: str,
+) -> None:
+    """Show messages settled without delivery outside a mirror in history, like skipped ones."""
+    items = _build_skipped_native_items(session_id, conv, entries, message=reason, code=code)
+    try:
+        persisted = await asyncio.to_thread(conversation_store.append, session_id, items)
+    except Exception:  # noqa: BLE001 — the status row already records the outcome
+        _logger.exception(
+            "Could not record undelivered native messages for session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return
+    for index, entry in enumerate(entries):
+        user_item, error_item = persisted[index * 2], persisted[index * 2 + 1]
+        if user_item.deduplicated:
+            continue
+        log_input_event(
+            _logger,
+            "native_input_settled",
+            session_id=session_id,
+            attributes=pending_inputs.delivery_attributes(entry),
+            outcome=code,
+            item_id=user_item.id,
+            error_item_id=error_item.id,
+        )
+        _publish_input_consumed(session_id, user_item, cleared_pending_id=entry.pending_id)
+        _publish_external_conversation_item(session_id, error_item)
+
+
+def _skipped_native_error(conv: Conversation) -> tuple[str, str]:
+    """Return the error code and message for a web input the native TUI never recorded."""
+    if _is_kiro_native_session(conv):
+        return (
+            "kiro_native_prompt_not_recorded",
+            "Kiro did not accept this web message into its structured session "
+            "transcript. The native terminal may have shown the underlying error.",
+        )
+    native_agent = _native_coding_agent_for_session(conv)
+    display_name = native_agent.display_name if native_agent is not None else "The agent"
+    return (
+        "native_prompt_not_recorded",
+        f"{display_name} never recorded this message in its transcript before "
+        "accepting a later one, so it was not delivered. The native terminal may "
+        "have shown the underlying error.",
+    )
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
     skipped_entries: list[pending_inputs.DrainedInput],
+    *,
+    message: str | None = None,
+    code: str | None = None,
 ) -> list[NewConversationItem]:
     """
     Build ``NewConversationItem`` pairs for web inputs the native TUI never recorded.
@@ -3659,27 +3797,16 @@ def _build_skipped_native_items(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row, used to name the harness in the error.
     :param skipped_entries: Older queue entries skipped by a text-matched drain.
+    :param message: Error text to use instead of the "never recorded" one.
+    :param code: Error code to use with ``message``.
     :returns: The item pairs in queue order, empty when nothing was skipped.
     """
     if not skipped_entries:
         return []
-    if _is_kiro_native_session(conv):
-        harness_key = "kiro"
-        code = "kiro_native_prompt_not_recorded"
-        message = (
-            "Kiro did not accept this web message into its structured session "
-            "transcript. The native terminal may have shown the underlying error."
-        )
-    else:
-        native_agent = _native_coding_agent_for_session(conv)
-        display_name = native_agent.display_name if native_agent is not None else "The agent"
-        harness_key = "native"
-        code = "native_prompt_not_recorded"
-        message = (
-            f"{display_name} never recorded this message in its transcript before "
-            "accepting a later one, so it was not delivered. The native terminal may "
-            "have shown the underlying error."
-        )
+    harness_key = "kiro" if _is_kiro_native_session(conv) else "native"
+    default_code, default_message = _skipped_native_error(conv)
+    message = message or default_message
+    code = code or default_code
     items: list[NewConversationItem] = []
     for skipped in skipped_entries:
         turn_id = generate_task_id()
@@ -6532,6 +6659,10 @@ def _build_native_terminal_message_event(
     return event
 
 
+class _NativeForwardNotSent(HTTPException):
+    """A native message forward the runner certainly never received or refused outright."""
+
+
 async def _forward_native_terminal_message(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -6654,7 +6785,13 @@ async def _forward_native_terminal_message(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
+        # Only a connection that never opened proves nothing was sent.
+        error_type = (
+            _NativeForwardNotSent
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            else HTTPException
+        )
+        raise error_type(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
@@ -6667,7 +6804,9 @@ async def _forward_native_terminal_message(
             resp.text,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
+        # The runner answers 4xx when it refuses the event without injecting it.
+        error_type = _NativeForwardNotSent if resp.status_code < 500 else HTTPException
+        raise error_type(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
         )
@@ -8247,7 +8386,16 @@ async def _dispatch_session_event_to_runner_impl(
         queues_message = (
             isinstance(content, list) and bool(content) and not opens_side_chat and not is_btw
         )
-        if queues_message and web_stable_id is not None:
+        # Managed startup inputs keep their own durable rows in the conversation.
+        durable = (
+            durable_inputs.for_store(conversation_store)
+            if queues_message and startup_input is None
+            else None
+        )
+        if durable is not None:
+            # After a restart, a resend must find the message queued before it.
+            await durable.ensure_restored(session_id)
+        if queues_message and web_stable_id is not None and durable is None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
             )
@@ -8270,191 +8418,236 @@ async def _dispatch_session_event_to_runner_impl(
                     ),
                 )
                 return _SessionEventDispatchResult(item_id=None, pending_id=repeated_pending_id)
-        if startup_input is not None and not await startup_input.claim(
-            conversation_store, session_id
-        ):
-            return _SessionEventDispatchResult(item_id=None, pending_id=None)
-        pending_id: str | None = (
-            pending_inputs.record(
+        tracked_stable_id = web_stable_id if durable is not None else None
+        if durable is not None and tracked_stable_id is not None and isinstance(content, list):
+            # Only the request that records the id forwards it: a concurrent or
+            # post-restart resend never reaches the agent a second time.
+            admission = await durable.admit(
                 session_id,
+                tracked_stable_id,
                 content,
                 created_by=created_by,
-                stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
             )
-            if queues_message
-            else None
-        )
-        input_delivery = (
-            pending_inputs.delivery_attributes_for(session_id, pending_id)
-            if pending_id is not None
-            else {}
-        )
-        if pending_id is not None:
-            log_input_event(
-                _logger,
-                "native_input_enqueued",
-                session_id=session_id,
-                attributes=input_delivery,
-            )
-        # ── Server-side routing for native terminal sessions ────────
-        # Same logic as the SDK path in _forward_event_to_runner: if
-        # the toggle is on and no model_override is set, call the
-        # judge and persist the chosen model on the conversation row.
-        # The native CLI reads model_override from the session. A child
-        # routes off its parent's subagent-routing switch.
-        _native_parent_routing_on = False
-        _native_parent_conv: Conversation | None = None
-        if conv.parent_conversation_id is not None:
-            _native_parent_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, conv.parent_conversation_id
-            )
-            _native_parent_routing_on = (
-                _native_parent_conv is not None
-                and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
-            )
-        _native_routing_enabled = (
-            conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
-        ) or _native_parent_routing_on
-        _native_routed_model: str | None = None
-        _native_verdict: dict[str, Any] | None = None
-        # Set when nothing was routed — the call failed, or the family rule
-        # below refused a cross-family spawn. The chip then carries the
-        # "unavailable" placeholder, nothing is pinned or switched, and the
-        # route-once label is left unclaimed.
-        _native_route_failed = False
-        _native_scope = "child_session" if _native_parent_routing_on else "turn"
-        # The routed pick in the spelling this pane accepts, or ``None`` when
-        # it has none. Gates the pin AND the in-band switch below: a model the
-        # pane cannot take must not become ``model_override``, which would
-        # disable routing for every later turn and misattribute usage.
-        _native_applied_model: str | None = None
-        if _native_routing_enabled and (
-            conv.model_override is None or conv.parent_conversation_id is not None
-        ):
-            from omnigent.server.smart_routing import route_turn_or_decline
-
-            _harness = _native_pane_harness(conv)
-            _user_text = _extract_user_text_for_routing(body)
-            # Cross-family spawns belong to auto-harness sessions: a pinned
-            # session's children stay in its family (the rule the in-harness
-            # spawn gate applies via ``candidate_models(cross_harness=False)``).
-            # This pane already runs another family's CLI, so the parent's
-            # family has no candidate for it and nothing is routed.
-            _native_out_of_family = _out_of_family_spawn_notice(
-                conv, _native_parent_conv, _harness
-            )
-            if _user_text and _native_out_of_family is not None:
-                _native_routed_model, _native_verdict = _unavailable_routing_card(
-                    _native_out_of_family
+            if admission.action == "queued":
+                _logger.info(
+                    "Native message %s is already queued for session=%s; not forwarding again",
+                    admission.pending_id,
+                    session_id,
+                    extra={"session_id": session_id},
                 )
-                _native_route_failed = True
-            elif _user_text:
-                _native_runner_client = await _get_runner_client(session_id, runner_router)
-                # This pane's own family decides which router can serve it: off
-                # the gateway the built-in judge routes off the pane's picker
-                # vocabulary, which is the only reachable candidate set anyway.
-                _native_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
+                return _SessionEventDispatchResult(item_id=None, pending_id=admission.pending_id)
+            if admission.action == "delivered":
+                # Already in history (carrying this stable_id); nothing is pending.
+                return _SessionEventDispatchResult(item_id=None, pending_id=None)
+            if admission.action == "untracked":
+                # A different body under a settled id is a new message.
+                web_stable_id = None
+                tracked_stable_id = None
+        forwarded = False
+        # Whether a failed send certainly never reached the agent: true until the
+        # forward starts, so a failure or cancellation before it frees the id.
+        refused_before_send = True
+        pending_id: str | None = None
+        try:
+            if startup_input is not None and not await startup_input.claim(
+                conversation_store, session_id
+            ):
+                return _SessionEventDispatchResult(item_id=None, pending_id=None)
+            pending_id = (
+                pending_inputs.record(
+                    session_id,
+                    content,
+                    created_by=created_by,
+                    stable_id=web_stable_id,
+                    background_titles_enabled=background_titles_enabled,
+                    durable=tracked_stable_id is not None,
                 )
-                # ``_or_decline``: a routing outage must not 500 the message
-                # POST. The pane keeps its own model and the card says why.
-                (
-                    _native_routed_model,
-                    _native_verdict,
-                    _native_route_err,
-                ) = await route_turn_or_decline(
-                    _harness,
-                    _user_text,
+                if queues_message
+                else None
+            )
+            input_delivery = (
+                pending_inputs.delivery_attributes_for(session_id, pending_id)
+                if pending_id is not None
+                else {}
+            )
+            if pending_id is not None:
+                log_input_event(
+                    _logger,
+                    "native_input_enqueued",
                     session_id=session_id,
-                    runner_client=_native_runner_client,
-                    catalog=await _native_turn_catalog(session_id, conv, _native_runner_client),
-                    gateway_backed=_native_backed,
-                    allow_static_fallback=_native_backed,
+                    attributes=input_delivery,
                 )
-                if _native_route_err is not None:
+            # ── Server-side routing for native terminal sessions ────────
+            # Same logic as the SDK path in _forward_event_to_runner: if
+            # the toggle is on and no model_override is set, call the
+            # judge and persist the chosen model on the conversation row.
+            # The native CLI reads model_override from the session. A child
+            # routes off its parent's subagent-routing switch.
+            _native_parent_routing_on = False
+            _native_parent_conv: Conversation | None = None
+            if conv.parent_conversation_id is not None:
+                _native_parent_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
+                _native_parent_routing_on = (
+                    _native_parent_conv is not None
+                    and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
+                )
+            _native_routing_enabled = (
+                conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
+            ) or _native_parent_routing_on
+            _native_routed_model: str | None = None
+            _native_verdict: dict[str, Any] | None = None
+            # Set when nothing was routed — the call failed, or the family rule
+            # below refused a cross-family spawn. The chip then carries the
+            # "unavailable" placeholder, nothing is pinned or switched, and the
+            # route-once label is left unclaimed.
+            _native_route_failed = False
+            _native_scope = "child_session" if _native_parent_routing_on else "turn"
+            # The routed pick in the spelling this pane accepts, or ``None`` when
+            # it has none. Gates the pin AND the in-band switch below: a model the
+            # pane cannot take must not become ``model_override``, which would
+            # disable routing for every later turn and misattribute usage.
+            _native_applied_model: str | None = None
+            if _native_routing_enabled and (
+                conv.model_override is None or conv.parent_conversation_id is not None
+            ):
+                from omnigent.server.smart_routing import route_turn_or_decline
+
+                _harness = _native_pane_harness(conv)
+                _user_text = _extract_user_text_for_routing(body)
+                # Cross-family spawns belong to auto-harness sessions: a pinned
+                # session's children stay in its family (the rule the in-harness
+                # spawn gate applies via ``candidate_models(cross_harness=False)``).
+                # This pane already runs another family's CLI, so the parent's
+                # family has no candidate for it and nothing is routed.
+                _native_out_of_family = _out_of_family_spawn_notice(
+                    conv, _native_parent_conv, _harness
+                )
+                if _user_text and _native_out_of_family is not None:
                     _native_routed_model, _native_verdict = _unavailable_routing_card(
-                        _native_route_err
+                        _native_out_of_family
                     )
                     _native_route_failed = True
-                if _native_routed_model is not None and not _native_route_failed:
-                    # A pane that already took a routed turn can only be moved
-                    # by ``/model``, so the pick must be in its vocabulary —
-                    # true of every top-level turn (the pane is up before
-                    # routing runs) and of a child from its second spawn on.
-                    # On a pane's first routed turn the launch env carries the
-                    # id, so no spelling exists to require.
-                    _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
-                    _native_applied_model = (
-                        _routed_turn_model_spelling(session_id, conv, _native_routed_model)
-                        if _native_scope == "turn" or _native_pane_routed_before
-                        else _native_routed_model
+                elif _user_text:
+                    _native_runner_client = await _get_runner_client(session_id, runner_router)
+                    # This pane's own family decides which router can serve it: off
+                    # the gateway the built-in judge routes off the pane's picker
+                    # vocabulary, which is the only reachable candidate set anyway.
+                    _native_backed = _gateway_backed(
+                        await _session_routing_host(conv, host_store), (_harness or "",)
                     )
-                if _native_applied_model is not None:
-                    try:
-                        await asyncio.to_thread(
-                            conversation_store.update_conversation,
-                            session_id,
-                            model_override=_native_routed_model,
+                    # ``_or_decline``: a routing outage must not 500 the message
+                    # POST. The pane keeps its own model and the card says why.
+                    (
+                        _native_routed_model,
+                        _native_verdict,
+                        _native_route_err,
+                    ) = await route_turn_or_decline(
+                        _harness,
+                        _user_text,
+                        session_id=session_id,
+                        runner_client=_native_runner_client,
+                        catalog=await _native_turn_catalog(
+                            session_id, conv, _native_runner_client
+                        ),
+                        gateway_backed=_native_backed,
+                        allow_static_fallback=_native_backed,
+                    )
+                    if _native_route_err is not None:
+                        _native_routed_model, _native_verdict = _unavailable_routing_card(
+                            _native_route_err
                         )
-                        _publish_routed_model(session_id, _native_applied_model)
-                    except (OSError, ValueError):
-                        _logger.warning(
-                            "smart_routing: persist failed for native session=%s",
-                            session_id,
-                            exc_info=True,
-                            extra={"session_id": session_id},
+                        _native_route_failed = True
+                    if _native_routed_model is not None and not _native_route_failed:
+                        # A pane that already took a routed turn can only be moved
+                        # by ``/model``, so the pick must be in its vocabulary —
+                        # true of every top-level turn (the pane is up before
+                        # routing runs) and of a child from its second spawn on.
+                        # On a pane's first routed turn the launch env carries the
+                        # id, so no spelling exists to require.
+                        _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
+                        _native_applied_model = (
+                            _routed_turn_model_spelling(session_id, conv, _native_routed_model)
+                            if _native_scope == "turn" or _native_pane_routed_before
+                            else _native_routed_model
                         )
-        # ────────────────────────────────────────────────────────────
-        # Forward the message, carrying any routed model in-band. The
-        # executor applies ``/model`` and injects the message as ONE step
-        # under its pane lock, so the switch can't race the message inject
-        # on the tmux pane (the earlier separate ``model_change`` POST did,
-        # dropping the first message). model_override alone is applied only
-        # at spawn, so the in-band switch is what makes routing take on an
-        # already-running pane.
-        forwarded = False
-        try:
-            if pending_id is not None:
-                pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
-            await _forward_native_terminal_message(
-                runner_client,
-                session_id,
-                conv,
-                body,
-                file_store=file_store,
-                artifact_store=artifact_store,
-                # The executor speaks the pane's own vocabulary, so it takes the
-                # routed id; ``None`` when the pane has no spelling for it.
-                model_override=(
-                    _native_routed_model if _native_applied_model is not None else None
-                ),
-                input_delivery=input_delivery,
-                agent_revision=agent_revision,
-                native_shell_authorized=native_shell_authorized,
-            )
-            forwarded = True
-            if pending_id is not None:
-                pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
-            log_input_event(
-                _logger,
-                "native_input_forward_finished",
-                session_id=session_id,
-                attributes=input_attributes(input_delivery),
-                outcome="forward_accepted",
-            )
-        except BaseException as exc:
-            log_input_event(
-                _logger,
-                "native_input_forward_finished",
-                session_id=session_id,
-                attributes=input_attributes(input_delivery),
-                outcome="cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
-                exception_type=type(exc).__name__,
-            )
-            raise
+                    if _native_applied_model is not None:
+                        try:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                model_override=_native_routed_model,
+                            )
+                            _publish_routed_model(session_id, _native_applied_model)
+                        except (OSError, ValueError):
+                            _logger.warning(
+                                "smart_routing: persist failed for native session=%s",
+                                session_id,
+                                exc_info=True,
+                                extra={"session_id": session_id},
+                            )
+            # ────────────────────────────────────────────────────────────
+            # Forward the message, carrying any routed model in-band. The
+            # executor applies ``/model`` and injects the message as ONE step
+            # under its pane lock, so the switch can't race the message inject
+            # on the tmux pane (the earlier separate ``model_change`` POST did,
+            # dropping the first message). model_override alone is applied only
+            # at spawn, so the in-band switch is what makes routing take on an
+            # already-running pane.
+            try:
+                if pending_id is not None:
+                    pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+                await _forward_native_terminal_message(
+                    runner_client,
+                    session_id,
+                    conv,
+                    body,
+                    file_store=file_store,
+                    artifact_store=artifact_store,
+                    # The executor speaks the pane's own vocabulary, so it takes the
+                    # routed id; ``None`` when the pane has no spelling for it.
+                    model_override=(
+                        _native_routed_model if _native_applied_model is not None else None
+                    ),
+                    input_delivery=input_delivery,
+                    agent_revision=agent_revision,
+                    native_shell_authorized=native_shell_authorized,
+                )
+                forwarded = True
+                if pending_id is not None:
+                    pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
+                log_input_event(
+                    _logger,
+                    "native_input_forward_finished",
+                    session_id=session_id,
+                    attributes=input_attributes(input_delivery),
+                    outcome="forward_accepted",
+                )
+            except BaseException as exc:
+                log_input_event(
+                    _logger,
+                    "native_input_forward_finished",
+                    session_id=session_id,
+                    attributes=input_attributes(input_delivery),
+                    outcome="cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                    exception_type=type(exc).__name__,
+                )
+                # A timeout, cancellation or server error may come after the
+                # keystrokes reached the terminal.
+                refused_before_send = isinstance(exc, (_NativeForwardNotSent, OmnigentError))
+                raise
         finally:
-            if not forwarded and pending_id is not None:
+            if not forwarded and tracked_stable_id is not None and durable is not None:
+                if refused_before_send:
+                    # Nothing reached the agent: the id stays free for the sender's retry.
+                    if pending_id is not None:
+                        pending_inputs.resolve(session_id, pending_id)
+                    await durable.discard(session_id, tracked_stable_id)
+                # Otherwise it stays queued: its mirror, history evidence or
+                # idle expiry settles it, and a retry is not forwarded again.
+            elif not forwarded and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble

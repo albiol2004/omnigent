@@ -84,7 +84,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import presence
+from omnigent.server import durable_inputs, presence
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -1920,7 +1920,11 @@ def register_events_routes(
                 # remove it so the turn's remaining output isn't dropped.
                 _interrupt_fenced_sessions.discard(session_id)
             elif not codex_child:
-                pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                cancelled = pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                durable = durable_inputs.for_store(conversation_store)
+                if durable is not None:
+                    # Stop may land before or after the agent recorded them.
+                    await durable.mark_uncertain(session_id, cancelled)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,
@@ -4025,6 +4029,10 @@ def register_events_routes(
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
+        durable = durable_inputs.for_store(conversation_store)
+        if durable is not None:
+            # Messages still queued for a deleted session can never arrive.
+            await durable.sessions_deleted([session_id, *descendant_ids])
         # A relay still inside an offline runner's reconnect grace must not
         # fail the deleted turns when that grace expires.
         _cancel_runner_relays([session_id, *descendant_ids])

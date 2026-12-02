@@ -4189,9 +4189,11 @@ def create_runner_app(
             if (watcher := _sign_in_watchers.pop(conv_id, None)) is not None:
                 watcher.cancel()
             if conv_id in _refused_wake_parents:
-                # The parent takes input again: retry its refused wake.
+                # The parent takes input again: retry its refused wake, unless this
+                # turn was itself a wake, which already told it the inbox count.
                 _refused_wake_parents.discard(conv_id)
-                _stranded_wake_parents.add(conv_id)
+                if not _turn_carries_wake_notice(conv_id):
+                    _stranded_wake_parents.add(conv_id)
             if not has_buffered and not _suppress_status:
                 # Schedule unread inbox results before deciding the session is done.
                 # An intermediate idle lets headless clients stop the runner early.

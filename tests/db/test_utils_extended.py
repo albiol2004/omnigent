@@ -26,6 +26,7 @@ from omnigent.db.db_models import SqlUser
 from omnigent.db.query_context import current_query_name, query_name_scope
 from omnigent.db.utils import (
     _ITEM_TYPES,
+    backfill_trigram_fts_batch,
     clear_engine_cache,
     delete_fts_by_conversation,
     ensure_fts_table,
@@ -40,6 +41,8 @@ from omnigent.db.utils import (
     normalize_database_url,
     now_epoch,
     now_epoch_us,
+    trigram_backfill_pending,
+    trigram_index_ready,
     utc_day,
 )
 
@@ -391,6 +394,75 @@ class TestFtsHelpers:
                 text("SELECT item_id FROM conversation_items_fts WHERE search_text MATCH 'old'")
             ).fetchall()
         assert [row[0] for row in remaining] == ["a2"]
+
+    def test_trigram_backfill_is_batched_resumable_and_gates_search(
+        self, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        An upgraded database backfills the trigram index in small batches.
+
+        Catches a backfill that runs inline over a large table (startup stall),
+        loses its place after a restart, or reports ready before the last batch
+        (partial index silently dropping search hits).
+        """
+        engine = get_or_create_engine(db_uri)
+        if engine.dialect.name != "sqlite":
+            pytest.skip("FTS5 virtual table is SQLite-only; no-op on other backends")
+        ensure_fts_table(engine)
+        with engine.begin() as conn:  # a database indexed before the trigram table existed
+            conn.execute(text("DROP TABLE conversation_items_fts_trigram"))
+            conn.execute(text("DROP TABLE conversation_items_fts_trigram_state"))
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts (item_id, conversation_id, search_text) "
+                    "VALUES ('a1', 'c1', 'alpha one'), ('a2', 'c1', 'beta two'), "
+                    "('a3', 'c2', 'gamma three')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts_rowids (fts_rowid, conversation_id) "
+                    "SELECT rowid, conversation_id FROM conversation_items_fts"
+                )
+            )
+        # Large databases are handed to a background thread, never run inline.
+        started: list[Any] = []
+
+        class _RecordingThread:
+            def __init__(self, *, target: Any, args: Any, name: str, daemon: bool) -> None:
+                started.append((target, args))
+
+            def start(self) -> None:
+                pass
+
+        monkeypatch.setattr("omnigent.db.utils.TRIGRAM_INLINE_BACKFILL_MAX_ROWID", 0)
+        monkeypatch.setattr("omnigent.db.utils.threading.Thread", _RecordingThread)
+        ensure_fts_table(engine)
+        assert len(started) == 1
+        assert trigram_backfill_pending(engine)
+
+        def ready() -> bool:
+            with make_managed_session_maker(engine)() as session:
+                return trigram_index_ready(session)
+
+        assert not ready()
+        assert backfill_trigram_fts_batch(engine, batch_rows=2) is True  # 2 of 3 rows
+        assert not ready()
+        # A writer lands mid-backfill; it must be indexed without a rowid clash.
+        with make_managed_session_maker(engine)() as session:
+            insert_fts(session, "a4", "c3", "delta four")
+        assert backfill_trigram_fts_batch(engine, batch_rows=2) is False
+        assert ready() and not trigram_backfill_pending(engine)
+        for word, expected in [("lph", 1), ("delta", 1), ("a t", 2), ("zzz", 0)]:
+            with engine.connect() as conn:
+                count = conn.execute(
+                    text(
+                        "SELECT count(*) FROM conversation_items_fts_trigram "
+                        "WHERE conversation_items_fts_trigram MATCH :q"
+                    ),
+                    {"q": f'"{word}"'},
+                ).scalar_one()
+            assert count == expected, word
 
 
 # ── Timestamp helpers ─────────────────────────────────

@@ -14,9 +14,13 @@ and magic-link mint + redeem.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
+import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -187,6 +191,72 @@ def _cookie_header(cookies: dict[str, str]) -> dict[str, str]:
 # ── 1. First-run setup ───────────────────────────────────
 
 
+async def test_concurrent_setup_only_creates_one_admin(
+    setup_client: httpx.AsyncClient, setup_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent first-run claims cannot create two admins."""
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    started = asyncio.Event()
+    second_checked = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = SqlAlchemyAccountStore.create_user_with_password
+    original_list = SqlAlchemyAccountStore.list_users
+
+    def observe_list(self: SqlAlchemyAccountStore) -> Any:
+        users = original_list(self)
+        if started.is_set():
+            loop.call_soon_threadsafe(second_checked.set)
+        return users
+
+    route = next(
+        route for route in setup_app.routes if getattr(route, "path", None) == "/auth/setup"
+    )
+    closure = dict(
+        zip(route.endpoint.__code__.co_freevars, route.endpoint.__closure__ or (), strict=True)
+    )
+    if "setup_lock" in closure:
+        lock = closure["setup_lock"].cell_contents
+        acquire = lock.acquire
+
+        async def observed_acquire() -> bool:
+            if lock.locked():
+                second_checked.set()
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", observed_acquire)
+    monkeypatch.setattr(SqlAlchemyAccountStore, "list_users", observe_list)
+
+    def held_create(self: SqlAlchemyAccountStore, user_id: str, *args: Any, **kwargs: Any) -> Any:
+        if user_id == "first":
+            loop.call_soon_threadsafe(started.set)
+            release.wait()
+        return original(self, user_id, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "create_user_with_password", held_create)
+    executor = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(executor)
+    first = asyncio.create_task(
+        setup_client.post("/auth/setup", json={"username": "first", "password": "password123"})
+    )
+
+    async def second_request() -> httpx.Response:
+        return await setup_client.post(
+            "/auth/setup", json={"username": "second", "password": "password123"}
+        )
+
+    second = None
+    try:
+        await started.wait()
+        second = asyncio.create_task(second_request())
+        await second_checked.wait()
+    finally:
+        release.set()
+    responses = await asyncio.gather(first, second)
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+
 async def test_setup_creates_first_admin(
     setup_client: httpx.AsyncClient,
 ) -> None:
@@ -220,6 +290,45 @@ async def test_setup_409_after_first_admin(
         json={"username": "bob", "password": "bob-pw-123456"},
     )
     assert second.status_code == 409
+
+
+async def test_delete_user_does_not_block_other_requests(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A blocked account deletion transaction must not stall other HTTP requests."""
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+    SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/test.db").create_user_with_password(
+        "victim", "unused-password-hash"
+    )
+    loop_thread = threading.get_ident()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = SqlAlchemyAccountStore.delete_user
+
+    def blocked_delete(self: SqlAlchemyAccountStore, user_id: str) -> bool | None:
+        assert threading.get_ident() != loop_thread, "account deletion ran on the event loop"
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        return original(self, user_id)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "delete_user", blocked_delete)
+    task = asyncio.create_task(client.delete("/auth/users/victim"))
+    started_task = asyncio.create_task(started.wait())
+    try:
+        done, _ = await asyncio.wait({task, started_task}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+            pytest.fail("account deletion finished before it blocked")
+        response = await client.get("/auth/me")
+        assert response.status_code == 200
+    finally:
+        release.set()
+        started_task.cancel()
+        response = await task
+    assert response.status_code == 204
 
 
 # ── 2. Login (success) ───────────────────────────────────

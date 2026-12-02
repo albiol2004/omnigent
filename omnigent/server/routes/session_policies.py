@@ -10,6 +10,7 @@ view. Spec policies have ``id=None`` and cannot be patched or deleted.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -202,7 +203,8 @@ def create_session_policies_router(
                 raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
         policy_id = _generate_policy_id()
         try:
-            policy = store.create(
+            policy = await asyncio.to_thread(
+                store.create,
                 policy_id=policy_id,
                 session_id=session_id,
                 name=body.name,
@@ -271,7 +273,7 @@ def create_session_policies_router(
         admin_specs = get_caps().default_policies
         admin_data = [_spec_to_response(s, "admin") for s in admin_specs]
         # Session policies from the store.
-        session_policies = store.list_for_session(session_id)
+        session_policies = await asyncio.to_thread(store.list_for_session, session_id)
         session_data = [_entity_to_response(p) for p in session_policies]
         return {"object": "list", "data": admin_data + session_data}
 
@@ -364,7 +366,8 @@ def create_session_policies_router(
                         code=ErrorCode.INVALID_INPUT,
                     )
         try:
-            policy = store.update(
+            policy = await asyncio.to_thread(
+                store.update,
                 policy_id,
                 session_id,
                 name=body.name,
@@ -413,7 +416,7 @@ def create_session_policies_router(
             await require_access(
                 user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )
-        store.delete(policy_id, session_id)
+        await asyncio.to_thread(store.delete, policy_id, session_id)
         invalidate_session_policy_specs_cache(session_id)
         _logger.info(
             "session_policies/delete: user=%s deleted policy_id=%s session_id=%s",

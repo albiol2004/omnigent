@@ -48,6 +48,7 @@ Refresh tokens: short access tokens + rotating, revocable refresh tokens.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import logging
@@ -605,7 +606,7 @@ def create_oauth_token_router(
             # Idempotent: nothing to revoke is still "revoked" from the
             # caller's perspective. Don't leak which tokens exist.
             return JSONResponse(status_code=200, content={"revoked": True})
-        device_grant_store.revoke(grant.id)
+        await asyncio.to_thread(device_grant_store.revoke, grant.id)
         _logger.info("oauth/revoke: revoked grant %s", grant.id)
         return JSONResponse(status_code=200, content={"revoked": True})
 
@@ -717,8 +718,10 @@ def create_device_auth_router(
         if now_wall - _last_purge["at"] >= _PURGE_MIN_INTERVAL_SECONDS:
             _last_purge["at"] = now_wall
             try:
-                device_grant_store.purge_expired(
-                    int(now_wall), max_lifetime_seconds=_grant_max_lifetime
+                await asyncio.to_thread(
+                    device_grant_store.purge_expired,
+                    int(now_wall),
+                    max_lifetime_seconds=_grant_max_lifetime,
                 )
             except Exception:  # housekeeping must never fail a request
                 _logger.exception("device grant purge failed")
@@ -744,7 +747,8 @@ def create_device_auth_router(
         grant_id = secrets.token_urlsafe(16)
         user_code = _generate_user_code()
         now = int(time.time())
-        device_grant_store.create_grant(
+        await asyncio.to_thread(
+            device_grant_store.create_grant,
             grant_id,
             device_code_hash=hash_secret(device_code, cookie_secret),
             user_code=user_code,
@@ -905,7 +909,8 @@ def create_device_auth_router(
                 status_code=200,
             )
 
-        approved = device_grant_store.approve(
+        approved = await asyncio.to_thread(
+            device_grant_store.approve,
             grant.id,
             user_id=user_id,
             now_epoch_seconds=now,
@@ -936,7 +941,7 @@ def create_device_auth_router(
         user_code = (str(form.get("user_code") or "")).strip()
         grant = device_grant_store.get_by_user_code(user_code) if user_code else None
         if grant is not None:
-            device_grant_store.deny(grant.id)
+            await asyncio.to_thread(device_grant_store.deny, grant.id)
         return HTMLResponse(_consent_html(denied=True), status_code=200)
 
     # ── Token + revocation endpoints ──────────────────────────────

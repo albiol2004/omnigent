@@ -1629,7 +1629,8 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await asyncio.to_thread(
+            _publish_and_persist_resource_event,
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -1776,14 +1777,16 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
+        await asyncio.to_thread(
+            _publish_and_persist_resource_event,
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
             resource_type="terminal",
             conversation_store=conversation_store,
         )
-        _publish_and_persist_resource_event(
+        await asyncio.to_thread(
+            _publish_and_persist_resource_event,
             target_session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -1831,7 +1834,8 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await asyncio.to_thread(
+            _publish_and_persist_resource_event,
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -1870,7 +1874,8 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = file_store.list(
+        page = await asyncio.to_thread(
+            file_store.list,
             session_id=session_id,
             limit=limit,
             after=after,

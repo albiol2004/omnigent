@@ -215,7 +215,8 @@ def create_default_policies_router(
             raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
         policy_id = _generate_default_policy_id()
         try:
-            policy = store.create_default(
+            policy = await asyncio.to_thread(
+                store.create_default,
                 policy_id=policy_id,
                 name=body.name,
                 type=body.type,
@@ -273,7 +274,7 @@ def create_default_policies_router(
                 "Authentication required",
                 code=ErrorCode.UNAUTHORIZED,
             )
-        policies = store.list_defaults()
+        policies = await asyncio.to_thread(store.list_defaults)
         data = [_entity_to_response(p) for p in policies]
         data.extend(_config_policies_to_response())
         return {"object": "list", "data": data}
@@ -353,7 +354,8 @@ def create_default_policies_router(
                         code=ErrorCode.INVALID_INPUT,
                     )
         try:
-            policy = store.update_default(
+            policy = await asyncio.to_thread(
+                store.update_default,
                 policy_id,
                 name=body.name,
                 handler=body.handler,
@@ -393,7 +395,7 @@ def create_default_policies_router(
             privileges.
         """
         user_id = await _require_admin(request, auth_provider, permission_store)
-        store.delete_default(policy_id)
+        await asyncio.to_thread(store.delete_default, policy_id)
         invalidate_default_policy_specs_cache()
         _logger.info(
             "policies/delete: user=%s deleted policy_id=%s",

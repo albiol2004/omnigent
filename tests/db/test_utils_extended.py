@@ -14,6 +14,7 @@ Covers public utilities NOT already tested in test_utils.py:
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -36,6 +37,7 @@ from omnigent.db.utils import (
     _ITEM_TYPES,
     _create_engine,
     _is_read_only_statement,
+    backfill_trigram_fts,
     backfill_trigram_fts_batch,
     clear_engine_cache,
     create_small_pool_engine,
@@ -1016,6 +1018,188 @@ class TestFtsHelpers:
                     {"q": f'"{word}"'},
                 ).scalar_one()
             assert count == expected, word
+
+    @staticmethod
+    def _legacy_fts_db(engine: Any, texts: list[str]) -> None:
+        """A database indexed before the trigram table existed, holding *texts*."""
+        ensure_fts_table(engine)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE conversation_items_fts_trigram"))
+            conn.execute(text("DROP TABLE conversation_items_fts_trigram_state"))
+            for i, body in enumerate(texts):
+                conn.execute(
+                    text(
+                        "INSERT INTO conversation_items_fts (item_id, conversation_id, "
+                        "search_text) VALUES (:i, 'c1', :t)"
+                    ),
+                    {"i": f"a{i}", "t": body},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts_rowids (fts_rowid, conversation_id) "
+                    "SELECT rowid, conversation_id FROM conversation_items_fts"
+                )
+            )
+
+    @pytest.fixture(autouse=True)
+    def _ample_disk_and_recorded_sleeps(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Plenty of disk headroom regardless of the runner; backfill pauses are recorded."""
+        monkeypatch.setattr(
+            "omnigent.db.utils._free_disk_bytes", lambda path: 1 << 60, raising=False
+        )
+        self.sleeps: list[float] = []
+        monkeypatch.setattr("omnigent.db.utils._backfill_sleep", self.sleeps.append, raising=False)
+
+    @pytest.fixture()
+    def sqlite_engine(self, db_uri: str) -> Any:
+        engine = get_or_create_engine(db_uri)
+        if engine.dialect.name != "sqlite":
+            pytest.skip("FTS5 virtual table is SQLite-only; no-op on other backends")
+        return engine
+
+    def test_trigram_backfill_batch_stops_at_the_byte_cap(
+        self, sqlite_engine: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A batch ends once it holds the byte cap, even below the row cap.
+
+        Catches a row-only cap: a few huge items in one batch would hold the
+        write lock for the whole batch and stall other writers.
+        """
+        self._legacy_fts_db(sqlite_engine, ["x" * 100] * 3)
+        monkeypatch.setattr("omnigent.db.utils.TRIGRAM_BACKFILL_BATCH_BYTES", 150, raising=False)
+        monkeypatch.setattr("omnigent.db.utils.TRIGRAM_INLINE_BACKFILL_MAX_ROWID", 0)
+        monkeypatch.setattr("omnigent.db.utils.threading.Thread", lambda **kw: _NoopThread())
+        ensure_fts_table(sqlite_engine)
+        assert backfill_trigram_fts_batch(sqlite_engine) is True
+        with sqlite_engine.connect() as conn:
+            cursor = conn.execute(
+                text("SELECT next_rowid FROM conversation_items_fts_trigram_state")
+            ).scalar_one()
+        assert cursor == 2  # two 100-byte rows reach the 150-byte cap; the third waits
+        assert backfill_trigram_fts_batch(sqlite_engine) is False
+
+    def test_trigram_backfill_retries_a_failing_batch_with_backoff(
+        self, sqlite_engine: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        A transient batch error is retried after a backoff and the index completes.
+
+        Catches a background thread that dies on the first error and leaves the
+        index permanently incomplete until the next restart.
+        """
+        self._legacy_fts_db(sqlite_engine, ["alpha one", "beta two"])
+        monkeypatch.setattr("omnigent.db.utils.TRIGRAM_INLINE_BACKFILL_MAX_ROWID", 0)
+        monkeypatch.setattr("omnigent.db.utils.threading.Thread", lambda **kw: _NoopThread())
+        ensure_fts_table(sqlite_engine)
+        real = backfill_trigram_fts_batch
+        calls = {"n": 0}
+
+        def flaky(engine: Any, *args: Any) -> bool:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise OperationalError("INSERT", {}, Exception("database is locked"))
+            return real(engine, *args)
+
+        monkeypatch.setattr("omnigent.db.utils.backfill_trigram_fts_batch", flaky)
+        assert backfill_trigram_fts(sqlite_engine) is True
+        assert not trigram_backfill_pending(sqlite_engine)
+        assert self.sleeps == [1.0, 2.0]  # exponential backoff, no real waiting
+
+    def test_trigram_backfill_gives_up_after_repeated_failures(
+        self,
+        sqlite_engine: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """
+        Persistent batch errors end in a WARNING and an incomplete index.
+
+        Catches an unbounded retry loop, or giving up silently while the index
+        is wrongly marked complete (search would drop hits).
+        """
+        self._legacy_fts_db(sqlite_engine, ["alpha one"])
+        monkeypatch.setattr("omnigent.db.utils.TRIGRAM_INLINE_BACKFILL_MAX_ROWID", 0)
+        monkeypatch.setattr("omnigent.db.utils.threading.Thread", lambda **kw: _NoopThread())
+        ensure_fts_table(sqlite_engine)
+
+        def always_fails(engine: Any, *args: Any) -> bool:
+            raise OperationalError("INSERT", {}, Exception("disk I/O error"))
+
+        monkeypatch.setattr("omnigent.db.utils.backfill_trigram_fts_batch", always_fails)
+        with caplog.at_level(logging.WARNING, logger="omnigent.db.utils"):
+            assert backfill_trigram_fts(sqlite_engine) is False
+        assert "gave up" in caplog.text
+        assert trigram_backfill_pending(sqlite_engine)
+        assert self.sleeps == [1.0, 2.0, 4.0, 8.0]  # bounded: 5 attempts, 4 waits
+
+    def test_trigram_backfill_refuses_without_disk_headroom(
+        self,
+        sqlite_engine: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """
+        Too little free disk leaves the index incomplete and logs the numbers.
+
+        Catches an index build that fills the disk holding the live database.
+        """
+        self._legacy_fts_db(sqlite_engine, ["alpha one"])
+        monkeypatch.setattr(
+            "omnigent.db.utils._free_disk_bytes", lambda path: 1 << 30, raising=False
+        )
+        with caplog.at_level(logging.WARNING, logger="omnigent.db.utils"):
+            ensure_fts_table(sqlite_engine)
+        assert "backfill skipped" in caplog.text
+        assert trigram_backfill_pending(sqlite_engine)
+        monkeypatch.setattr(
+            "omnigent.db.utils._free_disk_bytes", lambda path: 1 << 60, raising=False
+        )
+        ensure_fts_table(sqlite_engine)  # the next startup resumes once there is room
+        assert not trigram_backfill_pending(sqlite_engine)
+
+    def test_trigram_index_resumes_after_rows_written_without_it(self, sqlite_engine: Any) -> None:
+        """
+        FTS rows added by a binary without trigram writers are indexed on startup.
+
+        Catches a rollback to an older release followed by a roll forward:
+        the state says complete, yet the new rows are missing from the index,
+        so searches would silently drop them.
+        """
+        ensure_fts_table(sqlite_engine)
+        with make_managed_session_maker(sqlite_engine)() as session:
+            insert_fts(session, "a1", "c1", "alpha one")
+        with sqlite_engine.begin() as conn:  # what the older binary writes: no trigram row
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts (rowid, item_id, conversation_id, "
+                    "search_text) VALUES (2, 'a2', 'c2', 'omega two')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO conversation_items_fts_rowids (fts_rowid, conversation_id) "
+                    "VALUES (2, 'c2')"
+                )
+            )
+        ensure_fts_table(sqlite_engine)
+        with make_managed_session_maker(sqlite_engine)() as session:
+            assert trigram_index_ready(session)
+        with sqlite_engine.connect() as conn:
+            hits = conn.execute(
+                text(
+                    "SELECT rowid FROM conversation_items_fts_trigram "
+                    "WHERE conversation_items_fts_trigram MATCH '\"omega\"'"
+                )
+            ).fetchall()
+        assert hits == [(2,)]
+
+
+class _NoopThread:
+    """Stands in for the backfill thread so the test drives the backfill itself."""
+
+    def start(self) -> None:
+        pass
 
 
 # ── Timestamp helpers ─────────────────────────────────

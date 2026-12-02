@@ -44,9 +44,9 @@ from pathlib import Path
 # Allow ``uv run <path>`` (no package context) to import omnigent + siblings.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from sqlalchemy import text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine.url import make_url
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     LABEL_VALUE_MAX_LEN,
@@ -67,12 +67,12 @@ from omnigent.db.enum_codecs import (
     encode_item_type,
 )
 from omnigent.db.utils import (
-    _FTS_TABLE,
     _get_head_db_revision,
     generate_agent_id,
     generate_conversation_id,
     generate_item_id,
     get_or_create_engine,
+    insert_fts_bulk,
     now_epoch,
     strip_nul_bytes,
 )
@@ -123,12 +123,13 @@ _FRAGMENTS = (
     "reproduce the elicitation race on reconnect",
 )
 
-# FTS5 mirror row written per item on SQLite (must match omnigent.db.utils
-# ``insert_fts`` / ``_FTS_TABLE``). Bound by name in :data:`_FTS_INSERT_SQL`.
-_FTS_INSERT_SQL = text(
-    f"INSERT INTO {_FTS_TABLE} (item_id, conversation_id, search_text) "
-    "VALUES (:item_id, :cid, :st)"
-)
+
+def _insert_fts_rows(conn, rows: list[tuple[str, str, str]]) -> None:
+    """Write ``(item_id, conversation_id, search_text)`` rows through the production
+    FTS writer, so the rowid sidecar and trigram table stay in step with it."""
+    with Session(bind=conn) as session:
+        insert_fts_bulk(session, rows)
+
 
 # Rows buffered per Core ``executemany`` flush. Only the item/FTS buffers
 # (1:1 with items) approach this; the per-session tables are held in full
@@ -416,7 +417,7 @@ def _seed_via_core(
     # full seed); stream them in chunks to bound memory while staying in the
     # single transaction.
     item_buf: list[dict] = []
-    fts_buf: list[dict] = []
+    fts_buf: list[tuple[str, str, str]] = []
     last_sid = ""
 
     with engine.begin() as conn:
@@ -533,11 +534,11 @@ def _seed_via_core(
                             "created_by": None,
                         }
                     )
-                    fts_buf.append({"item_id": item_id, "cid": sid, "st": search})
+                    fts_buf.append((item_id, sid, search))
 
             if len(item_buf) >= _CORE_ITEM_CHUNK:
                 conn.execute(SqlConversationItem.__table__.insert(), item_buf)
-                conn.execute(_FTS_INSERT_SQL, fts_buf)
+                _insert_fts_rows(conn, fts_buf)
                 item_buf.clear()
                 fts_buf.clear()
 
@@ -545,7 +546,7 @@ def _seed_via_core(
 
         if item_buf:
             conn.execute(SqlConversationItem.__table__.insert(), item_buf)
-            conn.execute(_FTS_INSERT_SQL, fts_buf)
+            _insert_fts_rows(conn, fts_buf)
             item_buf.clear()
             fts_buf.clear()
 

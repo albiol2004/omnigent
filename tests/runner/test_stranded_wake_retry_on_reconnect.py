@@ -228,22 +228,35 @@ class _ParkingServerClient(NullServerClient):
         self.first_started = asyncio.Event()
         self.delivered_posts: list[str] = []
         self.child_listing: list[dict[str, Any]] = []
-        self._calls = 0
+        self.deny_first = False
+        self.post_count = 0
+        self.children_gets = 0
+        self.cancelled_posts = 0
 
     async def post(self, url: str, **kwargs: Any) -> Any:
         if url != self._events_path:
             return await super().post(url, **kwargs)
-        self._calls += 1
+        self.post_count += 1
+        first = self.post_count == 1
         request = httpx.Request("POST", f"http://runner.test{url}")
-        if self._calls == 1:
+        if first:
             self.first_started.set()
-            await self.release_first.wait()
+            try:
+                await self.release_first.wait()
+            except asyncio.CancelledError:
+                self.cancelled_posts += 1
+                raise
+            if self.deny_first:
+                return httpx.Response(
+                    200, request=request, json={"queued": False, "denied": True, "reason": "no"}
+                )
         self.delivered_posts.append(kwargs["json"]["data"]["content"][0]["text"])
         return httpx.Response(200, request=request, json={})
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         request = httpx.Request("GET", f"http://runner.test{url}")
         if url == self._children_path:
+            self.children_gets += 1
             return httpx.Response(200, request=request, json={"data": self.child_listing})
         if url.endswith("/items"):
             return httpx.Response(200, request=request, json={"data": []})
@@ -259,51 +272,85 @@ async def _complete(client: Any, child_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stale_pending_wake_is_reposted_once_with_both_children(
+async def test_wake_post_parked_on_approval_is_never_replaced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A parked wake POST must not swallow later finishers forever.
+    """A wake POST waiting on a human ASK must stay the only POST, however old.
 
-    Bug caught: the first child's wake POST never completes, so
-    ``_subagent_wake_pending`` stays set and a second finisher is skipped; the
-    parent is never told about either result. After the staleness threshold the
-    second finisher must re-post exactly one wake naming both results, and the
-    parked POST finally landing must add no duplicate.
+    Bug caught: re-posting a pending wake after a staleness window cancels the
+    POST parked on the approval card and publishes a second card for the same
+    parent. A later finisher must leave the open POST alone.
     """
     parent_id = "aa0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
-    first_child = "bb8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
-    second_child = "cc8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    children = ("bb8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d", "cc8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d")
     now = [1000.0]
-    monkeypatch.setattr("omnigent.runner.subagent_work._wake_clock", lambda: now[0])
+    monkeypatch.setattr("omnigent.runner.subagent_work._wake_clock", lambda: now[0], raising=False)
     server_client = _ParkingServerClient(parent_id)
     app = create_runner_app(
         process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
         server_client=server_client,  # type: ignore[arg-type]
     )
     subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
-    for child_id in (first_child, second_child):
+    for child_id in children:
         subagent_work.register_subagent_work(
             parent_session_id=parent_id, child_session_id=child_id, agent="r", title=child_id[:2]
         )
     try:
         async with _runner_client(app) as client:
-            await _complete(client, first_child)
-            await asyncio.wait_for(server_client.first_started.wait(), timeout=5.0)
-
-            now[0] += 301.0
-            await _complete(client, second_child)
-            deadline = asyncio.get_running_loop().time() + 5.0
-            while not server_client.delivered_posts:
-                assert asyncio.get_running_loop().time() < deadline, "no re-post after stale"
+            await _complete(client, children[0])
+            await server_client.first_started.wait()
+            now[0] += 100_000.0
+            await _complete(client, children[1])
+            for _ in range(30):
                 await asyncio.sleep(0)
+            assert server_client.post_count == 1
+            assert not server_client.cancelled_posts
 
             server_client.release_first.set()
-            for _ in range(20):
+            for _ in range(30):
                 await asyncio.sleep(0)
-            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
-            assert "r/cc finished" in server_client.delivered_posts[0]
+            assert len(server_client.delivered_posts) == 1
+            assert server_client.post_count == 1
     finally:
-        for child_id in (first_child, second_child):
+        for child_id in children:
+            subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.asyncio
+async def test_denied_wake_lets_next_finisher_wake_parent() -> None:
+    """A wake the server answers ``200 {"denied": true}`` must not stick forever.
+
+    Bug caught: the denied reply counted as delivered, so the pending flag
+    stayed set and every later finisher was skipped; the parent stayed silent.
+    """
+    parent_id = "ab0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    children = ("bb8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e", "cc8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e")
+    server_client = _ParkingServerClient(parent_id)
+    server_client.release_first.set()
+    server_client.deny_first = True
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
+    for child_id in children:
+        subagent_work.register_subagent_work(
+            parent_session_id=parent_id, child_session_id=child_id, agent="r", title=child_id[:2]
+        )
+    try:
+        async with _runner_client(app) as client:
+            await _complete(client, children[0])
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert server_client.post_count == 1
+            await _complete(client, children[1])
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert server_client.post_count == 2
+            assert "r/cc finished" in server_client.delivered_posts[-1]
+    finally:
+        for child_id in children:
             subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
@@ -340,6 +387,13 @@ async def test_parent_idle_wakes_once_for_undelivered_child_only() -> None:
         server_client=server_client,  # type: ignore[arg-type]
     )
     subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=stranded,
+        agent="r",
+        title="slice",
+        work_id="subagent_aaaaaaaaaaaa",
+    ).status = "waiting"
     server_client.child_listing = [
         _finished_child(delivered, delivered=True),
         _finished_child(stranded, delivered=False),
@@ -369,3 +423,111 @@ async def test_parent_idle_wakes_once_for_undelivered_child_only() -> None:
             subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
         subagent_work._subagent_recovery_done.discard(parent_id)
+
+
+async def _undelivered_running_child_setup(
+    parent_id: str, child_id: str
+) -> tuple[Any, _ParkingServerClient]:
+    """Build an app whose parent has a local ``running`` child the server says finished."""
+    server_client = _ParkingServerClient(parent_id)
+    server_client.release_first.set()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = asyncio.Queue()
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="r",
+        title="slice",
+        work_id="subagent_aaaaaaaaaaaa",
+    )
+    entry.status = "running"
+    server_client.child_listing = [_finished_child(child_id, delivered=False)]
+    return app, server_client
+
+
+def _cleanup_child(parent_id: str, child_id: str) -> None:
+    subagent_work.unregister_subagent_work(child_id)
+    subagent_work._session_inboxes_ref.pop(parent_id, None)
+    subagent_work._subagent_recovery_done.discard(parent_id)
+
+
+@pytest.mark.asyncio
+async def test_server_terminal_status_wins_over_local_running_entry() -> None:
+    """A child the server says completed wakes the parent even if locally ``running``.
+
+    Bug caught: recovery skipped any local entry that was not ``waiting``, so a
+    completion that never reached this runner left the parent silent. Repeated
+    idle edges must still wake it exactly once.
+    """
+    parent_id = "ac0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    child_id = "dd8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e"
+    app, server_client = await _undelivered_running_child_setup(parent_id, child_id)
+    try:
+        async with _runner_client(app):
+            app.state.on_proxy_stream_end(parent_id)
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+            # The parent drains its inbox, stamping the receipt on the child.
+            subagent_work._session_inboxes_ref[parent_id].get_nowait()
+            server_client.child_listing = [_finished_child(child_id, delivered=True)]
+            for _ in range(2):
+                app.state.on_proxy_stream_end(parent_id)
+                for _ in range(30):
+                    await asyncio.sleep(0)
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+    finally:
+        _cleanup_child(parent_id, child_id)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_rescans_undelivered_children() -> None:
+    """The reconnect catch-up must rescan parents for results lost while disconnected.
+
+    Bug caught: with no rescan call in the catch-up scan, a child that finished
+    during a server outage is never collected until the parent's next idle edge.
+    """
+    parent_id = "ad0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    child_id = "de8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e"
+    app, server_client = await _undelivered_running_child_setup(parent_id, child_id)
+    try:
+        async with _runner_client(app):
+            await app.state.catch_up_scan()
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert len(server_client.delivered_posts) == 1, server_client.delivered_posts
+    finally:
+        _cleanup_child(parent_id, child_id)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_burst_and_leaf_sessions_do_not_flood_child_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back-to-back reconnects rescan a parent once; sessions without children never.
+
+    Bug caught: every reconnect and every idle edge of every session issued a
+    ``child_sessions`` GET, including leaf sessions that dispatched nothing.
+    """
+    parent_id = "ae0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    leaf_id = "af0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    child_id = "df8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e"
+    monkeypatch.setattr("omnigent.runner.subagent_work._wake_clock", lambda: 50.0, raising=False)
+    app, server_client = await _undelivered_running_child_setup(parent_id, child_id)
+    subagent_work._session_inboxes_ref[leaf_id] = asyncio.Queue()
+    try:
+        async with _runner_client(app):
+            for _ in range(3):
+                await app.state.catch_up_scan()
+                for _ in range(30):
+                    await asyncio.sleep(0)
+            app.state.on_proxy_stream_end(leaf_id)
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert server_client.children_gets == 1
+    finally:
+        _cleanup_child(parent_id, child_id)
+        subagent_work._session_inboxes_ref.pop(leaf_id, None)

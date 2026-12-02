@@ -1918,7 +1918,11 @@ def register_events_routes(
                 # remove it so the turn's remaining output isn't dropped.
                 _interrupt_fenced_sessions.discard(session_id)
             elif not codex_child:
-                pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                cancelled = pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                durable = durable_inputs.for_store(conversation_store)
+                if durable is not None:
+                    # Stop may land before or after the agent recorded them.
+                    await durable.mark_uncertain(session_id, cancelled)
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,
@@ -4018,8 +4022,7 @@ def register_events_routes(
         durable = durable_inputs.for_store(conversation_store)
         if durable is not None:
             # Messages still queued for a deleted session can never arrive.
-            for deleted_id in (session_id, *descendant_ids):
-                await durable.session_gone(deleted_id)
+            await durable.sessions_deleted([session_id, *descendant_ids])
         # A relay still inside an offline runner's reconnect grace must not
         # fail the deleted turns when that grace expires.
         _cancel_runner_relays([session_id, *descendant_ids])

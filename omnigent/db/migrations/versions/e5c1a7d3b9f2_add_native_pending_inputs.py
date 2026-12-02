@@ -43,7 +43,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
         sa.Column("corrected_at", sa.BigInteger(), nullable=True),
-        sa.CheckConstraint("status IN (1, 2, 3)", name="ck_native_pending_inputs_status"),
+        sa.Column("uncertain", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.CheckConstraint("status IN (1, 2, 3, 4)", name="ck_native_pending_inputs_status"),
         sa.PrimaryKeyConstraint("workspace_id", "conversation_id", "stable_id"),
     )
     op.create_index(

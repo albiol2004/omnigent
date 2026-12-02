@@ -47,6 +47,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ChildSessionList,
     PaginatedList,
+    SessionInputStatus,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -120,10 +121,14 @@ def register_items_routes(
 
     # ── GET /sessions/{session_id}/inputs/{stable_id} ────────────
 
-    @router.get("/sessions/{session_id}/inputs/{stable_id}", response_model=None)
+    @router.get(
+        "/sessions/{session_id}/inputs/{stable_id}",
+        response_model=SessionInputStatus,
+        response_model_exclude_none=True,
+    )
     async def get_session_input_status(
         request: Request, session_id: str, stable_id: str
-    ) -> dict[str, Any]:
+    ) -> SessionInputStatus:
         """
         Report the delivery status of a message sent under a client ``stable_id``.
 
@@ -131,11 +136,11 @@ def register_items_routes(
 
         :param session_id: Session the message was sent to.
         :param stable_id: The client's 32-hex message id.
-        :returns: ``{"stable_id", "status", "updated_at"}`` plus ``"reason"`` when
-            undelivered; ``status`` is ``"queued"``, ``"delivered"`` or
-            ``"undelivered"`` and ``updated_at`` is epoch seconds.
+        :returns: The input's :class:`SessionInputStatus`; ``reason`` only when
+            ``undelivered`` or ``unconfirmed``.
         :raises OmnigentError: 403 without READ on the session; 404 when the
-            session or the id is unknown.
+            session or the id is unknown, the send was refused before reaching
+            the agent, or its settled row was pruned after retention.
         """
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
@@ -160,7 +165,7 @@ def register_items_routes(
                 f"No input {stable_id!r} was sent to this session",
                 code=ErrorCode.NOT_FOUND,
             )
-        return status
+        return SessionInputStatus(**status)
 
     # ── GET /sessions/{session_id}/child_sessions ────────────────
 

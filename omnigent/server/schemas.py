@@ -3897,6 +3897,28 @@ class SessionModelOptionsEvent(_SSEEventBase):
     conversation_id: str
 
 
+class SessionInputStatus(BaseModel):
+    """
+    Delivery status of a native-terminal message sent under a client ``stable_id``.
+
+    ``queued`` moves once to ``delivered``, ``undelivered`` (proven not
+    delivered, e.g. the session was deleted or the agent refused it) or
+    ``unconfirmed`` (delivery cannot be proven either way). Either of the last
+    two may later become ``delivered`` once, when the transcript proves it.
+
+    :param stable_id: The client's 32-hex message id.
+    :param status: ``"queued"``, ``"delivered"``, ``"undelivered"`` or ``"unconfirmed"``.
+    :param updated_at: Epoch seconds of the last status change.
+    :param reason: A short sentence for people; present only when the status is
+        ``undelivered`` or ``unconfirmed``.
+    """
+
+    stable_id: str
+    status: Literal["queued", "delivered", "undelivered", "unconfirmed"]
+    updated_at: int
+    reason: str | None = None
+
+
 class SessionInputConsumedPayload(BaseModel):
     """
     Inner payload of a :class:`SessionInputConsumedEvent`.

@@ -1720,15 +1720,18 @@ class SqlNativePendingInput(OmnigentBase):
     :param stable_id: The web client's 32-hex message id.
     :param status: Stable int code (see
         :data:`omnigent.db.enum_codecs.NATIVE_PENDING_INPUT_STATUS`: queued=1,
-        delivered=2, undelivered=3).
+        delivered=2, undelivered=3, unconfirmed=4).
     :param content: The message content blocks as JSON, replayed on restore.
     :param created_by: Authenticated sender, or ``None``.
     :param background_titles_enabled: The sender's background-title preference.
-    :param reason: Human-readable sentence explaining an undelivered message.
+    :param reason: Human-readable sentence explaining an undelivered or
+        unconfirmed message.
     :param created_at: Unix epoch milliseconds when the message was queued.
     :param updated_at: Unix epoch milliseconds of the last status change.
     :param corrected_at: Unix epoch milliseconds when a message settled
-        undelivered was proven delivered, or ``None``.
+        undelivered or unconfirmed was proven delivered, or ``None``.
+    :param uncertain: A mirror drained by position may already have been this
+        message's, so it can no longer be proven undelivered.
     """
 
     __tablename__ = "native_pending_inputs"
@@ -1753,9 +1756,10 @@ class SqlNativePendingInput(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     corrected_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    uncertain: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
 
     __table_args__ = (
-        CheckConstraint("status IN (1, 2, 3)", name="ck_native_pending_inputs_status"),
+        CheckConstraint("status IN (1, 2, 3, 4)", name="ck_native_pending_inputs_status"),
         # Serves the cross-workspace expiry and retention sweeps.
         Index(
             "ix_native_pending_inputs_due",

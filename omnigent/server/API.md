@@ -1149,6 +1149,42 @@ A failed transcript append restores pending inputs with their prior delivery
 uncertainty, including entries that expired while persistence was in flight.
 A later mirror cannot report a possibly recorded input as definitely undelivered.
 
+**Native message delivery status.** A native-terminal `message` sent with a
+`stable_id` is also recorded durably: it survives a server restart, a resend
+of the same `stable_id` is never forwarded to the agent twice, and its outcome
+can be read back with
+`GET /v1/sessions/{session_id}/inputs/{stable_id}` (READ access, like
+`/items`):
+
+```
+200 {"stable_id": "<32 hex>", "status": "queued" | "delivered" | "undelivered" | "unconfirmed",
+     "updated_at": <epoch seconds>, "reason"?: "<sentence for people>"}
+404 unknown id, a send refused before it reached the agent (the id is free
+    again), or a settled status pruned after retention (7 days by default)
+```
+
+| Event | Status |
+|---|---|
+| Send accepted | `queued` |
+| Its transcript mirror drains it by text, or by position with nothing else queued | `delivered` |
+| Drained by position while other messages were queued | `unconfirmed` |
+| The transcript recorded a later message ahead of it | `undelivered` |
+| The agent reported refusing it before running it | `undelivered` |
+| Session deleted, or its archive stop ran (after Undo's window) | `undelivered`; `unconfirmed` if a positional drain or Stop made it uncertain; `delivered` if recent history shows it |
+| Session idle (not running or waiting) for the max queued age, 30 minutes by default, counted from the latest of the send, server start and the session's last activity | `delivered` if recent history shows it, else `unconfirmed` |
+| A refused-before-send forward (no connection, runner 4xx) | row removed, 404 |
+| An ambiguous forward failure (timeout, 5xx, cancellation) | stays `queued`; a resend is not forwarded |
+| `undelivered` or `unconfirmed`, then the transcript proves delivery | `delivered`, once |
+
+`reason` is present only for `undelivered` and `unconfirmed`. Resending a
+`queued` id answers with its `pending_id`; a `delivered` id answers 202 with no
+`pending_id`; an `undelivered` or `unconfirmed` id, or a different body under a
+`queued` id, is refused with 409. Send it again under a new `stable_id` to
+deliver it anyway. A delivered user item carries the `stable_id` in `/items`
+and in `session.input.consumed`. Reading a status may settle it first.
+`OMNIGENT_NATIVE_INPUT_MAX_QUEUED_S` and `OMNIGENT_NATIVE_INPUT_RETENTION_S`
+override the two limits.
+
 **Interrupt is dual-path on purpose.** Posting `{"type": "interrupt"}`
 is exposed as an event for API uniformity, but it does NOT enter the
 queue — the route invokes the loop's `cancel_loop` directly so the

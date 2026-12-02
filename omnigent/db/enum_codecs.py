@@ -129,6 +129,7 @@ NATIVE_PENDING_INPUT_STATUS: dict[str, int] = {
     "queued": 1,
     "delivered": 2,
     "undelivered": 3,
+    "unconfirmed": 4,
 }
 
 SCHEDULED_TASK_RUN_STATUS: dict[str, int] = {

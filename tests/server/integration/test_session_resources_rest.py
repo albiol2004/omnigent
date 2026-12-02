@@ -12,9 +12,7 @@ route-to-store pipeline without subprocesses.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -95,49 +93,6 @@ async def test_list_files_empty(client: httpx.AsyncClient) -> None:
 
 
 # ── 4. File upload + download ─────────────────────────────
-
-
-async def test_cancelled_upload_never_leaves_file_without_content(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Cancelling during row creation must not leave an unreadable file."""
-    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-
-    agent = await create_test_agent(client)
-    session = await _create_session(client, agent["id"])
-    sid = session["id"]
-    loop = asyncio.get_running_loop()
-    created = asyncio.Event()
-    finished = threading.Event()
-    release = threading.Event()
-    original = SqlAlchemyFileStore.create
-
-    def held_create(self: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> Any:
-        result = original(self, *args, **kwargs)
-        loop.call_soon_threadsafe(created.set)
-        release.wait()
-        finished.set()
-        return result
-
-    monkeypatch.setattr(SqlAlchemyFileStore, "create", held_create)
-    upload = asyncio.create_task(
-        client.post(
-            f"/v1/sessions/{sid}/resources/files",
-            files={"file": ("cancel.txt", b"content", "text/plain")},
-        )
-    )
-    await created.wait()
-    upload.cancel()
-    release.set()
-    await asyncio.to_thread(finished.wait)
-    with pytest.raises(asyncio.CancelledError):
-        await upload
-    listing = await client.get(f"/v1/sessions/{sid}/resources/files")
-    assert listing.status_code == 200
-    for item in listing.json()["data"]:
-        response = await client.get(f"/v1/sessions/{sid}/resources/files/{item['id']}/content")
-        assert response.status_code == 200
-        assert response.content == b"content"
 
 
 async def test_file_upload_and_download(client: httpx.AsyncClient) -> None:

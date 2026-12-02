@@ -481,6 +481,39 @@ async def test_server_terminal_status_wins_over_local_running_entry() -> None:
 
 
 @pytest.mark.asyncio
+async def test_launching_redispatch_not_completed_by_previous_turn_status() -> None:
+    """A re-dispatched ``launching`` entry ignores the child's previous-turn completion.
+
+    Bug caught: the server still reports the prior turn as ``completed`` until the
+    child publishes ``running``, so recovery marked the new dispatch done and woke
+    the parent with the previous turn's stale text.
+    """
+    parent_id = "bc0d5a5f7f2a4be7b6a13f6a9f1c2d3e"
+    child_id = "de8b7c6d5e4f3a2b1c0d9e8f7a6b5c4e"
+    app, server_client = await _undelivered_running_child_setup(parent_id, child_id)
+    entry = subagent_work.get_subagent_work(child_id)
+    assert entry is not None
+    entry.status = "launching"
+    entry.work_id = "subagent_bbbbbbbbbbbb"
+    child = _finished_child(child_id, delivered=False)
+    child["labels"] = {
+        "omnigent.subagent.dispatch_id": "subagent_bbbbbbbbbbbb",
+        "omnigent.subagent.delivered_id": "subagent_aaaaaaaaaaaa",
+    }
+    server_client.child_listing = [child]
+    try:
+        async with _runner_client(app):
+            app.state.on_proxy_stream_end(parent_id)
+            for _ in range(30):
+                await asyncio.sleep(0)
+            assert entry.status == "launching"
+            assert server_client.delivered_posts == []
+            assert subagent_work._session_inboxes_ref[parent_id].empty()
+    finally:
+        _cleanup_child(parent_id, child_id)
+
+
+@pytest.mark.asyncio
 async def test_reconnect_rescans_undelivered_children() -> None:
     """The reconnect catch-up must rescan parents for results lost while disconnected.
 

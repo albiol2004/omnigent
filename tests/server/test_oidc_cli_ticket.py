@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -52,6 +54,45 @@ async def _complete_callback(
             params={"code": "auth-code", "state": state},
             cookies={cookie_name: state_cookie},
         )
+
+
+async def test_cli_poll_waits_for_refresh_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Polling during grant creation must not consume a partial ticket."""
+    from omnigent.server.routes import auth as auth_routes
+
+    store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    transport = _build_app(store)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = auth_routes.issue_login_grant
+
+    def held_grant(*args: object, **kwargs: object) -> str:
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(auth_routes, "issue_login_grant", held_grant)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ticket, verifier = await _create_ticket(client)
+        await _complete_callback(client, ticket)
+        approval = asyncio.create_task(
+            client.post(
+                "/auth/cli-approve", data={"ticket": ticket}, headers={"Origin": "http://test"}
+            )
+        )
+        try:
+            await started.wait()
+            pending = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+            assert pending.status_code == 202
+        finally:
+            release.set()
+            await approval
+        response = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+        assert response.status_code == 200
+        assert response.json()["refresh_token"]
 
 
 async def test_cli_ticket_requires_browser_consent_and_issues_grant(tmp_path: Path) -> None:

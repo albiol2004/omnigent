@@ -29,8 +29,9 @@ import contextlib
 import logging
 import re
 import secrets
+import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -216,6 +217,9 @@ def _redact_for_log(user_id: str) -> str:
     return f"{user_id[:3]}***(len={len(user_id)})"
 
 
+_setup_claim_lock = threading.Lock()
+
+
 def create_accounts_auth_router(
     auth_provider: UnifiedAuthProvider,
     account_store: SqlAlchemyAccountStore,
@@ -262,6 +266,7 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    setup_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -368,7 +373,8 @@ def create_accounts_auth_router(
             from omnigent.server.routes.device_auth import issue_login_grant
 
             try:
-                body_payload["refresh_token"] = issue_login_grant(
+                body_payload["refresh_token"] = await asyncio.to_thread(
+                    issue_login_grant,
                     device_grant_store,
                     user_id=username,
                     cookie_secret=config.cookie_secret,
@@ -564,25 +570,28 @@ def create_accounts_auth_router(
         that pre-seeds ``OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`` also
         won't (the admin exists at boot, so this 409s).
         """
-        # Gate: only while no account has been claimed yet. Checked
-        # against the same "any password-having user" predicate the
-        # bootstrap uses, so the two agree on what "set up" means.
-        if any(u.has_password for u in (await asyncio.to_thread(account_store.list_users))):
-            return JSONResponse(status_code=409, content={"error": "setup already completed"})
+
+        def claim_under_process_lock() -> Any:
+            with _setup_claim_lock:
+                if any(user.has_password for user in account_store.list_users()):
+                    return None
+                try:
+                    return account_store.create_user_with_password(
+                        username,
+                        hash_password(body.password),
+                        is_admin=True,
+                    )
+                except ValueError:
+                    return None
+
+        async def claim_first_admin() -> Any:
+            async with setup_lock:
+                return await asyncio.to_thread(claim_under_process_lock)
 
         username = body.username.strip().lower()
         now = int(time.time())
-        try:
-            user = await asyncio.to_thread(
-                account_store.create_user_with_password,
-                username,
-                hash_password(body.password),
-                is_admin=True,
-            )
-        except ValueError:
-            # Lost a race: another setup request claimed the instance
-            # between our gate check and this insert. Either way, setup
-            # is now done — surface the same terminal 409.
+        user = await asyncio.shield(claim_first_admin())
+        if user is None:
             return JSONResponse(status_code=409, content={"error": "setup already completed"})
 
         if user.account_generation is not None:

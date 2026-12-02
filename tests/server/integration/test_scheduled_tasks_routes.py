@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -1483,6 +1484,71 @@ async def test_update_rejects_invalid_timezone(
         headers=_headers(),
     )
     assert bad.status_code == 400, bad.text
+
+
+async def test_concurrent_schedule_edits_keep_timer_in_commit_order(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed older edit cannot overwrite the timer of a later commit."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    scheduler = auth_app.state.scheduled_task_scheduler
+    original_update = SqlAlchemyScheduledTaskStore.update
+    original_get = SqlAlchemyScheduledTaskStore.get
+    scheduler_update = scheduler.update
+    applied: list[str] = []
+    started = asyncio.Event()
+    second_loaded = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def held_update(self: SqlAlchemyScheduledTaskStore, task_id: str, **fields: object) -> object:
+        result = original_update(self, task_id, **fields)
+        if fields.get("state") == "paused":
+            loop.call_soon_threadsafe(started.set)
+            release.wait()
+        return result
+
+    def observe_get(self: SqlAlchemyScheduledTaskStore, task_id: str) -> Any:
+        result = original_get(self, task_id)
+        if started.is_set():
+            loop.call_soon(second_loaded.set)
+        return result
+
+    def record_update(task: Any) -> None:
+        applied.append(task.state)
+        scheduler_update(task)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "get", observe_get)
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", held_update)
+    monkeypatch.setattr(scheduler, "update", record_update)
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+    first = asyncio.create_task(
+        auth_client.patch(url, json={"state": "paused"}, headers=_headers())
+    )
+
+    async def second_request() -> httpx.Response:
+        return await auth_client.patch(url, json={"state": "active"}, headers=_headers())
+
+    await started.wait()
+    second = asyncio.create_task(second_request())
+    try:
+        await second_loaded.wait()
+        await asyncio.to_thread(lambda: None)
+    finally:
+        release.set()
+    results = await asyncio.gather(first, second)
+    assert all(result.status_code == 200 for result in results)
+    assert applied == ["paused", "active"]
+    response = await auth_client.get(url, headers=_headers())
+    assert response.json()["state"] == "active"
 
 
 async def test_scheduler_synced_on_create_and_delete(

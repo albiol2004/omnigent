@@ -18,7 +18,9 @@ import asyncio
 import secrets
 import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -189,6 +191,49 @@ def _cookie_header(cookies: dict[str, str]) -> dict[str, str]:
 # ── 1. First-run setup ───────────────────────────────────
 
 
+async def test_concurrent_setup_only_creates_one_admin(
+    setup_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent first-run claims cannot create two admins."""
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    started = asyncio.Event()
+    second_started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = SqlAlchemyAccountStore.create_user_with_password
+
+    def held_create(self: SqlAlchemyAccountStore, user_id: str, *args: Any, **kwargs: Any) -> Any:
+        if user_id == "first":
+            loop.call_soon_threadsafe(started.set)
+            release.wait()
+        return original(self, user_id, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, "create_user_with_password", held_create)
+    executor = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(executor)
+    first = asyncio.create_task(
+        setup_client.post("/auth/setup", json={"username": "first", "password": "password123"})
+    )
+
+    async def second_request() -> httpx.Response:
+        second_started.set()
+        return await setup_client.post(
+            "/auth/setup", json={"username": "second", "password": "password123"}
+        )
+
+    second = None
+    try:
+        await started.wait()
+        second = asyncio.create_task(second_request())
+        await second_started.wait()
+        await asyncio.to_thread(lambda: None)
+    finally:
+        release.set()
+    responses = await asyncio.gather(first, second)
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+
 async def test_setup_creates_first_admin(
     setup_client: httpx.AsyncClient,
 ) -> None:
@@ -225,12 +270,15 @@ async def test_setup_409_after_first_admin(
 
 
 async def test_delete_user_does_not_block_other_requests(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A blocked account deletion transaction must not stall other HTTP requests."""
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
     await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+    SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/test.db").create_user_with_password(
+        "victim", "unused-password-hash"
+    )
     loop_thread = threading.get_ident()
     started = asyncio.Event()
     release = threading.Event()
@@ -244,7 +292,7 @@ async def test_delete_user_does_not_block_other_requests(
         return original(self, user_id)
 
     monkeypatch.setattr(SqlAlchemyAccountStore, "delete_user", blocked_delete)
-    task = asyncio.create_task(client.delete("/auth/users/missing"))
+    task = asyncio.create_task(client.delete("/auth/users/victim"))
     started_task = asyncio.create_task(started.wait())
     try:
         done, _ = await asyncio.wait({task, started_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -257,7 +305,7 @@ async def test_delete_user_does_not_block_other_requests(
         release.set()
         started_task.cancel()
         response = await task
-    assert response.status_code == 404
+    assert response.status_code == 204
 
 
 # ── 2. Login (success) ───────────────────────────────────

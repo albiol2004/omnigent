@@ -161,6 +161,7 @@ class _CliTicket:
     code_challenge: str = ""
     user_code: str = ""
     denied: bool = False
+    approving: bool = False
 
 
 @dataclass
@@ -584,7 +585,7 @@ def create_auth_router(
         # set_admin UPDATE inside promote_if_listed matches a row.
         if permission_store is not None:
             await asyncio.to_thread(permission_store.ensure_user, email)
-            promote_if_listed(admin_list, permission_store, email)
+            await asyncio.to_thread(promote_if_listed, admin_list, permission_store, email)
 
         # A native sign-in gets a one-time code at its redirect URI;
         # the session is minted when the app exchanges it with its verifier.
@@ -863,7 +864,7 @@ def create_auth_router(
             return _bounce_to_login(request, ticket_id, reauth=True)
 
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -908,7 +909,7 @@ def create_auth_router(
         form = await request.form()
         ticket_id = (str(form.get("ticket") or "")).strip()
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -926,22 +927,30 @@ def create_auth_router(
                 headers=_CLI_BROWSER_HEADERS,
             )
 
-        ticket.token = mint_session_cookie(
-            user_id=user_id,
-            cookie_secret=config.cookie_secret,
-            ttl_hours=config.session_ttl_hours,
-            provider=config.provider_type,
-        )
-        ticket.user_id = user_id
-        if device_grant_store is not None:
-            try:
-                ticket.refresh_token = issue_login_grant(
-                    device_grant_store,
-                    user_id=user_id,
-                    cookie_secret=config.cookie_secret,
-                )
-            except Exception:
-                _logger.exception("cli-login: refresh grant issuance failed")
+        ticket.approving = True
+        try:
+            token = mint_session_cookie(
+                user_id=user_id,
+                cookie_secret=config.cookie_secret,
+                ttl_hours=config.session_ttl_hours,
+                provider=config.provider_type,
+            )
+            refresh_token = None
+            if device_grant_store is not None:
+                try:
+                    refresh_token = await asyncio.to_thread(
+                        issue_login_grant,
+                        device_grant_store,
+                        user_id=user_id,
+                        cookie_secret=config.cookie_secret,
+                    )
+                except Exception:
+                    _logger.exception("cli-login: refresh grant issuance failed")
+            ticket.user_id = user_id
+            ticket.refresh_token = refresh_token
+            ticket.token = token
+        finally:
+            ticket.approving = False
         _logger.info("cli-approve: %s approved CLI login", user_id)
         return HTMLResponse(
             _cli_consent_html(approved_as=user_id),
@@ -961,7 +970,7 @@ def create_auth_router(
         form = await request.form()
         ticket_id = (str(form.get("ticket") or "")).strip()
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -1125,7 +1134,8 @@ def create_auth_router(
         # browser when the session expires. Best-effort, as for CLI logins.
         if device_grant_store is not None:
             try:
-                content["refresh_token"] = issue_login_grant(
+                content["refresh_token"] = await asyncio.to_thread(
+                    issue_login_grant,
                     device_grant_store,
                     user_id=pending.user_id,
                     cookie_secret=config.cookie_secret,

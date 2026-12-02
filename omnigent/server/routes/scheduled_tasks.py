@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import weakref
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -384,6 +385,7 @@ def create_scheduled_tasks_router(
             raise HTTPException(status_code=404, detail="not found")
 
     router = APIRouter(dependencies=[Depends(require_automations)])
+    update_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     def _owner(request: Request) -> str:
         """Resolve the calling user, mapping the auth-disabled case to
@@ -685,7 +687,7 @@ def create_scheduled_tasks_router(
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
         # dead run as ``failed`` rather than a stuck ``running``.
-        force_fail_stale_runs(store, running)
+        await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         return {
             "scheduled_tasks": [
@@ -708,7 +710,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
-        force_fail_stale_runs(store, running)
+        await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
         return _to_response(
             task,
@@ -753,7 +755,7 @@ def create_scheduled_tasks_router(
         runs, next_cursor = await asyncio.to_thread(
             store.list_runs, scheduled_task_id, limit=limit, after_id=after
         )
-        runs = force_fail_stale_runs(store, runs)
+        runs = await asyncio.to_thread(force_fail_stale_runs, store, runs)
         # Batch-fetch conversation metadata for runs that produced a session so
         # the frontend can compute unread dots without per-row session GETs.
         # Runs without a conversation_id (skipped/failed) contribute null fields.
@@ -987,28 +989,36 @@ def create_scheduled_tasks_router(
             ):
                 fields["host_id"] = picked.host_id
         project_owner = _project_owner(owner)
-        try:
-            if fields.get("project_id") is not None:
-                fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            updated = await asyncio.to_thread(store.update, scheduled_task_id, **fields)
-            if updated is None:
-                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
-        except Exception as exc:
-            # The task never bound the copy, so nothing else uses it.
-            if new_copy is not None:
-                await asyncio.to_thread(agent_store.delete, new_copy.id)
-            if isinstance(exc, RRuleSearchError):
-                raise OmnigentError(
-                    "Could not calculate the next run time for this schedule. "
-                    "Your changes were not saved.",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
-            raise
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.update(updated)
+
+        async def commit_and_schedule() -> Any:
+            lock = update_locks.setdefault(scheduled_task_id, asyncio.Lock())
+            async with lock:
+                try:
+                    if fields.get("project_id") is not None:
+                        fields["project_id"] = await _owned_project_id(
+                            project_owner, fields["project_id"]
+                        )
+                    result = await asyncio.to_thread(store.update, scheduled_task_id, **fields)
+                    if result is None:
+                        raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+                except Exception as exc:
+                    if new_copy is not None:
+                        await asyncio.to_thread(agent_store.delete, new_copy.id)
+                    if isinstance(exc, RRuleSearchError):
+                        raise OmnigentError(
+                            "Could not calculate the next run time for this schedule. "
+                            "Your changes were not saved.",
+                            code=ErrorCode.INVALID_INPUT,
+                        ) from exc
+                    raise
+                scheduler = _scheduler(request)
+                if scheduler is not None and not getattr(
+                    request.app.state, "scheduled_task_dispatch_enabled", False
+                ):
+                    scheduler.update(result)
+                return result
+
+        updated = await asyncio.shield(commit_and_schedule())
         latest_status = await asyncio.to_thread(
             store.list_latest_run_status_for_tasks, [updated.id]
         )

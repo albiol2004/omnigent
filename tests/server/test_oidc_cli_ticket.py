@@ -68,8 +68,10 @@ async def test_cli_poll_waits_for_refresh_grant(
     release = threading.Event()
     loop = asyncio.get_running_loop()
     original = auth_routes.issue_login_grant
+    loop_thread = threading.get_ident()
 
     def held_grant(*args: object, **kwargs: object) -> str:
+        assert threading.get_ident() != loop_thread, "grant write ran on the event loop"
         loop.call_soon_threadsafe(started.set)
         release.wait()
         return original(*args, **kwargs)
@@ -83,16 +85,82 @@ async def test_cli_poll_waits_for_refresh_grant(
                 "/auth/cli-approve", data={"ticket": ticket}, headers={"Origin": "http://test"}
             )
         )
+        started_task = asyncio.create_task(started.wait())
         try:
-            await started.wait()
+            done, _ = await asyncio.wait(
+                {approval, started_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if approval in done:
+                await approval
+                pytest.fail("approval finished before the grant blocked")
             pending = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
             assert pending.status_code == 202
         finally:
             release.set()
+            started_task.cancel()
             await approval
         response = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
         assert response.status_code == 200
         assert response.json()["refresh_token"]
+
+
+async def test_cancelled_cli_approval_delivers_committed_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling after grant commit must not strand the refresh token."""
+    from omnigent.server.routes import auth as auth_routes
+
+    store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    transport = _build_app(store)
+    started = asyncio.Event()
+    finished = threading.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    original = auth_routes.issue_login_grant
+    issued: list[str] = []
+
+    def held_grant(*args: object, **kwargs: object) -> str:
+        assert threading.get_ident() != loop_thread, "grant write ran on the event loop"
+        token = original(*args, **kwargs)
+        issued.append(token)
+        loop.call_soon_threadsafe(started.set)
+        release.wait()
+        finished.set()
+        return token
+
+    monkeypatch.setattr(auth_routes, "issue_login_grant", held_grant)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ticket, verifier = await _create_ticket(client)
+        await _complete_callback(client, ticket)
+        approval = asyncio.create_task(
+            client.post(
+                "/auth/cli-approve", data={"ticket": ticket}, headers={"Origin": "http://test"}
+            )
+        )
+        started_task = asyncio.create_task(started.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {approval, started_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if approval in done:
+                await approval
+                pytest.fail("approval finished before the grant blocked")
+            approval.cancel()
+            pending = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+            assert pending.status_code == 202
+        finally:
+            release.set()
+            started_task.cancel()
+            if issued:
+                await asyncio.to_thread(finished.wait)
+                with pytest.raises(asyncio.CancelledError):
+                    await approval
+            else:
+                await approval
+        response = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+        assert response.status_code == 200
+        assert response.json()["refresh_token"] == issued[0]
 
 
 async def test_cli_ticket_requires_browser_consent_and_issues_grant(tmp_path: Path) -> None:

@@ -224,7 +224,8 @@ def create_comments_router(
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
-        comment = store.add(
+        comment = await asyncio.to_thread(
+            store.add,
             conversation_id=session_id,
             path=body.path,
             body=body.body,
@@ -259,7 +260,7 @@ def create_comments_router(
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_READ)
-        comments = store.list_for_conversation(session_id, path=path)
+        comments = await asyncio.to_thread(store.list_for_conversation, session_id, path=path)
         return [asdict(c) for c in comments]
 
     @router.patch("/sessions/{session_id}/comments/{comment_id}")
@@ -306,7 +307,9 @@ def create_comments_router(
                 f"invalid status {body.status!r}; must be one of {sorted(COMMENT_STATUS)}",
                 code=ErrorCode.INVALID_INPUT,
             )
-        comment = store.update_comment(comment_id, session_id, status=body.status, body=body.body)
+        comment = await asyncio.to_thread(
+            store.update_comment, comment_id, session_id, status=body.status, body=body.body
+        )
         if comment is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return asdict(comment)
@@ -335,7 +338,7 @@ def create_comments_router(
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
         if permission_store is not None:
             await _require_comment_author(user_id, comment_id, session_id)
-        deleted = store.delete(comment_id, session_id)
+        deleted = await asyncio.to_thread(store.delete, comment_id, session_id)
         if deleted is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return {"deleted": True}

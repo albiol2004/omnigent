@@ -24,6 +24,7 @@ password hash, not an IdP authorization code exchange.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -325,7 +326,9 @@ def create_accounts_auth_router(
         # the generation and the user's other sessions are kept.
         if needs_rehash(password_hash):
             try:
-                account_store.update_password(username, hash_password(body.password))
+                await asyncio.to_thread(
+                    account_store.update_password, username, hash_password(body.password)
+                )
             except Exception as exc:  # noqa: BLE001 — never fail login on rehash
                 _logger.warning(
                     "auth/login: rehash failed for %s: %s",
@@ -334,11 +337,11 @@ def create_accounts_auth_router(
                 )
 
         now = int(time.time())
-        account_store.mark_logged_in(username, now)
+        await asyncio.to_thread(account_store.mark_logged_in, username, now)
         # Apply the file-backed admin list (additive — never demotes).
         # Runs after the row is known to exist so the set_admin UPDATE
         # matches; before get_user so the response reflects the flag.
-        promote_if_listed(admin_list, account_store, username)
+        await asyncio.to_thread(promote_if_listed, admin_list, account_store, username)
 
         session_jwt = mint_session_cookie(
             user_id=username,
@@ -427,7 +430,8 @@ def create_accounts_auth_router(
 
         token_id = secrets.token_urlsafe(32)
         now = int(time.time())
-        account_store.create_token(
+        await asyncio.to_thread(
+            account_store.create_token,
             token_id,
             kind="invite",
             user_id=None,
@@ -484,14 +488,17 @@ def create_accounts_auth_router(
             return JSONResponse(status_code=409, content={"error": "username already taken"})
 
         now = int(time.time())
-        token = account_store.redeem_token(body.invite, kind="invite", now_epoch_seconds=now)
+        token = await asyncio.to_thread(
+            account_store.redeem_token, body.invite, kind="invite", now_epoch_seconds=now
+        )
         if token is None:
             # Don't distinguish missing / expired / already-redeemed
             # — keeps the route opaque to brute-force token guessing.
             return JSONResponse(status_code=400, content={"error": "invite invalid or expired"})
 
         try:
-            user = account_store.create_user_with_password(
+            user = await asyncio.to_thread(
+                account_store.create_user_with_password,
                 username,
                 hash_password(body.password),
                 is_admin=token.invited_is_admin,
@@ -503,11 +510,11 @@ def create_accounts_auth_router(
 
         if user.account_generation is not None:
             bind_account_authority(username, user.account_generation)
-        account_store.mark_logged_in(username, now)
+        await asyncio.to_thread(account_store.mark_logged_in, username, now)
         # Admin list applies to invite-registered users too (additive).
         # Re-fetch so the response reflects a promotion; the invite's
         # own ``invited_is_admin`` still applies independently.
-        if promote_if_listed(admin_list, account_store, username):
+        if await asyncio.to_thread(promote_if_listed, admin_list, account_store, username):
             user = account_store.get_user(username) or user
         session_jwt = mint_session_cookie(
             user_id=username,
@@ -560,13 +567,14 @@ def create_accounts_auth_router(
         # Gate: only while no account has been claimed yet. Checked
         # against the same "any password-having user" predicate the
         # bootstrap uses, so the two agree on what "set up" means.
-        if any(u.has_password for u in account_store.list_users()):
+        if any(u.has_password for u in (await asyncio.to_thread(account_store.list_users))):
             return JSONResponse(status_code=409, content={"error": "setup already completed"})
 
         username = body.username.strip().lower()
         now = int(time.time())
         try:
-            user = account_store.create_user_with_password(
+            user = await asyncio.to_thread(
+                account_store.create_user_with_password,
                 username,
                 hash_password(body.password),
                 is_admin=True,
@@ -579,9 +587,9 @@ def create_accounts_auth_router(
 
         if user.account_generation is not None:
             bind_account_authority(username, user.account_generation)
-        account_store.mark_logged_in(username, now)
+        await asyncio.to_thread(account_store.mark_logged_in, username, now)
         # Admin list applies (additive); the setup admin is already admin.
-        if promote_if_listed(admin_list, account_store, username):
+        if await asyncio.to_thread(promote_if_listed, admin_list, account_store, username):
             user = account_store.get_user(username) or user
         # Loopback CLI handoff: the operator who spawned this local server via
         # `omnigent run` needs a CLI token too, not just the browser cookie.
@@ -610,8 +618,10 @@ def create_accounts_auth_router(
             # bypass). Loopback-only, so a multi-user deploy never reassigns one
             # user's sessions to another.
             if permission_store is not None:
-                permission_store.ensure_user(username, is_admin=True)
-                permission_store.reassign_user_grants(RESERVED_USER_LOCAL, username)
+                await asyncio.to_thread(permission_store.ensure_user, username, is_admin=True)
+                await asyncio.to_thread(
+                    permission_store.reassign_user_grants, RESERVED_USER_LOCAL, username
+                )
         session_jwt = mint_session_cookie(
             user_id=username,
             cookie_secret=config.cookie_secret,
@@ -655,7 +665,8 @@ def create_accounts_auth_router(
 
         token_id = secrets.token_urlsafe(32)
         now = int(time.time())
-        account_store.create_token(
+        await asyncio.to_thread(
+            account_store.create_token,
             token_id,
             kind="magic",
             user_id=user_id,
@@ -686,7 +697,9 @@ def create_accounts_auth_router(
             return RedirectResponse(url=f"{config.base_url}/login?magic=missing", status_code=302)
 
         now = int(time.time())
-        token = account_store.redeem_token(token_id, kind="magic", now_epoch_seconds=now)
+        token = await asyncio.to_thread(
+            account_store.redeem_token, token_id, kind="magic", now_epoch_seconds=now
+        )
         if token is None or token.user_id is None:
             return RedirectResponse(url=f"{config.base_url}/login?magic=expired", status_code=302)
 
@@ -698,9 +711,9 @@ def create_accounts_auth_router(
         if token.account_generation is not None:
             bind_account_authority(token.user_id, token.account_generation)
 
-        account_store.mark_logged_in(token.user_id, now)
+        await asyncio.to_thread(account_store.mark_logged_in, token.user_id, now)
         # Admin list applies on magic-link sign-in too (additive).
-        promote_if_listed(admin_list, account_store, token.user_id)
+        await asyncio.to_thread(promote_if_listed, admin_list, account_store, token.user_id)
         session_jwt = mint_session_cookie(
             user_id=token.user_id,
             cookie_secret=config.cookie_secret,
@@ -728,7 +741,7 @@ def create_accounts_auth_router(
         if admin_id is None or not account_store.is_admin(admin_id):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
-        users = account_store.list_users()
+        users = await asyncio.to_thread(account_store.list_users)
         return JSONResponse(
             status_code=200,
             content={
@@ -774,9 +787,14 @@ def create_accounts_auth_router(
         persistent = getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
         owned_task_ids: list[str] = []
         if scheduled_task_store is not None and scheduler is not None and not persistent:
-            owned_task_ids = [t.id for t in scheduled_task_store.list(owner_user_id=user_id)]
+            owned_task_ids = [
+                t.id
+                for t in (
+                    await asyncio.to_thread(scheduled_task_store.list, owner_user_id=user_id)
+                )
+            ]
 
-        result = account_store.delete_user(user_id)
+        result = await asyncio.to_thread(account_store.delete_user, user_id)
         if result is None:
             return JSONResponse(status_code=404, content={"error": "not found"})
         if result is False:
@@ -814,8 +832,11 @@ def create_accounts_auth_router(
 
         new_password = secrets.token_urlsafe(16)
         with target_account_scope(user_id, user.account_generation):
-            generation = account_store.update_password(
-                user_id, hash_password(new_password), revoke_sessions=True
+            generation = await asyncio.to_thread(
+                account_store.update_password,
+                user_id,
+                hash_password(new_password),
+                revoke_sessions=True,
             )
         auth_provider.revoke_user_sessions(user_id)
         _logger.info(
@@ -859,8 +880,11 @@ def create_accounts_auth_router(
         except InvalidPasswordError:
             return JSONResponse(status_code=401, content={"error": "old password incorrect"})
 
-        generation = account_store.update_password(
-            user_id, hash_password(body.new_password), revoke_sessions=True
+        generation = await asyncio.to_thread(
+            account_store.update_password,
+            user_id,
+            hash_password(body.new_password),
+            revoke_sessions=True,
         )
         auth_provider.revoke_user_sessions(user_id)
         _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))

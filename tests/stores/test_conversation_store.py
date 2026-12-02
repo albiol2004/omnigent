@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.utils import (
     _supports_fts5,
     backfill_trigram_fts,
+    ensure_fts_table,
     get_or_create_engine,
     insert_fts_bulk,
     trigram_candidate_conversation_ids,
@@ -9397,6 +9399,14 @@ def test_profiled_host_binding_rejects_stale_rollback_state(conversation_store, 
 
 # ── Trigram-narrowed content search ───────────────────────────────────────────
 
+
+@pytest.fixture(autouse=True)
+def _trigram_backfill_without_disk_or_pause_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plenty of free disk on any runner, and no real pauses between backfill batches."""
+    monkeypatch.setattr("omnigent.db.utils._free_disk_bytes", lambda path: 1 << 60, raising=False)
+    monkeypatch.setattr("omnigent.db.utils._backfill_sleep", lambda seconds: None, raising=False)
+
+
 _TRIGRAM_ALPHABET = list("abcAB xyzXYZ-_%/\\\"':*()日本語テキストéÉ.İẞΣςK")
 
 
@@ -9583,6 +9593,43 @@ def test_trigram_search_falls_back_for_short_and_unbackfilled(
     backfill_trigram_fts(engine, batch_rows=1)
     assert _search_pages(conversation_store, "needle", "content", 10) == [[conv.id]]
     assert calls == ["needle"]
+
+
+def test_trigram_guard_without_disk_headroom_keeps_search_on_ilike(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Not enough free disk: the backfill stays off, a WARNING is logged, ILIKE serves search.
+
+    Catches an index build that fills the disk holding the live database, and a
+    search that trusts a partial index and drops results.
+    """
+    _require_trigram_search(conversation_store)
+    conv = conversation_store.create_conversation()
+    _append_text_item(conversation_store, conv.id, "needle in a haystack", "n1")
+    engine = conversation_store._conv_engine
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM conversation_items_fts_trigram"))
+        conn.execute(
+            text(
+                "UPDATE conversation_items_fts_trigram_state SET complete = 0, next_rowid = 0, "
+                "target_rowid = (SELECT max(rowid) FROM conversation_items_fts)"
+            )
+        )
+    calls: list[str] = []
+    real = trigram_candidate_conversation_ids
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.trigram_candidate_conversation_ids",
+        lambda query: calls.append(query) or real(query),
+    )
+    monkeypatch.setattr("omnigent.db.utils._free_disk_bytes", lambda path: 1 << 20, raising=False)
+    with caplog.at_level(logging.WARNING, logger="omnigent.db.utils"):
+        ensure_fts_table(engine)
+    assert "backfill skipped" in caplog.text
+    assert _search_pages(conversation_store, "needle", "content", 10) == [[conv.id]]
+    assert calls == []
 
 
 @pytest.mark.asyncio

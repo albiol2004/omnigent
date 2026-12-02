@@ -4967,10 +4967,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # conversations through it (a superset of the substring
                 # matches) and keep the exact ILIKE check above on that set.
                 # Shorter queries have no trigrams, so they keep the plain path.
-                lowered_query = search_query.lower()
-                if len(lowered_query) >= _TRIGRAM_MIN_QUERY_CHARS and trigram_index_ready(session):
+                # Both the original and lowercased forms must have trigrams.
+                if min(
+                    len(search_query), len(search_query.lower())
+                ) >= _TRIGRAM_MIN_QUERY_CHARS and trigram_index_ready(session):
                     content_match = and_(
-                        SqlConversation.id.in_(trigram_candidate_conversation_ids(lowered_query)),
+                        SqlConversation.id.in_(trigram_candidate_conversation_ids(search_query)),
                         content_match,
                     )
                 if search_scope == "title":

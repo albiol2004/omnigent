@@ -11450,7 +11450,7 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
 
 # ── Trigram-narrowed content search ───────────────────────────────────────────
 
-_TRIGRAM_ALPHABET = list("abcAB xyzXYZ-_%/\\\"':*()日本語テキストéÉ.")
+_TRIGRAM_ALPHABET = list("abcAB xyzXYZ-_%/\\\"':*()日本語テキストéÉ.İẞΣςK")
 
 
 def _require_trigram_search(store: SqlAlchemyConversationStore) -> None:
@@ -11529,7 +11529,21 @@ def test_trigram_content_search_matches_ilike_path(
             bodies.append(body)
             _append_text_item(conversation_store, conv.id, body, f"p{index}_{item}")
 
-    queries = {"日本語", "%_/", "A_B", "x%z", "é.", "ABC", "a b", "t1 "}
+    queries = {
+        "日本語",
+        "%_/",
+        "A_B",
+        "x%z",
+        "é.",
+        "ABC",
+        "a b",
+        "t1 ",
+        "İst",
+        "İs",
+        "ẞa",
+        "ΣςΣ",
+        "Kab",
+    }
     for _ in range(40):
         body = rng.choice(bodies)
         start = rng.randrange(len(body))
@@ -11549,7 +11563,7 @@ def test_trigram_content_search_matches_ilike_path(
         counting,
     )
     for query in sorted(queries):
-        if len(query.lower()) < 3:
+        if len(query) < 3:
             continue
         for scope in ("content", "all"):
             for limit in (2, 50):
@@ -11697,3 +11711,35 @@ def test_trigram_content_search_plan_uses_the_trigram_index(
     assert not any(
         re.match(r"SCAN (conversations|conversation_items)\b", step) for step in plan
     ), plan
+
+
+@pytest.mark.parametrize(
+    ("body", "query"),
+    [
+        ("İstanbul trip", "İst"),
+        ("i\u0307stanbul trip", "İst"),
+        ("i\u0307s trip", "İs"),
+        ("İs trip", "İs"),
+        ("STRASSE ẞ", "ẞ s"),
+        ("ΟΔΟΣ ΟΔΟς", "οδος"),
+        ("\u212aelvin", "kel"),
+    ],
+)
+def test_trigram_search_keeps_every_ilike_match_for_non_ascii_case(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    query: str,
+) -> None:
+    """
+    Characters whose ``str.lower()`` changes length or folding stay searchable.
+
+    Catches narrowing on the Python-lowercased query: a 2-character query that
+    grows to 3 after ``lower()`` reaches the trigram path and matches nothing,
+    and a lowered phrase need not fold to the indexed trigrams.
+    """
+    _require_trigram_search(conversation_store)
+    conv = conversation_store.create_conversation()
+    _append_text_item(conversation_store, conv.id, body, "nonascii")
+    got = _search_pages(conversation_store, query, "content", 10)
+    assert got == _legacy_search_pages(conversation_store, monkeypatch, query, "content", 10)

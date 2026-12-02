@@ -11568,14 +11568,16 @@ async def _relay_runner_stream_once(
                         event,
                         response_id=_persist_rid,
                     )
+                    # An item that failed to persist is never announced as done.
+                    item_unpersisted = False
                     if conv_item is not None:
-                        turn_last_item_id = (
-                            await _relay_persist(
-                                conversation_store,
-                                session_id,
-                                conv_item,
-                            )
-                        ) or turn_last_item_id
+                        persisted_id = await _relay_persist(
+                            conversation_store,
+                            session_id,
+                            conv_item,
+                        )
+                        item_unpersisted = persisted_id == ""
+                        turn_last_item_id = persisted_id or turn_last_item_id
 
                     # On ANY terminal event (not just completed), persist the
                     # final text segment: narration streamed before a failure /
@@ -11946,6 +11948,8 @@ async def _relay_runner_stream_once(
                                 event.get("action"),
                                 reason=event.get("reason"),
                             )
+                        continue
+                    if item_unpersisted and evt_type == "response.output_item.done":
                         continue
                     session_stream.publish(session_id, event)
 

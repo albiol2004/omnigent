@@ -4054,8 +4054,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
-            replacements: dict[str, tuple[int, int]] = {}
-            for item, prepared, _ in prepared_rows:
+            for item, _prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
                     continue
                 row = session.scalar(
@@ -4069,7 +4068,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .limit(1)
                 )
                 if row is not None:
-                    replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
+                    # The delivered item takes a fresh tail position (delivery
+                    # order) so ``after=`` cursors see it as newly committed.
                     session.execute(
                         delete(SqlConversationItem).where(
                             SqlConversationItem.workspace_id == workspace_id,
@@ -4156,11 +4156,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         continue
                 position = next_pos
                 values = dict(prepared)
-                replacement = replacements.get(cast(str, values["id"]))
-                if replacement is not None:
-                    position, values["created_at"] = replacement
-                else:
-                    next_pos += 1
+                next_pos += 1
                 values["position"] = position
                 fresh_items.append((position, item))
                 item_id = cast(str, values["id"])

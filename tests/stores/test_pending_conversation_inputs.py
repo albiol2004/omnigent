@@ -132,7 +132,7 @@ def test_pending_input_cleanup_rolls_back_labels_and_deletions_together(db_uri, 
     assert store.get_labels(session.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "ready"}
 
 
-def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
+def test_native_receipt_replaces_pending_row_once(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
     first, second = store.append(session.id, [_input("first"), _input("second")])
@@ -144,7 +144,6 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
         data=first.data,
     )
     committed = store.append(session.id, [native])[0]
-    assert committed.created_at == first.created_at
     assert store.get_item(session.id, first.id) is None
     assert store.list_pending_inputs(session.id) == [second]
     # A mirror retry must neither delete the next input nor append another item.
@@ -154,7 +153,55 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri):
     with store._conv_session("test_input_positions") as db:
         assert list(
             db.scalars(select(SqlConversationItem.id).order_by(SqlConversationItem.position))
-        ) == [committed.id, second.id]
+        ) == [second.id, committed.id]
+
+
+def test_delivered_input_is_returned_by_after_cursor_past_later_items(db_uri):
+    # Bug: a delivered input reused its queued position, so ``after=<a later
+    # assistant item>`` skipped it and a cached transcript never saw it.
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    queued = store.append(session.id, [_input("late")])[0]
+    assistant = [
+        store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="turn",
+                    data=MessageData(
+                        role="assistant",
+                        agent="agent",
+                        content=[{"type": "output_text", "text": f"a{n}"}],
+                    ),
+                )
+            ],
+        )[0]
+        for n in range(3)
+    ]
+    delivered = store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="native-turn",
+                stable_id=uuid4().hex,
+                replaces_pending_id=queued.id,
+                data=queued.data,
+            )
+        ],
+    )[0]
+    tail = store.list_items(session.id, after=assistant[-1].id, order="asc").data
+    assert [item.id for item in tail] == [delivered.id]
+    seen: list[str] = []
+    cursor = None
+    while True:
+        page = store.list_items(session.id, after=cursor, order="asc", limit=2)
+        seen += [item.id for item in page.data]
+        if not page.has_more:
+            break
+        cursor = page.data[-1].id
+    assert seen == [*(item.id for item in assistant), delivered.id]
 
 
 def test_sdk_activation_keeps_stable_id_and_becomes_history(db_uri):

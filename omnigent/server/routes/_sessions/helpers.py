@@ -10018,7 +10018,8 @@ async def _relay_persist(
     :param conversation_store: Store instance, or ``None`` to skip.
     :param session_id: Session/conversation identifier.
     :param item: The item to persist.
-    :returns: Its persisted id, or None when persistence was unavailable.
+    :returns: Its persisted id; ``None`` when there is no store; ``""`` when the
+        store raised (logged), so the caller must not announce the item.
     """
     if conversation_store is None:
         return None
@@ -10035,6 +10036,7 @@ async def _relay_persist(
             session_id,
             extra={"session_id": session_id},
         )
+        return ""
 
 
 async def _relay_response_policy_deny_reason(

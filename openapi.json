@@ -6330,6 +6330,7 @@
             "response.retry": "#/components/schemas/RetryEvent",
             "session.agent_changed": "#/components/schemas/SessionAgentChangedEvent",
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
+            "session.caught_up": "#/components/schemas/SessionCaughtUpEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
@@ -6426,6 +6427,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionResyncEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCaughtUpEvent"
           },
           {
             "$ref": "#/components/schemas/SessionResourceCreatedEvent"
@@ -6635,6 +6639,39 @@
           "answer"
         ],
         "title": "SessionBtwSidechatEvent",
+        "type": "object"
+      },
+      "SessionCaughtUpEvent": {
+        "description": "Marks the end of the initial replay and snapshot batch.",
+        "properties": {
+          "head": {
+            "title": "Head",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.caught_up",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "head"
+        ],
+        "title": "SessionCaughtUpEvent",
         "type": "object"
       },
       "SessionChangedFilesInvalidatedEvent": {
@@ -7099,6 +7136,19 @@
       "SessionHeartbeatEvent": {
         "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Replay boundary on the initial ready heartbeat, in epoch:seq form.",
+            "title": "Head"
+          },
           "sequence_number": {
             "anyOf": [
               {

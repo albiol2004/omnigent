@@ -560,3 +560,23 @@ def test_session_created_event_payload_shape() -> None:
     assert parsed.conversation_id == "conv_parent"
     assert parsed.child_session_id == "conv_child"
     assert parsed.agent_id == "agent_xyz"
+
+
+@pytest.mark.asyncio
+async def test_ready_head_survives_sse_schema_validation() -> None:
+    """The SSE wire must retain the replay boundary supplied by the stream."""
+    from contextlib import aclosing
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes.sessions import _stream_live_events
+
+    class ConnectedRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    session_id = "conv_ready_head_wire"
+    head, _ = session_stream.event_cursor(session_id)
+    async with aclosing(_stream_live_events(ConnectedRequest(), session_id)) as frames:  # type: ignore[arg-type]
+        ready = await anext(frames)
+    data = next(line[6:] for line in ready.splitlines() if line.startswith("data: "))
+    assert json.loads(data)["head"] == head

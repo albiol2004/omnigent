@@ -4079,3 +4079,74 @@ async def test_relay_leaves_a_turn_on_an_offline_host_to_the_disconnect_hold(
         sessions_module._runner_relay_tasks.clear()
         sessions_module._session_status_cache.pop(session_id, None)
         session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_relay_persist_failure_is_logged_and_item_not_announced(
+    db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A relayed item the store rejects is logged, never published as done.
+
+    Catches announcing ``response.output_item.done`` for a row that does not
+    exist, which a reconciling client could never read back from /items.
+    """
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+
+    sessions_module._runner_relay_tasks.clear()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    real_append = store.append
+
+    def _failing_append(conversation_id: str, items: list[Any], *args: Any, **kwargs: Any) -> Any:
+        if any(item.type == "function_call" for item in items):
+            raise RuntimeError("store down")
+        return real_append(conversation_id, items, *args, **kwargs)
+
+    store.append = _failing_append  # type: ignore[method-assign]
+    release = asyncio.Event()
+    fake_runner = _ScriptedRunnerClient(
+        release,
+        [
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "status": "completed",
+                    "name": "Ran command",
+                    "arguments": "{}",
+                    "call_id": "c1",
+                    "agent": "resp_persist_fail",
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {"id": "resp_persist_fail", "model": "debby"},
+            },
+        ],
+    )
+    collector = None
+    try:
+        await sessions_module._ensure_runner_relay_ready(
+            conv.id,
+            "runner_persist_fail",
+            fake_runner,  # type: ignore[arg-type]
+            conversation_store=store,
+        )
+        collector = await start_session_stream_collector(conv.id)
+        release.set()
+        seen_types: list[str] = []
+        while not seen_types or seen_types[-1] != "response.completed":
+            seen_types.append((await collector.next_event())["type"])
+        assert "response.output_item.done" not in seen_types
+        assert "Relay persist failed" in caplog.text
+    finally:
+        release.set()
+        if collector is not None:
+            await collector.stop()
+        handle = sessions_module._runner_relay_tasks.get(conv.id)
+        if handle is not None:
+            await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+        sessions_module._runner_relay_tasks.clear()
+        session_stream.close(conv.id)

@@ -868,6 +868,16 @@ class TestFtsHelpers:
                 "aacdf565fffe01a05b5f40d6c4ac83d7",
                 "also searchable",
             )
+            # A stale sidecar row (an older binary reused this rowid) claims the
+            # bystander's FTS row for the deleted conversation; it must survive.
+            session.execute(
+                text(
+                    "UPDATE conversation_items_fts_rowids "
+                    "SET conversation_id = '553a265445caf1cdb034abe0b449485d' "
+                    "WHERE fts_rowid = (SELECT rowid FROM conversation_items_fts "
+                    "WHERE item_id = '0917d69fc9d16f420210e37ed3ef5f31')"
+                )
+            )
 
         fts_statements: list[tuple[str, Any]] = []
 

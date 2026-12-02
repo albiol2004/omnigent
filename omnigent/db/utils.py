@@ -1581,13 +1581,26 @@ def _supports_fts5(dialect_name: str) -> bool:
     return dialect_name in _FTS5_DIALECTS
 
 
+def _uses_fts_rowid_table(session_or_engine: Session | Engine) -> bool:
+    """
+    Whether FTS rows are tracked in the rowid sidecar.
+
+    Local SQLite only: allocating rowids needs the write transaction's
+    ``BEGIN IMMEDIATE``, which D1's auto-committing REST driver cannot give.
+    """
+    bind = session_or_engine.bind if isinstance(session_or_engine, Session) else session_or_engine
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
 def _verify_conversation_schema(engine: Engine) -> None:
     """Refuse an unprepared conversation database without creating any tables."""
     from omnigent.db.db_models import ConversationBase
 
     required = set(ConversationBase.metadata.tables)
     if _supports_fts5(engine.dialect.name):
-        required.update((_FTS_TABLE, _FTS_ROWID_TABLE))
+        required.add(_FTS_TABLE)
+    if _uses_fts_rowid_table(engine):
+        required.add(_FTS_ROWID_TABLE)
     missing = required - set(inspect(engine).get_table_names())
     if missing:
         raise RuntimeError(
@@ -1608,8 +1621,8 @@ def _sqlite_table_exists(conn: Connection, table_name: str) -> bool:
 
 def ensure_fts_table(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
     """
-    Create the FTS5 virtual table and its rowid sidecar on SQLite-family
-    dialects. Idempotent.
+    Create the FTS5 virtual table on SQLite-family dialects, plus its rowid
+    sidecar on local SQLite. Idempotent.
 
     The verify policy only inspects the existing conversation schema. When the
     sidecar is first created it is backfilled from the existing FTS rows in the
@@ -1618,8 +1631,8 @@ def ensure_fts_table(engine: Engine, *, schema_policy: SchemaPolicy = "create") 
 
     :param engine: The SQLAlchemy engine whose dialect is inspected.
         On a SQLite-family dialect (SQLite or Cloudflare D1) the
-        ``conversation_items_fts`` virtual table and the
-        ``conversation_items_fts_rowids`` table are created if absent.
+        ``conversation_items_fts`` virtual table is created if absent; on
+        SQLite also the ``conversation_items_fts_rowids`` table.
     """
     # Store construction calls this independently of the ordinary schema setup.
     if schema_policy == "verify":
@@ -1631,11 +1644,9 @@ def ensure_fts_table(engine: Engine, *, schema_policy: SchemaPolicy = "create") 
     with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
         conn.execute(_CREATE_FTS)
         conn.commit()
-        if _sqlite_table_exists(conn, _FTS_ROWID_TABLE):
+        if not _uses_fts_rowid_table(engine) or _sqlite_table_exists(conn, _FTS_ROWID_TABLE):
             return
-        if engine.dialect.name == "sqlite":
-            # Create and backfill atomically; D1 auto-commits each statement.
-            conn.execute(text("BEGIN IMMEDIATE"))
+        conn.execute(text("BEGIN IMMEDIATE"))  # create and backfill atomically
         conn.execute(_CREATE_FTS_ROWIDS)
         conn.execute(_CREATE_FTS_ROWIDS_INDEX)
         conn.execute(
@@ -1687,6 +1698,9 @@ def insert_fts_bulk(
         return
     if not (session.bind and _supports_fts5(session.bind.dialect.name)):
         return
+    if not _uses_fts_rowid_table(session):
+        _insert_fts_auto_rowid(session, rows)
+        return
     # Rowids are assigned here so the sidecar can record them; the caller's
     # write transaction (BEGIN IMMEDIATE on SQLite) serializes the allocation.
     next_rowid = session.execute(
@@ -1729,6 +1743,28 @@ def insert_fts_bulk(
         )
 
 
+def _insert_fts_auto_rowid(session: Session, rows: list[tuple[str, str, str]]) -> None:
+    """Insert FTS rows letting FTS5 assign rowids (dialects without the sidecar)."""
+    # 3 params per row; 300 rows stays under SQLite's 999-variable limit on old builds.
+    _CHUNK_SIZE = 300
+    for chunk_start in range(0, len(rows), _CHUNK_SIZE):
+        chunk = rows[chunk_start : chunk_start + _CHUNK_SIZE]
+        placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk)))
+        params: dict[str, str] = {}
+        for i, (item_id, conversation_id, search_text) in enumerate(chunk):
+            params[f"item_id_{i}"] = item_id
+            params[f"cid_{i}"] = conversation_id
+            params[f"st_{i}"] = search_text
+        session.execute(
+            text(
+                f"INSERT INTO {_FTS_TABLE}"
+                f"(item_id, conversation_id, search_text) "
+                f"VALUES {placeholders}"
+            ),
+            params,
+        )
+
+
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     """
     Remove all FTS rows for a conversation (SQLite-family dialects only).
@@ -1757,13 +1793,22 @@ def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> Non
     if session.bind and _supports_fts5(session.bind.dialect.name):
         placeholders = ", ".join(f":cid{i}" for i in range(len(conv_ids)))
         params = {f"cid{i}": cid for i, cid in enumerate(conv_ids)}
+        if not _uses_fts_rowid_table(session):
+            session.execute(
+                text(f"DELETE FROM {_FTS_TABLE} WHERE conversation_id IN ({placeholders})"),
+                params,
+            )
+            return
         # Rowid lookups via the indexed sidecar; filtering the FTS table on its
-        # UNINDEXED conversation_id would scan every indexed item.
+        # UNINDEXED conversation_id alone would scan every indexed item. The
+        # conversation_id check keeps a stale sidecar row from hitting another
+        # conversation's FTS row.
         session.execute(
             text(
                 f"DELETE FROM {_FTS_TABLE} WHERE rowid IN ("
                 f"SELECT fts_rowid FROM {_FTS_ROWID_TABLE} "
-                f"WHERE conversation_id IN ({placeholders}))"
+                f"WHERE conversation_id IN ({placeholders})) "
+                f"AND conversation_id IN ({placeholders})"
             ),
             params,
         )

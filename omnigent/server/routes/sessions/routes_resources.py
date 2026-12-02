@@ -31,7 +31,6 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from omnigent.db.utils import generate_file_id
 from omnigent.debug_logging import debug_event
 from omnigent.entities import (
     Conversation,
@@ -244,24 +243,6 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
         extensions = ", ".join(sorted(policy.extensions))
         return f"{detail}, or use Claude Code or Codex for {extensions} files."
     return f"{detail}."
-
-
-async def _finish_file_write(operation: Callable[[], Any]) -> Any:
-    """Keep the caller's quota lock until an in-flight write completes."""
-    task = asyncio.create_task(asyncio.to_thread(operation))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not task.cancelled():
-            task.exception()
-        raise
 
 
 def register_resources_routes(
@@ -2005,8 +1986,7 @@ def register_resources_routes(
         )
         async with attachment_lock:
             if filesystem_required:
-                read_limit = await asyncio.to_thread(
-                    _enforce_filesystem_attachment_policy,
+                read_limit = _enforce_filesystem_attachment_policy(
                     [file.filename],
                     session_id=session_id,
                     file_store=file_store,
@@ -2067,39 +2047,41 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-
-            def persist_upload() -> StoredFile:
-                file_id = generate_file_id()
+            stored = file_store.create(
+                session_id=session_id,
+                filename=filename,
+                bytes=len(content),
+                content_type=content_type,
+                source_metadata=source_metadata,
+            )
+            try:
+                artifact_store.put(stored.id, content)
+            except Exception as exc:
+                # Release quota before another upload can acquire the session lock.
                 try:
-                    artifact_store.put(file_id, content)
-                    return file_store.create(
-                        session_id=session_id,
-                        filename=filename,
-                        bytes=len(content),
-                        content_type=content_type,
-                        source_metadata=source_metadata,
-                        file_id=file_id,
+                    file_store.delete(stored.id, session_id=session_id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
                     )
-                except Exception as exc:
-                    try:
-                        if file_store.is_blob_key_orphaned(file_id):
-                            artifact_store.delete(file_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
-                            session_id,
-                            file_id,
-                            exc_info=True,
-                        )
-                    raise OmnigentError(
-                        "Failed to upload file. Please try again.",
-                        code=ErrorCode.INTERNAL_ERROR,
-                    ) from exc
-
-            stored = await _finish_file_write(persist_upload)
+                try:
+                    artifact_store.delete(stored.id)
+                except Exception:
+                    _logger.warning(
+                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                        session_id,
+                        stored.id,
+                        exc_info=True,
+                    )
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
         resource = _stored_file_to_resource(session_id, stored)
-        await asyncio.to_thread(
-            _publish_and_persist_resource_event,
+        _publish_and_persist_resource_event(
             session_id,
             "session.resource.created",
             resource_id=stored.id,
@@ -2173,31 +2155,30 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        async with _attachment_upload_lock(session_id):
-            stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
-            if stored is None:
-                raise OmnigentError(
-                    "File not found",
-                    code=ErrorCode.NOT_FOUND,
-                )
-            # The bytes live under blob_key (== id for own uploads; the source's
-            # blob for a fork copy that shares it). Content is immutable per blob,
-            # so a still-valid cached copy can be answered before ever touching the
-            # artifact store — and keying the ETag on the blob lets a fork and its
-            # source share the browser cache for the same bytes. Transcripts
-            # re-render the same attachments on every load, and originals run to
-            # megabytes.
-            blob_key = stored.blob_key or stored.id
-            etag = _file_content_etag(blob_key)
-            if _if_none_match_matches(request.headers.get("if-none-match"), etag):
-                return Response(
-                    status_code=304,
-                    headers={
-                        "ETag": etag,
-                        "Cache-Control": FILE_CONTENT_CACHE_CONTROL,
-                    },
-                )
-            content = await asyncio.to_thread(artifact_store.get, blob_key)
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
+        if stored is None:
+            raise OmnigentError(
+                "File not found",
+                code=ErrorCode.NOT_FOUND,
+            )
+        # The bytes live under blob_key (== id for own uploads; the source's
+        # blob for a fork copy that shares it). Content is immutable per blob,
+        # so a still-valid cached copy can be answered before ever touching the
+        # artifact store — and keying the ETag on the blob lets a fork and its
+        # source share the browser cache for the same bytes. Transcripts
+        # re-render the same attachments on every load, and originals run to
+        # megabytes.
+        blob_key = stored.blob_key or stored.id
+        etag = _file_content_etag(blob_key)
+        if _if_none_match_matches(request.headers.get("if-none-match"), etag):
+            return Response(
+                status_code=304,
+                headers={
+                    "ETag": etag,
+                    "Cache-Control": FILE_CONTENT_CACHE_CONTROL,
+                },
+            )
+        content = await asyncio.to_thread(artifact_store.get, blob_key)
         media_type = mimetypes.guess_type(stored.filename)[0] or "application/octet-stream"
         # The filename and bytes are fully user-controlled. Serving the
         # content inline lets a browser navigating directly to this URL
@@ -2240,21 +2221,27 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-
-        def delete_file() -> None:
-            stored = file_store.get(file_id, session_id=session_id)
-            if stored is None:
-                raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
-            blob_key = stored.blob_key or stored.id
-            if not file_store.delete(file_id, session_id=session_id):
-                raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
-            if file_store.is_blob_key_orphaned(blob_key):
-                artifact_store.delete(blob_key)
-
-        async with _attachment_upload_lock(session_id):
-            await _finish_file_write(delete_file)
-        await asyncio.to_thread(
-            _publish_and_persist_resource_event,
+        # Learn the blob this row points at BEFORE deleting the row — a fork
+        # copy shares the source's blob (blob_key != id), so we can't assume
+        # the blob lives under file_id.
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
+        if stored is None:
+            raise OmnigentError(
+                "File not found",
+                code=ErrorCode.NOT_FOUND,
+            )
+        blob_key = stored.blob_key or stored.id
+        if not await asyncio.to_thread(file_store.delete, file_id, session_id=session_id):
+            raise OmnigentError(
+                "File not found",
+                code=ErrorCode.NOT_FOUND,
+            )
+        # Delete the bytes only once no surviving row (e.g. a fork sharing this
+        # blob) still references them — otherwise the fork's attachment would
+        # 404 after the source deletes its copy.
+        if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
+            await asyncio.to_thread(artifact_store.delete, blob_key)
+        _publish_and_persist_resource_event(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2292,7 +2279,7 @@ def register_resources_routes(
         the summed ``StoredFile.bytes`` are checked against the copy limits
         during metadata validation, so an over-limit request is rejected
         without buffering a single blob. Within the limits, files are copied
-        one at a time (read → put → create) so peak memory is a single blob,
+        one at a time (read → create → put) so peak memory is a single blob,
         not the whole batch.
 
         :param request: The incoming FastAPI request (for auth).
@@ -2349,14 +2336,10 @@ def register_resources_routes(
         sources: list[StoredFile] = []
         total_bytes = 0
         for file_id in body.file_ids:
-            stored = await asyncio.to_thread(
-                file_store.get, file_id, session_id=body.source_session_id
-            )
+            stored = file_store.get(file_id, session_id=body.source_session_id)
             # The source row may itself share a blob (blob_key != id), so probe
             # existence under the effective blob key, not the row id.
-            if stored is None or not (
-                await asyncio.to_thread(artifact_store.exists, stored.blob_key or stored.id)
-            ):
+            if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
                 raise OmnigentError(
                     f"File '{file_id}' not found in source session",
                     code=ErrorCode.NOT_FOUND,
@@ -2394,80 +2377,63 @@ def register_resources_routes(
         )
         async with attachment_lock:
             if filesystem_sources:
-                await asyncio.to_thread(
-                    _enforce_filesystem_attachment_policy,
+                _enforce_filesystem_attachment_policy(
                     [stored.filename or "" for stored in filesystem_sources],
                     session_id=session_id,
                     file_store=file_store,
                     sizes=[stored.bytes for stored in filesystem_sources],
                 )
-
-            # Commit the copies one file at a time (read → put → create) so peak
+            # Commit the copies one file at a time (read → create → put) so peak
             # memory is a single blob, not the whole batch. If any step fails
             # mid-batch, roll back the rows/blobs already created.
-            def persist_copies() -> tuple[dict[str, CopiedFile], list[StoredFile]]:
-                mapping: dict[str, CopiedFile] = {}
-                created: list[str] = []
-                blobs: list[str] = []
-                copied: list[StoredFile] = []
-                try:
-                    for stored in sources:
-                        content = artifact_store.get(stored.blob_key or stored.id)
-                        file_id = generate_file_id()
-                        blobs.append(file_id)
-                        artifact_store.put(file_id, content)
-                        new = file_store.create(
-                            file_id=file_id,
-                            session_id=session_id,
-                            filename=stored.filename,
-                            bytes=stored.bytes,
-                            content_type=stored.content_type,
-                            # Preserve transform metadata on copies.
-                            source_metadata=stored.source_metadata,
+            mapping: dict[str, CopiedFile] = {}
+            created: list[str] = []
+            copied: list[StoredFile] = []
+            try:
+                for stored in sources:
+                    content = artifact_store.get(stored.blob_key or stored.id)
+                    new = file_store.create(
+                        session_id=session_id,
+                        filename=stored.filename,
+                        bytes=stored.bytes,
+                        content_type=stored.content_type,
+                        # Preserve transform metadata on copies.
+                        source_metadata=stored.source_metadata,
+                    )
+                    created.append(new.id)
+                    artifact_store.put(new.id, content)
+                    # Carry the preserved filename + content_type back so the
+                    # caller can attach the copy without a follow-up metadata GET.
+                    mapping[stored.id] = CopiedFile(
+                        new_id=new.id,
+                        filename=new.filename,
+                        content_type=new.content_type,
+                    )
+                    copied.append(new)
+            except Exception as exc:
+                for new_id in created:
+                    try:
+                        file_store.delete(new_id, session_id=session_id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete copied file row during rollback: session=%s file_id=%s",
+                            session_id,
+                            new_id,
+                            exc_info=True,
                         )
-                        created.append(new.id)
-                        # Carry the preserved filename + content_type back so the
-                        # caller can attach the copy without a follow-up metadata GET.
-                        mapping[stored.id] = CopiedFile(
-                            new_id=new.id,
-                            filename=new.filename,
-                            content_type=new.content_type,
+                    try:
+                        artifact_store.delete(new_id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete copied file blob during rollback: session=%s file_id=%s",
+                            session_id,
+                            new_id,
+                            exc_info=True,
                         )
-                        copied.append(new)
-                except Exception as exc:
-                    for new_id in created:
-                        try:
-                            if not file_store.delete(
-                                new_id, session_id=session_id
-                            ) or not file_store.is_blob_key_orphaned(new_id):
-                                blobs.remove(new_id)
-                        except Exception:
-                            blobs.remove(new_id)
-                            _logger.warning(
-                                "Failed to delete copied file row during rollback: session=%s file_id=%s",
-                                session_id,
-                                new_id,
-                                exc_info=True,
-                            )
-                    for file_id in blobs:
-                        try:
-                            if file_store.is_blob_key_orphaned(file_id):
-                                artifact_store.delete(file_id)
-                        except Exception:
-                            _logger.warning(
-                                "Failed to delete copied file blob during rollback: session=%s file_id=%s",
-                                session_id,
-                                file_id,
-                                exc_info=True,
-                            )
-                    raise OmnigentError(
-                        "Failed to copy files into destination session",
-                        code=ErrorCode.INTERNAL_ERROR,
-                    ) from exc
-
-                return mapping, copied
-
-            mapping, copied = await _finish_file_write(persist_copies)
+                raise OmnigentError(
+                    "Failed to copy files into destination session",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
 
         # Resource events fire only after every write lands. Publishing them
         # inside the copy loop would emit (and persist as transcript items)
@@ -2476,8 +2442,7 @@ def register_resources_routes(
         # those events — clients would see phantom files that no longer
         # exist. Keep the create + event all-or-nothing together.
         for new in copied:
-            await asyncio.to_thread(
-                _publish_and_persist_resource_event,
+            _publish_and_persist_resource_event(
                 session_id,
                 "session.resource.created",
                 resource_id=new.id,

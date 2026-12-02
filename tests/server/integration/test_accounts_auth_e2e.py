@@ -303,12 +303,15 @@ async def test_concurrent_setup_claims_only_one_admin(
 
 
 async def test_delete_user_does_not_block_other_requests(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A blocked account deletion transaction must not stall other HTTP requests."""
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
     await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+    SqlAlchemyAccountStore(f"sqlite:///{tmp_path}/test.db").create_user_with_password(
+        "victim", "unused-password-hash"
+    )
     loop_thread = threading.get_ident()
     started = asyncio.Event()
     release = threading.Event()
@@ -322,7 +325,7 @@ async def test_delete_user_does_not_block_other_requests(
         return original(self, user_id)
 
     monkeypatch.setattr(SqlAlchemyAccountStore, "delete_user", blocked_delete)
-    task = asyncio.create_task(client.delete("/auth/users/missing"))
+    task = asyncio.create_task(client.delete("/auth/users/victim"))
     started_task = asyncio.create_task(started.wait())
     try:
         done, _ = await asyncio.wait({task, started_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -335,7 +338,7 @@ async def test_delete_user_does_not_block_other_requests(
         release.set()
         started_task.cancel()
         response = await task
-    assert response.status_code == 404
+    assert response.status_code == 204
 
 
 # ── 2. Login (success) ───────────────────────────────────

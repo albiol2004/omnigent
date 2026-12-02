@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import random
+import shutil
 import threading
 import time
 import uuid
@@ -16,9 +17,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
-from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
+from sqlalchemy import (
+    Connection,
+    Engine,
+    Select,
+    column,
+    create_engine,
+    event,
+    func,
+    inspect,
+    literal_column,
+    select,
+    table,
+    text,
+)
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError, NoSuchModuleError
+from sqlalchemy.exc import DBAPIError, NoSuchModuleError, OperationalError
 
 if TYPE_CHECKING:
     from alembic.config import Config
@@ -1236,6 +1250,54 @@ _CREATE_FTS_ROWIDS_INDEX = text(
     f"ON {_FTS_ROWID_TABLE} (conversation_id)"
 )
 
+# Trigram index for substring content search (``list_conversations``). Its
+# rowids equal the ``conversation_items_fts`` rowids, so the rowid sidecar maps
+# hits to conversations. Contentless: the text is already in the FTS table.
+_FTS_TRIGRAM_TABLE = "conversation_items_fts_trigram"
+
+_CREATE_FTS_TRIGRAM = text(
+    f"CREATE VIRTUAL TABLE IF NOT EXISTS {_FTS_TRIGRAM_TABLE} USING fts5("
+    "search_text, tokenize='trigram', content='', contentless_delete=1)"
+)
+
+# One-row progress record for the resumable backfill. ``target_rowid`` is the
+# highest FTS rowid present when the trigram table was created (writers cover
+# everything above it); ``next_rowid`` is the backfill cursor; ``complete`` is
+# set once every row up to ``target_rowid`` is indexed. Only a complete index
+# may serve searches, so a partial backfill can never drop results.
+_FTS_TRIGRAM_STATE_TABLE = "conversation_items_fts_trigram_state"
+
+_CREATE_FTS_TRIGRAM_STATE = text(
+    f"CREATE TABLE IF NOT EXISTS {_FTS_TRIGRAM_STATE_TABLE} ("
+    "id INTEGER PRIMARY KEY CHECK (id = 1), target_rowid INTEGER NOT NULL, "
+    "next_rowid INTEGER NOT NULL, complete INTEGER NOT NULL)"
+)
+
+# A backfill transaction ends at this many FTS rows or this many bytes of
+# search_text, whichever comes first, so other writers wait about one small batch.
+TRIGRAM_BACKFILL_BATCH_ROWS = 1000
+TRIGRAM_BACKFILL_BATCH_BYTES = 4 * 1024 * 1024
+
+# Pause between batches so concurrent writers can take the write lock.
+TRIGRAM_BACKFILL_PAUSE_SECONDS = 0.05
+
+# Retries for a failing batch: bounded exponential backoff, then give up (search
+# stays on ILIKE and the next startup resumes).
+TRIGRAM_BACKFILL_MAX_FAILURES = 5
+TRIGRAM_BACKFILL_RETRY_BASE_SECONDS = 1.0
+TRIGRAM_BACKFILL_RETRY_MAX_SECONDS = 30.0
+
+# Measured index growth per item, and the free-space rule: the remaining rows
+# times this estimate times the safety factor, plus a fixed reserve for the
+# rest of the system (WAL growth, other writers).
+TRIGRAM_BYTES_PER_ROW = 4300
+TRIGRAM_DISK_SAFETY_FACTOR = 1.25
+TRIGRAM_DISK_RESERVE_BYTES = 20 * 1024**3
+
+# Backfills of at most this many rowids run inline in ``ensure_fts_table``;
+# larger ones are left to ``backfill_trigram_fts`` on a background thread.
+TRIGRAM_INLINE_BACKFILL_MAX_ROWID = 20_000
+
 # Dialects that support SQLite's FTS5 extension. Cloudflare D1 is SQLite
 # served over HTTP, so it gets full-text search too — gate FTS on the dialect
 # *family*, not the literal name "sqlite". (The engine-level WAL/PRAGMA path in
@@ -1295,18 +1357,379 @@ def ensure_fts_table(engine: Engine) -> None:
     with query_name_scope("omnigent.database.ensure_fts_table"), engine.connect() as conn:
         conn.execute(_CREATE_FTS)
         conn.commit()
-        if not _uses_fts_rowid_table(engine) or _sqlite_table_exists(conn, _FTS_ROWID_TABLE):
+        if not _uses_fts_rowid_table(engine):
             return
-        conn.execute(text("BEGIN IMMEDIATE"))  # create and backfill atomically
-        conn.execute(_CREATE_FTS_ROWIDS)
-        conn.execute(_CREATE_FTS_ROWIDS_INDEX)
+        if not _sqlite_table_exists(conn, _FTS_ROWID_TABLE):
+            conn.execute(text("BEGIN IMMEDIATE"))  # create and backfill atomically
+            conn.execute(_CREATE_FTS_ROWIDS)
+            conn.execute(_CREATE_FTS_ROWIDS_INDEX)
+            conn.execute(
+                text(
+                    f"INSERT OR IGNORE INTO {_FTS_ROWID_TABLE} (fts_rowid, conversation_id) "
+                    f"SELECT rowid, conversation_id FROM {_FTS_TABLE}"
+                )
+            )
+            conn.commit()
+        _ensure_trigram_table(conn)
+        _reopen_trigram_gap(conn)
+    if trigram_backfill_pending(engine):
+        _run_initial_trigram_backfill(engine)
+
+
+def _ensure_trigram_table(conn: Connection) -> None:
+    """
+    Create the trigram table and its state row once, without scanning any rows.
+
+    Skipped when the SQLite build lacks the trigram tokenizer or
+    ``contentless_delete`` (searches then keep using ILIKE). The state row
+    records the highest existing FTS rowid; writers index everything above it
+    from the moment this transaction commits.
+    """
+    if _sqlite_table_exists(conn, _FTS_TRIGRAM_STATE_TABLE):
+        return
+    conn.execute(text("BEGIN IMMEDIATE"))
+    try:
+        conn.execute(_CREATE_FTS_TRIGRAM)
+    except OperationalError:
+        conn.rollback()
+        return
+    conn.execute(_CREATE_FTS_TRIGRAM_STATE)
+    conn.execute(
+        text(
+            f"INSERT INTO {_FTS_TRIGRAM_STATE_TABLE} (id, target_rowid, next_rowid, complete) "
+            f"VALUES (1, coalesce((SELECT max(rowid) FROM {_FTS_TABLE}), 0), 0, 0)"
+        )
+    )
+    conn.commit()
+
+
+def trigram_backfill_pending(engine: Engine) -> bool:
+    """
+    Whether the trigram index exists but is not yet fully backfilled.
+
+    :param engine: The SQLAlchemy engine to inspect.
+    :returns: ``False`` on dialects without the trigram table or once complete.
+    """
+    if not _uses_fts_rowid_table(engine):
+        return False
+    with engine.connect() as conn:
+        if not _sqlite_table_exists(conn, _FTS_TRIGRAM_STATE_TABLE):
+            return False
+        row = conn.execute(
+            text(f"SELECT complete FROM {_FTS_TRIGRAM_STATE_TABLE} WHERE id = 1")
+        ).first()
+    return row is not None and not row[0]
+
+
+def trigram_index_ready(session: Session) -> bool:
+    """
+    Whether trigram search can serve queries: local SQLite, table present and
+    backfill complete. Anything else must use the ILIKE path.
+
+    :param session: An active SQLAlchemy session.
+    :returns: ``True`` only when every indexed item is in the trigram table.
+    """
+    if not _uses_fts_rowid_table(session) or not _session_has_table(
+        session, _FTS_TRIGRAM_STATE_TABLE
+    ):
+        return False
+    complete = session.execute(
+        text(f"SELECT complete FROM {_FTS_TRIGRAM_STATE_TABLE} WHERE id = 1")
+    ).scalar()
+    if not complete:
+        return False
+    try:
+        # unhex() (SQLite 3.41+) turns the sidecar's hex ids into the BLOB ids.
+        session.execute(text("SELECT unhex('00')"))
+    except OperationalError:
+        return False
+    return True
+
+
+def _session_has_table(session: Session, table_name: str) -> bool:
+    """Whether *table_name* exists, checked through *session*'s connection."""
+    return (
+        session.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name"),
+            {"name": table_name},
+        ).first()
+        is not None
+    )
+
+
+def trigram_candidate_conversation_ids(query: str) -> Select[tuple[bytes]]:
+    """
+    Subquery of conversation ids (as BLOB ids) whose items may contain *query*.
+
+    A superset of the substring matches: callers keep their exact predicate on
+    the narrowed set. Neither the original text nor Python's ``lower()`` form
+    is guaranteed to fold like the indexed text (``lower()`` can split ``İ``
+    into two characters; the tokenizer's fold differs), so both are matched,
+    OR-ed. Each is quoted as one FTS5 string literal (inner quotes doubled), so
+    operators like ``*``, ``:`` and ``NEAR`` in the user text are plain text.
+    Callers must first check :func:`trigram_index_ready` and that *query* has
+    at least 3 characters (original and lowered).
+
+    :param query: The user's original text, e.g. ``'"foo" OR bar*'``.
+    :returns: A ``SELECT`` usable inside ``conversations.id IN (...)``.
+    """
+    sidecar = table(_FTS_ROWID_TABLE, column("fts_rowid"), column("conversation_id"))
+    trigram = table(_FTS_TRIGRAM_TABLE, column("rowid"))
+    phrase = " OR ".join(
+        '"' + variant.replace('"', '""') + '"' for variant in dict.fromkeys((query, query.lower()))
+    )
+    return select(func.unhex(sidecar.c.conversation_id)).where(
+        sidecar.c.fts_rowid.in_(
+            select(trigram.c.rowid).where(literal_column(_FTS_TRIGRAM_TABLE).op("MATCH")(phrase))
+        )
+    )
+
+
+def backfill_trigram_fts_batch(
+    engine: Engine,
+    batch_rows: int = TRIGRAM_BACKFILL_BATCH_ROWS,
+    batch_bytes: int | None = None,
+) -> bool:
+    """
+    Index one batch of existing FTS rows into the trigram table.
+
+    Each call is one short write transaction, ending at *batch_rows* rows or
+    *batch_bytes* of search_text (at least one row is always taken). The range
+    is cleared before it is inserted, so a batch is idempotent and tolerates
+    rowids a writer already indexed (rowids can be reused after the top rows
+    are deleted).
+
+    :param engine: The SQLAlchemy engine to backfill.
+    :param batch_rows: Maximum FTS rows indexed by this call.
+    :param batch_bytes: Soft cap on the UTF-8 bytes of search_text indexed
+        (default ``TRIGRAM_BACKFILL_BATCH_BYTES``).
+    :returns: ``True`` while more batches remain, ``False`` once complete (or
+        when there is nothing to do).
+    """
+    if not _uses_fts_rowid_table(engine):
+        return False
+    byte_cap = TRIGRAM_BACKFILL_BATCH_BYTES if batch_bytes is None else batch_bytes
+    with query_name_scope("omnigent.database.backfill_trigram_fts"), engine.connect() as conn:
+        if not _sqlite_table_exists(conn, _FTS_TRIGRAM_STATE_TABLE):
+            return False
+        conn.execute(text("BEGIN IMMEDIATE"))
+        state = conn.execute(
+            text(
+                f"SELECT target_rowid, next_rowid, complete FROM {_FTS_TRIGRAM_STATE_TABLE} "
+                "WHERE id = 1"
+            )
+        ).first()
+        if state is None or state[2]:
+            conn.rollback()
+            return False
+        target, cursor, _ = state
+        result = conn.execute(
+            text(
+                f"SELECT rowid, search_text FROM {_FTS_TABLE} "
+                "WHERE rowid > :cursor AND rowid <= :target ORDER BY rowid LIMIT :limit"
+            ),
+            {"cursor": cursor, "target": target, "limit": batch_rows},
+        )
+        rows: list[tuple[int, str]] = []
+        taken_bytes = 0
+        cut_by_bytes = False
+        for rowid, search_text in result:
+            rows.append((rowid, search_text))
+            taken_bytes += len(search_text.encode("utf-8"))
+            if taken_bytes >= byte_cap:
+                cut_by_bytes = True
+                break
+        result.close()
+        # A short batch that was not cut by the byte cap exhausted the range.
+        done = not cut_by_bytes and len(rows) < batch_rows
+        upper = target if done else rows[-1][0]
+        conn.execute(
+            text(f"DELETE FROM {_FTS_TRIGRAM_TABLE} WHERE rowid > :cursor AND rowid <= :upper"),
+            {"cursor": cursor, "upper": upper},
+        )
+        if rows:
+            conn.execute(
+                text(f"INSERT INTO {_FTS_TRIGRAM_TABLE} (rowid, search_text) VALUES (:r, :t)"),
+                [{"r": rowid, "t": search_text} for rowid, search_text in rows],
+            )
         conn.execute(
             text(
-                f"INSERT OR IGNORE INTO {_FTS_ROWID_TABLE} (fts_rowid, conversation_id) "
-                f"SELECT rowid, conversation_id FROM {_FTS_TABLE}"
-            )
+                f"UPDATE {_FTS_TRIGRAM_STATE_TABLE} SET next_rowid = :upper, complete = :done "
+                "WHERE id = 1"
+            ),
+            {"upper": upper, "done": int(done)},
         )
         conn.commit()
+    return not done
+
+
+def _free_disk_bytes(path: Path) -> int:
+    """Free bytes on the filesystem holding *path*; tests replace this probe."""
+    return shutil.disk_usage(path).free
+
+
+def _backfill_sleep(seconds: float) -> None:
+    """Pause the backfill thread (between batches, during backoff); tests replace this."""
+    time.sleep(seconds)
+
+
+def _trigram_disk_allows_backfill(engine: Engine) -> bool:
+    """
+    Whether the DB's filesystem has room to finish the trigram backfill.
+
+    Needs ``remaining rows * TRIGRAM_BYTES_PER_ROW * TRIGRAM_DISK_SAFETY_FACTOR
+    + TRIGRAM_DISK_RESERVE_BYTES`` free. Logs one WARNING with the numbers when
+    it does not. In-memory databases have no file to check and always pass.
+
+    :param engine: The engine whose database file is checked.
+    :returns: ``False`` when the backfill should not proceed.
+    """
+    database = engine.url.database
+    if not database or database == ":memory:" or database.startswith("file:"):
+        return True
+    with engine.connect() as conn:
+        state = conn.execute(
+            text(f"SELECT target_rowid, next_rowid FROM {_FTS_TRIGRAM_STATE_TABLE} WHERE id = 1")
+        ).first()
+    if state is None:
+        return True
+    remaining_rows = max(state[0] - state[1], 0)
+    needed = int(
+        remaining_rows * TRIGRAM_BYTES_PER_ROW * TRIGRAM_DISK_SAFETY_FACTOR
+        + TRIGRAM_DISK_RESERVE_BYTES
+    )
+    free = _free_disk_bytes(Path(database).resolve().parent)
+    if free >= needed:
+        return True
+    _logger.warning(
+        "Trigram search index backfill skipped: %d MiB free but about %d MiB needed "
+        "(%d rows left); content search keeps using ILIKE until there is room",
+        free // 1024**2,
+        needed // 1024**2,
+        remaining_rows,
+    )
+    return False
+
+
+def backfill_trigram_fts(
+    engine: Engine,
+    batch_rows: int = TRIGRAM_BACKFILL_BATCH_ROWS,
+    batch_bytes: int | None = None,
+) -> bool:
+    """
+    Run the trigram backfill to completion, one short transaction per batch.
+
+    Safe to call from a background thread and to re-run after a crash: it
+    resumes from the stored cursor. Writers and searches proceed between
+    batches (the loop pauses ``TRIGRAM_BACKFILL_PAUSE_SECONDS`` after each);
+    searches use ILIKE until the final batch commits. Free disk space is
+    checked first and again before each retry; a failing batch is retried with
+    exponential backoff and after ``TRIGRAM_BACKFILL_MAX_FAILURES`` consecutive
+    errors the backfill gives up with a WARNING, leaving the index incomplete
+    for the next startup to resume. Pauses go through ``_backfill_sleep`` and
+    the disk probe through ``_free_disk_bytes`` so tests can replace them.
+
+    :param engine: The SQLAlchemy engine to backfill.
+    :param batch_rows: Maximum FTS rows indexed per transaction.
+    :param batch_bytes: Soft cap on search_text bytes indexed per transaction.
+    :returns: ``True`` when the index is complete, ``False`` when it stopped
+        early (disk guard or repeated errors).
+    """
+    failures = 0
+    while True:
+        try:
+            if not _trigram_disk_allows_backfill(engine):
+                return False
+            more = True
+            while more:
+                more = backfill_trigram_fts_batch(engine, batch_rows, batch_bytes)
+                failures = 0
+                if more:
+                    _backfill_sleep(TRIGRAM_BACKFILL_PAUSE_SECONDS)
+            return True
+        except Exception:
+            failures += 1
+            if failures >= TRIGRAM_BACKFILL_MAX_FAILURES:
+                _logger.warning(
+                    "Trigram search index backfill gave up after %d consecutive errors; "
+                    "content search keeps using ILIKE until the next startup resumes it",
+                    failures,
+                    exc_info=True,
+                )
+                return False
+            delay = min(
+                TRIGRAM_BACKFILL_RETRY_BASE_SECONDS * 2 ** (failures - 1),
+                TRIGRAM_BACKFILL_RETRY_MAX_SECONDS,
+            )
+            _logger.warning(
+                "Trigram search index backfill batch failed (attempt %d of %d); retrying in %.0fs",
+                failures,
+                TRIGRAM_BACKFILL_MAX_FAILURES,
+                delay,
+                exc_info=True,
+            )
+            _backfill_sleep(delay)
+
+
+def _reopen_trigram_gap(conn: Connection) -> None:
+    """
+    Reopen a "complete" trigram index that misses the newest FTS rows.
+
+    A binary without the trigram writers (a rollback) keeps appending FTS rows
+    while the state still says complete. Compare the highest FTS rowid with the
+    highest trigram rowid; when FTS is ahead, mark the index incomplete and
+    resume from the trigram high-water mark. Rows below it that were deleted and
+    re-used by the old binary are not detected.
+    """
+    if not _sqlite_table_exists(conn, _FTS_TRIGRAM_STATE_TABLE):
+        return
+    state = conn.execute(
+        text(f"SELECT complete FROM {_FTS_TRIGRAM_STATE_TABLE} WHERE id = 1")
+    ).first()
+    if state is None or not state[0]:
+        return
+    fts_max = conn.execute(text(f"SELECT max(rowid) FROM {_FTS_TABLE}")).scalar() or 0
+    indexed_max = (
+        conn.execute(
+            text(f"SELECT rowid FROM {_FTS_TRIGRAM_TABLE} ORDER BY rowid DESC LIMIT 1")
+        ).scalar()
+        or 0
+    )
+    if fts_max <= indexed_max:
+        return
+    conn.execute(
+        text(
+            f"UPDATE {_FTS_TRIGRAM_STATE_TABLE} SET complete = 0, "
+            "target_rowid = :target, next_rowid = :cursor WHERE id = 1"
+        ),
+        {"target": fts_max, "cursor": indexed_max},
+    )
+    conn.commit()
+    _logger.warning(
+        "Trigram search index is behind the FTS table (rowid %d vs %d); resuming backfill",
+        indexed_max,
+        fts_max,
+    )
+
+
+def _run_initial_trigram_backfill(engine: Engine) -> None:
+    """
+    Backfill small databases inline; hand large ones to a daemon thread so
+    startup never waits on a multi-minute index build.
+    """
+    with engine.connect() as conn:
+        target = conn.execute(
+            text(f"SELECT target_rowid FROM {_FTS_TRIGRAM_STATE_TABLE} WHERE id = 1")
+        ).scalar_one()
+    if target <= TRIGRAM_INLINE_BACKFILL_MAX_ROWID:
+        backfill_trigram_fts(engine)
+        return
+    threading.Thread(
+        target=backfill_trigram_fts,
+        args=(engine,),
+        name="trigram-fts-backfill",
+        daemon=True,
+    ).start()
 
 
 def insert_fts(
@@ -1361,6 +1784,7 @@ def insert_fts_bulk(
             f"coalesce((SELECT max(rowid) FROM {_FTS_TABLE}), 0)) + 1"
         )
     ).scalar_one()
+    has_trigram = _session_has_table(session, _FTS_TRIGRAM_STATE_TABLE)
     # 4 params per row; keep total < 999 (SQLite's safe SQLITE_MAX_VARIABLE_NUMBER
     # on pre-3.32 builds). Newer SQLite raised the limit to 32766, but chunking at
     # 200 is safe on all versions.
@@ -1371,6 +1795,7 @@ def insert_fts_bulk(
             f"(:rowid_{i}, :item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk))
         )
         rowid_placeholders = ", ".join(f"(:rowid_{i}, :cid_{i})" for i in range(len(chunk)))
+        trigram_placeholders = ", ".join(f"(:rowid_{i}, :st_{i})" for i in range(len(chunk)))
         params: dict[str, str | int] = {}
         for i, (item_id, conversation_id, search_text) in enumerate(chunk):
             params[f"rowid_{i}"] = next_rowid + chunk_start + i
@@ -1392,6 +1817,14 @@ def insert_fts_bulk(
             ),
             params,
         )
+        if has_trigram:
+            session.execute(
+                text(
+                    f"INSERT INTO {_FTS_TRIGRAM_TABLE} (rowid, search_text) "
+                    f"VALUES {trigram_placeholders}"
+                ),
+                params,
+            )
 
 
 def _insert_fts_auto_rowid(session: Session, rows: list[tuple[str, str, str]]) -> None:
@@ -1454,6 +1887,17 @@ def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> Non
         # UNINDEXED conversation_id alone would scan every indexed item. The
         # conversation_id check keeps a stale sidecar row from hitting another
         # conversation's FTS row.
+        if _session_has_table(session, _FTS_TRIGRAM_STATE_TABLE):
+            session.execute(
+                text(
+                    f"DELETE FROM {_FTS_TRIGRAM_TABLE} WHERE rowid IN ("
+                    f"SELECT rowid FROM {_FTS_TABLE} WHERE rowid IN ("
+                    f"SELECT fts_rowid FROM {_FTS_ROWID_TABLE} "
+                    f"WHERE conversation_id IN ({placeholders})) "
+                    f"AND conversation_id IN ({placeholders}))"
+                ),
+                params,
+            )
         session.execute(
             text(
                 f"DELETE FROM {_FTS_TABLE} WHERE rowid IN ("

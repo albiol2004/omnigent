@@ -879,3 +879,38 @@ async def test_wake_refused_without_a_prompt_waits_for_reconnect(
         await wake.app.state.catch_up_scan()
         await _until(lambda: len(wake.server.wake_notices) == 2)
     assert len(wake.harness.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivered_wake_after_a_refused_one_is_not_posted_again(
+    wake_parent: _WakeParent, _no_wake_backoff: list[float]
+) -> None:
+    """A delivered wake already names the inbox, so the earlier refusal posts nothing more."""
+    wake = wake_parent
+
+    def refuse_first_disk_full() -> None:
+        refused = len(wake.harness.posted_bodies) == 0
+        wake.harness._sse_frames = _DISK_FULL_FRAMES if refused else completed_frames
+
+    completed_frames = wake.harness._sse_frames
+    wake.harness.on_dispatch = refuse_first_disk_full
+    async with _runner_client(wake.app) as client:
+        await _create_session(client, wake.parent)
+        for index in range(2):
+            await wake.finish_child(client, index)
+            await _until(lambda index=index: len(wake.server.wake_notices) == index + 1)
+            await client.post(
+                f"/v1/sessions/{wake.parent}/events",
+                json=_message(wake.server.wake_notices[index]),
+            )
+            await _until(
+                lambda index=index: (
+                    len(wake.harness.posted_bodies) == index + 1
+                    and wake.parent not in wake.app.state.active_turns
+                )
+            )
+        # The next finisher's wake shows whether a duplicate is still pending ahead of it.
+        await wake.finish_child(client, 2)
+        await _until(lambda: len(wake.server.wake_notices) == 3)
+    counts = [notice.split(" result")[0].rsplit(" ", 1)[-1] for notice in wake.server.wake_notices]
+    assert counts == ["1", "2", "3"]

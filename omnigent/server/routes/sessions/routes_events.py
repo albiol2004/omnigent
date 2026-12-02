@@ -4671,6 +4671,8 @@ def register_events_routes(
                     visible,
                     session_id,
                     conversation_store,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
                 )
                 for summary in summaries:
                     events.append(

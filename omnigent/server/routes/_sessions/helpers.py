@@ -2463,9 +2463,11 @@ def _session_display_model(
 
 
 def _session_model_metadata_batch(
-    conversations: list[Conversation],
+    conversations: Sequence[Conversation],
     agent_store: AgentStore | None,
     agent_cache: AgentCache | None,
+    *,
+    agents: dict[str, Agent] | None = None,
 ) -> tuple[dict[str, Agent], dict[str, str | None], dict[str, str | None]]:
     """
     Resolve harness and spec model for many sessions with one agent read.
@@ -2477,19 +2479,21 @@ def _session_model_metadata_batch(
     :param agent_store: Store for the batched agent read; the runtime global
         when ``None``.
     :param agent_cache: Spec cache; the runtime global when ``None``.
+    :param agents: Already-read agents by id, to skip the store read.
     :returns: Agents by id, then harness and spec model by conversation id.
     """
     from omnigent.runtime import get_agent_cache
     from omnigent.runtime._globals import _agent_store
 
-    agent_store = agent_store or _agent_store
-    agents: dict[str, Agent] = (
-        agent_store.get_many(
-            list({conv.agent_id for conv in conversations if conv.agent_id is not None})
+    if agents is None:
+        agent_store = agent_store or _agent_store
+        agents = (
+            agent_store.get_many(
+                list({conv.agent_id for conv in conversations if conv.agent_id is not None})
+            )
+            if agent_store is not None
+            else {}
         )
-        if agent_store is not None
-        else {}
-    )
     harnesses_by_id: dict[str, str | None] = {}
     spec_models_by_id: dict[str, str | None] = {}
     # One cached spec load per distinct agent, not per row.
@@ -5517,20 +5521,19 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
             return
         parent_id = conv.parent_conversation_id
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
-        _, harnesses, spec_models = _session_model_metadata_batch([conv], None, None)
         summary = _child_session_summary_from_conversation(
             conv,
             parent_id,
             _latest_message_preview(items_by_child.get(conv.id, [])),
             cached_status=status,
-            harness=harnesses.get(conv.id),
-            spec_model=spec_models.get(conv.id),
         )
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
             conversation_id=parent_id,
             child_session_id=conv.id,
-            child=summary.model_dump(mode="json"),
+            # Spec-derived fields are omitted: resolving them would do spec I/O on
+            # the shared worker, and a null would overwrite the client's value.
+            child=summary.model_dump(mode="json", exclude={"harness", "llm_model"}),
         )
         session_stream.publish(parent_id, event.model_dump())
 

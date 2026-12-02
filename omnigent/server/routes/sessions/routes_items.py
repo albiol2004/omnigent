@@ -15,6 +15,7 @@ from fastapi import (
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -102,6 +103,7 @@ def register_items_routes(
     *,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
+    agent_cache: AgentCache | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
@@ -430,6 +432,8 @@ def register_items_routes(
             visible,
             session_id,
             conversation_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
         )
         return PaginatedList(
             data=data,
@@ -512,7 +516,12 @@ def register_items_routes(
         visible = await visible_sessions(request, window)
         await _settle_children(request, visible, may_settle)
         summaries = await _child_session_summaries_from_conversations(
-            visible, parent.id, conversation_store, parent_ids=parent_ids
+            visible,
+            parent.id,
+            conversation_store,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            parent_ids=parent_ids,
         )
         data = [s.model_copy(update={"depth": depths[s.id]}) for s in summaries]
         return PaginatedList(

@@ -2462,6 +2462,73 @@ def _session_display_model(
     return llm_model
 
 
+def _session_model_metadata_batch(
+    conversations: list[Conversation],
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+) -> tuple[dict[str, Agent], dict[str, str | None], dict[str, str | None]]:
+    """
+    Resolve harness and spec model for many sessions with one agent read.
+
+    Shared by the session list and child-session summaries so both report
+    the same ``harness`` / ``llm_model``. Blocking: call from a worker thread.
+
+    :param conversations: Sessions to resolve.
+    :param agent_store: Store for the batched agent read; the runtime global
+        when ``None``.
+    :param agent_cache: Spec cache; the runtime global when ``None``.
+    :returns: Agents by id, then harness and spec model by conversation id.
+    """
+    from omnigent.runtime import get_agent_cache
+    from omnigent.runtime._globals import _agent_store
+
+    agent_store = agent_store or _agent_store
+    agents: dict[str, Agent] = (
+        agent_store.get_many(
+            list({conv.agent_id for conv in conversations if conv.agent_id is not None})
+        )
+        if agent_store is not None
+        else {}
+    )
+    harnesses_by_id: dict[str, str | None] = {}
+    spec_models_by_id: dict[str, str | None] = {}
+    # One cached spec load per distinct agent, not per row.
+    root_specs: dict[str, AgentSpec | None] = {}
+    for conv in conversations:
+        agent = agents.get(conv.agent_id) if conv.agent_id is not None else None
+        if agent is not None and agent.bundle_location is not None:
+            try:
+                if agent.id not in root_specs:
+                    root_specs[agent.id] = None
+                    cache = agent_cache or get_agent_cache()
+                    root_specs[agent.id] = cache.load_spec(
+                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                    )
+                root_spec = root_specs[agent.id]
+                if root_spec is not None:
+                    spec_models_by_id[conv.id] = _resolve_session_spec_model(conv, root_spec).model
+            except Exception as error:  # noqa: BLE001
+                # Optional model metadata must not hide a readable session.
+                _logger.warning(
+                    "Could not resolve list model for session %s (%s)",
+                    conv.id,
+                    type(error).__name__,
+                )
+        try:
+            harnesses_by_id[conv.id] = _resolve_harness(
+                conv, agent_cache=agent_cache, agents_by_id=agents
+            )
+        except Exception as error:  # noqa: BLE001
+            # Optional artifact metadata must not hide an otherwise readable session.
+            harnesses_by_id[conv.id] = None
+            _logger.warning(
+                "Could not resolve list harness for session %s (%s)",
+                conv.id,
+                type(error).__name__,
+            )
+    return agents, harnesses_by_id, spec_models_by_id
+
+
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     """
     Validate + canonicalize a session-create ``harness_override``.
@@ -5450,11 +5517,14 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
             return
         parent_id = conv.parent_conversation_id
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
+        _, harnesses, spec_models = _session_model_metadata_batch([conv], None, None)
         summary = _child_session_summary_from_conversation(
             conv,
             parent_id,
             _latest_message_preview(items_by_child.get(conv.id, [])),
             cached_status=status,
+            harness=harnesses.get(conv.id),
+            spec_model=spec_models.get(conv.id),
         )
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
@@ -12831,6 +12901,8 @@ def _child_session_summary_from_conversation(
     last_message_preview: str | None,
     *,
     cached_status: str | None = None,
+    harness: str | None = None,
+    spec_model: str | None = None,
 ) -> ChildSessionSummary:
     """
     Build a :class:`ChildSessionSummary` from a child conversation.
@@ -12869,6 +12941,8 @@ def _child_session_summary_from_conversation(
         status-edge publisher passes the edge's own value so a burst of
         transitions fans out one summary per edge instead of the latest status
         repeated.
+    :param harness: Resolved harness, as :attr:`SessionListItem.harness`.
+    :param spec_model: Spec model from :func:`_resolve_session_spec_model`.
     :returns: A populated :class:`ChildSessionSummary`.
     """
     display_title = title_without_closed_marker(conv.title)
@@ -12974,6 +13048,15 @@ def _child_session_summary_from_conversation(
         # conversation label rather than a new column.
         routed_model=conv.model_override if routing_decision_id is not None else None,
         routing_decision_id=routing_decision_id,
+        harness=harness,
+        llm_model=_session_display_model(
+            conv,
+            spec_model,
+            inference_default_model=((conv.inference_snapshot or {}).get("catalog") or {}).get(
+                "default_model"
+            ),
+        ),
+        model_override=conv.model_override,
     )
 
 
@@ -14089,6 +14172,7 @@ __all__ = [
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
     "_session_display_model",
+    "_session_model_metadata_batch",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",

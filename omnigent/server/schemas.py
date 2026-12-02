@@ -1023,6 +1023,13 @@ class ChildSessionSummary(BaseModel):
     :param depth: Levels below the queried session, ``1`` for a direct
         child. Set only by ``?descendants=true``, so a client can tell the
         server returned the whole subtree; ``None`` otherwise.
+    :param harness: Canonical harness the child runs, e.g. ``"claude-native"``;
+        same resolution and semantics as :attr:`SessionListItem.harness`.
+    :param llm_model: Model the child is actually on; same precedence as
+        :attr:`SessionListItem.llm_model` (harness report, inference binding,
+        then spec model).
+    :param model_override: The child's pinned model, same as
+        :attr:`SessionListItem.model_override`.
     """
 
     id: str
@@ -1047,6 +1054,9 @@ class ChildSessionSummary(BaseModel):
     routed_model: str | None = None
     routing_decision_id: str | None = None
     depth: int | None = None
+    harness: str | None = None
+    llm_model: str | None = None
+    model_override: str | None = None
 
 
 # ── Responses ───────────────────────────────────────────────────

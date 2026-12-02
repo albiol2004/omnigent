@@ -963,7 +963,12 @@ async def subscribe_frames(
         pre_ready_events = []
     try:
         if ready_event is not None:
-            yield StreamFrame(position, ready_event)
+            ready = (
+                {**ready_event, "head": head_id}
+                if ready_event.get("type") == "session.heartbeat"
+                else ready_event
+            )
+            yield StreamFrame(position, ready)
         if resync is not None:
             position = head_id
             yield StreamFrame(position, resync)
@@ -989,6 +994,10 @@ async def subscribe_frames(
                 snapshot_events = ()
             for snapshot_event in snapshot_events:
                 yield StreamFrame(position, snapshot_event)
+        if ready_event is not None and ready_event.get("type") == "session.heartbeat":
+            # Advancing to the captured head also covers skipped ring events.
+            position = head_id
+            yield StreamFrame(position, {"type": "session.caught_up", "head": head_id})
         while True:
             if heartbeat_interval_s is None:
                 item = await entry.receive()

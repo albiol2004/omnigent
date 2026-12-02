@@ -5597,6 +5597,17 @@ class SessionHeartbeatEvent(_SSEEventBase):
 
     type: Literal["session.heartbeat"]
     server_time: str | None = None
+    head: str | None = Field(
+        default=None,
+        description="Replay boundary on the initial ready heartbeat, in epoch:seq form.",
+    )
+
+
+class SessionCaughtUpEvent(_SSEEventBase):
+    """Marks the end of the initial replay and snapshot batch."""
+
+    type: Literal["session.caught_up"]
+    head: str
 
 
 class SessionResyncEvent(_SSEEventBase):
@@ -6400,6 +6411,7 @@ ServerStreamEvent = Annotated[
     | SessionBtwSidechatEvent
     | SessionPresenceEvent
     | SessionResyncEvent
+    | SessionCaughtUpEvent
     # ── Transient (SSE-only) — session resource lifecycle ─────
     | SessionResourceCreatedEvent
     | SessionResourceDeletedEvent
@@ -6556,6 +6568,7 @@ SESSION_STREAM_RESUME_POLICY: Mapping[str, StreamResumePolicy] = MappingProxyTyp
         "response.heartbeat": _SKIP,
         "session.terminal.activity": _SKIP,
         "session.resync": _SKIP,
+        "session.caught_up": _SKIP,
         # One-shot UI actions must not run again after a reconnect.
         "browser.action_request": _SKIP,
         "ui.open_file": _SKIP,

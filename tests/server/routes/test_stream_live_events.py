@@ -92,6 +92,7 @@ async def test_server_shutdown_ends_stream_without_done_for_browser_reconnect() 
     assert "session.heartbeat" in await asyncio.wait_for(gen.__anext__(), timeout=2.0)
     assert SESSION_ID in session_stream._subscribers
 
+    assert "session.caught_up" in await asyncio.wait_for(gen.__anext__(), timeout=2.0)
     shutdown_state.mark_server_shutting_down()
     session_stream.shutdown_all()
     assert [frame async for frame in gen] == []
@@ -155,6 +156,9 @@ async def test_frames_carry_ids_and_resume_or_resync_on_the_wire() -> None:
     ready_id, ready = _sse_frame(await asyncio.wait_for(first.__anext__(), timeout=2.0))
     assert ready["type"] == "session.heartbeat"
     assert ready_id is not None and ready_id.endswith(":0")
+    caught_id, caught = _sse_frame(await asyncio.wait_for(first.__anext__(), timeout=2.0))
+    assert caught_id == ready["head"] == caught["head"]
+    assert caught["type"] == "session.caught_up"
     session_stream.publish(SESSION_ID, status)
     seen_id, seen = _sse_frame(await asyncio.wait_for(first.__anext__(), timeout=2.0))
     assert seen["status"] == "running"
@@ -165,21 +169,26 @@ async def test_frames_carry_ids_and_resume_or_resync_on_the_wire() -> None:
     resumed = _stream_live_events(_ConnectedRequest(), SESSION_ID, after=seen_id)  # type: ignore[arg-type]
     try:
         frames = [
-            _sse_frame(await asyncio.wait_for(resumed.__anext__(), timeout=2.0)) for _ in range(2)
+            _sse_frame(await asyncio.wait_for(resumed.__anext__(), timeout=2.0)) for _ in range(3)
         ]
     finally:
         await resumed.aclose()
     assert frames[0][0] == seen_id
     assert frames[0][1]["type"] == "session.heartbeat"
     assert frames[1][1]["status"] == "waiting"
+    assert frames[2][1]["type"] == "session.caught_up"
+    assert frames[2][0] == frames[2][1]["head"] == frames[0][1]["head"]
 
     bad = _stream_live_events(_ConnectedRequest(), SESSION_ID, after="bogus")  # type: ignore[arg-type]
     try:
         bad_ready = _sse_frame(await asyncio.wait_for(bad.__anext__(), timeout=2.0))
         resync_id, resync = _sse_frame(await asyncio.wait_for(bad.__anext__(), timeout=2.0))
+        marker_id, marker = _sse_frame(await asyncio.wait_for(bad.__anext__(), timeout=2.0))
     finally:
         await bad.aclose()
     assert bad_ready[0] is None
     assert resync["type"] == "session.resync"
     assert resync["reason"] == "invalid"
     assert resync_id == resync["event_cursor"] == frames[1][0]
+    assert marker["type"] == "session.caught_up"
+    assert marker_id == marker["head"] == bad_ready[1]["head"]

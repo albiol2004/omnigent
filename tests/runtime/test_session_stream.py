@@ -487,6 +487,7 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
     conv_id = "conv_resume_gap"
     first_stream = session_stream.subscribe_frames(conv_id, ready_event=_READY)
     await _next_frame(first_stream)
+    assert (await _next_frame(first_stream)).event["type"] == "session.caught_up"
     session_stream.publish(conv_id, _status(conv_id, "running"))
     last_seen = await _next_frame(first_stream)
     await first_stream.aclose()
@@ -497,18 +498,21 @@ async def test_resume_replays_gap_events_once_in_order_then_continues_live() -> 
     # A delta in the gap is covered by the in-flight replay, not the ring.
     session_stream.publish(conv_id, {"type": "response.output_text.delta", "delta": "x"})
 
+    replay_head, _ = session_stream.event_cursor(conv_id)
     resumed = session_stream.subscribe_frames(
         conv_id, after=last_seen.event_id, ready_event=_READY
     )
     try:
         ready = await _next_frame(resumed)
-        assert ready == session_stream.StreamFrame(last_seen.event_id, _READY)
+        assert ready.event_id == last_seen.event_id
+        assert ready.event == {**_READY, "head": replay_head}
         replayed = [await _next_frame(resumed) for _ in range(3)]
         assert [frame.event for frame in replayed] == [
             _status(conv_id, "waiting"),
             _FUNCTION_CALL_DONE,
             _ELICITATION,
         ]
+        assert (await _next_frame(resumed)).event["type"] == "session.caught_up"
         session_stream.publish(conv_id, _status(conv_id, "idle"))
         live = await _next_frame(resumed)
         assert live.event == _status(conv_id, "idle")
@@ -559,13 +563,14 @@ async def test_unreplayable_cursor_sends_one_resync_then_live(case: str) -> None
     stream = session_stream.subscribe_frames(conv_id, after=cursor, ready_event=_READY)
     try:
         ready = await _next_frame(stream)
-        assert ready.event == _READY
+        assert ready.event == {**_READY, "head": head}
         assert ready.event_id == (None if case == "invalid" else cursor)
         resync = await _next_frame(stream)
         assert resync == session_stream.StreamFrame(
             head,
             {"type": "session.resync", "reason": expected_reason, "event_cursor": head},
         )
+        assert (await _next_frame(stream)).event["type"] == "session.caught_up"
         session_stream.publish(conv_id, _status(conv_id, "running", response_id="live"))
         live = await _next_frame(stream)
         assert live.event == _status(conv_id, "running", response_id="live")
@@ -594,7 +599,8 @@ async def test_snapshot_cursor_then_after_delivers_every_later_event() -> None:
         frames = [await _next_frame(stream) for _ in range(3)]
     finally:
         await stream.aclose()
-    assert [frame.event for frame in frames] == [_READY, _status(conv_id, "running"), _ELICITATION]
+    assert frames[0].event["head"] == frames[-1].event_id
+    assert [frame.event for frame in frames[1:]] == [_status(conv_id, "running"), _ELICITATION]
 
 
 @pytest.mark.asyncio
@@ -673,11 +679,13 @@ async def test_watched_rings_over_budget_do_not_orphan_a_new_subscriber() -> Non
     second = session_stream.subscribe_frames("conv_second", ready_event=_READY)
     try:
         await _next_frame(watched)
+        await _next_frame(watched)
         for status in ("running", "waiting", "idle", "running"):
             session_stream.publish("conv_watched", _status("conv_watched", status))
             await _next_frame(watched)
 
         ready = await _next_frame(second)
+        await _next_frame(second)
         session_stream.publish("conv_second", _status("conv_second", "running"))
         session_stream.publish("conv_second", _status("conv_second", "idle"))
         frames = [await _next_frame(second), await _next_frame(second)]
@@ -831,7 +839,8 @@ async def test_ready_event_emits_after_registration_before_snapshot() -> None:
     )
     try:
         ready = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
-        assert ready == {"type": "session.heartbeat"}
+        assert ready["type"] == "session.heartbeat"
+        assert "head" in ready
         assert "conv_ready" in session_stream._subscribers, (
             "ready_event must be emitted only after the subscriber slot "
             "is registered; otherwise a fast producer can still publish "
@@ -1123,7 +1132,7 @@ async def test_inflight_replay_via_pre_ready_snapshot_does_not_duplicate_window_
     try:
         ev0 = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
         # The ack is first; the replay snapshot is already frozen.
-        assert ev0 == {"type": "session.heartbeat"}, f"expected ready_event ack first, got {ev0!r}"
+        assert ev0["type"] == "session.heartbeat" and "head" in ev0
 
         # (3) Gap publish: slot is registered, so "!" lands on the live
         # tail; the frozen snapshot does not contain it.
@@ -1827,3 +1836,78 @@ def test_failed_event_logs_omit_unrecognized_sources(
     for record in [*sse_records, *audit_records]:
         assert record.attributes["error_code"] == "failed"
         assert "error_source" not in record.attributes
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.asyncio
+async def test_ready_head_bounds_replay_and_live_events(resume: bool) -> None:
+    """The ready head separates replay from live events before rendering."""
+    conversation_id = f"conv_ready_head_{resume}"
+    cursor, _ = session_stream.event_cursor(conversation_id)
+    session_stream.publish(conversation_id, _status(conversation_id, "running"))
+    session_stream.publish(conversation_id, _status(conversation_id, "waiting"))
+    head, _ = session_stream.event_cursor(conversation_id)
+    stream = session_stream.subscribe_frames(
+        conversation_id, after=cursor if resume else None, ready_event=_READY
+    )
+    try:
+        ready = await _next_frame(stream)
+        assert ready.event["head"] == head
+        replay = [await _next_frame(stream) for _ in range(2 if resume else 0)]
+        assert all(_seq(frame.event_id) <= _seq(head) for frame in replay)
+        assert (await _next_frame(stream)).event["type"] == "session.caught_up"
+        session_stream.publish(conversation_id, _status(conversation_id, "idle"))
+        live = await _next_frame(stream)
+        assert _seq(live.event_id) > _seq(head)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ready_head_matches_resync_cursor() -> None:
+    """A resync uses the same boundary as its ready frame."""
+    conversation_id = "conv_ready_head_resync"
+    stream = session_stream.subscribe_frames(conversation_id, after="invalid", ready_event=_READY)
+    try:
+        ready = await _next_frame(stream)
+        resync = await _next_frame(stream)
+        assert ready.event["head"] == resync.event["event_cursor"]
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("mode", ["fresh", "resumed", "resync"])
+@pytest.mark.asyncio
+async def test_caught_up_marks_end_of_initial_batch_even_when_head_was_skipped(mode: str) -> None:
+    """An idle client must be able to finish a replay whose head was skipped."""
+    conversation_id = f"conv_caught_up_{mode}"
+    cursor, _ = session_stream.event_cursor(conversation_id)
+    session_stream.publish(conversation_id, _status(conversation_id, "running"))
+    session_stream.publish(conversation_id, {"type": "session.heartbeat"})
+    after = None if mode == "fresh" else (cursor if mode == "resumed" else "invalid")
+    snapshot = {"type": "response.output_text.delta", "delta": "snapshot"}
+    stream = session_stream.subscribe_frames(
+        conversation_id,
+        after=after,
+        ready_event=_READY,
+        pre_ready_snapshot=lambda: [snapshot],
+    )
+    try:
+        ready = await _next_frame(stream)
+        head = ready.event["head"]
+        if mode == "resumed":
+            replay = await _next_frame(stream)
+            assert replay.event == _status(conversation_id, "running")
+            assert replay.event_id != head
+        elif mode == "resync":
+            assert (await _next_frame(stream)).event["type"] == "session.resync"
+        assert (await _next_frame(stream)).event == snapshot
+        session_stream.publish(conversation_id, _status(conversation_id, "idle"))
+        marker = await _next_frame(stream)
+        assert marker.event == {"type": "session.caught_up", "head": head}
+        assert marker.event_id == head
+        live = await _next_frame(stream)
+        assert live.event == _status(conversation_id, "idle")
+        assert _seq(live.event_id) > _seq(head)
+    finally:
+        await stream.aclose()

@@ -1794,7 +1794,14 @@ Without a `session.resync` frame, no snapshot read is needed. On
 `?after=<event_cursor>`: the cursor is read before the snapshot data, so no
 later event is missed; events already reflected in the snapshot may repeat
 (dedupe items by item id and `session.input.consumed` by `data.item_id`;
-apply `session.*` state events as the latest value).
+apply `session.*` state events as the latest value). The first
+`session.heartbeat` carries `head`, the stream head captured at subscription.
+Apply all frames received before `session.caught_up` as one batch, then render
+once the marker arrives. Frames after the marker are live. The marker carries
+the same `head` as the ready heartbeat and uses it as its SSE id, advancing
+the resume cursor past skipped events. If a `session.resync` arrives, its
+`event_cursor` equals `head`; obtain a new snapshot instead of applying the
+replay.
 
 **Snapshot.** Without a cursor, or after `session.resync`:
 

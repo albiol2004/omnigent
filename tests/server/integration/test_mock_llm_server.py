@@ -501,3 +501,26 @@ async def test_chunk_delay_paces_messages_sse_event_by_event(clean_mock_state: N
     assert len(chunks) > 1
     for chunk in chunks:
         assert _count_events(chunk) == 1
+
+
+def test_context_window_rejects_overflow_without_consuming_response() -> None:
+    with TestClient(mock_llm_server.app) as client:
+        client.post("/mock/reset").raise_for_status()
+        client.post(
+            "/mock/configure", json={"key": "default", "responses": [{"text": "queued"}]}
+        ).raise_for_status()
+        client.post("/mock/context_window", json={"max_input_tokens": 10}).raise_for_status()
+        assert (
+            client.post(
+                "/v1/messages",
+                json={"model": "mock", "messages": [{"role": "user", "content": "x" * 100}]},
+            ).status_code
+            == 400
+        )
+        client.post("/mock/context_window", json={"max_input_tokens": 1000}).raise_for_status()
+        response = client.post(
+            "/v1/messages", json={"model": "mock", "messages": [{"role": "user", "content": "hi"}]}
+        )
+        assert response.json()["content"][0]["text"] == "queued"
+        assert response.json()["usage"]["input_tokens"] > 0
+        client.post("/mock/reset").raise_for_status()

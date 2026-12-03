@@ -73,7 +73,7 @@ import threading
 import time as _time_mod
 import uuid as _uuid_mod
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import uvicorn
@@ -936,6 +936,7 @@ class MockState:
         self.pending_gates: list[QueuedResponse] = []
         # Ids ``GET /v1/models`` reports; see ``POST /mock/served_models``.
         self.served_models: list[str] = []
+        self.context_window_tokens: int | None = None
         self._lock = asyncio.Lock()
 
     def get_queue(self, key: str) -> _ResponseQueue:
@@ -1104,6 +1105,7 @@ class MockState:
         self.captured_message_requests.clear()
         self.request_count = 0
         self.served_models = []
+        self.context_window_tokens = None
 
 
 _state = MockState()
@@ -1221,6 +1223,7 @@ async def create_message(
     except (json.JSONDecodeError, ValueError):
         parsed = {"raw": body.decode(errors="replace")}
 
+    prompt_tokens = len(body) // 4
     async with _state._lock:
         accepted_at_ns = _time_mod.time_ns()
         _state.request_count += 1
@@ -1228,10 +1231,23 @@ async def create_message(
         _state.captured_message_requests.append(
             {"body": parsed, "betas": _anthropic_betas(request, parsed)}
         )
-        queue = _state.resolve_queue_for_request(parsed)
-        qr = queue.next()
+        window = _state.context_window_tokens
+        overflow = window is not None and prompt_tokens > window
+        qr = QueuedResponse() if overflow else _state.resolve_queue_for_request(parsed).next()
 
     await _record_evidence_async("request", parsed, accepted_at_ns)
+
+    if overflow:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": f"prompt is too long: {prompt_tokens} tokens > {window} maximum",
+                },
+            },
+        )
 
     # Fixed wall-clock pause the mock owns (see QueuedResponse.delay).
     if qr.delay:
@@ -1250,6 +1266,9 @@ async def create_message(
         qr._pending.set()
         _state.pending_gates.append(qr)
         await qr._gate.wait()
+
+    if window is not None:
+        qr = replace(qr, usage={"input_tokens": prompt_tokens, **(qr.usage or {})})
 
     req_model = parsed.get("model") if isinstance(parsed, dict) else None
     echo_model = req_model if isinstance(req_model, str) and req_model else "mock-model"
@@ -1476,6 +1495,18 @@ async def set_served_models(request: Request) -> dict[str, object]:
     async with _state._lock:
         _state.served_models = [m for m in models if isinstance(m, str) and m]
     return {"configured": True, "count": len(_state.served_models)}
+
+
+@app.post("/mock/context_window")
+async def set_context_window(request: Request) -> dict[str, object]:
+    """Set or clear the estimated token limit for Messages requests."""
+    body = await request.json()
+    limit = body.get("max_input_tokens")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+        raise HTTPException(status_code=400, detail="max_input_tokens must be a positive int")
+    async with _state._lock:
+        _state.context_window_tokens = limit
+    return {"configured": True, "max_input_tokens": limit}
 
 
 @app.post("/mock/configure")

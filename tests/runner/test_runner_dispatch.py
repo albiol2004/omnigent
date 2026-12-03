@@ -11413,7 +11413,11 @@ async def _stop_session_without_a_turn(
     if setup not in {"unknown_session", "cache_only_session"}:
         await pm.get_client(conv, _TEST_HARNESS_NAME)
     if setup == "finished_task_slot":
-        finished = asyncio.create_task(asyncio.sleep(0))
+
+        async def finish_immediately() -> None:
+            return None
+
+        finished = asyncio.create_task(finish_immediately())
         await finished
         app.state.active_turns[conv] = finished
     elif setup == "subagent_running":

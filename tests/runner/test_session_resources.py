@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import itertools
 import json
 import os
+import stat
 import subprocess
 import threading
 import uuid
@@ -545,8 +548,9 @@ class _SwitchableServerClient:
         def raise_for_status(self) -> None:
             """No-op: the stub always succeeds."""
 
-    def __init__(self, workspace: str) -> None:
+    def __init__(self, workspace: str, external_session_id: str | None = None) -> None:
         """:param workspace: Absolute workspace path reported in the snapshot."""
+        self.external_session_id = external_session_id
         self.agent_id = "agent_a"
         self._workspace = workspace
 
@@ -559,7 +563,12 @@ class _SwitchableServerClient:
         """
         del url, kwargs
         return self._Response(
-            {"created_at": 0.0, "workspace": self._workspace, "agent_id": self.agent_id}
+            {
+                "created_at": 0.0,
+                "workspace": self._workspace,
+                "agent_id": self.agent_id,
+                "external_session_id": self.external_session_id,
+            }
         )
 
     async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
@@ -3101,7 +3110,7 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
     monkeypatch.setattr(live_terminal_command, "read_live_command", read)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), session_uuid),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3227,7 +3236,7 @@ async def test_live_command_concurrent_polls_share_read(
     monkeypatch.setattr(live, "read_live_command", read)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), str(uuid.UUID(int=1))),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3349,8 +3358,9 @@ def test_live_command_changed_descriptor_link_is_rejected(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["rotation", "missing_bridge", "missing_session"])
 async def test_live_command_refreshes_uuid_for_same_pane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """The endpoint must query the owning Claude pane with its bridge UUID."""
     from omnigent.harnesses.claude_native import bridge
@@ -3375,7 +3385,8 @@ async def test_live_command_refreshes_uuid_for_same_pane(
         return "bridge-live"
 
     monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
-    uuids = [session_uuid, session_uuid, str(uuid.uuid4()), str(uuid.uuid4())]
+    replacement_uuid = None if case == "missing_bridge" else str(uuid.uuid4())
+    uuids = [session_uuid, session_uuid, replacement_uuid, replacement_uuid]
     monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: uuids.pop(0))
     calls: list[tuple[int, str, int, int]] = []
 
@@ -3394,9 +3405,10 @@ async def test_live_command_refreshes_uuid_for_same_pane(
         }
 
     monkeypatch.setattr(live_terminal_command, "read_live_command", read)
+    server_client = _SwitchableServerClient(str(tmp_path), session_uuid)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=server_client,
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3404,11 +3416,15 @@ async def test_live_command_refreshes_uuid_for_same_pane(
     ) as client:
         path = "/v1/sessions/conv_live/terminal-command/live?offset=4&max_bytes=10"
         response = await client.get(path)
-        await client.get(path)
+        if case == "missing_session":
+            server_client.external_session_id = None
+        rotated = await client.get(path)
     assert response.status_code == 200
     assert response.json()["supported"] and not response.json()["running"]
-    assert len(calls) == 2
-    assert calls[0][1] != calls[1][1]
+    assert rotated.json()["supported"] is False
+    assert rotated.json()["text"] == ""
+    assert len(calls) == 1
+    assert calls[0][1] == session_uuid
 
 
 def test_live_command_process_walk_stops_reading_at_budget(
@@ -3493,7 +3509,7 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
     monkeypatch.setattr(live_terminal_command, "read_live_command", read)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), session_uuid),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3554,7 +3570,7 @@ async def test_live_command_dead_retained_pane_is_unsupported(
     monkeypatch.setattr(live_terminal_command, "read_live_command", read)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), session_uuid),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3657,7 +3673,7 @@ async def test_live_command_discards_output_after_terminal_transfer(
     )
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), str(uuid.UUID(int=1))),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3705,7 +3721,7 @@ async def test_live_command_rejects_reused_pane_during_bridge_lookup(
     monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), session_uuid),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3774,7 +3790,7 @@ async def test_live_command_discards_output_after_uuid_changes(
     )
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path)),
+        server_client=_SwitchableServerClient(str(tmp_path), str(uuid.UUID(int=1))),
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3786,3 +3802,53 @@ async def test_live_command_discards_output_after_uuid_changes(
         response = await pending
     assert not response.json()["supported"]
     assert response.json()["text"] == ""
+
+
+@pytest.mark.parametrize(("payload", "limit"), [(b"\xe2\x82Z", 2), (b"\xe2Z", 1)])
+def test_live_command_invalid_split_sequence_advances(
+    live_proc_output: tuple[Path, str], payload: bytes, limit: int
+) -> None:
+    from omnigent.runner.live_terminal_command import read_live_command
+
+    output, session_uuid = live_proc_output
+    output.write_bytes(payload)
+    result = read_live_command(12345, session_uuid, 0, limit)
+    assert result["offset"] > 0
+    assert result["text"] == "\ufffd"
+
+
+def test_live_command_arbitrary_bytes_make_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Split malformed sequences must advance and decode like the complete output."""
+    from omnigent.runner import live_terminal_command as live
+
+    payload = b""
+    monkeypatch.setattr(live, "_find_output", lambda *args: ("command", 1))
+    monkeypatch.setattr(
+        live,
+        "os",
+        SimpleNamespace(
+            fstat=lambda fd: SimpleNamespace(st_mode=stat.S_IFREG, st_size=len(payload)),
+            pread=lambda fd, size, offset: payload[offset : offset + size],
+            close=lambda fd: None,
+        ),
+    )
+    alphabet = (b"a", b"\x80", b"\xc3", b"\xe2", b"\xf0", b"\xff")
+    samples = (
+        b"".join(parts)
+        for length in range(5)
+        for parts in itertools.product(alphabet, repeat=length)
+    )
+    for payload in itertools.chain(samples, ("é".encode(), "€".encode(), "😀".encode())):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        decoder.decode(payload, final=False)
+        if decoder.getstate()[0]:
+            continue
+        for limit in range(1, 6):
+            offset = 0
+            parts = []
+            while offset < len(payload):
+                result = live.read_live_command(12345, "session", offset, limit)
+                assert result["offset"] > offset, (payload, limit, offset)
+                offset = result["offset"]
+                parts.append(result["text"])
+            assert "".join(parts) == payload.decode("utf-8", errors="replace"), (payload, limit)

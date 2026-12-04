@@ -203,17 +203,18 @@ def read_live_command(
     suffix = decoder.getstate()[0]
     consumed = len(window) - len(suffix)
     if suffix and consumed == 0 and len(data) > max_bytes:
-        # A first character wider than the budget is a deliberate soft cap.
+        # Look ahead to distinguish an invalid sequence from a split character.
         for end in range(max_bytes + 1, min(len(data), 4) + 1):
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            candidate = decoder.decode(data[:end], final=False)
-            if not decoder.getstate()[0]:
-                try:
-                    data[:end].decode("utf-8", errors="strict")
-                except UnicodeDecodeError:
-                    break
-                text, consumed = candidate, end
+            candidate = data[:end]
+            try:
+                decoded = candidate.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                if exc.reason == "unexpected end of data":
+                    continue
+                text, consumed = "\ufffd", exc.end
                 break
+            text, consumed = decoded, end
+            break
     end = start + consumed
     result.update(
         running=True,

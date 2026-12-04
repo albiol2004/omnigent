@@ -11556,6 +11556,7 @@ async def _remove_session_worktree_best_effort(
         WorktreeBranchRemovalError,
         WorktreeHostUnavailableError,
         WorktreeProxyError,
+        WorktreeUnsavedError,
         list_worktrees_on_host,
         recorded_worktree_root,
         remove_worktree_on_host,
@@ -11652,15 +11653,39 @@ async def _remove_session_worktree_best_effort(
                 host_registry=host_registry, host_conn=host_conn, worktree_path=worktree_path
             )
             if risks["dirty"] or risks["unpushed"]:
+                if fail_if_unavailable:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "WORKTREE_HAS_UNSAVED_WORK",
+                            **risks,
+                            "path": worktree_path,
+                        },
+                    )
                 return False, "unsaved_work"
+            if risks.get("guarded_remove") is not True:
+                if fail_if_unavailable:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "HOST_OFFLINE", "reason": "host lacks guarded removal"},
+                    )
+                return False, "unsafe_host"
         await remove_worktree_on_host(
             host_registry=host_registry,
             host_conn=host_conn,
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=not guard_unsaved_work,
         )
         return True, None
+    except WorktreeUnsavedError as exc:
+        if fail_if_unavailable:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "WORKTREE_HAS_UNSAVED_WORK", **exc.risks, "path": worktree_path},
+            ) from exc
+        return False, "unsaved_work"
     except WorktreeHostUnavailableError as exc:
         if fail_if_unavailable:
             raise OmnigentError(
@@ -11677,6 +11702,10 @@ async def _remove_session_worktree_best_effort(
     except WorktreeBranchRemovalError as exc:
         return True, str(exc)
     except WorktreeProxyError as exc:
+        if fail_if_unavailable and guard_unsaved_work:
+            raise HTTPException(
+                status_code=409, detail={"code": "HOST_OFFLINE", "reason": str(exc)}
+            ) from exc
         _logger.warning(
             "Best-effort worktree removal (%s) failed for %s",
             reason,

@@ -1070,7 +1070,8 @@ export async function archiveConversation(
  * See designs/SESSION_GIT_WORKTREE.md.
  */
 export async function deleteConversation(id: string, deleteBranch = false): Promise<void> {
-  const query = deleteBranch ? "?delete_branch=true" : "";
+  // TODO: Prompt for unsaved work before removing the worktree.
+  const query = deleteBranch ? "?delete_branch=true&force=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
   });

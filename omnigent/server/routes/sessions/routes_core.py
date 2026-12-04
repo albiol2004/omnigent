@@ -305,6 +305,7 @@ from omnigent.server.schemas import (
     SessionRewindResponse,
     SupersessionReason,
     UpdateSessionRequest,
+    WorktreeConflictResponse,
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
@@ -4360,7 +4361,7 @@ def register_core_routes(
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
-        responses={200: {"model": SessionResponse}},
+        responses={200: {"model": SessionResponse}, 409: {"model": WorktreeConflictResponse}},
     )
     async def update_session(
         request: Request,
@@ -4412,6 +4413,9 @@ def register_core_routes(
         stopped_by: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
+        # Each archive gets a fresh token; Undo clears it so deferred cleanup
+        # only acts on the archive that scheduled it.
+        archive_generation = secrets.token_hex(16) if archived else ""
         if expected_runner is not None:
             archive_options: dict[str, Any] = (
                 {"expected_identity": expected_identity, "stopped_by": stopped_by}
@@ -4429,6 +4433,12 @@ def register_core_routes(
         else:
             updated = await asyncio.to_thread(
                 conversation_store.update_conversation, session_id, archived=archived
+            )
+        if updated is not None:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                normalize_uuid(session_id) or session_id,
+                {"omnigent.archive.generation": archive_generation},
             )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
@@ -4452,6 +4462,7 @@ def register_core_routes(
                 delete_worktree=delete_worktree,
                 delete_branch=delete_branch,
                 guard_unsaved_work=guard_unsaved_work,
+                archive_generation=archive_generation,
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),

@@ -878,6 +878,7 @@ class HostRemoveWorktreeFrame:
     worktree_path: str
     branch: str | None = None
     delete_branch: bool = False
+    force: bool = False
 
 
 @dataclass
@@ -2267,6 +2268,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "worktree_path": frame.worktree_path,
                 "branch": frame.branch,
                 "delete_branch": frame.delete_branch,
+                "force": frame.force,
             }
         )
     if isinstance(frame, HostRemoveWorktreeResultFrame):
@@ -3785,11 +3787,15 @@ def _decode_remove_worktree(msg: _JsonObject) -> HostRemoveWorktreeFrame:
     delete_branch = msg.get("delete_branch", False)
     if not isinstance(delete_branch, bool):
         raise ValueError("frame field must be a bool: 'delete_branch'")
+    force = msg.get("force", False)
+    if not isinstance(force, bool):
+        raise ValueError("frame field must be a bool: 'force'")
     return HostRemoveWorktreeFrame(
         request_id=_required_str(msg, "request_id"),
         worktree_path=_required_str(msg, "worktree_path"),
         branch=_optional_nullable_str(msg, "branch"),
         delete_branch=delete_branch,
+        force=force,
     )
 
 

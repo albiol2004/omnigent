@@ -1192,6 +1192,23 @@ class HostWorktreeListResponse(BaseModel):
     data: list[HostWorktreeRow]
 
 
+class WorktreeConflictDetail(BaseModel):
+    """Reason a worktree operation could not safely proceed."""
+
+    code: str
+    dirty: int | None = None
+    unpushed: int | None = None
+    path: str | None = None
+    branch: str | None = None
+    reason: str | None = None
+
+
+class WorktreeConflictResponse(BaseModel):
+    """Worktree conflict in FastAPI's error envelope."""
+
+    detail: WorktreeConflictDetail
+
+
 class IncompleteDetails(BaseModel):
     """
     Details explaining why a response is incomplete.

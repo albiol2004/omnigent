@@ -877,7 +877,7 @@ describe("deleteConversation", () => {
     expect(init.method).toBe("DELETE");
   });
 
-  it("appends ?delete_branch=true when deleteBranch is set", async () => {
+  it("appends ?delete_branch=true&force=true when deleteBranch is set", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
 
     await deleteConversation("conv_abc", true);
@@ -885,7 +885,7 @@ describe("deleteConversation", () => {
     // The opt-in branch-cleanup flag must reach the server as a query
     // param; without it the worktree/branch would never be removed.
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_abc?delete_branch=true");
+    expect(url).toBe("/v1/sessions/conv_abc?delete_branch=true&force=true");
     expect(init.method).toBe("DELETE");
   });
 
@@ -974,7 +974,7 @@ describe("useStopAndDeleteConversation stops the running session first", () => {
     // disappear from the UI regardless. The deleteBranch flag still rides
     // through to the DELETE query string.
     const [delUrl, delInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(delUrl).toBe("/v1/sessions/conv_x?delete_branch=true");
+    expect(delUrl).toBe("/v1/sessions/conv_x?delete_branch=true&force=true");
     expect(delInit.method).toBe("DELETE");
   });
 });
@@ -2949,7 +2949,7 @@ describe("useBulkDeleteConversations", () => {
     expect(data!.pages[0].data.map((c) => c.id)).toEqual(["conv_keep"]);
   });
 
-  it("appends ?delete_branch=true only for ids in deleteBranchIds", async () => {
+  it("appends ?delete_branch=true&force=true only for ids in deleteBranchIds", async () => {
     // conv_a opts into branch cleanup, conv_b does not.
     fetchMock
       .mockResolvedValueOnce(mockResponse({ queued: false })) // stop conv_a
@@ -2969,9 +2969,9 @@ describe("useBulkDeleteConversations", () => {
     const deleteUrls = fetchMock.mock.calls
       .map((call) => call[0] as string)
       .filter((url) => url.startsWith("/v1/sessions/conv_") && !url.includes("/events"));
-    expect(deleteUrls).toContain("/v1/sessions/conv_a?delete_branch=true");
+    expect(deleteUrls).toContain("/v1/sessions/conv_a?delete_branch=true&force=true");
     expect(deleteUrls).toContain("/v1/sessions/conv_b");
-    expect(deleteUrls).not.toContain("/v1/sessions/conv_b?delete_branch=true");
+    expect(deleteUrls).not.toContain("/v1/sessions/conv_b?delete_branch=true&force=true");
   });
 
   it("evicts succeeded ids from cache even when some deletes fail", async () => {

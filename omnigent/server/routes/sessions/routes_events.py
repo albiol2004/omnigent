@@ -328,6 +328,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     McpServerStartup,
     SessionEventInput,
+    WorktreeConflictResponse,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
@@ -4772,13 +4773,14 @@ def register_events_routes(
     @router.delete(
         "/sessions/{session_id}",
         response_model=None,
-        responses={200: {"model": ConversationDeleted}},
+        responses={200: {"model": ConversationDeleted}, 409: {"model": WorktreeConflictResponse}},
     )
     async def delete_session(
         request: Request,
         session_id: str,
         delete_branch: bool = False,
         capture_logs: bool = False,
+        force: bool = False,
     ) -> ConversationDeleted:
         """Delete a session and all associated resources.
 
@@ -4792,16 +4794,11 @@ def register_events_routes(
         :param delete_branch: Opt-in git cleanup, as a query param
             (``?delete_branch=true``). When ``True`` and the session
             has a server-created worktree (``git_branch`` set), the
-            host removes the worktree directory and deletes its branch
-            (``git worktree remove --force`` then ``git branch -D``).
-            Ignored for sessions with no worktree. If the host
-            tunnel is down (typically ``runner_online: false``), the
-            delete is rejected with 409 so the caller can retry
-            without cleanup rather than receiving a misleading 404.
-            A host-reported git failure is still logged and does not
-            block the delete. Defaults to ``False`` (worktree and
-            branch left untouched). See
-            designs/SESSION_GIT_WORKTREE.md.
+            host removes the worktree directory and deletes its branch.
+            Unsaved work and unsafe host errors reject the delete unless
+            ``force`` is set. Ignored for sessions with no worktree.
+            Defaults to ``False`` (worktree and branch left untouched).
+        :param force: Allow removal of worktrees containing unsaved work.
         :param capture_logs: Opt-in, as a query param
             (``?capture_logs=true``). When ``True`` and the session runs on a
             managed sandbox, the server logs the sandbox's host and runner
@@ -4835,6 +4832,32 @@ def register_events_routes(
         if agent_scope_enabled(request):
             await asyncio.to_thread(
                 request.app.state.agent_session_scope.require_subtree, request, session_id
+            )
+        if delete_branch and conv.git_branch and conv.workspace and not conv.host_id and not force:
+            raise HTTPException(status_code=409, detail={"code": "HOST_OFFLINE"})
+        # Guard and remove before stopping the session so an unsafe cleanup
+        # leaves all session resources intact.
+        if (
+            delete_branch
+            and conv.git_branch is not None
+            and conv.workspace is not None
+            and conv.host_id is not None
+        ):
+            from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+            await _remove_session_worktree_best_effort(
+                host_id=conv.host_id,
+                worktree_path=conv.workspace,
+                branch=conv.git_branch,
+                delete_branch=True,
+                host_registry=getattr(request.app.state, "host_registry", None),
+                reason="session-delete",
+                host_store=getattr(request.app.state, "host_store", None),
+                expected_root_fingerprint=conv.labels.get(WORKTREE_ROOT_LABEL_KEY),
+                conversation_store=conversation_store,
+                exclude_conversation_id=conv.id,
+                fail_if_unavailable=True,
+                guard_unsaved_work=not force,
             )
         # Capture relay IDs before subtree deletion removes parent links.
         descendant_ids = await _best_effort_stop(session_id, conversation_store, runner_router)
@@ -4873,33 +4896,6 @@ def register_events_routes(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
-        # Opt-in git worktree cleanup: only when delete_branch=true and
-        # the session has a server-created worktree. Runs after runner
-        # teardown but before the irreversible file cleanup below: an
-        # unreachable host fails the delete (409) with the session
-        # retained, so nothing irrecoverable may be destroyed first.
-        # Git errors on a reachable host stay best-effort.
-        if (
-            delete_branch
-            and conv.git_branch is not None
-            and conv.workspace is not None
-            and conv.host_id is not None
-        ):
-            from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
-
-            await _remove_session_worktree_best_effort(
-                host_id=conv.host_id,
-                worktree_path=conv.workspace,
-                branch=conv.git_branch,
-                delete_branch=True,
-                host_registry=getattr(request.app.state, "host_registry", None),
-                reason="session-delete",
-                host_store=getattr(request.app.state, "host_store", None),
-                expected_root_fingerprint=conv.labels.get(WORKTREE_ROOT_LABEL_KEY),
-                conversation_store=conversation_store,
-                exclude_conversation_id=conv.id,
-                fail_if_unavailable=True,
-            )
         # The subtree delete below also removes every sub-agent, so clean their
         # files too; a blob a fork in another session still shares survives.
         if file_store is not None and artifact_store is not None:

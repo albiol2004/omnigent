@@ -21,6 +21,7 @@ import pytest
 import omnigent.host.git_worktree as git_worktree_module
 from omnigent.host.git_worktree import (
     CreatedWorktree,
+    WorktreeBranchDeletionError,
     WorktreeError,
     create_worktree,
     list_worktrees,
@@ -451,6 +452,52 @@ def test_worktree_removal_risks_detects_untracked_dirty_and_unpushed(git_repo: P
     assert git_worktree_module.worktree_removal_risks(str(path))["dirty"] == 1
     _git(git_repo, "update-ref", "refs/remotes/origin/feature", "feature/risks")
     assert git_worktree_module.worktree_removal_risks(str(path))["unpushed"] == 0
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_removal_risks_detects_hidden_index_files(git_repo: Path, flag: str) -> None:
+    """Hidden index flags must not let removal destroy tracked edits."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/hidden")
+    path = Path(created.worktree_path)
+    tracked = path / "README.md"
+    _git(path, "update-index", flag, tracked.name)
+    tracked.write_text("hidden edit")
+    dirty = git_worktree_module.worktree_removal_risks(str(path))["dirty"]
+    assert isinstance(dirty, int) and dirty > 0
+
+
+def test_removal_risks_handles_non_utf8_branch_name(git_repo: Path) -> None:
+    """Git branch names with raw bytes must not crash the safety check."""
+    subprocess.run([b"git", b"branch", b"bad-\xff"], cwd=git_repo, check=True)
+    subprocess.run(
+        [b"git", b"checkout", b"bad-\xff"], cwd=git_repo, check=True, capture_output=True
+    )
+    risks = git_worktree_module.worktree_removal_risks(str(git_repo))
+    assert risks["branch"] == "bad-\ufffd"
+
+
+def test_unforced_remove_refuses_dirty_worktree(git_repo: Path) -> None:
+    """Git must refuse work written after the host's safety check."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/race")
+    path = Path(created.worktree_path)
+    (path / "new.txt").write_text("unsaved")
+    with pytest.raises(WorktreeError):
+        remove_worktree(worktree_path=str(path), force=False)
+    assert (path / "new.txt").read_text() == "unsaved"
+
+
+def test_unforced_branch_deletion_preserves_unmerged_branch(git_repo: Path) -> None:
+    """An unforced cleanup must use git's safe branch deletion mode."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/unmerged")
+    path = Path(created.worktree_path)
+    (path / "new.txt").write_text("committed")
+    _git(path, "add", "new.txt")
+    _git(path, "commit", "-m", "new commit")
+    with pytest.raises(WorktreeBranchDeletionError):
+        remove_worktree(
+            worktree_path=str(path), branch="feature/unmerged", delete_branch=True, force=False
+        )
+    assert _branch_exists(git_repo, "feature/unmerged")
 
 
 def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:

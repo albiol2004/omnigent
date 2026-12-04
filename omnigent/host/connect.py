@@ -5243,21 +5243,40 @@ class HostProcess:
         :returns: Result frame with ``status: "ok"`` on success, or
             ``status: "failed"`` with an error message.
         """
-        try:
-            # Pause the orphan reaper while remove_worktree runs git — see
-            # _handle_create_worktree above and _reap_orphans_once (#1782).
-            with self._host_subprocess_op():
-                await asyncio.to_thread(
-                    remove_worktree,
+
+        def guarded_remove() -> dict[str, int | str | None] | None:
+            if not frame.force:
+                risks = worktree_removal_risks(frame.worktree_path)
+                if risks["dirty"] or risks["unpushed"]:
+                    return risks
+            try:
+                remove_worktree(
                     worktree_path=frame.worktree_path,
                     branch=frame.branch,
                     delete_branch=frame.delete_branch,
+                    force=frame.force,
                 )
-        except WorktreeError as exc:
+            except WorktreeError as exc:
+                if not frame.force and not isinstance(exc, WorktreeBranchDeletionError):
+                    risks = worktree_removal_risks(frame.worktree_path)
+                    if risks["dirty"] or risks["unpushed"]:
+                        return risks
+                raise
+            return None
+
+        try:
+            with self._host_subprocess_op():
+                risks = await asyncio.to_thread(guarded_remove)
+            if risks is not None:
+                return HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id, status="skipped", error=json.dumps(risks)
+                )
+        except Exception as exc:
+            _logger.warning("Worktree removal failed", exc_info=True)
             return HostRemoveWorktreeResultFrame(
                 request_id=frame.request_id,
                 status="failed",
-                error=exc.message,
+                error=str(exc),
                 worktree_removed=isinstance(exc, WorktreeBranchDeletionError),
             )
         _logger.info(
@@ -6876,11 +6895,14 @@ class HostProcess:
                 with self._host_subprocess_op():
                     risks = await asyncio.to_thread(worktree_removal_risks, frame.worktree_path)
                 result = HostRemoveWorktreeResultFrame(
-                    request_id=frame.request_id, status="ok", error=json.dumps(risks)
+                    request_id=frame.request_id,
+                    status="ok",
+                    error=json.dumps({**risks, "guarded_remove": True}),
                 )
-            except WorktreeError as exc:
+            except Exception as exc:
+                _logger.warning("Worktree safety check failed", exc_info=True)
                 result = HostRemoveWorktreeResultFrame(
-                    request_id=frame.request_id, status="failed", error=exc.message
+                    request_id=frame.request_id, status="failed", error=str(exc)
                 )
             await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRemoveWorktreeFrame):

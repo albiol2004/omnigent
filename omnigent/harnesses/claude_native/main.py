@@ -5480,7 +5480,10 @@ async def _prepare_claude_terminal(
         if len(cold_resume_args) == 2 and cold_resume_args[0] == "--resume":
             from omnigent.harnesses.claude_native.bridge import write_claude_resume_copy
 
-            write_claude_resume_copy(bridge_dir, session_id, cold_resume_args[1])
+            try:
+                write_claude_resume_copy(bridge_dir, session_id, cold_resume_args[1])
+            except (RuntimeError, OSError):
+                _logger.debug("Could not record Claude resume copy", exc_info=True)
         _mark_startup_step(
             startup_profiler,
             "transcript forward state reset",

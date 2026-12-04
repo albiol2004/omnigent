@@ -824,9 +824,9 @@ def register_resource_routes(
             content=session_resource_view_to_dict(resource),
         )
 
-    live_identity: dict[str, tuple[int, str]] = {}
+    live_identity: dict[str, tuple[int, int, str, float]] = {}
     live_session_ids: dict[str, tuple[int, int, str, str, float, str]] = {}
-    live_inflight: dict[tuple[str, int, int], asyncio.Task[dict[str, Any]]] = {}
+    live_inflight: dict[tuple[str, int, int, str | None], asyncio.Task[dict[str, Any]]] = {}
 
     @app.get("/v1/sessions/{session_id}/terminal-command/live")
     async def get_live_terminal_command(
@@ -834,6 +834,7 @@ def register_resource_routes(
         request: Request,
         offset: int = Query(default=0, ge=0),
         max_bytes: int = Query(default=65536, ge=1, le=262144),
+        command_id: str | None = None,
     ) -> dict[str, Any]:
         """Read a bounded chunk from the live Claude terminal command."""
         for name in ("offset", "max_bytes"):
@@ -866,7 +867,7 @@ def register_resource_routes(
         await _resolve_session_agent_spec_or_none(session_id)
         if _session_harness_name(session_id) != "claude-native":
             return empty
-        key = (session_id, offset, max_bytes)
+        key = (session_id, offset, max_bytes, command_id)
 
         async def read() -> dict[str, Any]:
             cached = live_identity.get(session_id)
@@ -884,16 +885,35 @@ def register_resource_routes(
                 live_identity.pop(session_id, None)
                 live_session_ids.pop(session_id, None)
                 return empty
-            bridge_id = cached[1] if cached and cached[0] == pane_pid else None
+            bridge_id = (
+                cached[2]
+                if cached
+                and cached[:2] == (pane_pid, pane_start)
+                and _live_identity_clock() < cached[3]
+                else None
+            )
+            labels_response = None
             if bridge_id is None:
                 live_identity.pop(session_id, None)
+
+                class CapturingClient:
+                    async def get(self, *args: Any, **kwargs: Any) -> Any:
+                        nonlocal labels_response
+                        labels_response = await server_client.get(*args, **kwargs)
+                        return labels_response
+
                 bridge_id = await _claude_native_bridge_id_for_session(
-                    server_client=server_client, session_id=session_id
+                    server_client=CapturingClient(),  # type: ignore[arg-type]
+                    session_id=session_id,
+                )
+                live_identity[session_id] = (
+                    pane_pid,
+                    pane_start,
+                    bridge_id,
+                    _live_identity_clock() + 10.0,
                 )
             bridge_dir = bridge_dir_for_bridge_id(bridge_id)
             claude_id = await asyncio.to_thread(read_claude_session_id, bridge_dir)
-            if bridge_id != session_id:
-                live_identity[session_id] = (pane_pid, bridge_id)
             if not claude_id:
                 live_session_ids.pop(session_id, None)
                 return empty
@@ -909,7 +929,7 @@ def register_resource_routes(
             else:
                 live_session_ids.pop(session_id, None)
                 try:
-                    response = await server_client.get(
+                    response = labels_response or await server_client.get(
                         f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
                         timeout=5.0,
                     )
@@ -930,8 +950,11 @@ def register_resource_routes(
                 active = await asyncio.to_thread(read_active_session_id, bridge_dir)
                 if resume != (session_id, claude_id) or active != session_id:
                     return empty
+            args = (pane_pid, claude_id, offset, max_bytes, pane_start)
             result = await asyncio.to_thread(
-                read_live_command, pane_pid, claude_id, offset, max_bytes, pane_start
+                read_live_command,
+                *args,
+                **({"command_id": command_id} if command_id is not None else {}),
             )
             current_uuid = await asyncio.to_thread(read_claude_session_id, bridge_dir)
             if (

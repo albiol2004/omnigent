@@ -3438,7 +3438,7 @@ def test_live_command_long_continuation_run_is_not_discarded(
         return real_pread(fd, size, offset)
 
     monkeypatch.setattr(os, "pread", pread)
-    result = read_live_command(12345, session_uuid, 1, 1)
+    result = read_live_command(12345, session_uuid, 1, 1, command_id="cmd")
     assert result["text"] == "\ufffd"
     assert calls == [1]
 
@@ -3587,6 +3587,8 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
     async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
         return spec
 
+    clock = [0.0]
+    monkeypatch.setattr(resource_routes, "_live_identity_clock", lambda: clock[0])
     bridge_ids = iter(["conv_live", "bridge-live"])
 
     async def bridge_id(**kwargs: Any) -> str:
@@ -3627,6 +3629,7 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
     ) as client:
         path = "/v1/sessions/conv_live/terminal-command/live?offset=4&max_bytes=10"
         response = await client.get(path)
+        clock[0] = 10.0
         await client.get(path)
     assert response.status_code == 200
     assert response.json()["supported"] and not response.json()["running"]
@@ -3708,7 +3711,7 @@ def test_live_command_decodes_invalid_utf8_at_requested_offset(
 
     output, session_uuid = live_proc_output
     output.write_bytes(payload)
-    assert read_live_command(12345, session_uuid, offset, 10)["text"] == expected
+    assert read_live_command(12345, session_uuid, offset, 10, command_id="cmd")["text"] == expected
 
 
 def test_live_command_bounds_thread_proc_reads(
@@ -3968,8 +3971,107 @@ def test_live_command_arbitrary_bytes_make_progress(monkeypatch: pytest.MonkeyPa
             offset = 0
             parts = []
             while offset < len(payload):
-                result = live.read_live_command(12345, "session", offset, limit)
+                result = live.read_live_command(
+                    12345, "session", offset, limit, command_id="command"
+                )
                 assert result["offset"] > offset, (payload, limit, offset)
                 offset = result["offset"]
                 parts.append(result["text"])
             assert "".join(parts) == payload.decode("utf-8", errors="replace"), (payload, limit)
+
+
+def test_live_command_selects_running_command_and_resets_unidentified_offset(
+    live_proc_output: tuple[Path, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A newer background shell must not replace the requested foreground output."""
+    from omnigent.runner import live_terminal_command as live
+
+    foreground, session_uuid = live_proc_output
+    foreground.write_text("foreground")
+    background = tmp_path / "background"
+    background.write_text("background output")
+    original_readlink, original_open, original_stat = os.readlink, os.open, os.stat
+    monkeypatch.setattr(
+        live, "_children", lambda pid, budget: iter([(12346, 43)]) if pid == 12345 else iter(())
+    )
+    monkeypatch.setattr(live, "_start_time", lambda pid: 43 if pid == 12346 else 42)
+    monkeypatch.setattr(live, "_argv", lambda pid: ["bash", "-c", "command"])
+    descriptor = "/proc/12346/fd/1"
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda path, *a, **k: (
+            f"/tmp/claude-{os.getuid()}/slug/{session_uuid}/tasks/background.output"
+            if str(path) == descriptor
+            else original_readlink(path, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(
+        os,
+        "open",
+        lambda path, flags, *a, **k: original_open(
+            background if str(path) == descriptor else path, flags, *a, **k
+        ),
+    )
+    monkeypatch.setattr(
+        os,
+        "stat",
+        lambda path, *a, **k: original_stat(
+            background if str(path) == descriptor else path, *a, **k
+        ),
+    )
+    selected = live.read_live_command(12345, session_uuid, 0, 100, command_id="cmd")
+    assert selected["text"] == "foreground"
+    assert not live.read_live_command(12345, session_uuid, 0, 100, command_id="finished")[
+        "running"
+    ]
+    newest = live.read_live_command(12345, session_uuid, 3, 100)
+    assert newest["reset"] and newest["text"] == "background output"
+
+
+@pytest.mark.asyncio
+async def test_live_command_caches_session_id_bridge_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy bridge must not fetch labels on every poll."""
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import live_terminal_command
+
+    session_uuid = str(uuid.uuid4())
+    instance = _make_instance("claude", "main", tmp_path)
+    instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
+    registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    _seed_registry(registry, "conv_live", [instance])
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
+        return spec
+
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
+    command_ids: list[str | None] = []
+
+    def read(*args: Any, command_id: str | None = None) -> dict[str, Any]:
+        command_ids.append(command_id)
+        return {"supported": True, "running": False}
+
+    monkeypatch.setattr(live_terminal_command, "read_live_command", read)
+    server_client = _SwitchableServerClient(str(tmp_path), session_uuid)
+    app = create_runner_app(
+        terminal_registry=registry, server_client=server_client, spec_resolver=resolve_spec
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        for _ in range(5):
+            assert (
+                await client.get(
+                    "/v1/sessions/conv_live/terminal-command/live?command_id=foreground"
+                )
+            ).status_code == 200
+    assert server_client.label_reads == 1
+    assert command_ids == ["foreground"] * 5

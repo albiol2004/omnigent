@@ -19742,6 +19742,22 @@
               "title": "Max Bytes",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "command_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Command Id"
+            }
           }
         ],
         "responses": {

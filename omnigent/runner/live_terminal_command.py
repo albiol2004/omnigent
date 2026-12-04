@@ -62,7 +62,7 @@ def _start_time(pid: int) -> int:
 
 
 def _find_output(
-    pane_pid: int, session_uuid: str, pane_start: int | None = None
+    pane_pid: int, session_uuid: str, pane_start: int | None = None, command_id: str | None = None
 ) -> tuple[str, int] | None:
     """Open the newest matching shell descriptor within a bounded process tree."""
     try:
@@ -126,6 +126,7 @@ def _find_output(
                     or relative.parts[1:3] != (session_uuid, "tasks")
                     or not path.name.endswith(".output")
                     or path.name == ".output"
+                    or (command_id is not None and path.name != f"{command_id}.output")
                 ):
                     continue
                 budget.take()
@@ -165,7 +166,12 @@ def _find_output(
 
 
 def read_live_command(
-    pane_pid: int, session_uuid: str, offset: int, max_bytes: int, pane_start: int | None = None
+    pane_pid: int,
+    session_uuid: str,
+    offset: int,
+    max_bytes: int,
+    pane_start: int | None = None,
+    command_id: str | None = None,
 ) -> dict[str, Any]:
     """Read one bounded chunk, leaving an incomplete UTF-8 suffix for the next poll."""
     result: dict[str, Any] = {
@@ -177,16 +183,20 @@ def read_live_command(
         "truncated": False,
         "reset": False,
     }
-    found = _find_output(pane_pid, session_uuid, pane_start)
+    found = (
+        _find_output(pane_pid, session_uuid, pane_start, command_id)
+        if command_id is not None
+        else _find_output(pane_pid, session_uuid, pane_start)
+    )
     if found is None:
         return result
-    command_id, fd = found
+    found_command_id, fd = found
     try:
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 return result
-            reset = offset > info.st_size
+            reset = offset > info.st_size or (offset > 0 and command_id is None)
             start = 0 if reset else offset
             data = os.pread(fd, max_bytes, start)
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -221,7 +231,7 @@ def read_live_command(
     end = start + consumed
     result.update(
         running=True,
-        command_id=command_id,
+        command_id=found_command_id,
         offset=end,
         text=text,
         truncated=end < info.st_size,

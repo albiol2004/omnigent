@@ -17230,6 +17230,46 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         ("our visible text", "", "❯ our visible text", "", True, "appeared"),
         ("hello", "", "❯ hello", "", True, False),
         (
+            "A long opening paragraph that Claude wraps across several rows before the tail "
+            "of the same paragraph ends here for good",
+            "↑ 2 more",
+            "rows before the tail\n  of the same paragraph ends here for good",
+            "",
+            True,
+            False,
+        ),
+        (
+            "intro line\nthe broker freezes, which the update fixes (pushed as fork branch "
+            "live-2026-12-04; the user will update). Keep your cache scout going: Suite should "
+            "still paint cached rows instantly when the broker is slow",
+            "↑ 5 more",
+            "freezes, which the update fixes (pushed as fork branch\n"
+            "  live-2026-12-04; the user will update). Keep your cache scout going: Suite should\n"
+            "  still paint cached rows instantly when the broker is slow",
+            "",
+            True,
+            False,
+        ),
+        (
+            "first paragraph that is long enough to wrap onto more than one row\n\n"
+            "second paragraph that is also long enough to wrap onto more rows\n\n"
+            "third paragraph closes the message with its own wrapped sentence",
+            "↑ 4 more",
+            "is also long enough to wrap onto more rows\n\n  third paragraph closes the message "
+            "with its own wrapped sentence",
+            "",
+            True,
+            False,
+        ),
+        (
+            "A long opening paragraph that Claude wraps across several rows before it ends",
+            "↑ 2 more",
+            "wraps across several rows before it ends but foreign",
+            "",
+            False,
+            False,
+        ),
+        (
             "hidden\nour very distinctive and lengthy ending",
             "↑ 1 more",
             "foreign our very distinctive and lengthy ending",
@@ -17291,6 +17331,10 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         "overflow-disappeared",
         "overflow-appeared",
         "short",
+        "wrapped-paragraph-window",
+        "incident-pane",
+        "wrapped-paragraphs-window",
+        "wrapped-window-foreign-tail",
         "same-ending",
         "continuation",
         "transcript-foreign",

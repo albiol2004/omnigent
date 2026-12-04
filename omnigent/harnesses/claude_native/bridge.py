@@ -346,6 +346,8 @@ _MIN_TITLED_RULE_WIDTH = 20
 # Glyphs Claude Code pads a row-filling label with: it keeps a label that is
 # within two columns of the row and fills only the remainder.
 _OVERFLOWED_LABEL_MAX_TRAIL = 2
+# Fewest visible characters a mid-paragraph overflow window needs to count as ours.
+_MIN_WRAPPED_WINDOW_CHARS = 24
 # Footer rows the permission-mode reader falls back to scanning while the
 # input box has not mounted yet and no rule is on screen to anchor on.
 _PROMPT_SCAN_TAIL_LINES = 5
@@ -7431,7 +7433,12 @@ def _rows_match_submitted_text(
                 continue
             if re.fullmatch(pattern, " ".join(" ".join(lines[start:end]).split())):
                 return True
-    return False
+    # A long paragraph is one logical line that wraps, so a window may start or stop
+    # mid-paragraph; the cut is allowed only at an edge the composer reports as hidden.
+    if sum(len(part) for part in parts) < _MIN_WRAPPED_WINDOW_CHARS:
+        return False
+    anchored = ("" if hidden_above else r"\A") + pattern + ("" if hidden_below else r"\Z")
+    return re.search(anchored, " ".join(text.split())) is not None
 
 
 def _comparable_draft_text(text: str) -> str:

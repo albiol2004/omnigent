@@ -20565,10 +20565,7 @@ async def test_codex_command_runs_python_when_the_bridge_dir_is_unwritable(
         )
         assert b'"permissionDecision": "deny"' in direct.stdout
         assert (relayed.stdout, relayed.returncode) == (direct.stdout, direct.returncode)
-        # Only mktemp's own complaint precedes the Python hook's diagnostics.
-        mktemp_note, _, python_stderr = relayed.stderr.partition(b"\n")
-        assert mktemp_note.startswith(b"mktemp:")
-        assert python_stderr.splitlines()[0] == direct.stderr.splitlines()[0]
+        assert relayed.stderr.splitlines()[0] == direct.stderr.splitlines()[0]
         assert not curl_marker.exists()
     finally:
         bridge_dir.chmod(0o700)

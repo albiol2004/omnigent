@@ -24,15 +24,18 @@ Uses the shared ``client`` fixture from ``tests/server/conftest.py``
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
@@ -291,6 +294,99 @@ async def test_slow_agent_read_does_not_block_event_loop(
     finally:
         release.set()
     assert (await task).status_code == 200
+
+
+def _label_tool_name(event: dict[str, Any]) -> dict[str, Any]:
+    return {"result": "ALLOW", "set_labels": {"last_tool": event["data"]["name"]}}
+
+
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_policy_evaluations_preserve_arrival_order_when_load_pauses(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_waiter: bool,
+) -> None:
+    """A delayed load and a cancelled waiter must not reorder persisted labels."""
+    from omnigent.server.routes._auth_helpers import _require_access_and_level_sync
+    from omnigent.server.routes.sessions import routes_hooks
+
+    policy = FunctionPolicySpec(
+        name="admin__label_tool",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._label_tool_name"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0, [policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    first_load = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+    writes = []
+    original_set_labels = SqlAlchemyConversationStore.set_labels
+
+    async def controlled_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        if func.__name__ == "_load_agent":
+            calls += 1
+            if calls == 1:
+                first_load.set()
+                await release.wait()
+        return func(*args, **kwargs)
+
+    async def immediate_access(*args: Any, **kwargs: Any) -> Any:
+        return _require_access_and_level_sync(*args, **kwargs)
+
+    def record_labels(store: Any, conversation_id: str, labels: dict[str, str]) -> Any:
+        if "last_tool" in labels:
+            writes.append(labels["last_tool"])
+        return original_set_labels(store, conversation_id, labels)
+
+    monkeypatch.setattr(
+        routes_hooks,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"to_thread": controlled_to_thread})),
+    )
+    monkeypatch.setattr(routes_hooks, "_require_access_and_level", immediate_access)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", record_labels)
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", "").endswith("/sessions/{session_id}/policies/evaluate")
+    )
+
+    async def evaluate(tool: str) -> Any:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": json.dumps(_tool_call_request(tool)).encode()}
+
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/", "headers": [], "app": app}, receive
+        )
+        return await endpoint(request, session_id)
+
+    first = asyncio.create_task(evaluate("Read"))
+    await first_load.wait()
+    second = asyncio.create_task(evaluate("Search"))
+    turn = asyncio.Event()
+    asyncio.get_running_loop().call_soon(turn.set)
+    await turn.wait()
+    if cancel_waiter:
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        second = asyncio.create_task(evaluate("Search"))
+        turn.clear()
+        asyncio.get_running_loop().call_soon(turn.set)
+        await turn.wait()
+    release.set()
+    assert (await first).status_code == 200
+    assert (await second).status_code == 200
+    assert (
+        SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels["last_tool"]
+        == "Search"
+    )
+    assert writes == ["Read", "Read", "Search", "Search"]
 
 
 async def test_tool_call_allow_when_no_matching_policy(

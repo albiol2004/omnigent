@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import weakref
 from typing import Any, NamedTuple
 
 from fastapi import (
@@ -195,6 +196,10 @@ def register_hooks_routes(
     agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the hooks routes on router."""
+
+    policy_evaluation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+        weakref.WeakValueDictionary()
+    )
 
     @router.post(
         "/sessions/{session_id}/hooks/permission-request",
@@ -702,6 +707,19 @@ def register_hooks_routes(
         dependencies=[Depends(require_json_content_type)],
     )
     async def evaluate_policy(
+        request: Request,
+        session_id: str,
+    ) -> Response:
+        if not session_id:
+            return await _evaluate_policy(request, session_id)
+        lock = policy_evaluation_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            policy_evaluation_locks[session_id] = lock
+        async with lock:
+            return await _evaluate_policy(request, session_id)
+
+    async def _evaluate_policy(
         request: Request,
         session_id: str,
     ) -> Response:

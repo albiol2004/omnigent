@@ -1665,6 +1665,38 @@ def register_resources_routes(
             "metadata": metadata,
         }
 
+    @router.get("/sessions/{session_id}/terminal-command/live", response_model=None)
+    async def get_live_terminal_command(
+        request: Request,
+        session_id: str,
+        offset: int = Query(default=0, ge=0),
+        max_bytes: int = Query(default=65536, ge=1, le=262144),
+    ) -> dict[str, Any]:
+        """Read live terminal command output from the session's runner."""
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        if conv.host_id is None and conv.runner_id is None:
+            return {
+                "supported": False,
+                "running": False,
+                "command_id": None,
+                "offset": offset,
+                "text": "",
+                "truncated": False,
+                "reset": False,
+            }
+        try:
+            return await _proxy_get_to_runner(
+                session_id,
+                f"/v1/sessions/{session_id}/terminal-command/live",
+                conv,
+                params={"offset": str(offset), "max_bytes": str(max_bytes)},
+                unsupported_endpoint_message="Runner does not support live terminal output",
+            )
+        except HTTPException as exc:
+            if exc.status_code == 502:
+                raise HTTPException(status_code=503, detail="runner unavailable") from exc
+            raise
+
     @router.get(
         "/sessions/{session_id}/resources/terminals",
         response_model=None,

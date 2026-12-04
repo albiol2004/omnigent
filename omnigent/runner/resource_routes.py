@@ -178,6 +178,7 @@ def register_resource_routes(
     _resp_to_conv: dict[str, str],
     _search_registry_for_root: Callable[[Path], FilesystemRegistry],
     _session_comment_relays: dict[str, _CommentRelayBinding],
+    _session_harness_name: Callable[[str], str | None],
     auth_token_factory: Callable[[], str | None] | None,
     filesystem_registry: FilesystemRegistry | None,
     resource_registry: SessionResourceRegistry,
@@ -1018,6 +1019,45 @@ def register_resource_routes(
             return _terminal_files_refused(404, "not_found")
         _logger.info("terminal file staged (%d bytes)", len(content))
         return JSONResponse(status_code=200, content={"path": str(path)})
+
+    @app.get("/v1/sessions/{session_id}/terminal-command/live")
+    async def get_live_terminal_command(
+        session_id: str,
+        offset: int = Query(default=0, ge=0),
+        max_bytes: int = Query(default=65536, ge=1, le=262144),
+    ) -> dict[str, Any]:
+        """Read a bounded chunk from the live Claude terminal command."""
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            read_claude_session_id,
+        )
+        from omnigent.runner.live_terminal_command import read_live_command
+
+        empty: dict[str, Any] = {
+            "supported": False,
+            "running": False,
+            "command_id": None,
+            "offset": offset,
+            "text": "",
+            "truncated": False,
+            "reset": False,
+        }
+        await _resolve_session_agent_spec_or_none(session_id)
+        if _session_harness_name(session_id) != "claude-native":
+            return empty
+        registry = resource_registry.terminal_registry
+        instance = registry.get(session_id, "claude", "main") if registry else None
+        if instance is None or not instance.running:
+            return empty
+        empty["supported"] = True
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client, session_id=session_id
+        )
+        claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
+        pane_pid = await asyncio.to_thread(instance.pane_pid_sync)
+        if not claude_id or pane_pid is None:
+            return empty
+        return await asyncio.to_thread(read_live_command, pane_pid, claude_id, offset, max_bytes)
 
     @app.get("/v1/sessions/{session_id}/sign-in-link")
     async def get_session_sign_in_link(session_id: str) -> JSONResponse:

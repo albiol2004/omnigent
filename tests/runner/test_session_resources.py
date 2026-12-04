@@ -3317,3 +3317,142 @@ async def test_terminal_exit_cleanup_evicts_only_the_exited_instance(tmp_path: P
         "a successor registered under the same key must survive exit cleanup"
     )
     assert terminal_registry.get("conv_exit", "claude", "main") is successor
+
+
+def test_live_command_reads_incrementally_and_preserves_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A byte-limited poll must not lose a character or replay earlier output."""
+    from omnigent.runner import live_terminal_command as live
+
+    output = tmp_path / "command.output"
+    output.write_bytes("a€z".encode())
+    monkeypatch.setattr(live, "_find_output", lambda *_: ("command", output))
+    first = live.read_live_command(1, "unused", 0, 3)
+    assert (first["text"], first["offset"], first["truncated"]) == ("a", 1, True)
+    second = live.read_live_command(1, "unused", first["offset"], 3)
+    assert (second["text"], second["offset"]) == ("€", 4)
+    third = live.read_live_command(1, "unused", 99, 10)
+    assert third["reset"] and third["text"] == "a€z"
+    assert third["command_id"] == "command"
+
+
+def test_live_command_rejects_foreign_paths_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shell fd must not expose another session or a symlink target."""
+    from omnigent.runner import live_terminal_command as live
+
+    session_uuid = str(uuid.uuid4())
+    root = tmp_path / f"claude-{os.getuid()}"
+    monkeypatch.setattr(live, "_claude_tmp_root", lambda: root)
+    valid = root / "cwd" / session_uuid / "tasks" / "a.output"
+    valid.parent.mkdir(parents=True)
+    valid.write_text("secret")
+    monkeypatch.setattr(live, "_shell_outputs", lambda _: [valid])
+    assert live.read_live_command(1, session_uuid, 0, 100)["text"] == "secret"
+    foreign = root / "cwd" / str(uuid.uuid4()) / "tasks" / "a.output"
+    outside = tmp_path / "outside.output"
+    link = valid.parent / "link.output"
+    link.symlink_to(valid)
+    for path in (foreign, outside, link):
+        monkeypatch.setattr(live, "_shell_outputs", lambda _, path=path: [path])
+        assert not live.read_live_command(1, session_uuid, 0, 100)["running"]
+
+
+@pytest.mark.asyncio
+async def test_live_command_without_native_terminal_is_unsupported(
+    client: httpx.AsyncClient,
+) -> None:
+    """A session without a Claude native terminal cannot expose shell output."""
+    response = await client.get("/v1/sessions/conv_abc/terminal-command/live?offset=7")
+    assert response.status_code == 200
+    assert response.json() == {
+        "supported": False,
+        "running": False,
+        "command_id": None,
+        "offset": 7,
+        "text": "",
+        "truncated": False,
+        "reset": False,
+    }
+
+
+def test_live_command_finds_shell_under_claude_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tmux pane PID is a wrapper, so its Claude child must be traversed."""
+    from omnigent.runner import live_terminal_command as live
+
+    monkeypatch.setattr(live, "_children", lambda pid: {10: [11], 11: [12]}.get(pid, []))
+    monkeypatch.setattr(
+        live,
+        "_argv",
+        lambda pid: {10: ["wrapper"], 11: ["claude"], 12: ["bash", "-c", "command"]}.get(pid, []),
+    )
+    monkeypatch.setattr(live.os, "readlink", lambda _: "/tmp/output")
+    original_read_text = Path.read_text
+
+    def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        if str(path) == "/proc/12/stat":
+            return "12 (bash) " + "0 " * 19 + "123"
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert live._shell_outputs(10) == [Path("/tmp/output")]
+
+
+@pytest.mark.asyncio
+async def test_live_command_uses_claude_pane_and_bridge_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The endpoint must query the owning Claude pane with its bridge UUID."""
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import live_terminal_command, resource_routes
+
+    session_uuid = str(uuid.uuid4())
+    instance = _make_instance("claude", "main", tmp_path)
+    instance.pane_pid_sync = lambda: 10  # type: ignore[method-assign]
+    registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    _seed_registry(registry, "conv_live", [instance])
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
+        return spec
+
+    async def bridge_id(**kwargs: Any) -> str:
+        return "bridge-live"
+
+    monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
+    calls: list[tuple[int, str, int, int]] = []
+
+    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+        calls.append((pid, native_id, offset, max_bytes))
+        return {
+            "supported": True,
+            "running": False,
+            "command_id": None,
+            "offset": offset,
+            "text": "",
+            "truncated": False,
+            "reset": False,
+        }
+
+    monkeypatch.setattr(live_terminal_command, "read_live_command", read)
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=_SwitchableServerClient(str(tmp_path)),
+        spec_resolver=resolve_spec,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.get(
+            "/v1/sessions/conv_live/terminal-command/live?offset=4&max_bytes=10"
+        )
+    assert response.status_code == 200
+    assert response.json()["supported"] and not response.json()["running"]
+    assert calls == [(10, session_uuid, 4, 10)]

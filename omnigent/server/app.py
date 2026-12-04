@@ -2061,14 +2061,6 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
-        perf_tasks = (
-            [
-                asyncio.create_task(perf_metrics.sample_event_loop_lag(perf_metrics.metrics)),
-                asyncio.create_task(perf_metrics.log_performance_summary(perf_metrics.metrics)),
-            ]
-            if perf_metrics.metrics.enabled
-            else []
-        )
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2214,6 +2206,14 @@ def create_app(
             if durable_native_inputs is not None
             else None
         )
+        perf_tasks = (
+            [
+                asyncio.create_task(perf_metrics.sample_event_loop_lag(perf_metrics.metrics)),
+                asyncio.create_task(perf_metrics.log_performance_summary(perf_metrics.metrics)),
+            ]
+            if perf_metrics.metrics.enabled
+            else []
+        )
         try:
             with monitor_event_loop():
                 yield
@@ -2241,7 +2241,7 @@ def create_app(
             for task in perf_tasks:
                 task.cancel()
             for task in perf_tasks:
-                with suppress(asyncio.CancelledError):
+                with suppress(asyncio.CancelledError, Exception):
                     await task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown, after giving
@@ -2694,11 +2694,16 @@ def create_app(
             else "<other>"
         )
         try:
-            route_token = perf_metrics.request_route.set(f"{method} {audit_route}")
+            route_token = (
+                perf_metrics.request_route.set(f"{method} {audit_route}")
+                if perf_metrics.metrics.enabled
+                else None
+            )
             try:
                 response = await call_next(request)
             finally:
-                perf_metrics.request_route.reset(route_token)
+                if route_token is not None:
+                    perf_metrics.request_route.reset(route_token)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response
@@ -2734,7 +2739,10 @@ def create_app(
             )
             set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
-            perf_metrics.metrics.record("request", f"{method} {route}", duration_seconds)
+            if perf_metrics.metrics.enabled:
+                perf_metrics.safely_record(
+                    perf_metrics.metrics.record, "request", f"{method} {route}", duration_seconds
+                )
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
             # routes with no {session_id} path param) puts it in the bag; the

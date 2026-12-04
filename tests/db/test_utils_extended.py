@@ -711,3 +711,65 @@ def test_named_session_records_transaction_timings(
     for category in ("db_pool_wait", "db_lock_wait", "db_commit"):
         assert snapshot[category]["omnigent.test.write"]["sum"] == 1.0
         assert snapshot[f"{category}_by_route"]["POST /sessions/{session_id}/events"]["sum"] == 1.0
+
+
+def test_commit_recorder_failure_does_not_fail_committed_write(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE perf_test (value INTEGER)"))
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test")
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    original = perf_metrics.record_database
+
+    def record(category: str, operation: str, value: float) -> None:
+        if category == "db_commit":
+            raise ValueError("recorder failure")
+        original(category, operation, value)
+
+    monkeypatch.setattr(perf_metrics, "record_database", record)
+    with managed("write") as session:
+        session.execute(text("INSERT INTO perf_test VALUES (1)"))
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM perf_test")).scalar_one() == 1
+
+
+def test_shared_read_checkout_is_measured(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import shared_read_scope
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    managed = make_named_managed_session_maker(
+        get_or_create_engine(db_uri), query_name_prefix="test"
+    )
+    with shared_read_scope(), managed("read") as session:
+        session.execute(text("SELECT 1"))
+    assert tracker.snapshot()["db_pool_wait"]["test.read"]["count"] == 1
+
+
+def test_failed_immediate_lock_is_measured(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent import perf_metrics
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = get_or_create_engine(db_uri)
+
+    def disable_busy_timeout(conn: object, cursor: Any, statement: str, *args: object) -> None:
+        if statement.startswith("PRAGMA busy_timeout"):
+            cursor.execute("PRAGMA busy_timeout = 0")
+
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test", immediate=True)
+    with engine.connect() as holder:
+        holder.execute(text("BEGIN IMMEDIATE"))
+        event.listen(engine, "after_cursor_execute", disable_busy_timeout)
+        try:
+            with pytest.raises(OperationalError), managed("write"):
+                pass
+        finally:
+            event.remove(engine, "after_cursor_execute", disable_busy_timeout)
+            holder.rollback()
+    assert tracker.snapshot()["db_lock_wait_error"]["test.write"]["count"] == 1

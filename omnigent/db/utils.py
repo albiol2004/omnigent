@@ -968,6 +968,16 @@ def make_managed_session_maker(
                     # checkout, so if one raises the scope must already track the
                     # session to close it (otherwise the connection would leak).
                     shared[key] = session
+                    operation = current_query_name()
+                    if is_sqlite and perf_metrics.metrics.enabled and operation is not None:
+                        started = perf_metrics.clock()
+                        session.connection()
+                        perf_metrics.safely_record(
+                            perf_metrics.record_database,
+                            "db_pool_wait",
+                            operation,
+                            perf_metrics.clock() - started,
+                        )
                     if is_sqlite:
                         session.execute(text("PRAGMA foreign_keys = ON"))
                         session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
@@ -985,8 +995,11 @@ def make_managed_session_maker(
                     if instrument and operation is not None:
                         started = perf_metrics.clock()
                         session.connection()
-                        perf_metrics.record_database(
-                            "db_pool_wait", operation, perf_metrics.clock() - started
+                        perf_metrics.safely_record(
+                            perf_metrics.record_database,
+                            "db_pool_wait",
+                            operation,
+                            perf_metrics.clock() - started,
                         )
                     session.execute(text("PRAGMA foreign_keys = ON"))
                     session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
@@ -995,10 +1008,23 @@ def make_managed_session_maker(
                         # concurrent check-then-insert races on SQLite.
                         if instrument:
                             started = perf_metrics.clock()
-                        session.execute(text("BEGIN IMMEDIATE"))
+                        try:
+                            session.execute(text("BEGIN IMMEDIATE"))
+                        except Exception:
+                            if instrument and operation is not None:
+                                perf_metrics.safely_record(
+                                    perf_metrics.record_database,
+                                    "db_lock_wait_error",
+                                    operation,
+                                    perf_metrics.clock() - started,
+                                )
+                            raise
                         if instrument and operation is not None:
-                            perf_metrics.record_database(
-                                "db_lock_wait", operation, perf_metrics.clock() - started
+                            perf_metrics.safely_record(
+                                perf_metrics.record_database,
+                                "db_lock_wait",
+                                operation,
+                                perf_metrics.clock() - started,
                             )
                 yield session
                 operation = current_query_name()
@@ -1007,8 +1033,11 @@ def make_managed_session_maker(
                     started = perf_metrics.clock()
                 session.commit()
                 if instrument and operation is not None:
-                    perf_metrics.record_database(
-                        "db_commit", operation, perf_metrics.clock() - started
+                    perf_metrics.safely_record(
+                        perf_metrics.record_database,
+                        "db_commit",
+                        operation,
+                        perf_metrics.clock() - started,
                     )
             except Exception:
                 session.rollback()

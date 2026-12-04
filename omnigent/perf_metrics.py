@@ -17,11 +17,14 @@ class PerformanceMetrics:
     """Collect recent samples and lifetime totals for named observations."""
 
     def __init__(self, *, enabled: bool | None = None, reservoir_size: int = 512) -> None:
+        if reservoir_size < 1:
+            raise ValueError("reservoir_size must be at least 1")
         self.enabled = (
             os.getenv("OMNIGENT_PERF_METRICS", "1") != "0" if enabled is None else enabled
         )
         self._size = reservoir_size
         self._lock = Lock()
+        self._category_sizes: dict[str, int] = {}
         self._observations: dict[tuple[str, str], tuple[int, float, float, deque[float]]] = {}
 
     def record(self, category: str, name: str, value: float) -> None:
@@ -31,6 +34,12 @@ class PerformanceMetrics:
         with self._lock:
             key = (category, name)
             observation = self._observations.get(key)
+            if observation is None and name != "<other>":
+                if self._category_sizes.get(category, 0) >= 256:
+                    key = (category, "<other>")
+                    observation = self._observations.get(key)
+                else:
+                    self._category_sizes[category] = self._category_sizes.get(category, 0) + 1
             if observation is None:
                 observation = (0, 0.0, 0.0, deque(maxlen=self._size))
             count, total, maximum, samples = observation
@@ -58,6 +67,24 @@ metrics = PerformanceMetrics()
 request_route: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "perf_request_route", default=None
 )
+
+
+_last_record_error = 0.0
+
+
+def safely_record(recorder: Callable[..., None], *args: object) -> None:
+    """Keep instrumentation failures out of application control flow."""
+    global _last_record_error
+    try:
+        recorder(*args)
+    except Exception:  # noqa: BLE001
+        try:
+            now = time.monotonic()
+            if now - _last_record_error >= 60:
+                _last_record_error = now
+                logging.getLogger(__name__).debug("Performance recorder failed", exc_info=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def record_database(category: str, operation: str, value: float) -> None:

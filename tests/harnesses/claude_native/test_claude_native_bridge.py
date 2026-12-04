@@ -17242,17 +17242,17 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
             "↑ 1 more",
             "our very distinctive and lengthy text Human continuation",
             "",
-            True,
+            False,
             False,
         ),
         ("our very distinctive and lengthy text", "", "❯ foreign draft", "", True, True),
-        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", True, False),
+        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", False, False),
         (
             "hidden\nour very distinctive and lengthy ending",
             "↑ 1 more",
             "our very distinctive and lengthy ending",
             "",
-            True,
+            False,
             "replacement",
         ),
         (
@@ -17263,6 +17263,11 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
             True,
             "stuck",
         ),
+        ("hidden\nvisible\nlast", "↑ 1 more", "visible", "", False, False),
+        ("hidden\nlongword", "↑ 1 more", "word", "", False, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "bullet"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "literal"),
+        ("our visible text", "↑ 1 more", "foreign", "", False, "transient"),
         (
             "our very distinctive and lengthy text",
             "",
@@ -17292,6 +17297,11 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         "foreign-bottom",
         "replacement-before-enter",
         "stuck-overflow",
+        "missing-final-line",
+        "partial-word",
+        "bullet-continuation",
+        "literal-prompt-after-enter",
+        "transient-overflow",
         "transcript-after-submit",
     ],
 )
@@ -17312,12 +17322,8 @@ def test_inject_submits_its_overflowing_paste(
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
     pane = {"value": _composer_pane(), "enters": 0, "captures_after_paste": -1}
     transcript = (
-        (
-            "─── ↑ 5 more ───────────────────\n"
-            "  our very distinctive and lengthy text\n"
-            "─────────────────────────────────\n"
-        )
-        if post_transcript is True
+        (f"─── ↑ 5 more ───────────────────\n  {content}\n─────────────────────────────────\n")
+        if post_transcript is True or post_transcript == "clipped"
         else ""
     )
 
@@ -17325,6 +17331,8 @@ def test_inject_submits_its_overflowing_paste(
         if "capture-pane" in cmd:
             if pane["captures_after_paste"] >= 0:
                 pane["captures_after_paste"] += 1
+                if post_transcript == "transient" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane("our visible text")
                 if post_transcript == "replacement" and pane["captures_after_paste"] == 2:
                     pane["value"] = _composer_pane(
                         "foreign our very distinctive and lengthy ending"
@@ -17340,6 +17348,8 @@ def test_inject_submits_its_overflowing_paste(
                 pane["value"] += "Session title · Opus\n"
             elif post_transcript == "clipped":
                 pane["value"] += "❯ ● a human's draft\n"
+            elif post_transcript == "bullet":
+                pane["value"] += "● human continuation\n"
         if cmd[-1] == "Enter":
             pane["enters"] += 1
             if post_transcript == "disappeared":
@@ -17349,15 +17359,17 @@ def test_inject_submits_its_overflowing_paste(
                     "─── ↑ 1 more ───────────────────\n"
                     "  our visible text\n─────────────────────────────────\n"
                 )
+            elif post_transcript == "literal":
+                pane["value"] = _composer_pane("❯")
             elif post_transcript != "stuck":
                 pane["value"] = transcript + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", run)
-    if post_transcript in {"stuck", "disappeared", "appeared"}:
+    if post_transcript in {"stuck", "disappeared", "appeared", "literal"}:
         with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
             inject_user_message(bridge_dir, content=content)
-        assert pane["enters"] == (2 if post_transcript == "stuck" else 1)
+        assert pane["enters"] == 1
     elif owned:
         inject_user_message(bridge_dir, content=content)
         assert pane["enters"] == 1
@@ -17383,7 +17395,7 @@ def test_message_readiness_retry_has_a_30_second_cap(
 
 
 @pytest.mark.parametrize("top,bottom", [(True, False), (False, True), (True, True)])
-def test_overflow_without_empty_observation_uses_base_blind_submit(
+def test_overflow_without_empty_observation_never_submits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top: bool, bottom: bool
 ) -> None:
     """An occupied pre-paste capture must not authorize overflow retries."""
@@ -17406,5 +17418,6 @@ def test_overflow_without_empty_observation_uses_base_blind_submit(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", run)
-    inject_user_message(bridge_dir, content="hidden line\nour visible text")
-    assert state["enters"] == 1
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        inject_user_message(bridge_dir, content="hidden line\nour visible text")
+    assert state["enters"] == 0

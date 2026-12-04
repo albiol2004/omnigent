@@ -4715,13 +4715,15 @@ def _paste_and_submit(
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
     empty_before_paste = _empty_live_composer(transcript_before_paste)
     delivery_diagnostics.record_details(composer_empty_before_paste=empty_before_paste)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        text=text,
-        needle=needle,
-        identify_overflow=empty_before_paste,
+    draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
+        _paste_and_await_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            text=text,
+            needle=needle,
+            identify_overflow=empty_before_paste,
+        )
     )
     box = _composer_box(pane)
     # A TUI that submits the paste itself leaves an empty box and a new transcript line.
@@ -4730,6 +4732,7 @@ def _paste_and_submit(
     )
     if (
         not draft_seen
+        and not overflow_seen
         and not submitted_by_paste
         and (box is None or (box.framed and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH))
     ):
@@ -4745,13 +4748,15 @@ def _paste_and_submit(
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         empty_before_paste = _empty_live_composer(_capture_pane(socket_path, tmux_target))
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            text=text,
-            needle=needle,
-            identify_overflow=empty_before_paste,
+        draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
+            _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                text=text,
+                needle=needle,
+                identify_overflow=empty_before_paste,
+            )
         )
     delivery_diagnostics.record_draft(
         pane=pane,
@@ -4777,8 +4782,7 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
-    overflow_delivery = _has_live_overflow_border(pane)
-    overflow_fallback = False
+    overflow_delivery = overflow_seen
     if overflow_delivery:
         pane = _capture_pane(socket_path, tmux_target)
         if not (
@@ -4787,9 +4791,9 @@ def _paste_and_submit(
             and _live_overflow_box(pane) is not None
             and _draft_in_input_box(pane, needle, submitted_text=text)
         ):
-            overflow_delivery = False
-            overflow_fallback = True
-            draft_seen = _draft_in_input_box(pane, needle)
+            raise ClaudePromptTimeout(
+                "Cannot prove ownership of the overflowing composer; message not sent."
+            )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
@@ -4812,7 +4816,6 @@ def _paste_and_submit(
             submit_boundary=submit_boundary,
             submitted_text=text,
             overflow_delivery=overflow_delivery,
-            overflow_verification=not overflow_fallback,
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -4836,7 +4839,7 @@ def _paste_and_await_draft(
     text: str,
     needle: str,
     identify_overflow: bool = True,
-) -> tuple[bool, str, int, int, float]:
+) -> tuple[bool, str, int, int, float, bool]:
     """
     Paste *text* into the composer, then poll until its draft shows or the paste budget ends.
 
@@ -4845,7 +4848,7 @@ def _paste_and_await_draft(
     :param tmux_target: tmux pane target string.
     :param text: Exact text to paste.
     :param needle: Draft marker from :func:`_submit_needle`.
-    :returns: ``(draft_seen, last_pane, polls, empty_captures, wait_started)``.
+    :returns: Draft observation, last pane, poll counts, start time and overflow observation.
     :raises RuntimeError: If a ``tmux`` invocation fails.
     """
     # Trailing newline absorbs a trailing "\" so it can't escape the submit Enter.
@@ -4888,17 +4891,19 @@ def _paste_and_await_draft(
     pane = ""
     polls = 0
     empty_captures = 0
+    overflow_seen = False
     wait_started = time.monotonic()
     deadline = wait_started + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        overflow_seen = overflow_seen or _has_live_overflow_border(pane)
         polls += 1
         empty_captures += not pane.strip()
         if _draft_in_input_box(pane, needle, submitted_text=text if identify_overflow else None):
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
-    return draft_seen, pane, polls, empty_captures, wait_started
+    return draft_seen, pane, polls, empty_captures, wait_started, overflow_seen
 
 
 def _verify_submit_accepted(
@@ -4988,7 +4993,9 @@ def _verify_submit_accepted(
             rows = overflow_box[2] if overflow_box is not None else (box.rows if box else None)
             if rows is None or (overflow_box is None and (box is None or not box.framed)):
                 continue
-            empty = not "".join(rows).replace(_CLAUDE_PROMPT_GLYPH, "").strip()
+            first = rows[0].lstrip() if rows else ""
+            first = first.removeprefix(_CLAUDE_PROMPT_GLYPH)
+            empty = not (first + "".join(rows[1:])).strip()
             if started_overflowing and not empty:
                 return False
             matching = submitted_text is not None and _rows_match_submitted_text(
@@ -5026,7 +5033,7 @@ def _verify_submit_accepted(
                 "waiting" if overflow_delivery else "retrying",
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        if (not overflow_delivery or retries < 1) and now - last_enter >= retry_interval:
+        if not overflow_delivery and now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
@@ -7313,7 +7320,8 @@ def _live_overflow_box(pane: str) -> tuple[str, str, list[str]] | None:
         return None
     footer = [line.strip() for line in lines[bottom + 1 :] if line.strip()]
     if any(
-        not (
+        line.startswith(("❯", "●"))
+        or not (
             line.startswith(
                 (
                     "⏵",
@@ -7326,7 +7334,6 @@ def _live_overflow_box(pane: str) -> tuple[str, str, list[str]] | None:
                     "⎿",
                     "○",
                     "◯",
-                    "●",
                     "↑/↓",
                     "? for shortcuts",
                     "auto-update",
@@ -7374,7 +7381,13 @@ def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = 
     if submitted_text is not None and _has_live_overflow_border(pane):
         if overflow is None:
             return False
-        return _rows_match_submitted_text(overflow[2], submitted_text, window=True)
+        return _rows_match_submitted_text(
+            overflow[2],
+            submitted_text,
+            window=True,
+            hidden_above="↑" in overflow[0],
+            hidden_below="↓" in overflow[1],
+        )
     rows = _composer_rows(pane)
     if rows and _CLAUDE_PROMPT_GLYPH in rows[0]:
         tail = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])
@@ -7391,7 +7404,14 @@ def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = 
     return bool(target) and target in _comparable_draft_text(tail)
 
 
-def _rows_match_submitted_text(rows: list[str], text: str, *, window: bool) -> bool:
+def _rows_match_submitted_text(
+    rows: list[str],
+    text: str,
+    *,
+    window: bool,
+    hidden_above: bool = True,
+    hidden_below: bool = True,
+) -> bool:
     """Match composer rows against the submitted text, allowing soft wraps."""
     rows = [row[2:] if row.startswith("  ") else row for row in rows]
     if rows and rows[0].startswith(_CLAUDE_PROMPT_GLYPH):
@@ -7400,8 +7420,18 @@ def _rows_match_submitted_text(rows: list[str], text: str, *, window: bool) -> b
     if not parts:
         return False
     pattern = r"\s*".join(re.escape(part).replace(r"\ ", r"\s+") for part in parts)
-    target = " ".join(text.split())
-    return (re.search(pattern, target) if window else re.fullmatch(pattern, target)) is not None
+    lines = text.splitlines()
+    if not window:
+        return re.fullmatch(pattern, " ".join(text.split())) is not None
+    for start in range(len(lines)):
+        if not hidden_above and start != 0:
+            continue
+        for end in range(start + 1, len(lines) + 1):
+            if not hidden_below and end != len(lines):
+                continue
+            if re.fullmatch(pattern, " ".join(" ".join(lines[start:end]).split())):
+                return True
+    return False
 
 
 def _comparable_draft_text(text: str) -> str:

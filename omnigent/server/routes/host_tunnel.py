@@ -964,6 +964,7 @@ async def _receive_loop(
                         "workspace": frame.workspace,
                         "branch": frame.branch,
                         "error": frame.error,
+                        "setup_report": frame.setup_report,
                     }
                 )
             continue

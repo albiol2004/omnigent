@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from os import PathLike
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
@@ -83,6 +83,10 @@ CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
+# The host runs ``HostCreateWorktreeFrame.copy`` / ``setup`` after creating the worktree:
+CAP_WORKTREE_SETUP = "worktree_setup"
+# The host applies ``HostLaunchRunnerFrame.session_env`` to the runner it spawns:
+CAP_SESSION_ENV = "session_env"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -98,6 +102,8 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_SETUP,
+    CAP_SESSION_ENV,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
 ]
@@ -326,6 +332,9 @@ class HostLaunchRunnerFrame:
         falls back to stopping every runner launched for ``session_id``; an
         empty tuple stops none, e.g. after /clear moved the old runner to
         another session.
+    :param session_env: Extra environment variables for the runner, e.g.
+        ``{"API_BASE": "http://localhost"}`` (secrets; never logged). The host
+        drops names Omnigent reserves. ``None`` or empty adds none.
     """
 
     request_id: str
@@ -335,6 +344,7 @@ class HostLaunchRunnerFrame:
     harness: str | None = None
     inference_config: dict[str, Any] | None = None
     superseded_runner_ids: tuple[str, ...] | None = None
+    session_env: dict[str, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -643,6 +653,13 @@ class HostCreateWorktreeFrame:
     :param timeout_s: Seconds the host may spend on this create; the
         server waits a margin longer. ``None`` on frames from an older
         server, whose shorter deadline the host must then stay within.
+    :param copy: Glob patterns, relative to the main checkout, of files to copy
+        into the new worktree. A host without ``CAP_WORKTREE_SETUP`` ignores it,
+        so the server only sends it to hosts that advertise the capability.
+    :param setup: Shell script to run in the new worktree after ``copy``. A
+        non-zero exit or a timeout removes the worktree and fails the result.
+    :param setup_timeout_s: Seconds ``setup`` may run.
+    :param setup_env: Extra environment variables for ``setup`` (secrets).
     """
 
     request_id: str
@@ -651,6 +668,10 @@ class HostCreateWorktreeFrame:
     base_branch: str | None = None
     existing_branch: bool = False
     timeout_s: float | None = None
+    copy: tuple[str, ...] = ()
+    setup: str | None = None
+    setup_timeout_s: float | None = None
+    setup_env: dict[str, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -668,6 +689,9 @@ class HostCreateWorktreeResultFrame:
     :param error: Error message when ``status`` is ``"failed"``,
         e.g. ``"not a git repository"``. ``None`` on success.
     :param workspace: Selected directory in the new worktree. Absent on older hosts.
+    :param setup_report: What ``copy`` / ``setup`` did on success: ``copied`` (paths),
+        ``setup_ran``, ``setup_duration_s``, ``setup_output_tail``. ``None`` when
+        neither was requested.
     """
 
     request_id: str
@@ -676,6 +700,7 @@ class HostCreateWorktreeResultFrame:
     branch: str | None = None
     error: str | None = None
     workspace: str | None = None
+    setup_report: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1599,6 +1624,8 @@ def encode_host_frame(frame: HostFrame) -> str:
         }
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
+        if frame.session_env:
+            payload["session_env"] = frame.session_env
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -1706,17 +1733,24 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostCreateWorktreeFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.CREATE_WORKTREE.value,
-                "request_id": frame.request_id,
-                "repo_path": frame.repo_path,
-                "branch_name": frame.branch_name,
-                "base_branch": frame.base_branch,
-                "existing_branch": frame.existing_branch,
-                "timeout_s": frame.timeout_s,
-            }
-        )
+        create_payload: dict[str, Any] = {
+            "kind": HostFrameKind.CREATE_WORKTREE.value,
+            "request_id": frame.request_id,
+            "repo_path": frame.repo_path,
+            "branch_name": frame.branch_name,
+            "base_branch": frame.base_branch,
+            "existing_branch": frame.existing_branch,
+            "timeout_s": frame.timeout_s,
+        }
+        # Sent only when requested, so a plain create is byte-identical to before.
+        if frame.copy:
+            create_payload["copy"] = list(frame.copy)
+        if frame.setup is not None:
+            create_payload["setup"] = frame.setup
+            create_payload["setup_timeout_s"] = frame.setup_timeout_s
+        if frame.setup_env:
+            create_payload["setup_env"] = frame.setup_env
+        return _encode_payload(create_payload)
     if isinstance(frame, HostCreateWorktreeResultFrame):
         return _encode_payload(
             {
@@ -1727,6 +1761,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "branch": frame.branch,
                 "error": frame.error,
                 "workspace": frame.workspace,
+                **({"setup_report": frame.setup_report} if frame.setup_report else {}),
             }
         )
     if isinstance(frame, HostRemoveWorktreeFrame):
@@ -2668,6 +2703,12 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     inference_config = msg.get("inference_config")
     if inference_config is not None and not isinstance(inference_config, dict):
         raise ValueError("inference_config must be an object or null")
+    session_env = msg.get("session_env")
+    if session_env is not None and not (
+        isinstance(session_env, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in session_env.items())
+    ):
+        raise ValueError("session_env must be an object of strings or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         binding_token=_required_str(msg, "binding_token"),
@@ -2681,6 +2722,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
             if "superseded_runner_ids" in msg
             else None
         ),
+        session_env=session_env,
     )
 
 
@@ -2881,6 +2923,10 @@ def _decode_create_worktree(msg: _JsonObject) -> HostCreateWorktreeFrame:
         base_branch=_optional_nullable_str(msg, "base_branch"),
         existing_branch=existing_branch is True,
         timeout_s=_optional_positive_float(msg, "timeout_s"),
+        copy=tuple(_optional_str_list(msg, "copy")),
+        setup=_optional_nullable_str(msg, "setup"),
+        setup_timeout_s=_optional_positive_float(msg, "setup_timeout_s"),
+        setup_env=_optional_str_map(msg, "setup_env"),
     )
 
 
@@ -2899,6 +2945,11 @@ def _decode_create_worktree_result(
         branch=_optional_nullable_str(msg, "branch"),
         error=_optional_nullable_str(msg, "error"),
         workspace=_optional_nullable_str(msg, "workspace"),
+        setup_report=(
+            cast("dict[str, Any]", msg["setup_report"])
+            if isinstance(msg.get("setup_report"), dict)
+            else None
+        ),
     )
 
 
@@ -3596,6 +3647,19 @@ def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     if not isinstance(val, dict):
         return None
     return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
+def _optional_str_map(msg: _JsonObject, key: str) -> dict[str, str] | None:
+    """Read an optional ``{str: str}`` object, or ``None`` when absent or null."""
+    value = msg.get(key)
+    if value is None:
+        return None
+    if not (
+        isinstance(value, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+    ):
+        raise ValueError(f"{key} must be an object of strings or null")
+    return value
 
 
 def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:

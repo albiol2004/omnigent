@@ -6600,6 +6600,8 @@ async def _launch_runner_on_host_locked(
                 # Only the binding we just replaced: an unbound session's old
                 # runner may now serve its /clear or /switch successor.
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
+                session_env=await asyncio.to_thread(conversation_store.get_session_env, conv.id)
+                or None,
             )
         )
         try:
@@ -10240,6 +10242,10 @@ async def _create_session_worktree(
     source_repo: str | None,
     git: SessionGitOptions,
     request: Request,
+    copy: Sequence[str] = (),
+    setup: str | None = None,
+    setup_timeout_s: float | None = None,
+    setup_env: dict[str, str] | None = None,
 ) -> CreatedWorktree:
     """
     Create a git worktree on the host for a new session branch.
@@ -10257,8 +10263,13 @@ async def _create_session_worktree(
     :param git: Validated git options (``branch_name``, optional
         ``base_branch``).
     :param request: FastAPI request carrying the host registry.
+    :param copy: Globs of files the host copies from the main checkout.
+    :param setup: Script the host runs in the new worktree after ``copy``.
+    :param setup_timeout_s: Seconds ``setup`` may run.
+    :param setup_env: Session env vars exported to ``setup`` (secrets).
     :returns: The worktree root for rollback, the relocated ``workspace``,
-        and ``branch`` (to store as ``git_branch``).
+        and ``branch`` (to store as ``git_branch``), plus the host's
+        ``setup_report`` when ``copy`` / ``setup`` ran.
     :raises OmnigentError: ``invalid_input`` for a bad branch name,
         missing source repo, or a host-reported git failure (duplicate
         branch, bad base ref, not a repo); ``conflict`` when the host is
@@ -10292,6 +10303,10 @@ async def _create_session_worktree(
             branch_name=git.branch_name,
             base_branch=git.base_branch,
             existing_branch=git.existing_branch,
+            copy=copy,
+            setup=setup,
+            setup_timeout_s=setup_timeout_s,
+            setup_env=setup_env,
         )
     except WorktreeHostUnavailableError as exc:
         # Host offline / unresponsive — infra, not user input.

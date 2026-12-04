@@ -2878,3 +2878,51 @@ def test_runner_exit_rejects_non_boolean_connection_evidence(invalid: object) ->
                 }
             )
         )
+
+
+def test_create_worktree_frame_copy_and_setup_round_trip_and_plain_frame_unchanged() -> None:
+    """copy/setup/env survive the wire; a plain create adds no new keys.
+
+    A dropped ``setup`` would silently skip the user's setup script; extra keys
+    on a plain create would change what older hosts receive.
+    """
+    original = HostCreateWorktreeFrame(
+        request_id="req_wt_4",
+        repo_path="/repo",
+        branch_name="feature/x",
+        copy=(".env*", "config/local.toml"),
+        setup="npm ci",
+        setup_timeout_s=60.0,
+        setup_env={"A": "1"},
+    )
+    assert decode_host_frame(encode_host_frame(original)) == original
+
+    plain = json.loads(
+        encode_host_frame(HostCreateWorktreeFrame(request_id="r", repo_path="/r", branch_name="b"))
+    )
+    assert not {"copy", "setup", "setup_timeout_s", "setup_env"} & plain.keys()
+
+
+def test_launch_runner_frame_session_env_round_trip_and_default_absent() -> None:
+    """session_env rides the launch frame; without it the key is absent (old hosts unaffected)."""
+    frame = HostLaunchRunnerFrame(
+        request_id="r", binding_token="t", workspace="/w", session_env={"API_BASE": "http://x"}
+    )
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    bare = json.loads(
+        encode_host_frame(HostLaunchRunnerFrame(request_id="r", binding_token="t", workspace="/w"))
+    )
+    assert "session_env" not in bare
+    with pytest.raises(ValueError, match="session_env"):
+        decode_host_frame(json.dumps({**bare, "session_env": {"A": 1}}))
+
+
+def test_create_worktree_result_setup_report_round_trip() -> None:
+    """The setup report reaches the server; a result without one decodes to None."""
+    report = {"copied": [".env"], "setup_ran": True, "setup_duration_s": 1.5}
+    result = HostCreateWorktreeResultFrame(
+        request_id="r", status="ok", worktree_path="/w", branch="b", setup_report=report
+    )
+    assert decode_host_frame(encode_host_frame(result)) == result
+    bare = HostCreateWorktreeResultFrame(request_id="r", status="ok")
+    assert decode_host_frame(encode_host_frame(bare)).setup_report is None  # type: ignore[union-attr]

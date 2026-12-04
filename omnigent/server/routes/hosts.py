@@ -1442,6 +1442,10 @@ def create_hosts_router(
                     if profile_binding is not None and profile_binding.runner_id is not None
                     else ()
                 ),
+                session_env=await asyncio.to_thread(
+                    conversation_store.get_session_env, body.session_id
+                )
+                or None,
             )
         )
         try:

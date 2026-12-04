@@ -13,11 +13,13 @@ import asyncio
 import hashlib
 import logging
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_SETUP,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
@@ -121,11 +123,14 @@ class CreatedWorktree:
         ``"feature/login"``.
     :param workspace: Selected directory relocated into the new worktree.
         ``None`` for results from older hosts.
+    :param setup_report: What the host's ``copy`` / ``setup`` steps did; ``None``
+        when neither was requested.
     """
 
     worktree_path: str
     branch: str
     workspace: str | None = None
+    setup_report: dict[str, object] | None = None
 
 
 async def _await_host_worktree_result(
@@ -195,6 +200,10 @@ async def create_worktree_on_host(
     branch_name: str,
     base_branch: str | None,
     existing_branch: bool = False,
+    copy: Sequence[str] = (),
+    setup: str | None = None,
+    setup_timeout_s: float | None = None,
+    setup_env: dict[str, str] | None = None,
 ) -> CreatedWorktree:
     """
     Send a ``host.create_worktree`` frame and await the result.
@@ -211,13 +220,27 @@ async def create_worktree_on_host(
     :param existing_branch: When ``True``, the host checks out the
         pre-existing ``branch_name`` into a fresh worktree (the
         deleted-worktree recreate path) instead of creating a branch.
+    :param copy: Globs of files the host copies from the main checkout into the
+        new worktree.
+    :param setup: Shell script the host runs in the new worktree after ``copy``.
+    :param setup_timeout_s: Seconds ``setup`` may run; the wait for the host's
+        reply grows by this much.
+    :param setup_env: Extra environment variables for ``setup`` (secrets).
     :returns: The created worktree's path and branch.
     :raises WorktreeHostUnavailableError: If the host connection drops
         or doesn't respond within :data:`_WORKTREE_CREATE_TIMEOUT_S`
         (:data:`_WORKTREE_TIMEOUT_S` for a host that does not advertise
-        ``CAP_WORKTREE_CREATE_BUDGET``).
+        ``CAP_WORKTREE_CREATE_BUDGET``), or the host is too old to run
+        ``copy`` / ``setup`` (it would skip them silently).
     :raises WorktreeProxyError: If the host reports a worktree failure.
     """
+    wants_setup = bool(copy) or setup is not None
+    if wants_setup and CAP_WORKTREE_SETUP not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError(
+            f"host '{host_conn.host_id}' is too old to copy files or run a setup script "
+            "when creating a worktree; update omnigent on the host and reconnect it, "
+            "or create the session without copy/setup"
+        )
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostCreateWorktreeFrame(
@@ -227,6 +250,10 @@ async def create_worktree_on_host(
             base_branch=base_branch,
             existing_branch=existing_branch,
             timeout_s=WORKTREE_CREATE_BUDGET_S,
+            copy=tuple(copy),
+            setup=setup,
+            setup_timeout_s=setup_timeout_s,
+            setup_env=setup_env,
         )
     )
     # Older hosts ignore timeout_s, and some never answer a create at all.
@@ -238,7 +265,9 @@ async def create_worktree_on_host(
         request_id=request_id,
         frame=frame,
         op="worktree creation",
-        timeout=_WORKTREE_CREATE_TIMEOUT_S if budgeted_host else _WORKTREE_TIMEOUT_S,
+        timeout=(_WORKTREE_CREATE_TIMEOUT_S if budgeted_host else _WORKTREE_TIMEOUT_S)
+        + (setup_timeout_s or 0)
+        + (_WORKTREE_TIMEOUT_S if wants_setup else 0),
         older_host_hint=not budgeted_host,
     )
     if result.get("status") != "ok":
@@ -250,10 +279,12 @@ async def create_worktree_on_host(
     if not isinstance(worktree_path, str) or not isinstance(branch, str):
         raise WorktreeProxyError("host returned an incomplete worktree result")
     workspace = result.get("workspace")
+    report = result.get("setup_report")
     return CreatedWorktree(
         worktree_path=worktree_path,
         branch=branch,
         workspace=workspace if isinstance(workspace, str) else None,
+        setup_report=report if isinstance(report, dict) else None,
     )
 
 

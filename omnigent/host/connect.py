@@ -151,6 +151,7 @@ from omnigent.host.git_worktree import (
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.worktree_setup import WorktreeSetupError, prepare_new_worktree
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -228,6 +229,7 @@ from omnigent.runtime.websocket_metrics import (
     websocket_close_code,
     websocket_close_reason,
 )
+from omnigent.session_env import usable_session_env
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -958,6 +960,7 @@ def _build_runner_env(
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
+    session_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -991,6 +994,8 @@ def _build_runner_env(
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
         host janitor. ``None`` preserves the standalone runner default.
+    :param session_env: The session's extra variables, layered on first so the
+        runner wiring below always wins (reserved names are dropped as well).
     :returns: The runner subprocess environment.
     """
     extra_names = {
@@ -1026,6 +1031,7 @@ def _build_runner_env(
         or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
         or key in forwarded
     }
+    env.update(usable_session_env(session_env))
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -2116,6 +2122,7 @@ class HostProcess:
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
+            session_env=frame.session_env,
         )
         if frame.inference_config is not None:
             try:
@@ -4463,7 +4470,17 @@ class HostProcess:
                     existing_branch=frame.existing_branch,
                     timeout_s=timeout_s,
                 )
-        except WorktreeError as exc:
+                setup_report = (
+                    await asyncio.to_thread(
+                        prepare_new_worktree,
+                        frame=frame,
+                        created=created,
+                        host_environment=os.environ,
+                    )
+                    if frame.copy or frame.setup is not None
+                    else None
+                )
+        except (WorktreeError, WorktreeSetupError) as exc:
             return HostCreateWorktreeResultFrame(
                 request_id=frame.request_id,
                 status="failed",
@@ -4497,6 +4514,7 @@ class HostProcess:
             worktree_path=created.worktree_path,
             branch=created.branch,
             workspace=created.workspace,
+            setup_report=setup_report,
         )
 
     async def _handle_remove_worktree(

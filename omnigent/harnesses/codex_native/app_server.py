@@ -3496,7 +3496,9 @@ class CodexNativeAppServer:
                 diagnostics.finish()
 
 
-def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) -> str:
+def _codex_policy_hook_command(
+    bridge_dir: Path, python_executable: str | None, *, max_time: int = 86400
+) -> str:
     """
     Build the shell command codex runs for the policy hook.
 
@@ -3530,7 +3532,18 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
             str(bridge_dir),
         ]
     )
-    return policy_allow_cache.guarded_hook_command(bridge_dir, command)
+    from omnigent.native.tool_observer_hook import relay_curl
+
+    relay_env = shlex.quote(str(bridge_dir / "tool_relay.env"))
+    relay_command = (
+        "p=$(cat); "
+        f"if [ -r {relay_env} ] && command -v curl >/dev/null 2>&1; then "
+        f". {relay_env}; out=$(printf '%s' \"$p\" | "
+        + relay_curl("/hook/codex/evaluate-policy", max_time=max_time, options="-sf")
+        + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
+        f"printf '%s' \"$p\" | {command}"
+    )
+    return policy_allow_cache.guarded_hook_command(bridge_dir, relay_command)
 
 
 def _turn_router_advertised(bridge_dir: Path) -> bool:

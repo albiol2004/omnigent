@@ -20118,3 +20118,200 @@ def test_resized_submit_does_not_retry_foreign_draft(
     with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
         inject_user_message(_picker_bridge_dir(tmp_path), content=text)
     assert len(enters) == 1
+
+
+@pytest.mark.asyncio
+async def test_codex_policy_relay_uses_codex_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Codex relay must not evaluate a Codex call as Claude."""
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "blocked"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_hook_eval",
+            socket_path="socket",
+            thread_id="thread",
+            codex_home=str(bridge_dir),
+        ),
+    )
+    try:
+        body = await asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/hook/codex/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
+        )
+        assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert client.bodies[0]["event"]["context"]["harness"] == "codex-native"
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict", ["POLICY_ACTION_ALLOW", "POLICY_ACTION_DENY", "POLICY_ACTION_ASK"]
+)
+async def test_codex_command_matches_python_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    """The relay command preserves the Python hook's output for policy decisions."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    client = _ScriptedPolicyClient({"result": verdict, "reason": "policy"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_hook_eval",
+            socket_path="socket",
+            thread_id="thread",
+            codex_home=str(bridge_dir),
+        ),
+    )
+    payload = json.dumps(_PRE_TOOL_USE_PAYLOAD)
+    python_command = [
+        sys.executable,
+        "-I",
+        "-m",
+        "omnigent.harnesses.codex_native.hook",
+        "evaluate-policy",
+        "--bridge-dir",
+        str(bridge_dir),
+    ]
+    marker = tmp_path / "python-started"
+    python_wrapper = tmp_path / "python-wrapper"
+    python_wrapper.write_text(
+        f'#!/bin/sh\nprintf started > "{marker}"\nexec "{sys.executable}" "$@"\n'
+    )
+    python_wrapper.chmod(0o755)
+
+    async def run(command: list[str], input_text: str) -> subprocess.CompletedProcess[str]:
+        return await asyncio.to_thread(
+            subprocess.run, command, input=input_text, capture_output=True, text=True, timeout=60
+        )
+
+    try:
+        direct = await run(python_command, payload)
+        relayed = await run(
+            ["/bin/sh", "-c", _codex_policy_hook_command(bridge_dir, str(python_wrapper))], payload
+        )
+        assert not marker.exists()
+        assert direct.returncode == relayed.returncode == 0
+        assert relayed.stdout == direct.stdout
+        assert client.calls == 2
+        malformed_direct = await run(python_command, "{")
+        malformed_relay = await run(
+            ["/bin/sh", "-c", _codex_policy_hook_command(bridge_dir, sys.executable)], "{"
+        )
+        assert malformed_relay.stdout == malformed_direct.stdout
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_command_uses_no_python_with_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A healthy relay must work when the configured Python executable cannot run."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "policy"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_hook_eval",
+            socket_path="socket",
+            thread_id="thread",
+            codex_home=str(bridge_dir),
+        ),
+    )
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["/bin/sh", "-c", _codex_policy_hook_command(bridge_dir, "/nonexistent/python")],
+            input=json.dumps(_PRE_TOOL_USE_PAYLOAD),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing_env", "relay_down", "timeout"])
+async def test_codex_command_falls_back_to_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A missing or failing relay must replay the original payload to Python."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "policy"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_hook_eval",
+            socket_path="socket",
+            thread_id="thread",
+            codex_home=str(bridge_dir),
+        ),
+    )
+    env = os.environ.copy()
+    marker = tmp_path / "curl-used"
+    if failure == "missing_env":
+        (bridge_dir / "tool_relay.env").unlink()
+    elif failure == "relay_down":
+        (bridge_dir / "tool_relay.env").write_text(
+            "OMNIGENT_RELAY_URL='http://127.0.0.1:1'\nOMNIGENT_RELAY_TOKEN='unused'\n"
+        )
+    else:
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        curl = fake_bin / "curl"
+        curl.write_text(f"#!/bin/sh\nprintf '%s' \"$*\" > {marker}\nexit 28\n")
+        curl.chmod(0o755)
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    payload = json.dumps(_PRE_TOOL_USE_PAYLOAD)
+    python = [
+        sys.executable,
+        "-I",
+        "-m",
+        "omnigent.harnesses.codex_native.hook",
+        "evaluate-policy",
+        "--bridge-dir",
+        str(bridge_dir),
+    ]
+    try:
+        direct = await asyncio.to_thread(
+            subprocess.run,
+            python,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        command = _codex_policy_hook_command(bridge_dir, sys.executable, max_time=1)
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["/bin/sh", "-c", command],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert result.returncode == direct.returncode == 0
+        assert result.stdout == direct.stdout
+        if failure == "timeout":
+            assert "--max-time 1" in marker.read_text()
+    finally:
+        relay.close()

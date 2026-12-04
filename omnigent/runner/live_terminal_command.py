@@ -108,51 +108,53 @@ def _find_output(
             or "-c" not in argv[1:]
         ):
             continue
-        proc_fd = f"/proc/{pid}/fd/1"
-        fd = None
-        try:
-            budget.take()
-            start = _start_time(pid)
-            if start != visited_start:
-                continue
-            budget.take()
-            link1 = os.readlink(proc_fd)
-            path = Path(link1)
-            relative = path.relative_to(Path(f"/tmp/claude-{os.getuid()}"))
-            if (
-                len(relative.parts) != 4
-                or relative.parts[0] in {".", ".."}
-                or relative.parts[1:3] != (session_uuid, "tasks")
-                or not path.name.endswith(".output")
-                or path.name == ".output"
-            ):
-                continue
-            budget.take()
-            fd = os.open(proc_fd, os.O_RDONLY | os.O_NONBLOCK)
-            opened = os.fstat(fd)
-            budget.take()
-            link2 = os.readlink(proc_fd)
-            budget.take()
-            after = os.stat(proc_fd)
-            budget.take()
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                # A same-uid process could flip A to B to A between these checks;
-                # it can already read the user's files.
-                or link1 != link2
-                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
-                or _start_time(pid) != start
-            ):
-                continue
-            candidates.append((start, path.name.removesuffix(".output"), fd))
+        for descriptor in (1, 2):
+            proc_fd = f"/proc/{pid}/fd/{descriptor}"
             fd = None
-        except (OSError, ValueError, IndexError):
-            continue
-        except StopIteration:
-            break
-        finally:
-            if fd is not None:
-                os.close(fd)
+            try:
+                budget.take()
+                start = _start_time(pid)
+                if start != visited_start:
+                    continue
+                budget.take()
+                link1 = os.readlink(proc_fd)
+                path = Path(link1)
+                relative = path.relative_to(Path(f"/tmp/claude-{os.getuid()}"))
+                if (
+                    len(relative.parts) != 4
+                    or relative.parts[0] in {".", ".."}
+                    or relative.parts[1:3] != (session_uuid, "tasks")
+                    or not path.name.endswith(".output")
+                    or path.name == ".output"
+                ):
+                    continue
+                budget.take()
+                fd = os.open(proc_fd, os.O_RDONLY | os.O_NONBLOCK)
+                opened = os.fstat(fd)
+                budget.take()
+                link2 = os.readlink(proc_fd)
+                budget.take()
+                after = os.stat(proc_fd)
+                budget.take()
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    # A same-uid process could flip A to B to A between these checks;
+                    # it can already read the user's files.
+                    or link1 != link2
+                    or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+                    or _start_time(pid) != start
+                ):
+                    continue
+                candidates.append((start, path.name.removesuffix(".output"), fd))
+                fd = None
+                break
+            except (OSError, ValueError, IndexError):
+                continue
+            except StopIteration:
+                break
+            finally:
+                if fd is not None:
+                    os.close(fd)
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -196,13 +198,14 @@ def read_live_command(
                     if len(decoded) > 1:
                         decoder.setstate(state)
                         text += decoder.decode(b"", final=True)
+                        decoder.reset()
                         break
                     data += bytes([byte])
                     text += decoded
                     if not decoder.getstate()[0]:
                         break
             suffix = decoder.getstate()[0]
-            if suffix and start + len(data) == info.st_size:
+            if len(suffix) > 1 and start + len(data) == info.st_size:
                 probe = codecs.getincrementaldecoder("utf-8")("strict")
                 try:
                     probe.decode(suffix + b"\x80" * 3, final=False)

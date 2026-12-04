@@ -857,14 +857,14 @@ def register_resource_routes(
             "truncated": False,
             "reset": False,
         }
-        await _resolve_session_agent_spec_or_none(session_id)
-        if _session_harness_name(session_id) != "claude-native":
-            return empty
         registry = resource_registry.terminal_registry
         if registry is None:
             return empty
         instance = registry.get(session_id, "claude", "main")
         if instance is None or not instance.running:
+            return empty
+        await _resolve_session_agent_spec_or_none(session_id)
+        if _session_harness_name(session_id) != "claude-native":
             return empty
         key = (session_id, offset, max_bytes)
 

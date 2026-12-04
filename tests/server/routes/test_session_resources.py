@@ -11225,6 +11225,29 @@ async def test_live_terminal_command_runner_unreachable_returns_503(
 
 
 @pytest.mark.asyncio
+async def test_live_terminal_command_wrong_replica_returns_503(
+    runner_globals_reset: None,
+) -> None:
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+
+    class WrongReplicaClient(_FakeRunnerClient):
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise OmnigentError("another replica", code=ErrorCode.WRONG_REPLICA)
+
+    set_runner_router(_FakeRunnerRouter(WrongReplicaClient()))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_live_terminal_command_has_items_read_access(runner_globals_reset: None) -> None:
     """An unauthorized caller must not get live output when items are forbidden."""
     del runner_globals_reset

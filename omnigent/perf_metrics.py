@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from threading import Lock
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
@@ -73,22 +74,21 @@ request_route: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
-_last_record_error = 0.0
+_recorder_errors: dict[str, int] = {}
+_recorder_errors_lock = Lock()
+_commit_started: WeakKeyDictionary[Any, float] = WeakKeyDictionary()
+_commit_started_lock = Lock()
 
 
 def safely_record(recorder: Callable[..., None], *args: object) -> None:
     """Keep instrumentation failures out of application control flow."""
-    global _last_record_error
     try:
         recorder(*args)
     except BaseException as exc:  # noqa: BLE001
         try:
-            now = time.monotonic()
-            if now - _last_record_error >= 60:
-                _last_record_error = now
-                logging.getLogger(__name__).debug(
-                    "Performance recorder failed: %s", type(exc).__name__
-                )
+            with _recorder_errors_lock:
+                name = type(exc).__name__
+                _recorder_errors[name] = _recorder_errors.get(name, 0) + 1
         except BaseException:  # noqa: BLE001
             pass
 
@@ -160,13 +160,16 @@ def install_session_listeners(factory: Any) -> None:
 
     def before_commit(session: Any) -> None:
         def start() -> None:
-            session.info["_perf_commit_started"] = clock()
+            started = clock()
+            with _commit_started_lock:
+                _commit_started[session] = started
 
         safely_record(start)
 
     def after_commit(session: Any) -> None:
         def finish() -> None:
-            started = session.info.pop("_perf_commit_started", None)
+            with _commit_started_lock:
+                started = _commit_started.pop(session, None)
             if started is not None:
                 record_database("db_commit", clock() - started)
 
@@ -202,8 +205,19 @@ async def log_performance_summary(
         snapshot = tracker.snapshot()
         top = {
             category: dict(
-                sorted(values.items(), key=lambda item: item[1]["sum"], reverse=True)[:10]
+                sorted(
+                    values.items(),
+                    key=lambda item: (item[1]["sum"], item[1]["count"]),
+                    reverse=True,
+                )[:10]
             )
             for category, values in snapshot.items()
         }
-        logging.getLogger(__name__).info("Performance summary: %s", top)
+        with _recorder_errors_lock:
+            errors = dict(_recorder_errors)
+        logging.getLogger(__name__).info(
+            "Performance summary: %s recorder_errors=%d types=%s",
+            top,
+            sum(errors.values()),
+            errors,
+        )

@@ -1020,6 +1020,9 @@ def register_resource_routes(
         _logger.info("terminal file staged (%d bytes)", len(content))
         return JSONResponse(status_code=200, content={"path": str(path)})
 
+    live_identity: dict[str, tuple[int, str, str | None]] = {}
+    live_inflight: dict[tuple[str, int, int], asyncio.Task[dict[str, Any]]] = {}
+
     @app.get("/v1/sessions/{session_id}/terminal-command/live")
     async def get_live_terminal_command(
         session_id: str,
@@ -1049,15 +1052,51 @@ def register_resource_routes(
         instance = registry.get(session_id, "claude", "main") if registry else None
         if instance is None or not instance.running:
             return empty
-        empty["supported"] = True
-        bridge_id = await _claude_native_bridge_id_for_session(
-            server_client=server_client, session_id=session_id
-        )
-        claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
-        pane_pid = await asyncio.to_thread(instance.pane_pid_sync)
-        if not claude_id or pane_pid is None:
-            return empty
-        return await asyncio.to_thread(read_live_command, pane_pid, claude_id, offset, max_bytes)
+        key = (session_id, offset, max_bytes)
+
+        async def read() -> dict[str, Any]:
+            cached = live_identity.get(session_id)
+
+            def probe(
+                identity: tuple[int, str, str | None] | None,
+            ) -> tuple[int | None, dict[str, Any] | None]:
+                pane_pid = instance.pane_pid_sync(timeout=1.0)
+                if pane_pid is None or identity is None or identity[0] != pane_pid:
+                    return pane_pid, None
+                claude_id = identity[2] or read_claude_session_id(
+                    bridge_dir_for_bridge_id(identity[1])
+                )
+                if not claude_id:
+                    return pane_pid, {**empty, "supported": True}
+                live_identity[session_id] = (pane_pid, identity[1], claude_id)
+                return pane_pid, read_live_command(pane_pid, claude_id, offset, max_bytes)
+
+            pane_pid, result = await asyncio.to_thread(probe, cached)
+            if pane_pid is None:
+                live_identity.pop(session_id, None)
+                return empty
+            if result is not None:
+                return result
+            live_identity.pop(session_id, None)
+            bridge_id = await _claude_native_bridge_id_for_session(
+                server_client=server_client, session_id=session_id
+            )
+
+            def resolve_and_read() -> dict[str, Any]:
+                claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
+                live_identity[session_id] = (pane_pid, bridge_id, claude_id)
+                if not claude_id:
+                    return {**empty, "supported": True}
+                return read_live_command(pane_pid, claude_id, offset, max_bytes)
+
+            return await asyncio.to_thread(resolve_and_read)
+
+        task = live_inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(read())
+            live_inflight[key] = task
+            task.add_done_callback(lambda _done: live_inflight.pop(key, None))
+        return await asyncio.shield(task)
 
     @app.get("/v1/sessions/{session_id}/sign-in-link")
     async def get_session_sign_in_link(session_id: str) -> JSONResponse:

@@ -36,25 +36,26 @@ def _argv(pid: int) -> list[str]:
         return []
 
 
-def _shell_outputs(pane_pid: int) -> list[Path]:
-    """Find shell stdout paths below the Claude process in the pane."""
-    pending = [pane_pid]
+def _start_time(pid: int) -> int:
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
+    """Open the newest matching shell descriptor within a bounded process tree."""
+    try:
+        UUID(session_uuid)
+    except ValueError:
+        return None
+    pending = [(pane_pid, 0)]
     seen: set[int] = set()
-    claude_pid = None
-    while pending:
-        pid = pending.pop()
+    candidates: list[tuple[int, str, int]] = []
+    while pending and len(seen) < 256:
+        pid, depth = pending.pop()
         if pid in seen:
             continue
         seen.add(pid)
-        argv = _argv(pid)
-        if argv and Path(argv[0]).name == "claude":
-            claude_pid = pid
-            break
-        pending.extend(_children(pid))
-    if claude_pid is None:
-        return []
-    candidates: list[tuple[int, Path]] = []
-    for pid in _children(claude_pid):
+        if depth < 8:
+            pending.extend((child, depth + 1) for child in _children(pid))
         argv = _argv(pid)
         if (
             len(argv) < 2
@@ -62,39 +63,43 @@ def _shell_outputs(pane_pid: int) -> list[Path]:
             or "-c" not in argv[1:]
         ):
             continue
+        proc_fd = f"/proc/{pid}/fd/1"
+        fd = None
         try:
-            path = Path(os.readlink(f"/proc/{pid}/fd/1"))
-            # Process start time is monotonic since boot and distinguishes reused pids.
-            start = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
-            candidates.append((start, path))
+            start = _start_time(pid)
+            path = Path(os.readlink(proc_fd))
+            relative = path.relative_to(Path(f"/tmp/claude-{os.getuid()}"))
+            if (
+                len(relative.parts) != 4
+                or relative.parts[0] in {".", ".."}
+                or relative.parts[1:3] != (session_uuid, "tasks")
+                or not path.name.endswith(".output")
+                or path.name == ".output"
+            ):
+                continue
+            before = os.stat(proc_fd)
+            fd = os.open(proc_fd, os.O_RDONLY | os.O_NONBLOCK)
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                or _start_time(pid) != start
+            ):
+                continue
+            candidates.append((start, path.name.removesuffix(".output"), fd))
+            fd = None
         except (OSError, ValueError, IndexError):
             continue
-    return [path for _, path in sorted(candidates, reverse=True)]
-
-
-def _claude_tmp_root() -> Path:
-    return Path(f"/tmp/claude-{os.getuid()}")
-
-
-def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, Path] | None:
-    try:
-        UUID(session_uuid)
-    except ValueError:
+        finally:
+            if fd is not None:
+                os.close(fd)
+    if not candidates:
         return None
-    root = _claude_tmp_root()
-    for path in _shell_outputs(pane_pid):
-        try:
-            relative = path.relative_to(root)
-            if len(relative.parts) != 4 or relative.parts[1:3] != (session_uuid, "tasks"):
-                continue
-            if not path.name.endswith(".output") or path.name == ".output":
-                continue
-            if path.resolve(strict=True) != path:
-                continue
-        except (ValueError, OSError):
-            continue
-        return path.name.removesuffix(".output"), path
-    return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, _, fd in candidates[1:]:
+        os.close(fd)
+    _, command_id, fd = candidates[0]
+    return command_id, fd
 
 
 def read_live_command(
@@ -113,16 +118,21 @@ def read_live_command(
     found = _find_output(pane_pid, session_uuid)
     if found is None:
         return result
-    command_id, path = found
+    command_id, fd = found
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 return result
             reset = offset > info.st_size
             start = 0 if reset else offset
-            data = os.pread(fd, max_bytes, start)
+            # Skip the remainder of a character when the client supplies an interior offset.
+            while start > 0 and start < info.st_size:
+                byte = os.pread(fd, 1, start)
+                if not byte or byte[0] & 0xC0 != 0x80:
+                    break
+                start += 1
+            data = os.pread(fd, max(max_bytes, 4), start)
         finally:
             os.close(fd)
     except OSError:

@@ -2974,7 +2974,7 @@ class TerminalInstance:
             return False
         return True
 
-    def pane_pid_sync(self) -> int | None:
+    def pane_pid_sync(self, *, timeout: float | None = None) -> int | None:
         """Return the pid of the pane's foreground process, or ``None``.
 
         This is the pid tmux ``exec``'d into the pane — for a native agent
@@ -2987,8 +2987,13 @@ class TerminalInstance:
             usable value (server gone, pane dead).
         """
         try:
-            out = self._tmux_output_sync("list-panes", "-t", self.tmux_target, "-F", "#{pane_pid}")
-        except RuntimeError:
+            args = ("list-panes", "-t", self.tmux_target, "-F", "#{pane_pid}")
+            out = (
+                self._tmux_output_sync(*args)
+                if timeout is None
+                else self._tmux_output_sync(*args, timeout=timeout)
+            )
+        except (RuntimeError, subprocess.TimeoutExpired):
             return None
         first = out.split()
         if not first:
@@ -3228,7 +3233,7 @@ class TerminalInstance:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
         return stdout.decode()
 
-    def _tmux_output_sync(self, *args: str) -> str:
+    def _tmux_output_sync(self, *args: str, timeout: float | None = None) -> str:
         """
         Synchronous sibling of :meth:`_tmux_output`.
 
@@ -3250,7 +3255,7 @@ class TerminalInstance:
         """
         cmd = [*self._tmux_base_cmd(), *args]
         try:
-            proc = subprocess.run(cmd, capture_output=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout)
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
         if proc.returncode != 0:

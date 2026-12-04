@@ -26,6 +26,7 @@ from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
     AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
+    FORWARDER_WAKE_FILE,
     OBSERVER_HOOK_STDERR_FILE,
     ApiRetry,
     BtwOverlay,
@@ -39,6 +40,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
+    bridge_dir_for_conversation_id,
     compute_transcript_cumulative_cost,
     inject_interrupt,
     read_active_session_id,
@@ -54,6 +56,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    signal_forwarder_wake_file,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1379,7 +1382,7 @@ async def _forward_claude_diagnostics(
                 raise
 
 
-_forwarder_wakes: dict[str, asyncio.Event] = {}
+_forwarder_wakes: dict[str, list[asyncio.Event]] = {}
 _forwarder_turns: dict[str, dict[object, float]] = {}
 _FORWARDER_TURN_MAX_S = 15 * 60
 
@@ -1397,6 +1400,8 @@ def active_forwarder_turn(session_id: str) -> Iterator[None]:
         turns.pop(token, None)
         if not turns and _forwarder_turns.get(session_id) is turns:
             _forwarder_turns.pop(session_id)
+        # Releasing the lease opens a fresh fast window for the next line.
+        wake_forwarder(session_id)
 
 
 def forwarder_turn_active(session_id: str) -> bool:
@@ -1409,22 +1414,52 @@ def forwarder_turn_active(session_id: str) -> bool:
 
 
 def wake_forwarder(session_id: str) -> None:
-    """Wake a running session forwarder when the runner receives input."""
-    event = _forwarder_wakes.get(session_id)
-    if event is not None:
+    """
+    Wake the forwarders of a session, in this process or another one.
+
+    An id no forwarder has registered yet (a just-rotated session) wakes every
+    forwarder here; the wake file reaches a forwarder owned by another process.
+    """
+    events = _forwarder_wakes.get(session_id)
+    if events is None:
+        events = [event for registered in _forwarder_wakes.values() for event in registered]
+    for event in events:
         event.set()
+    signal_forwarder_wake_file(bridge_dir_for_conversation_id(session_id))
+
+
+def _wake_file_mtime_ns(bridge_dir: Path) -> int:
+    try:
+        return (bridge_dir / FORWARDER_WAKE_FILE).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _add_forwarder_wake(session_id: str, event: asyncio.Event) -> None:
+    events = _forwarder_wakes.setdefault(session_id, [])
+    if event not in events:
+        events.append(event)
+
+
+def _remove_forwarder_wake(session_id: str, event: asyncio.Event) -> None:
+    events = _forwarder_wakes.get(session_id)
+    if events is None:
+        return
+    if event in events:
+        events.remove(event)
+    if not events:
+        _forwarder_wakes.pop(session_id, None)
 
 
 @contextlib.asynccontextmanager
 async def _register_forwarder_wake(session_id: str) -> AsyncIterator[asyncio.Event]:
     event = asyncio.Event()
-    _forwarder_wakes[session_id] = event
+    _add_forwarder_wake(session_id, event)
     try:
         yield event
     finally:
-        for registered_id, registered_event in list(_forwarder_wakes.items()):
-            if registered_event is event:
-                _forwarder_wakes.pop(registered_id)
+        for registered_id in list(_forwarder_wakes):
+            _remove_forwarder_wake(registered_id, event)
 
 
 async def _wait_for_forwarder_wake(event: asyncio.Event, delay: float) -> bool:
@@ -1536,6 +1571,7 @@ async def forward_claude_transcript_to_session(
     idle_polls = 0
     previous_activity: tuple[object, ...] | None = None
     wake_fast_until = 0.0
+    seen_wake_file_mtime_ns = _wake_file_mtime_ns(bridge_dir)
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     subagent_timeout = httpx.Timeout(_SUBAGENT_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
@@ -1588,9 +1624,8 @@ async def forward_claude_transcript_to_session(
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
                     current_session_id = read_active_session_id(bridge_dir) or session_id
                     if current_session_id != registered_session_id:
-                        if _forwarder_wakes.get(registered_session_id) is wake_event:
-                            _forwarder_wakes.pop(registered_session_id)
-                        _forwarder_wakes[current_session_id] = wake_event
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(current_session_id, wake_event)
                         registered_session_id = current_session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
@@ -1629,9 +1664,8 @@ async def forward_claude_transcript_to_session(
                             new_session_id=rotation,
                             agent_name=agent_name,
                         )
-                        if _forwarder_wakes.get(registered_session_id) is wake_event:
-                            _forwarder_wakes.pop(registered_session_id)
-                        _forwarder_wakes[rotation] = wake_event
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(rotation, wake_event)
                         registered_session_id = rotation
                         session_id = rotation
                         state = None
@@ -1677,9 +1711,8 @@ async def forward_claude_transcript_to_session(
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
-                        if _forwarder_wakes.get(registered_session_id) is wake_event:
-                            _forwarder_wakes.pop(registered_session_id)
-                        _forwarder_wakes[rotation] = wake_event
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(rotation, wake_event)
                         registered_session_id = rotation
                         session_id = rotation
                         state = None
@@ -1966,6 +1999,12 @@ async def forward_claude_transcript_to_session(
                     idle_polls += 1
             try:
                 delay = _loop_retry_delay_s(poll_interval_s, loop_failures)
+                wake_file_mtime_ns = _wake_file_mtime_ns(bridge_dir)
+                if wake_file_mtime_ns != seen_wake_file_mtime_ns:
+                    # Another process (runner, hook) signalled this bridge.
+                    seen_wake_file_mtime_ns = wake_file_mtime_ns
+                    idle_polls = 0
+                    wake_fast_until = time.monotonic() + _WAKE_FAST_WINDOW_S
                 if (
                     not loop_failures
                     and time.monotonic() >= wake_fast_until

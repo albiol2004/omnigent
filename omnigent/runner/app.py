@@ -6667,6 +6667,9 @@ def create_runner_app(
     ) -> None:
         from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
 
+        if _session_harness_name(conv) != "claude-native":
+            await _run_turn_bg_inner(msg_body, conv)
+            return
         with active_forwarder_turn(conv):
             await _run_turn_bg_inner(msg_body, conv)
 
@@ -8567,6 +8570,10 @@ def create_runner_app(
         async def tracked_proxy_stream() -> AsyncIterator[bytes]:
             from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
 
+            if _session_harness_name(conv_id) != "claude-native":
+                async for chunk in proxy_stream():
+                    yield chunk
+                return
             with active_forwarder_turn(conv_id):
                 async for chunk in proxy_stream():
                     yield chunk

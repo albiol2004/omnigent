@@ -1782,6 +1782,45 @@ async def test_session_creation_auto_starts_turn_for_unanswered_user_message() -
 
 
 @pytest.mark.asyncio
+async def test_non_claude_turn_does_not_take_the_forwarder_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-Claude turn must not keep a Claude forwarder on its fast cadence."""
+    from omnigent.harnesses.claude_native import forwarder
+
+    leases: list[str] = []
+    real_lease = forwarder.active_forwarder_turn
+
+    def recording_lease(session_id: str) -> Any:
+        leases.append(session_id)
+        return real_lease(session_id)
+
+    monkeypatch.setattr(forwarder, "active_forwarder_turn", recording_lease)
+    history = [
+        {
+            "id": "item_1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}],
+        },
+    ]
+    app, _pm, hc = _build_recovery_app(history)
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": "5f35011bda530550543bf0c329c309f1",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+            },
+        )
+        assert resp.status_code == 201
+        await poll_until_async(lambda: len(hc.posted_bodies) == 1, timeout_s=budget(5.0))
+
+    assert leases == []
+
+
+@pytest.mark.asyncio
 async def test_session_creation_does_not_replay_trailing_user_for_codex_native(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

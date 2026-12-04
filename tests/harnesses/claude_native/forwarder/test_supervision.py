@@ -743,6 +743,8 @@ async def test_forward_loop_deadline_unsticks_a_stalled_iteration(
         "btw-overlay",
         "restart-rotation",
         "held-turn",
+        "wake-file",
+        "hook-handoff",
     ],
 )
 async def test_forwarder_backs_off_idle_and_restores_fast_polling(
@@ -753,11 +755,12 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
 
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
-    if activity == "restart-rotation":
+    if activity in {"restart-rotation", "hook-handoff"}:
         from omnigent.harnesses.claude_native.bridge import write_active_session_id
 
         (bridge_dir / "bridge.json").write_text('{"conversation_id": "conv_test"}')
-        write_active_session_id(bridge_dir, "conv_new")
+        if activity == "restart-rotation":
+            write_active_session_id(bridge_dir, "conv_new")
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("")
     monkeypatch.setattr(forwarder, "read_transcript_path", lambda _: transcript)
@@ -925,7 +928,16 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             delivered_poll_count = len(poll_times)
             transcript.write_text("delayed delivery\n")
         if len(delays) == 7 and turn_lease is not None:
+            delivered_at = now
+            delivered_poll_count = len(poll_times)
+            transcript.write_text("after held delivery\n")
             turn_lease.__exit__(None, None, None)
+        if len(delays) == 7 and activity == "wake-file":
+            forwarder.signal_forwarder_wake_file(bridge_dir)
+        if len(delays) == 7 and activity == "hook-handoff":
+            from omnigent.harnesses.claude_native.bridge import write_active_session_id
+
+            write_active_session_id(bridge_dir, "conv_new")
         if len(delays) == 7 and activity in {"wake-window", "restart-rotation"}:
             forwarder.wake_forwarder("conv_new" if activity == "restart-rotation" else "conv_test")
         if len(delays) == 7 and activity == "transcript":
@@ -973,12 +985,14 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
         )
     if activity == "held-turn":
         assert delays[:7] == [0.25] * 7
-        assert delays[-1] == 1.0
+        assert delays[-1] == 0.25
+        assert delivered_at is not None
+        assert poll_times[delivered_poll_count] - delivered_at <= 0.25
         return
     assert max(delays[:7]) > 0.25
     if activity == "btw-overlay":
         assert any(body["type"] == "external_btw_sidechat" for body in posted)
-    elif activity in {"clear-rotation", "fork-rotation", "restart-rotation"}:
+    elif activity in {"clear-rotation", "fork-rotation", "restart-rotation", "hook-handoff"}:
         assert delays[-1] == 0.25
     elif activity == "settled-child":
         assert delays[-1] == 1.0
@@ -1012,3 +1026,23 @@ async def test_forwarder_turn_lease_clears_after_crash(monkeypatch: pytest.Monke
             assert forwarder.forwarder_turn_active("conv_test")
             raise RuntimeError("crash")
     assert not forwarder.forwarder_turn_active("conv_test")
+
+
+@pytest.mark.asyncio
+async def test_wake_reaches_a_forwarder_that_has_not_seen_the_rotation_yet() -> None:
+    """A message for a just-rotated id wakes the sleeping forwarder of the old id."""
+    async with forwarder._register_forwarder_wake("conv_old") as event:
+        forwarder.wake_forwarder("conv_new")
+        assert event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_older_forwarder_stays_wakeable_after_a_newer_one_exits() -> None:
+    """Overlapping forwarders for one id: the newer exiting keeps the older registered."""
+    async with forwarder._register_forwarder_wake("conv_test") as older:
+        async with forwarder._register_forwarder_wake("conv_test") as newer:
+            forwarder.wake_forwarder("conv_test")
+            assert older.is_set() and newer.is_set()
+        older.clear()
+        forwarder.wake_forwarder("conv_test")
+        assert older.is_set()

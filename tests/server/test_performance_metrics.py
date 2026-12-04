@@ -1045,6 +1045,22 @@ async def test_recorder_failure_preserves_http_response_and_handler_error(
 
 
 @pytest.mark.asyncio
+async def test_recorder_failure_does_not_log_request_context(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent import perf_metrics
+
+    def fail(*args: object) -> None:
+        raise ValueError("secret-message")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+    with caplog.at_level(logging.DEBUG, logger="omnigent.perf_metrics"):
+        await client.get("/v1/sessions/conv_synthetic_secret/events")
+    assert not [record for record in caplog.records if record.name == "omnigent.perf_metrics"]
+
+
+@pytest.mark.asyncio
 async def test_disabled_recorder_is_not_called(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1052,11 +1068,36 @@ async def test_disabled_recorder_is_not_called(
 
     monkeypatch.setattr(perf_metrics.metrics, "enabled", False)
 
-    def fail(*args: object) -> None:
-        raise AssertionError("disabled recorder called")
+    calls: list[tuple[object, ...]] = []
 
-    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+    def spy(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(perf_metrics.metrics, "record", spy)
     assert (await client.get("/health")).status_code == 200
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_summary_includes_busiest_checkout_route(caplog: pytest.LogCaptureFixture) -> None:
+    from omnigent.perf_metrics import PerformanceMetrics, log_performance_summary
+
+    tracker = PerformanceMetrics(enabled=True)
+    for number in range(10):
+        tracker.record("db_checkout", f"route-{number}", 0.0)
+    for _ in range(100):
+        tracker.record("db_checkout", "busy-route", 0.0)
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        await log_performance_summary(tracker, sleep=sleep)
+    assert "busy-route" in caplog.text
 
 
 def test_metric_key_cardinality_is_bounded() -> None:

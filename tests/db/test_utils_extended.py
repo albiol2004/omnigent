@@ -821,7 +821,8 @@ def test_disabled_metrics_do_not_install_engine_listeners(
         engine.dispose()
 
 
-def test_recorder_error_logs_type_without_message(
+@pytest.mark.asyncio
+async def test_recorder_error_summary_counts_type_without_message(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from omnigent import perf_metrics
@@ -829,11 +830,66 @@ def test_recorder_error_logs_type_without_message(
     def fail() -> None:
         raise ValueError("secret-exception-token")
 
-    monkeypatch.setattr(perf_metrics, "_last_record_error", 0.0)
-    with caplog.at_level(logging.DEBUG):
+    import asyncio
+
+    monkeypatch.setattr(perf_metrics, "_recorder_errors", {})
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(asyncio.CancelledError):
         perf_metrics.safely_record(fail)
+        await perf_metrics.log_performance_summary(perf_metrics.PerformanceMetrics(), sleep=sleep)
     assert "ValueError" in caplog.text
+    assert "recorder_errors=1" in caplog.text
     assert "secret-exception-token" not in caplog.text
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_commit_preserves_caller_session_info(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from sqlalchemy import Column, Integer, MetaData, Table
+    from sqlalchemy.orm import Session, registry
+
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", enabled)
+    engine = _create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE perf_info_test (value INTEGER)"))
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test")
+    caller_value = object()
+
+    def check_info(session: Session, *_args: object) -> None:
+        assert session.info == {"_perf_commit_started": caller_value}
+
+    event.listen(Session, "before_flush", check_info)
+    try:
+        with managed("write") as session:
+            session.info["_perf_commit_started"] = caller_value
+            table = Table("perf_info_test", MetaData(), Column("value", Integer, primary_key=True))
+
+            class Row:
+                value: int
+
+            registry().map_imperatively(Row, table)
+            row = Row()
+            row.value = 1
+            session.add(row)
+        assert session.info == {"_perf_commit_started": caller_value}
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT count(*) FROM perf_info_test")).scalar_one() == 1
+            )
+    finally:
+        event.remove(Session, "before_flush", check_info)
+        engine.dispose()
 
 
 def test_shared_read_commit_is_attributed_to_request(

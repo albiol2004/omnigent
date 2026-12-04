@@ -827,6 +827,7 @@ def register_resource_routes(
     live_identity: dict[str, tuple[int, int, str, float]] = {}
     live_session_ids: dict[str, tuple[int, int, str, str, float, str]] = {}
     live_inflight: dict[tuple[str, int, int, str | None], asyncio.Task[dict[str, Any]]] = {}
+    live_last_served: dict[str, str] = {}
 
     @app.get("/v1/sessions/{session_id}/terminal-command/live")
     async def get_live_terminal_command(
@@ -884,6 +885,7 @@ def register_resource_routes(
             if pane_pid is None or pane_start is None:
                 live_identity.pop(session_id, None)
                 live_session_ids.pop(session_id, None)
+                live_last_served.pop(session_id, None)
                 return empty
             bridge_id = (
                 cached[2]
@@ -951,11 +953,12 @@ def register_resource_routes(
                 if resume != (session_id, claude_id) or active != session_id:
                     return empty
             args = (pane_pid, claude_id, offset, max_bytes, pane_start)
-            result = await asyncio.to_thread(
-                read_live_command,
-                *args,
-                **({"command_id": command_id} if command_id is not None else {}),
-            )
+            extra: dict[str, Any] = {}
+            if command_id is not None:
+                extra["command_id"] = command_id
+            elif session_id in live_last_served:
+                extra["last_served"] = live_last_served[session_id]
+            result = await asyncio.to_thread(read_live_command, *args, **extra)
             current_uuid = await asyncio.to_thread(read_claude_session_id, bridge_dir)
             if (
                 registry.get(session_id, "claude", "main") is not instance
@@ -967,7 +970,13 @@ def register_resource_routes(
             ):
                 live_identity.pop(session_id, None)
                 live_session_ids.pop(session_id, None)
+                live_last_served.pop(session_id, None)
                 return empty
+            if result.get("running") and result.get("command_id"):
+                live_last_served.pop(session_id, None)
+                live_last_served[session_id] = result["command_id"]
+                while len(live_last_served) > 256:
+                    live_last_served.pop(next(iter(live_last_served)))
             return result
 
         task = live_inflight.get(key)

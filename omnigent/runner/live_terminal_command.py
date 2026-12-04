@@ -172,8 +172,13 @@ def read_live_command(
     max_bytes: int,
     pane_start: int | None = None,
     command_id: str | None = None,
+    last_served: str | None = None,
 ) -> dict[str, Any]:
-    """Read one bounded chunk, leaving an incomplete UTF-8 suffix for the next poll."""
+    """Read one bounded chunk, leaving an incomplete UTF-8 suffix for the next poll.
+
+    Without ``command_id``, ``last_served`` is the command this session was last
+    given; a different winner restarts the read from the beginning (no record: keep offset).
+    """
     result: dict[str, Any] = {
         "supported": True,
         "running": False,
@@ -196,7 +201,9 @@ def read_live_command(
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 return result
-            reset = offset > info.st_size or (offset > 0 and command_id is None)
+            reset = offset > info.st_size or (
+                command_id is None and last_served not in (None, found_command_id)
+            )
             start = 0 if reset else offset
             data = os.pread(fd, max_bytes, start)
             decoder = codecs.getincrementaldecoder("utf-8")("replace")

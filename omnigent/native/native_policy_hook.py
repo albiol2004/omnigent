@@ -20,6 +20,7 @@ model sees it).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -27,7 +28,7 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TextIO, TypedDict
 
 import httpx
 
@@ -603,6 +604,10 @@ def post_evaluate_with_retry(
     read_timeout: float,
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
+    *,
+    send: Callable[[dict[str, object]], httpx.Response] | None = None,
+    stderr: TextIO | None = None,
+    elicitation_id: str | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
@@ -655,6 +660,11 @@ def post_evaluate_with_retry(
         normal failure handling (the caller fails closed). A poll the server
         held past the floor re-arms the one-shot, so a wait longer than the
         token lifetime survives every lapse.
+    :param send: Optional transport taking the request body and returning the
+        response (it may raise ``httpx`` errors), used instead of a fresh
+        ``httpx.Client`` POST to *url*, e.g. the session relay's own client.
+    :param stderr: Stream for the diagnostics; ``None`` is :data:`sys.stderr`.
+    :param elicitation_id: Re-attach id to stamp; ``None`` mints one.
     :returns: ``(response, error)`` — on success, ``(response, None)``; on
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
@@ -663,7 +673,9 @@ def post_evaluate_with_retry(
     # it so the server can re-park the SAME elicitation rather than opening
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
     # server-side by ``_EVALUATE_HOOK_ELICITATION_ID_RE``.
-    elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
+    err = sys.stderr if stderr is None else stderr
+    if elicitation_id is None:
+        elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
     request_body = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
     deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
@@ -675,8 +687,12 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            with httpx.Client(headers=headers, timeout=timeout) as client:
-                resp = client.post(url, json=request_body)
+            with contextlib.ExitStack() as stack:
+                if send is None:
+                    client = stack.enter_context(httpx.Client(headers=headers, timeout=timeout))
+                    resp = client.post(url, json=request_body)
+                else:
+                    resp = send(request_body)
                 if (
                     reauth is not None
                     and not reauthed
@@ -697,7 +713,7 @@ def post_evaluate_with_retry(
                         print(
                             f"omnigent {hook_label}: Omnigent auth expired "
                             "(login redirect/401); re-minted token and retrying",
-                            file=sys.stderr,
+                            file=err,
                         )
                         continue
                 # A login redirect we could not re-mint through (no reauth,
@@ -714,7 +730,7 @@ def post_evaluate_with_retry(
                     )
                     print(
                         f"omnigent {hook_label}: {last_error}; failing closed",
-                        file=sys.stderr,
+                        file=err,
                     )
                     return None, last_error
                 resp.raise_for_status()
@@ -733,13 +749,13 @@ def post_evaluate_with_retry(
                 )
                 print(
                     f"omnigent {hook_label}: Omnigent returned 429; retrying",
-                    file=sys.stderr,
+                    file=err,
                 )
             elif status < 500:
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}"
                     + (f": {body_preview}" if body_preview else ""),
-                    file=sys.stderr,
+                    file=err,
                 )
                 return None, last_error
             else:
@@ -753,13 +769,13 @@ def post_evaluate_with_retry(
                         if held_poll_severed
                         else "; retrying"
                     ),
-                    file=sys.stderr,
+                    file=err,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error = f"connection error: {exc}"
             print(
                 f"omnigent {hook_label}: Omnigent request failed; retrying: {exc}",
-                file=sys.stderr,
+                file=err,
             )
         except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
@@ -773,12 +789,12 @@ def post_evaluate_with_retry(
             if not held_poll_severed:
                 print(
                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
-                    file=sys.stderr,
+                    file=err,
                 )
                 return None, last_error
             print(
                 f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
-                file=sys.stderr,
+                file=err,
             )
         if held_poll_severed:
             # The re-park mechanism working as intended, not a transient fault:
@@ -792,7 +808,7 @@ def post_evaluate_with_retry(
         if time.monotonic() + retry_delay_s >= deadline:
             print(
                 f"omnigent {hook_label}: retry budget exhausted",
-                file=sys.stderr,
+                file=err,
             )
             return None, f"retry budget exhausted (last error: {last_error})"
         # Two-step backoff; not worth a retry library in this dependency-light hook.

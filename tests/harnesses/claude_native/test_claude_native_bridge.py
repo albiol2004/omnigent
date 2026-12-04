@@ -15063,8 +15063,13 @@ class _ScriptedPolicyClient:
         exception is raised, and ``None`` raises a connection failure.
     """
 
-    def __init__(self, *steps: dict[str, object] | int | BaseException | None) -> None:
+    def __init__(
+        self,
+        *steps: dict[str, object] | int | BaseException | None,
+        on_post: Callable[[int], None] | None = None,
+    ) -> None:
         self.steps = list(steps)
+        self.on_post = on_post
         self.calls = 0
         self.bodies: list[dict[str, object] | None] = []
         self.urls: list[str] = []
@@ -15082,15 +15087,20 @@ class _ScriptedPolicyClient:
         self.bodies.append(json)
         step = self.steps[min(self.calls, len(self.steps) - 1)]
         self.calls += 1
+        if self.on_post is not None:
+            self.on_post(self.calls)
         if step is None:
             raise ConnectionError("scripted transport failure")
         if isinstance(step, BaseException):
             raise step
+        request = httpx.Request("POST", "http://omnigent.invalid" + url)
         if isinstance(step, int):
-            return SimpleNamespace(status_code=step, content=b"", headers={})
-        raw = _json.dumps(step).encode("utf-8")
-        return SimpleNamespace(
-            status_code=200, content=raw, headers={"Content-Type": "application/json"}
+            return httpx.Response(step, content=b"", request=request)
+        return httpx.Response(
+            200,
+            content=_json.dumps(step).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            request=request,
         )
 
 
@@ -17131,7 +17141,9 @@ async def test_codex_policy_relay_uses_codex_context(
         body = await asyncio.to_thread(
             _relay_request_raw, bridge_dir, "/hook/codex/evaluate-policy", _PRE_TOOL_USE_PAYLOAD
         )
-        assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        frame, _, output = body.partition("\n")
+        assert frame == "omnigent-hook-v1 0 0"
+        assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == "deny"
         assert client.bodies[0]["event"]["context"]["harness"] == "codex-native"
     finally:
         relay.close()
@@ -17303,4 +17315,250 @@ async def test_codex_command_falls_back_to_python(
         if failure == "timeout":
             assert "--max-time 1" in marker.read_text()
     finally:
+        relay.close()
+
+
+def _write_codex_state(bridge_dir: Path, session_id: str = "conv_hook_eval") -> None:
+    """Point the bridge directory's Codex state at *session_id*."""
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id=session_id,
+            socket_path="socket",
+            thread_id="thread",
+            codex_home=str(bridge_dir),
+        ),
+    )
+
+
+def _codex_python_hook(tmp_path: Path, bridge_dir: Path) -> str:
+    """Write a stand-in Python executable that runs the hook with retry back-off disabled."""
+    script = (
+        "import sys;"
+        "import omnigent.native.native_policy_hook as m;"
+        "m._EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 0.0;"
+        "from omnigent.harnesses.codex_native import hook;"
+        f"sys.exit(hook.main(['evaluate-policy', '--bridge-dir', {str(bridge_dir)!r}]))"
+    )
+    wrapper = tmp_path / "python-hook"
+    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(script)}\n")
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+async def _run_codex_hook(command: str, stdin: bytes) -> subprocess.CompletedProcess[bytes]:
+    """Run a rendered hook command as Codex would."""
+    return await asyncio.to_thread(
+        subprocess.run, ["/bin/sh", "-c", command], input=stdin, capture_output=True, timeout=60
+    )
+
+
+def _hook_scratch_files(bridge_dir: Path) -> list[str]:
+    """List the temp files a hook run leaves in the bridge directory."""
+    return sorted(
+        path.name
+        for path in bridge_dir.iterdir()
+        if path.name.startswith((".policy-hook.", ".policy-hook-id."))
+    )
+
+
+@contextmanager
+def _fake_relay(status: int, body: bytes) -> Iterator[str]:
+    """Serve one fixed answer to every POST; yields the relay URL."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+_DENY_VERDICT = {"result": "POLICY_ACTION_DENY", "reason": "policy"}
+_PRE_TOOL_USE_BYTES = json.dumps(_PRE_TOOL_USE_PAYLOAD).encode("utf-8")
+
+
+def _codex_outcome(result: subprocess.CompletedProcess[bytes]) -> tuple[bytes, bytes, int]:
+    """Return what the hook emitted: stdout, stderr and exit code."""
+    return result.stdout, result.stderr, result.returncode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (204, b""),
+        (302, b""),
+        (200, b""),
+        (200, b"{}"),
+        (200, b"omnigent-hook-v1 0\n"),
+        (200, b"omnigent-hook-v1 x 0\n"),
+        (200, b"\x00\xffgarbage"),
+    ],
+)
+async def test_codex_command_runs_python_on_invalid_relay_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> None:
+    """An answer that is not the framed result must not replace the Python hook's decision."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    client = _ScriptedPolicyClient(_DENY_VERDICT)
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _write_codex_state(bridge_dir)
+    python = _codex_python_hook(tmp_path, bridge_dir)
+    try:
+        direct = await _run_codex_hook(shlex.quote(python), _PRE_TOOL_USE_BYTES)
+        with _fake_relay(status, body) as url:
+            (bridge_dir / "tool_relay.env").write_text(
+                f"OMNIGENT_RELAY_URL='{url}'\nOMNIGENT_RELAY_TOKEN='unused'\n"
+            )
+            relayed = await _run_codex_hook(
+                _codex_policy_hook_command(bridge_dir, python), _PRE_TOOL_USE_BYTES
+            )
+        assert b'"permissionDecision": "deny"' in direct.stdout
+        assert _codex_outcome(relayed) == _codex_outcome(direct)
+        assert _hook_scratch_files(bridge_dir) == []
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stdin",
+    [b"{\n\n", b"\xef\xbb\xbf" + _PRE_TOOL_USE_BYTES, _PRE_TOOL_USE_BYTES + b"\x00", b"[]"],
+    ids=["truncated", "bom", "trailing_nul", "array"],
+)
+async def test_codex_command_reports_malformed_input_like_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdin: bytes
+) -> None:
+    """Input the Python hook rejects gets its diagnostics and exit code, not a relay decision."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    client = _ScriptedPolicyClient(_DENY_VERDICT)
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _write_codex_state(bridge_dir)
+    python = _codex_python_hook(tmp_path, bridge_dir)
+    try:
+        direct = await _run_codex_hook(shlex.quote(python), stdin)
+        relayed = await _run_codex_hook(_codex_policy_hook_command(bridge_dir, python), stdin)
+        assert direct.stderr, "Python reports the malformed input"
+        assert _codex_outcome(relayed) == _codex_outcome(direct)
+        assert client.calls == 0
+        assert _hook_scratch_files(bridge_dir) == []
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_command_matches_python_after_upstream_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient upstream 503 gives the relayed hook the Python hook's retry diagnostics."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    monkeypatch.setattr(
+        "omnigent.native.native_policy_hook._EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.0
+    )
+    client = _ScriptedPolicyClient(503, _DENY_VERDICT, 503, _DENY_VERDICT)
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _write_codex_state(bridge_dir)
+    python = _codex_python_hook(tmp_path, bridge_dir)
+    try:
+        direct = await _run_codex_hook(shlex.quote(python), _PRE_TOOL_USE_BYTES)
+        relayed = await _run_codex_hook(
+            _codex_policy_hook_command(bridge_dir, python), _PRE_TOOL_USE_BYTES
+        )
+        assert b"returned 503; retrying" in direct.stderr
+        assert _codex_outcome(relayed) == _codex_outcome(direct)
+        assert client.calls == 4
+        assert _hook_scratch_files(bridge_dir) == []
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_command_decides_for_the_current_session_after_a_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An allow for the session a call started on must not outlive a switch to another."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    bridge_holder: list[Path] = []
+
+    def switch_session(call: int) -> None:
+        if call == 1:
+            _write_codex_state(bridge_holder[0], "conv_other")
+
+    client = _ScriptedPolicyClient(
+        {"result": "POLICY_ACTION_ALLOW"}, _DENY_VERDICT, on_post=switch_session
+    )
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    bridge_holder.append(bridge_dir)
+    _write_codex_state(bridge_dir)
+    try:
+        relayed = await _run_codex_hook(
+            _codex_policy_hook_command(bridge_dir, _codex_python_hook(tmp_path, bridge_dir)),
+            _PRE_TOOL_USE_BYTES,
+        )
+        assert b'"permissionDecision": "deny"' in relayed.stdout
+        assert client.calls == 2
+        # The fallback re-attaches to what the relay may have parked.
+        first, second = (body["_omnigent_elicitation_id"] for body in client.bodies)
+        assert first == second
+        assert _hook_scratch_files(bridge_dir) == []
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_command_runs_python_when_the_bridge_dir_is_unwritable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nowhere to spool the input, the hook is the Python hook, with no relay call."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    client = _ScriptedPolicyClient(_DENY_VERDICT)
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _write_codex_state(bridge_dir)
+    python = _codex_python_hook(tmp_path, bridge_dir)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl_marker = tmp_path / "curl-used"
+    curl = fake_bin / "curl"
+    curl.write_text(f"#!/bin/sh\nprintf used > {curl_marker}\nexit 7\n")
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    try:
+        bridge_dir.chmod(0o500)
+        direct = await _run_codex_hook(shlex.quote(python), _PRE_TOOL_USE_BYTES)
+        relayed = await _run_codex_hook(
+            _codex_policy_hook_command(bridge_dir, python), _PRE_TOOL_USE_BYTES
+        )
+        assert b'"permissionDecision": "deny"' in direct.stdout
+        assert (relayed.stdout, relayed.returncode) == (direct.stdout, direct.returncode)
+        # Only mktemp's own complaint precedes the Python hook's diagnostics.
+        mktemp_note, _, python_stderr = relayed.stderr.partition(b"\n")
+        assert mktemp_note.startswith(b"mktemp:")
+        assert python_stderr.splitlines()[0] == direct.stderr.splitlines()[0]
+        assert not curl_marker.exists()
+    finally:
+        bridge_dir.chmod(0o700)
         relay.close()

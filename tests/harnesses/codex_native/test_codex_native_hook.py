@@ -610,6 +610,8 @@ def test_answer_for_a_switched_session_opens_no_window(
     read_state = codex_bridge.read_bridge_state
 
     def read_then_switch(path: Path) -> CodexNativeBridgeState | None:
+        # Switch once: write_bridge_state reads the state itself.
+        monkeypatch.setattr(codex_bridge, "read_bridge_state", read_state)
         state = read_state(path)
         write_bridge_state(
             path,

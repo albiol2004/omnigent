@@ -12,14 +12,24 @@ the Omnigent policy schema is shared with the Claude-native hook via
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
+import io
 import json
+import os
+import re
+import secrets
 import sys
 import time
 import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import httpx
+
     from omnigent.harnesses.codex_native.app_server import CodexAppServerClient
 
 # Budget for the policy evaluation POST. Normally a quick
@@ -30,6 +40,10 @@ if TYPE_CHECKING:
 # ``ask_timeout``. Kept in lockstep with the Claude-native hook's
 # ``_EVALUATE_POLICY_TIMEOUT_S``.
 _EVALUATE_POLICY_TIMEOUT_S = 86400.0
+
+# First token of a relay response the shell hook command accepts.
+HOOK_FRAME_TAG = "omnigent-hook-v1"
+_ELICITATION_ID_RE = re.compile(r"elicit_evaluate_[0-9a-f]{32}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -95,17 +109,127 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     :returns: Process exit code. Always ``0``.
     """
     args = _parse_evaluate_policy_args(argv)
-    raw = sys.stdin.read()
+    result = evaluate_policy_hook(sys.stdin.read(), Path(args.bridge_dir))
+    assert result is not None  # only a relay evaluation can be refused
+    sys.stderr.write(result.stderr)
+    sys.stdout.write(result.stdout)
+    return result.exit_code
+
+
+@dataclass(frozen=True)
+class PolicyHookResult:
+    """
+    What one ``evaluate-policy`` hook run emits.
+
+    :param stdout: Hook output JSON, e.g. ``'{"hookSpecificOutput": {...}}'``,
+        or ``""`` for "no opinion".
+    :param stderr: Diagnostics, e.g. ``"omnigent codex evaluate-policy hook: ..."``.
+    :param exit_code: Process exit code, e.g. ``0``.
+    """
+
+    stdout: str
+    stderr: str
+    exit_code: int
+
+    def frame(self) -> bytes:
+        """
+        Encode the result for the shell hook command's relay protocol.
+
+        :returns: ``omnigent-hook-v1 <exit_code> <stderr_bytes>\\n``, then the
+            stderr bytes, then the stdout bytes.
+        """
+        err = self.stderr.encode("utf-8", "replace")
+        return (
+            f"{HOOK_FRAME_TAG} {self.exit_code} {len(err)}\n".encode()
+            + err
+            + self.stdout.encode("utf-8", "replace")
+        )
+
+
+def parse_hook_payload(raw: str) -> tuple[dict[str, Any] | None, str]:
+    """
+    Parse the hook's stdin the way the Python hook does.
+
+    :param raw: Hook stdin text, e.g. ``'{"hook_event_name": "PreToolUse"}'``.
+    :returns: ``(payload, "")``, or ``(None, diagnostic)`` when it is not a JSON
+        object.
+    """
     try:
         payload = json.loads(raw or "{}")
     except json.JSONDecodeError as exc:
-        print(f"omnigent codex evaluate-policy hook: malformed JSON: {exc}", file=sys.stderr)
-        return 0
+        return None, f"omnigent codex evaluate-policy hook: malformed JSON: {exc}\n"
     if not isinstance(payload, dict):
-        print("omnigent codex evaluate-policy hook: expected JSON object", file=sys.stderr)
-        return 0
+        return None, "omnigent codex evaluate-policy hook: expected JSON object\n"
+    return payload, ""
 
-    bridge_dir = Path(args.bridge_dir)
+
+def _handoff_path(bridge_dir: Path, raw: str) -> Path:
+    """Return the file that hands one hook input's elicitation id to a fallback run."""
+    digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return bridge_dir / f".policy-hook-id.{digest}"
+
+
+def _read_handoff_id(path: Path) -> str | None:
+    """Return an elicitation id a relay evaluation left for this input, if still fresh."""
+    try:
+        if time.time() - path.stat().st_mtime > _EVALUATE_POLICY_TIMEOUT_S:
+            return None
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if _ELICITATION_ID_RE.fullmatch(value) else None
+
+
+def _write_handoff_id(path: Path, elicitation_id: str) -> None:
+    """Leave *elicitation_id* for a fallback hook run on the same input; best effort."""
+    with contextlib.suppress(OSError):
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(elicitation_id)
+
+
+def evaluate_policy_hook(
+    raw: str,
+    bridge_dir: Path,
+    *,
+    relay_session_id: str | None = None,
+    relay_send: Callable[[dict[str, object]], httpx.Response] | None = None,
+) -> PolicyHookResult | None:
+    """
+    Evaluate one Codex hook input against Omnigent policies.
+
+    The one implementation behind both the hook process and the session
+    relay, so the decision, the diagnostics and the exit code cannot differ.
+    The relay passes *relay_session_id* and *relay_send*; it gets ``None``
+    instead of a result whenever the hook process should decide: the input
+    is not a JSON object, the bridge state is missing or belongs to another
+    session, or the session or allow-cache generation changed while the
+    evaluation was in flight.
+
+    A relay evaluation leaves its elicitation id in the bridge directory
+    until it completes, so a hook process that takes over re-attaches to
+    an ASK the relay already parked rather than raising a second card.
+
+    :param raw: Hook stdin text.
+    :param bridge_dir: Native Codex bridge directory.
+    :param relay_session_id: Session the relay serves, e.g. ``"conv_abc"``.
+    :param relay_send: Relay transport for the evaluate request.
+    :returns: The hook's output, or ``None`` as described above.
+    """
+    relayed = relay_send is not None
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    def finish() -> PolicyHookResult:
+        return PolicyHookResult(stdout.getvalue(), stderr.getvalue(), 0)
+
+    payload, problem = parse_hook_payload(raw)
+    if payload is None:
+        if relayed:
+            return None
+        stderr.write(problem)
+        return finish()
+
     from omnigent.native import policy_allow_cache
 
     hook_event = payload.get("hook_event_name", "")
@@ -128,13 +252,15 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     cache_generation = policy_allow_cache.generation(bridge_dir)
     state = read_bridge_state(bridge_dir)
     if state is None:
-        return 0
+        return None if relayed else finish()
     session_id = state.session_id
+    if relayed and session_id != relay_session_id:
+        return None
 
     eval_request = hook_payload_to_evaluation_request(hook_event, payload)
     if eval_request is None:
         # Unrecognized hook event or an mcp__omnigent__* tool (relay-enforced).
-        return 0
+        return finish()
 
     # Stamp the live model from this session's config.toml (what an in-TUI
     # ``/model`` writes) onto the request so the cost-budget gate evaluates
@@ -145,70 +271,100 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     if model:
         context["model"] = model
 
-    def _fail_closed(detail: str | None = None) -> int:
+    def _fail_closed(detail: str | None = None) -> PolicyHookResult:
         out = fail_ask_hook_output(hook_event, detail)
         if out is not None:
-            sys.stdout.write(json.dumps(out))
-        return 0
+            stdout.write(json.dumps(out))
+        return finish()
 
     # Prefer the relay (non-expiring local token); fall back to direct server
     # call when the relay isn't up yet (first-call race) or not configured.
-    relay = read_relay_policy_config(bridge_dir)
-    if relay:
+    relay = None if relayed else read_relay_policy_config(bridge_dir)
+    reauth = None
+    url = ""
+    headers: dict[str, str] = {}
+    if relayed:
+        pass  # the relay's own client carries the request
+    elif relay:
         relay_url, relay_token, _sid = relay
         url = relay_policy_evaluate_url(relay_url)
-        headers: dict[str, str] = {
+        headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {relay_token}",
         }
-        reauth = None
     else:
         config = read_policy_hook_config(bridge_dir)
         if config is None:
-            return 0
+            return finish()
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return finish()
         raw_headers = config.get("ap_auth_headers")
-        headers = {}
         if isinstance(raw_headers, dict):
             headers = {str(k): str(v) for k, v in raw_headers.items()}
         session_component = urllib.parse.quote(session_id, safe="")
         url = f"{ap_server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
         reauth = policy_hook_reauth(ap_server_url, headers)
 
+    handoff = _handoff_path(bridge_dir, raw)
+    elicitation_id = _read_handoff_id(handoff)
+    if relayed:
+        elicitation_id = elicitation_id or f"elicit_evaluate_{secrets.token_hex(16)}"
+        _write_handoff_id(handoff, elicitation_id)
+
     requested_at = time.time()
-    resp, api_error = post_evaluate_with_retry(
-        url,
-        headers,
-        eval_request,
-        _EVALUATE_POLICY_TIMEOUT_S,
-        "codex evaluate-policy hook",
-        reauth=reauth,
-    )
-    if resp is None:
-        return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
-    if not resp.content:
-        print("omnigent codex evaluate-policy hook: empty Omnigent response", file=sys.stderr)
-        return _fail_closed()
-
     try:
-        eval_response = resp.json()
-    except json.JSONDecodeError:
-        print(
-            "omnigent codex evaluate-policy hook: malformed Omnigent response",
-            file=sys.stderr,
+        resp, api_error = post_evaluate_with_retry(
+            url,
+            headers,
+            eval_request,
+            _EVALUATE_POLICY_TIMEOUT_S,
+            "codex evaluate-policy hook",
+            reauth=reauth,
+            send=relay_send,
+            stderr=stderr,
+            elicitation_id=elicitation_id,
         )
-        return _fail_closed()
-
-    # Through the relay the server evaluated the relay's session, which can
-    # trail a session switch.
-    if relay is None or relay[2] == session_id:
-        policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
-    hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
-    if hook_output is not None:
-        sys.stdout.write(json.dumps(hook_output))
-    return 0
+    finally:
+        if not relayed:
+            with contextlib.suppress(OSError):
+                handoff.unlink()
+    if relayed:
+        # The relay's session can change under a slow evaluation (an ASK parks
+        # for a human); the new session needs its own decision.
+        current = read_bridge_state(bridge_dir)
+        if (
+            current is None
+            or current.session_id != relay_session_id
+            or policy_allow_cache.generation(bridge_dir) != cache_generation
+        ):
+            return None
+    if resp is None:
+        result = _fail_closed(api_error or (reauth.failure_reason if reauth else None))
+    elif not resp.content:
+        stderr.write("omnigent codex evaluate-policy hook: empty Omnigent response\n")
+        result = _fail_closed()
+    else:
+        try:
+            eval_response = resp.json()
+        except json.JSONDecodeError:
+            stderr.write("omnigent codex evaluate-policy hook: malformed Omnigent response\n")
+            result = _fail_closed()
+        else:
+            # Through the relay the server evaluated the relay's session, which
+            # can trail a session switch.
+            if relayed or relay is None or relay[2] == session_id:
+                policy_allow_cache.record(
+                    bridge_dir, cache_generation, eval_response, requested_at
+                )
+            hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
+            if hook_output is not None:
+                stdout.write(json.dumps(hook_output))
+            result = finish()
+    if relayed:
+        with contextlib.suppress(OSError):
+            handoff.unlink()
+    return result
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

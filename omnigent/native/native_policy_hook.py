@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from functools import partial
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TextIO, TypedDict
 from urllib.parse import urlsplit
 
 import anyio
@@ -729,6 +729,10 @@ def post_evaluate_with_retry(
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
     absolute_deadline: float | None = None,
+    *,
+    send: Callable[[dict[str, object]], httpx.Response] | None = None,
+    stderr: TextIO | None = None,
+    elicitation_id: str | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
@@ -783,6 +787,11 @@ def post_evaluate_with_retry(
         held past the floor re-arms the one-shot, so a wait longer than the
         token lifetime survives every lapse.
     :param absolute_deadline: Monotonic harness deadline, never reset by a healthy hold.
+    :param send: Optional transport taking the request body and returning the
+        response (it may raise ``httpx`` errors), used instead of a fresh
+        ``httpx.Client`` POST to *url*, e.g. the session relay's own client.
+    :param stderr: Stream for the diagnostics; ``None`` is :data:`sys.stderr`.
+    :param elicitation_id: Re-attach id to stamp; ``None`` mints one.
     :returns: ``(response, error)`` — on success, ``(response, None)``; on
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
@@ -791,7 +800,9 @@ def post_evaluate_with_retry(
     # it so the server can re-park the SAME elicitation rather than opening
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
     # server-side by ``_EVALUATE_HOOK_ELICITATION_ID_RE``.
-    elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
+    err = sys.stderr if stderr is None else stderr
+    if elicitation_id is None:
+        elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
     request_body = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
     deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
@@ -817,9 +828,12 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            resp = _post_evaluate_request(
-                url, headers, request_body, timeout, trust_env, absolute_deadline
-            )
+            if send is None:
+                resp = _post_evaluate_request(
+                    url, headers, request_body, timeout, trust_env, absolute_deadline
+                )
+            else:
+                resp = send(request_body)
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return None, "hook deadline exhausted"
             if reauth is not None and not reauthed and _is_login_redirect_or_unauthorized(resp):
@@ -838,7 +852,7 @@ def post_evaluate_with_retry(
                     print(
                         f"omnigent {hook_label}: Omnigent auth expired "
                         "(login redirect/401); re-minted token and retrying",
-                        file=sys.stderr,
+                        file=err,
                     )
                     continue
             # A login redirect we could not re-mint through (no reauth,
@@ -854,7 +868,7 @@ def post_evaluate_with_retry(
                 )
                 print(
                     f"omnigent {hook_label}: {last_error}; failing closed",
-                    file=sys.stderr,
+                    file=err,
                 )
                 return None, last_error
             resp.raise_for_status()
@@ -875,13 +889,13 @@ def post_evaluate_with_retry(
                 )
                 print(
                     f"omnigent {hook_label}: Omnigent returned 429; retrying",
-                    file=sys.stderr,
+                    file=err,
                 )
             elif status < 500 and status != 499:
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}"
                     + (f": {body_preview}" if body_preview else ""),
-                    file=sys.stderr,
+                    file=err,
                 )
                 return None, last_error
             else:
@@ -895,13 +909,13 @@ def post_evaluate_with_retry(
                         if held_poll_severed
                         else "; retrying"
                     ),
-                    file=sys.stderr,
+                    file=err,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error = f"connection error: {exc}"
             print(
                 f"omnigent {hook_label}: Omnigent request failed; retrying: {exc}",
-                file=sys.stderr,
+                file=err,
             )
         except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
@@ -913,17 +927,17 @@ def post_evaluate_with_retry(
             if held_poll_severed:
                 print(
                     f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
-                    file=sys.stderr,
+                    file=err,
                 )
             elif isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
                 print(
                     f"omnigent {hook_label}: Omnigent connection dropped; retrying: {exc}",
-                    file=sys.stderr,
+                    file=err,
                 )
             else:
                 print(
                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
-                    file=sys.stderr,
+                    file=err,
                 )
                 return None, last_error
         if held_poll_severed:
@@ -938,7 +952,7 @@ def post_evaluate_with_retry(
         if time.monotonic() + retry_delay_s >= retry_by:
             print(
                 f"omnigent {hook_label}: retry budget exhausted",
-                file=sys.stderr,
+                file=err,
             )
             return None, f"retry budget exhausted (last error: {last_error})"
         # Two-step backoff; not worth a retry library in this dependency-light hook.

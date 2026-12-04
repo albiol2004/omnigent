@@ -3666,7 +3666,8 @@ async def test_events_codex_native_stop_after_completed_turn_is_noop_not_503(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_stage", ["response_error", "connect", "request", "close"])
-@pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
+# Upstream routes stop through interrupt; this branch hard-stops the pane instead.
+@pytest.mark.parametrize("event_type", ["interrupt"])
 async def test_events_codex_native_interrupt_genuine_app_server_error_still_503(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

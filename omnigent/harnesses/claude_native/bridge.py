@@ -8199,6 +8199,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/codex/evaluate-policy",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -8231,6 +8232,9 @@ def _tool_relay_handler_factory(
                 return
             if self.path == "/hook/claude/evaluate-policy":
                 self._handle_hook_evaluate(payload)
+                return
+            if self.path == "/hook/codex/evaluate-policy":
+                self._handle_codex_hook_evaluate(payload)
                 return
             if self.path == "/hook/claude/event":
                 self._handle_claude_hook(payload)
@@ -8294,6 +8298,58 @@ def _tool_relay_handler_factory(
             self.end_headers()
             if raw:
                 self.wfile.write(raw)
+
+        def _handle_codex_hook_evaluate(self, payload: _JsonObject) -> None:
+            """Evaluate a Codex hook, deferring failures to its Python fallback."""
+            from omnigent.harnesses.codex_native.bridge import (
+                read_bridge_state,
+                read_codex_config_model,
+            )
+            from omnigent.native.native_policy_hook import (
+                evaluation_response_to_hook_output,
+                hook_payload_to_evaluation_request,
+            )
+
+            if bridge_dir is None or policy_client is None or session_id is None:
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            generation = policy_allow_cache.generation(bridge_dir)
+            state = read_bridge_state(bridge_dir)
+            if state is None or state.session_id != session_id:
+                self.send_error(HTTPStatus.CONFLICT)
+                return
+            raw_event = payload.get("hook_event_name", "")
+            event = raw_event if isinstance(raw_event, str) else ""
+            request = hook_payload_to_evaluation_request(event, payload)
+            if request is None:
+                self._respond_hook_output(None)
+                return
+            context = request["event"]["context"]
+            context["harness"] = "codex-native"
+            model = read_codex_config_model(bridge_dir)
+            if model:
+                context["model"] = model
+            requested_at = time.time()
+            url = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/policies/evaluate"
+            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=request), loop)
+            try:
+                response = future.result(timeout=86400.0)
+                verdict = json.loads(response.content)
+                if (
+                    response.status_code != HTTPStatus.OK
+                    or not isinstance(verdict, dict)
+                    or not verdict.get("result")
+                ):
+                    raise ValueError("Invalid policy response")
+            except Exception:  # noqa: BLE001 — Python fallback handles failures
+                self.send_error(HTTPStatus.BAD_GATEWAY)
+                return
+            finally:
+                future.cancel()
+            current = read_bridge_state(bridge_dir)
+            if current is not None and current.session_id == session_id:
+                policy_allow_cache.record(bridge_dir, generation, verdict, requested_at)
+            self._respond_hook_output(evaluation_response_to_hook_output(event, verdict))
 
         def _handle_hook_evaluate(self, payload: _JsonObject) -> None:
             """Serve one Claude policy hook event end to end.

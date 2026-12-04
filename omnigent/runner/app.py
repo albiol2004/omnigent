@@ -70,7 +70,7 @@ from omnigent.harness_plugins import (
     spawn_env_builders,
 )
 from omnigent.llms.errors import detect_request_size_overflow
-from omnigent.native.failure_telemetry import failure_log_attributes
+from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
@@ -498,6 +498,12 @@ _SESSION_STREAM_HEARTBEAT_S = 15.0
 # that died on its own leaves the harness parked on a readiness wait, so the
 # wait is bounded and the stream failure is then attributed to the exit.
 _TERMINAL_EXIT_RELEASE_GRACE_S = 2.0
+# A pane Omnigent closed itself (a delivery timeout) has its turn's own error
+# on the way; releasing the harness before it lands severs the stream carrying
+# it, so the wait is longer. The pane is already gone, so nothing else waits.
+_EXPECTED_CLOSE_RELEASE_GRACE_S = 15.0
+# Display names for the terminals whose exits the runner describes to people.
+_TERMINAL_DISPLAY_NAMES = {"claude": "Claude Code"}
 
 # Banner printed by Claude Code on a voluntary /exit or /quit (exit 0).
 # The pane activity from printing it can flip the idle memo back to "running"
@@ -1240,6 +1246,7 @@ def create_runner_app(
     process_manager: HarnessProcessManager | None = None,
     spec_resolver: SpecResolver | None = None,
     server_client: httpx.AsyncClient,
+    mcp_reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     terminal_registry: TerminalRegistry | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     runner_workspace: Path | None = None,
@@ -1262,6 +1269,8 @@ def create_runner_app(
         elicitation/approval forwarding.
         In-process: pointed at the Omnigent ASGI app.
         Out-of-process: pointed at the server's HTTP URL.
+    :param mcp_reattach_client_factory: Open an independently owned server client
+        after a tunnel reconnect, preserving server authentication and routing.
     :param terminal_registry: TerminalRegistry instance for
         runner-local terminal tool dispatch (Phase 2).
         ``None`` → terminal tools relay upstream.
@@ -1528,7 +1537,7 @@ def create_runner_app(
     # subprocess. The release closes the httpx client an in-flight
     # ``proxy_stream`` is reading, which surfaces there as a transport error;
     # the stream's failure handler consumes the record to report the exit.
-    _required_terminal_exit_errors: dict[str, dict[str, str]] = {}
+    _required_terminal_exit_errors: dict[str, dict[str, Any]] = {}
     app.state.required_terminal_exit_errors = _required_terminal_exit_errors
     _clean_terminal_exit_responses: dict[str, str | None] = {}
     # Monotonic epoch stamped at each turn bind; lets recovery detect a replacement that ran
@@ -1833,10 +1842,12 @@ def create_runner_app(
         session_id: str,
         status: str,
         blocked_on: str | None = None,
+        *,
+        failure_detail: str | None = None,
     ) -> None:
         event: dict[str, object] = {"type": "session.status", "status": status}
         if status == "failed":
-            # Structured status has no provider detail when its terminal hook is lost.
+            # A lost terminal hook may still leave a cause in the program-status report.
             event["error"] = {
                 "code": "native_failure_detail_unavailable",
                 "message": (
@@ -1844,11 +1855,33 @@ def create_runner_app(
                     "arrive. Open the terminal to inspect the error before retrying."
                 ),
             }
+            if failure_detail:
+                from omnigent.harnesses.claude_native.failure_telemetry import (
+                    claude_failure_context,
+                )
+
+                raw_context: dict[str, object] = {
+                    **claude_failure_context({}, error_text=failure_detail),
+                    "failure_source": "claude_program_status",
+                    "detail_source": "program_status_error",
+                }
+                # An API error envelope decodes to its cause; the raw report is only the fallback.
+                raw_context.setdefault("native_error_message", failure_detail)
+                context = normalize_failure_context(raw_context)
+                detail = context.get("native_error_message")
+                if isinstance(detail, str):
+                    event["error"] = {"code": "native_turn_error", "message": detail}
+                    event["failure_context"] = context
         if blocked_on is not None:
             event["blocked_on"] = blocked_on
         _publish_event(session_id, event)
 
     resource_registry.set_session_status_publisher(_publish_session_status)
+    resource_registry.set_session_failure_publisher(
+        lambda session_id, detail: _publish_session_status(
+            session_id, "failed", failure_detail=detail
+        )
+    )
 
     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
         if event.command is None:
@@ -1902,9 +1935,30 @@ def create_runner_app(
             )
         return "\n".join(parts)
 
+    def _build_delivery_timeout_error(event: TerminalExitEvent) -> dict[str, Any]:
+        """Build the failure for a pane the delivery timeout closed.
+
+        Stands in for the turn's own readiness error when releasing the harness
+        severs its stream first. The executor reports that error as a
+        ``RuntimeError`` with ``undelivered`` set, since nothing reached the
+        pane; the same shape keeps both readings of one failure together and
+        lets the server keep the queued message.
+
+        :param event: The exit of the pane Omnigent closed.
+        """
+        terminal = _TERMINAL_DISPLAY_NAMES.get(event.terminal_name, event.terminal_name)
+        message = (
+            f"{terminal} terminal did not become ready before the message delivery timed "
+            "out, so Omnigent closed it and the message was not delivered. Relaunch the "
+            "terminal to continue this conversation."
+        )
+        if event.last_output:
+            message = f"{message}\n\nLast captured terminal output:\n{event.last_output}"
+        return {"code": "RuntimeError", "message": message, "undelivered": True}
+
     def _build_required_terminal_error(
         event: TerminalExitEvent, diagnosis: FailureDiagnosis | None
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """Build the structured ``session.status`` error for a required-terminal exit.
 
         Always carries ``code`` + a fully-composed ``message`` (back-compat: the
@@ -1916,7 +1970,7 @@ def create_runner_app(
         :param diagnosis: The exit's :func:`classify_terminal_failure` result.
         """
         message = _format_required_terminal_exit_output(event, diagnosis)
-        error: dict[str, str] = {"code": "required_terminal_exited", "message": message}
+        error: dict[str, Any] = {"code": "required_terminal_exited", "message": message}
         if diagnosis is not None:
             error["title"] = diagnosis.title
             error["cause"] = diagnosis.cause
@@ -1967,7 +2021,9 @@ def create_runner_app(
             message = f"{message}\n\nLast captured terminal output:\n{pane}"
         return message
 
-    def _release_required_terminal_session(session_id: str) -> None:
+    def _release_required_terminal_session(
+        session_id: str, *, grace_s: float = _TERMINAL_EXIT_RELEASE_GRACE_S
+    ) -> None:
         if process_manager is None:
             return
 
@@ -1975,7 +2031,7 @@ def create_runner_app(
             # Let a live turn stream converge first (bounded): the harness's own
             # failure event may already be on the wire, and releasing now would
             # sever the stream carrying it.
-            deadline = time.monotonic() + _TERMINAL_EXIT_RELEASE_GRACE_S
+            deadline = time.monotonic() + grace_s
             while session_id in _live_response_id and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
             try:
@@ -2021,7 +2077,12 @@ def create_runner_app(
                 event.session_id,
                 extra={"session_id": event.session_id},
             )
-            _release_required_terminal_session(event.session_id)
+            # Should the release still sever the stream before that error lands,
+            # the drop reports this closed pane and its output, not the transport.
+            _required_terminal_exit_errors[event.session_id] = _build_delivery_timeout_error(event)
+            _release_required_terminal_session(
+                event.session_id, grace_s=_EXPECTED_CLOSE_RELEASE_GRACE_S
+            )
             return
 
         # A required terminal exit ends the session. Tear down any registered
@@ -4208,14 +4269,7 @@ def create_runner_app(
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
                 _rescan_undelivered_children(conv_id)
-                children = _subagent_work_by_parent.get(conv_id, set())
-                has_running_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.status in ("launching", "running", "waiting")
-                    for child_id in children
-                )
-                waiting = has_running_children or conv_id in _subagent_wake_pending
-                _publish_turn_status(conv_id, "waiting" if waiting else "idle")
+                _publish_turn_status(conv_id, _resting_status(conv_id))
         if was_interrupted or cancelled:
             if conv_id in _desynced_sessions and not has_buffered:
                 # This turn was torn down by desync recovery (which sets the
@@ -4350,6 +4404,38 @@ def create_runner_app(
                 exc_info=True,
                 extra={"session_id": conv_id},
             )
+
+    def _resting_status(conv_id: str) -> str:
+        children = _subagent_work_by_parent.get(conv_id, set())
+        waiting = (
+            any(
+                (entry := _subagent_work_by_child.get(child_id)) is not None
+                and entry.status in ("launching", "running", "waiting")
+                for child_id in children
+            )
+            or conv_id in _subagent_wake_pending
+        )
+        return "waiting" if waiting else "idle"
+
+    def _settle_stop_without_turn(conv_id: str) -> None:
+        if _is_native_harness(conv_id):
+            return
+        if conv_id in _active_turns or _session_message_buffers.get(conv_id):
+            return
+        if process_manager is not None and process_manager.has_active_turn(conv_id):
+            return
+        if _native_pane_status.get(conv_id) == "failed":
+            return
+        if conv_id in _session_start_cache or (
+            process_manager is not None and process_manager.has_session(conv_id)
+        ):
+            _publish_turn_status(conv_id, _resting_status(conv_id))
+
+    def _has_live_turn(conv_id: str) -> bool:
+        if conv_id not in _active_turns:
+            return False
+        target = _active_turns[conv_id]
+        return not (isinstance(target, asyncio.Task) and target.done())
 
     async def _cancel_inprocess_turn(conv_id: str) -> None:
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
@@ -5186,12 +5272,16 @@ def create_runner_app(
         status: str,
         output: str | None,
         only_if_work_id: str | None = None,
+        confirmed_completion: bool = False,
+        confirmed_cancellation: bool = False,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
             output=output,
             only_if_work_id=only_if_work_id,
+            confirmed_completion=confirmed_completion,
+            confirmed_cancellation=confirmed_cancellation,
         )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
@@ -5265,6 +5355,8 @@ def create_runner_app(
 
         from omnigent.harnesses.claude_native.bridge import (
             BRIDGE_ID_LABEL_KEY,
+            TOOLS_CHANGED_READY_TIMEOUT_S,
+            ClaudeBridgeNotReady,
             bridge_dir_for_bridge_id,
             post_tools_changed,
             start_tool_relay,
@@ -5364,6 +5456,7 @@ def create_runner_app(
                 server_client,
                 publish_event=_publish_event,
                 execution_registry=mcp_execution_registry,
+                reattach_client_factory=mcp_reattach_client_factory,
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -5485,11 +5578,20 @@ def create_runner_app(
             from threading import Event
 
             cancelled = Event()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TOOLS_CHANGED_READY_TIMEOUT_S
             try:
-                # Bridge readiness waits must not compete with git or message delivery.
-                await _BRIDGE_NOTIFICATIONS.run(
-                    post_tools_changed, bridge_dir, cancelled=cancelled
-                )
+                while True:
+                    try:
+                        await _BRIDGE_NOTIFICATIONS.run(
+                            post_tools_changed, bridge_dir, timeout_s=0.0, cancelled=cancelled
+                        )
+                        break
+                    except ClaudeBridgeNotReady:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            raise
+                        await asyncio.sleep(min(0.05, remaining))
             except (RuntimeError, OSError):
                 # Fire-and-forget below, so anything escaping here resurfaces as
                 # an unretrieved task exception at ERROR. Re-advertising the tool
@@ -5525,6 +5627,15 @@ def create_runner_app(
         _own_task = asyncio.current_task()
         _turn_message_bodies[conv] = msg_body
         _own_epoch = _turn_bind_epoch.get(conv)
+
+        def owns_turn() -> bool:
+            """Whether this task still owns the session's turn generation."""
+            return (
+                _own_task is not None
+                and _active_turns.get(conv) is _own_task
+                and _turn_bind_epoch.get(conv) == _own_epoch
+            )
+
         # A fresh turn is binding: whatever desync the previous turn ended on is
         # resolved now. Also clear a stale publish-once token (e.g. left set by a
         # wedged stream that never reached its own _on_proxy_stream_end) so it
@@ -5542,6 +5653,7 @@ def create_runner_app(
                 # error event) is never shadowed by the generic except below.
                 raise
             except asyncio.CancelledError as exc:
+                owns_active_turn = owns_turn()
                 _logger.error(
                     "turn cancelled for %s: %s",
                     conv,
@@ -5557,20 +5669,25 @@ def create_runner_app(
                         interrupt_marked=conv in _interrupted_sessions,
                         desync_marked=conv in _desynced_sessions,
                         handed_to_harness=handed_off[0],
-                        owns_active_turn=_active_turns.get(conv) is _own_task,
+                        owns_active_turn=owns_active_turn,
                         task_cancel_count=_own_task.cancelling() if _own_task else None,
                     ),
                 )
-                _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
+                if owns_active_turn:
+                    _on_proxy_stream_end(conv, error={"message": f"turn setup failed: {exc}"})
                 raise
             except Exception as exc:
-                _logger.error(
+                owns_active_turn = owns_turn()
+                _logger.log(
+                    logging.ERROR if owns_active_turn else logging.WARNING,
                     "turn setup failed for %s: %s",
                     conv,
                     exc,
                     exc_info=True,
                     extra={"session_id": conv},
                 )
+                if not owns_active_turn:
+                    return
                 error: dict[str, object] = {"message": f"turn setup failed: {exc}"}
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
@@ -5597,7 +5714,7 @@ def create_runner_app(
                 # clobber the newer turn (the same class of bug the ExecutorAdapter
                 # identity CAS fixes). When the slot is a None sentinel or a
                 # different task, this turn is already accounted for — skip.
-                if _active_turns.get(conv) is _own_task and _own_task is not None:
+                if owns_turn():
                     _on_proxy_stream_end(conv)
                 if _turn_message_bodies.get(conv) is msg_body:
                     _turn_message_bodies.pop(conv, None)
@@ -5890,6 +6007,7 @@ def create_runner_app(
                     conv,
                     server_client,
                     execution_registry=mcp_execution_registry,
+                    reattach_client_factory=mcp_reattach_client_factory,
                 )
                 try:
                     mcp_result = await _session_mcp_proxy.schemas_for(
@@ -6092,6 +6210,7 @@ def create_runner_app(
         conv_id: str,
         dispatch: TurnDispatch | None = None,
     ) -> Response:
+        stream_turn_epoch = _turn_bind_epoch.get(conv_id, 0)
         manager = cast(HarnessProcessManager, process_manager)
         harness_name = dispatch.harness if dispatch else cast(str | None, body.get("harness"))
         spawn_env = (
@@ -6294,6 +6413,7 @@ def create_runner_app(
                 conv_id,
                 server_client,
                 execution_registry=mcp_execution_registry,
+                reattach_client_factory=mcp_reattach_client_factory,
             )
             if _eager_spec_error is None and _turn_spec is not None:
                 try:
@@ -6370,6 +6490,15 @@ def create_runner_app(
             )
 
             turn_input_identity = _input_identity(body)
+            _response_id: str | None = None
+
+            def _owns_live_turn() -> bool:
+                return _turn_bind_epoch.get(conv_id, 0) == stream_turn_epoch and (
+                    _response_id is None or _live_response_id.get(conv_id) == _response_id
+                )
+
+            if not _owns_live_turn():
+                return
 
             if _eager_spec_error is not None:
                 _err_type, _err_msg = _eager_spec_error
@@ -6453,10 +6582,14 @@ def create_runner_app(
             _ds_sa = _session_sub_agent_names.get(conv_id)
             if _ds_sa and _session_sub_agent_resolved.get(conv_id) is False:
                 _warn_unresolved_sub_agent(conv_id, _ds_sa)
+            if not _owns_live_turn():
+                return
             event_body = _wrap_as_message_event(_instr_body)
             _inject_mcp_schemas(event_body, _mcp_schemas)
-            _response_id: str | None = None
             _response_data: _JsonObject = {}
+            _terminal_response_type: str | None = None
+            _dispatch_tasks: list[_asyncio.Task[object]] = []
+            _stream_failed_error: _JsonObject | None = None
             # A sign-in refusal kept from the chat while its message waits to be resent.
             _held_refusal: _JsonObject | None = None
             _held_body: _JsonObject | None = None
@@ -6471,6 +6604,65 @@ def create_runner_app(
                 _publish_event(conv_id, _held_refusal)
                 _held_refusal = None
 
+            async def _finish_harness_stream() -> _JsonObject | None:
+                """Settle the owned outcome after stream close and pending dispatches."""
+                nonlocal _held_refusal
+                if _dispatch_tasks:
+                    await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
+                if not _owns_live_turn():
+                    _report_held_refusal()
+                    return None
+                lifecycle_event: _JsonObject | None = None
+                lifecycle_error: _JsonObject | None = None
+                cancelled = _terminal_response_type == "response.cancelled"
+                if _owns_live_turn():
+                    if (
+                        conv_id in _clean_terminal_exit_responses
+                        and _clean_terminal_exit_responses[conv_id] == _response_id
+                    ):
+                        _clean_terminal_exit_responses.pop(conv_id)
+                        cancelled = True
+                        if _response_id is not None:
+                            lifecycle_event = {
+                                "type": "response.cancelled",
+                                "response": {
+                                    **_response_data,
+                                    "status": "cancelled",
+                                    "completed_at": int(time.time()),
+                                },
+                                **turn_input_identity,
+                            }
+                    elif (
+                        exit_error := _required_terminal_exit_errors.pop(conv_id, None)
+                    ) is not None:
+                        cancelled = False
+                        lifecycle_error = {**exit_error, "type": exit_error["code"]}
+                        lifecycle_event = _response_failed_payload(
+                            lifecycle_error, source="harness", input_identity=turn_input_identity
+                        )
+                if (
+                    not _owns_live_turn()
+                    or _turn_message_bodies.get(conv_id) is not _held_body
+                    or lifecycle_event is not None
+                    or cancelled
+                ):
+                    _report_held_refusal()
+                holding = _held_refusal is not None and _stream_failed_error is not None
+                if holding:
+                    _hold_message_for_sign_in(conv_id, _stream_failed_error)
+                    _held_refusal = None
+                if lifecycle_event is not None:
+                    _publish_event(conv_id, lifecycle_event)
+                _on_proxy_stream_end(
+                    conv_id,
+                    error=lifecycle_error
+                    or (None if holding or cancelled else _stream_failed_error),
+                    owner_response_id=_response_id,
+                    sign_in_hold=holding,
+                    cancelled=cancelled,
+                )
+                return lifecycle_event
+
             try:
                 async with client.stream(
                     "POST",
@@ -6479,6 +6671,8 @@ def create_runner_app(
                     timeout=None,
                 ) as harness_resp:
                     if harness_resp.status_code != 200:
+                        if not _owns_live_turn():
+                            return
                         _logger.error(
                             "harness rejected turn delivery for %s with status %d",
                             conv_id,
@@ -6518,7 +6712,6 @@ def create_runner_app(
 
                     _omnigent_task_id = cast(str | None, body.get("task_id"))
                     _buffer = ""
-                    _dispatch_tasks: list[_asyncio.Task[object]] = []
                     # Sub-agent start edge → minted child id, so the completion
                     # edge can address the child it created. Per-stream.
                     _subagent_child_futures: dict[str, _asyncio.Future[str]] = {}
@@ -6533,12 +6726,6 @@ def create_runner_app(
                     # Parts of _text_acc the server stored before the last completed tool
                     # call, so a later compaction snapshot already covers them.
                     _text_acc_before_tool = 0
-                    _stream_failed_error: _JsonObject | None = None
-
-                    def _owns_live_turn() -> bool:
-                        live = _live_response_id.get(conv_id)
-                        return _response_id is None or live == _response_id
-
                     async for chunk in harness_resp.aiter_text():
                         _buffer += chunk
                         while "\n\n" in _buffer:
@@ -6563,12 +6750,42 @@ def create_runner_app(
                             else:
                                 event = None
 
+                            if not _owns_live_turn():
+                                _report_held_refusal()
+                                # Preserve a refused input without settling the successor's turn.
+                                if (
+                                    isinstance(event, dict)
+                                    and event.get("type") == "response.failed"
+                                ):
+                                    response = event.get("response")
+                                    error = event.get("error") or (
+                                        response.get("error")
+                                        if isinstance(response, dict)
+                                        else None
+                                    )
+                                    if (
+                                        harness_name == "claude-native"
+                                        and isinstance(error, dict)
+                                        and error.get("code") == "databricks_sign_in_pending"
+                                        and error.get("undelivered") is True
+                                        and (
+                                            "input_stable_id" in turn_input_identity
+                                            or {"pending_id", "delivery_attempt_id"}
+                                            <= turn_input_identity.keys()
+                                        )
+                                    ):
+                                        event.update(turn_input_identity)
+                                        _publish_event(conv_id, event)
+                                        yield _encode_sse_event(event)
+                                continue
+
                             _defer_publish = False
                             if event is not None:
                                 if event.get("type") == "response.created":
                                     resp_obj = event.get("response") or {}
                                     _response_data = dict(resp_obj)
                                     _response_id = resp_obj.get("id")
+                                    _terminal_response_type = None
                                     if _response_id and conv_id:
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
@@ -6584,6 +6801,22 @@ def create_runner_app(
                                     )
 
                                 _evt_type = event.get("type")
+                                if _evt_type in {
+                                    "response.completed",
+                                    "response.failed",
+                                    "response.cancelled",
+                                }:
+                                    terminal_response = event.get("response")
+                                    _terminal_response_type = (
+                                        _evt_type
+                                        if isinstance(_response_id, str)
+                                        and _response_id
+                                        and isinstance(terminal_response, dict)
+                                        and terminal_response.get("id") == _response_id
+                                        and terminal_response.get("status")
+                                        == _evt_type.split(".")[1]
+                                        else None
+                                    )
                                 if (
                                     _evt_type == "response.compaction.in_progress"
                                     and conv_id in _sdk_compact_inprogress
@@ -6638,6 +6871,11 @@ def create_runner_app(
                                         )
                                         _text_acc.clear()
                                     _text_acc_before_tool = 0
+                                elif (
+                                    _evt_type == "response.cancelled"
+                                    and _terminal_response_type == _evt_type
+                                ):
+                                    _stream_failed_error = None
                                 elif _evt_type == "response.failed":
                                     _err = event.get("error") or (event.get("response") or {}).get(
                                         "error"
@@ -6647,6 +6885,12 @@ def create_runner_app(
                                         if isinstance(_err, dict)
                                         else {"message": "harness turn failed"}
                                     )
+                                    if (
+                                        _terminal_response_type == "response.failed"
+                                        and _owns_live_turn()
+                                    ):
+                                        # The turn's own error supersedes an earlier exit stand-in.
+                                        _required_terminal_exit_errors.pop(conv_id, None)
                                     if (
                                         dispatch is not None
                                         and _owns_live_turn()
@@ -6769,6 +7013,7 @@ def create_runner_app(
                                             server_client,
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
+                                            reattach_client_factory=mcp_reattach_client_factory,
                                         )
                                         _dispatch_tasks.append(
                                             _asyncio.create_task(
@@ -6934,32 +7179,13 @@ def create_runner_app(
                             else:
                                 yield raw_sse_bytes
 
-                    if _dispatch_tasks:
-                        await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
-
-                    if (
-                        not _owns_live_turn()
-                        or _turn_message_bodies.get(conv_id) is not _held_body
-                    ):
-                        # A newer turn took the session, or an interrupt or Stop cancelled
-                        # this one meanwhile: report the refusal as usual.
-                        _report_held_refusal()
-                    _holding = _held_refusal is not None and _stream_failed_error is not None
-                    if _holding:
-                        _hold_message_for_sign_in(conv_id, _stream_failed_error)
-                        # Queued again: there is nothing left to report however the turn ends.
-                        _held_refusal = None
-                    # _on_proxy_stream_end clears any claude-sdk `/compact`
-                    # spinner (publishing `failed` when no compaction landed);
-                    # it is the single convergence point for every turn-end path.
-                    _on_proxy_stream_end(
-                        conv_id,
-                        error=None if _holding else _stream_failed_error,
-                        owner_response_id=_response_id,
-                        sign_in_hold=_holding,
-                    )
+                if terminal_event := await _finish_harness_stream():
+                    yield _encode_sse_event(terminal_event)
 
             except _ContextWindowOverflow as overflow:
+                if not _owns_live_turn():
+                    _report_held_refusal()
+                    return
                 _report_held_refusal()
                 _error = {
                     "code": "context_length_exceeded",
@@ -6984,6 +7210,26 @@ def create_runner_app(
                 )
 
             except (httpx.HTTPError, RuntimeError) as exc:
+                if not _owns_live_turn():
+                    _report_held_refusal()
+                    _logger.warning(
+                        "Retired harness stream failed for %s; preserving the newer turn",
+                        conv_id,
+                        exc_info=True,
+                        extra=debug_event(
+                            "retired_harness_stream_failed",
+                            session_id=conv_id,
+                            response_id=_response_id,
+                            turn_epoch=stream_turn_epoch,
+                            current_turn_epoch=_turn_bind_epoch.get(conv_id, 0),
+                            exception_type=type(exc).__name__,
+                        ),
+                    )
+                    return
+                if isinstance(exc, httpx.HTTPError) and _terminal_response_type is not None:
+                    if terminal_event := await _finish_harness_stream():
+                        yield _encode_sse_event(terminal_event)
+                    return
                 # A refusal kept before the stream broke still reports its message undelivered.
                 _report_held_refusal()
                 if (
@@ -7475,7 +7721,10 @@ def create_runner_app(
             _interrupt_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
             if _interrupt_resp is not None:
                 return _interrupt_resp
+            _had_live_turn = _has_live_turn(conversation_id)
             await _cancel_inprocess_turn(conversation_id)
+            if not _had_live_turn:
+                _settle_stop_without_turn(conversation_id)
             return Response(status_code=204)
 
         if body_type == "external_session_status":
@@ -7492,8 +7741,6 @@ def create_runner_app(
                 if turn_outcome in ("completed", "cancelled", "failed"):
                     recovered_entry = await _ensure_subagent_work_entry(conversation_id)
                     terminal_status = turn_outcome
-                    if turn_outcome == "cancelled" and recovered_entry is not None:
-                        recovered_entry.cancellation_confirmed = True
                 elif (
                     status == "idle"
                     and recovered_entry is not None
@@ -7556,6 +7803,8 @@ def create_runner_app(
                     conversation_id,
                     status=terminal_status,
                     output=output if output is not None else "",
+                    confirmed_completion=terminal_status == "completed",
+                    confirmed_cancellation=terminal_status == "cancelled",
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -7590,10 +7839,14 @@ def create_runner_app(
                     )
                 elif status == "idle":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                    # Only a confirmed turn-end (``turn_completed``) may correct an
+                    # optimistic grace-timer cancellation; a legacy harness's bare
+                    # idle is unconfirmed and must not overturn it.
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
                         status="completed",
                         output=output if output is not None else "",
+                        confirmed_completion=turn_completed is True,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
@@ -7645,7 +7898,10 @@ def create_runner_app(
                     else:
                         _interrupted_sessions.discard(conversation_id)
                 return _stop_resp
+            _had_live_turn = _has_live_turn(conversation_id)
             await _cancel_inprocess_turn(conversation_id)
+            if not _had_live_turn:
+                _settle_stop_without_turn(conversation_id)
             return Response(status_code=204)
 
         if body_type == "effort_change":

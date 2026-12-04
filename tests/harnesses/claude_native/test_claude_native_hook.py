@@ -2154,6 +2154,7 @@ def _scripted_client(
     *,
     script: list[tuple[str, float]],
     monkeypatch: pytest.MonkeyPatch,
+    sleep_advances_clock: bool = False,
 ) -> type:
     """Build an httpx.Client stub whose POSTs fail per a scripted plan.
 
@@ -2175,9 +2176,15 @@ def _scripted_client(
     """
     clock = {"t": 0.0}
     calls: list[str] = []
+    call_times: list[float] = []
 
     monkeypatch.setattr(claude_native_hook.time, "monotonic", lambda: clock["t"])
-    monkeypatch.setattr(claude_native_hook.time, "sleep", lambda _s: None)
+
+    def sleep(seconds: float) -> None:
+        if sleep_advances_clock:
+            clock["t"] += seconds
+
+    monkeypatch.setattr(claude_native_hook.time, "sleep", sleep)
 
     class _ScriptedClient:
         calls: list[str] = []
@@ -2195,6 +2202,7 @@ def _scripted_client(
             del json
             i = len(calls)
             calls.append(url)
+            call_times.append(clock["t"])
             kind, held_s = script[i] if i < len(script) else script[-1]
             clock["t"] += held_s  # this attempt "took" held_s before failing
             req = httpx.Request("POST", url)
@@ -2209,7 +2217,39 @@ def _scripted_client(
             raise AssertionError(f"unknown scripted kind {kind!r}")
 
     _ScriptedClient.calls = calls
+    _ScriptedClient.call_times = call_times
+    _ScriptedClient.clock = clock
     return _ScriptedClient
+
+
+@pytest.mark.parametrize("failure", ["5xx", "connect"])
+def test_permission_request_hook_never_approves_a_prompt_the_server_never_took(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    """An unreachable server must not cause the hook to approve a tool."""
+    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    client = _scripted_client(
+        script=[(failure, 0.0)] * cap + [("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = prepare_bridge_dir("conv_test", bridge_id="bridge_test", workspace=tmp_path)
+    build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(json.dumps({"hook_event_name": "PermissionRequest", "tool_name": "Bash"})),
+    )
+
+    assert claude_native_hook._main_permission_request(["--bridge-dir", str(bridge_dir)]) == 0
+    assert capsys.readouterr().out == ""
+    assert len(client.calls) == cap
 
 
 def test_reattach_bounds_consecutive_hard_failures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2255,6 +2295,49 @@ def test_reattach_5xx_counts_as_hard_failure(monkeypatch: pytest.MonkeyPatch) ->
     assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
 
 
+def test_reattach_rides_out_a_brief_5xx_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prompt raised during an 11-minute run of 502s reaches Omnigent once it recovers.
+
+    Giving up sooner leaves only Claude's terminal prompt, which a web-driven
+    session never shows, so the session stays stuck after the server is back.
+    """
+    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    client = _scripted_client(
+        script=[("5xx", 0.0)] * (cap - 1) + [("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest"},
+        hook_label="permission",
+    )
+
+    assert resp is not None and resp.status_code == 200
+    assert client.call_times[-1] >= 11 * 60, "the last retry must land after an 11-minute outage"
+
+
+def test_reattach_5xx_retries_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that never recovers still ends the retries within 20 minutes."""
+    client = _scripted_client(
+        script=[("5xx", 0.0)], monkeypatch=monkeypatch, sleep_advances_clock=True
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest"},
+        hook_label="permission",
+    )
+
+    assert resp is None
+    assert client.clock["t"] <= 20 * 60
+
+
 def test_reattach_cap_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
     """``OMNIGENT_HOOK_MAX_RETRIES`` tunes the hard-failure cap.
 
@@ -2296,7 +2379,7 @@ def test_reattach_bad_env_max_retries_falls_back(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "banana")
     reloaded = importlib.reload(claude_native_hook)
     try:
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 8  # default preserved
+        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 40  # default preserved
     finally:
         monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
         importlib.reload(claude_native_hook)

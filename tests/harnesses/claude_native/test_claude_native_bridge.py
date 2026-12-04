@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import io
 import itertools
 import json
+import logging
 import os
 import queue
 import select
@@ -21,11 +23,11 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from typing import Any, TextIO
 from unittest.mock import Mock
@@ -81,6 +83,7 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
     OSEnvSandboxSpec,
 )
+from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
@@ -1396,6 +1399,17 @@ _TEAMMATE_MESSAGE = '<teammate-message teammate_id="reviewer">Done</teammate-mes
 _TASK_COMPLETION = (
     "<task-notification><task-id>agent-1</task-id><status>completed</status></task-notification>"
 )
+_BACKGROUND_TASK_REMINDER = (
+    "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n"
+    "This is an automated background-task event, NOT a message from the user.\n\n"
+    "<task-notification>\n<task-id>bx1</task-id>\n<status>completed</status>\n"
+    '<summary>Background command "Run triage" completed (exit code 0)</summary>\n'
+    "</task-notification>\n</system-reminder>"
+)
+_NESTED_RULES_REMINDER = (
+    "<system-reminder>\nContents of /repo/.claude/rules/general.md:\n\n"
+    "# Rules\nKeep changes focused.\n</system-reminder>"
+)
 
 
 def _read_native_user(
@@ -1483,6 +1497,9 @@ def test_team_markup_needs_provenance(
             "<task-notification><task-id>agent-1</task-id><status>completed</status>",
             {"isMeta": True},
         ),
+        (None, _BACKGROUND_TASK_REMINDER, {}),
+        (None, _NESTED_RULES_REMINDER + "\n" + _NESTED_RULES_REMINDER, {}),
+        ("prompt", _BACKGROUND_TASK_REMINDER, {}),
     ],
 )
 def test_internal_scaffolding_does_not_split_parent_response(
@@ -1491,6 +1508,40 @@ def test_internal_scaffolding_does_not_split_parent_response(
     _, response_id, items = _read_native_user(tmp_path, text, queued=queued, **metadata)
     assert items == []
     assert response_id == "active"
+
+
+@pytest.mark.parametrize(
+    "content,origin,visible",
+    [
+        ([{"type": "text", "text": _NESTED_RULES_REMINDER}], None, []),
+        (
+            [
+                {"type": "text", "text": _BACKGROUND_TASK_REMINDER},
+                {"type": "text", "text": "Push the branch"},
+            ],
+            None,
+            ["Push the branch"],
+        ),
+        (_NESTED_RULES_REMINDER, {"kind": "human"}, [_NESTED_RULES_REMINDER]),
+        (
+            [{"type": "text", "text": _NESTED_RULES_REMINDER}],
+            {"kind": "human"},
+            [_NESTED_RULES_REMINDER],
+        ),
+        (
+            _NESTED_RULES_REMINDER + "\nWhat do these rules mean?",
+            None,
+            [_NESTED_RULES_REMINDER + "\nWhat do these rules mean?"],
+        ),
+    ],
+)
+def test_claude_system_reminders_stay_out_of_user_messages(
+    tmp_path: Path, content: Any, origin: dict[str, str] | None, visible: list[str]
+) -> None:
+    _, response_id, items = _read_native_user(tmp_path, content, origin=origin)
+    assert [block["text"] for item in items for block in item.data["content"]] == visible
+    assert not any(item.data.get("is_meta") for item in items)
+    assert response_id == (None if visible else "active")
 
 
 @pytest.mark.parametrize("queued", [None, "prompt", "task-notification"])
@@ -1987,6 +2038,120 @@ def test_read_transcript_items_from_offset_skips_existing_prefix(
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "new output"}],
     }
+
+
+def test_read_transcript_items_from_offset_warns_on_unmirrored_human_prompt(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    A human-typed prompt that yields no user message is logged by shape.
+
+    A human prompt the forwarder drops as CLI scaffolding leaves the web
+    message it answers unsettled, so the server later reports it as never
+    recorded. Plain prompts, real command echoes and a queued shell command
+    (dropped on purpose) stay quiet, and the warning never carries the text.
+    """
+    records = [
+        {
+            "type": "user",
+            "uuid": "lost",
+            "origin": {"kind": "human"},
+            "message": {
+                "role": "user",
+                "content": "<command-args>secret-output</command-args> what does this mean?",
+            },
+        },
+        {
+            "type": "user",
+            "uuid": "plain",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "fix the bug"},
+        },
+        {
+            "type": "user",
+            "uuid": "command",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": "<command-name>/model</command-name>"},
+        },
+        {
+            "type": "attachment",
+            "uuid": "queued-shell",
+            "attachment": {
+                "type": "queued_command",
+                "origin": {"kind": "human"},
+                "prompt": "pwd",
+                "commandMode": "bash",
+            },
+        },
+    ]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.claude_native.bridge"):
+        result = read_transcript_items_from_offset(
+            transcript_path, 0, start_line=0, agent_name="claude-native-ui"
+        )
+
+    assert not [item for item in result.items if item.source_id.startswith("lost:")]
+    warnings = [r.getMessage() for r in caplog.records if "human prompt record" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "line=1 " in warnings[0]
+    assert "has_command_markup=False" in warnings[0]
+    assert "item_types=[]" in warnings[0]
+    assert "secret-output" not in warnings[0]
+
+
+def test_user_prompt_quoting_shell_markup_is_mirrored_as_a_message(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    A pasted log that quotes ``<bash-*>`` markup is the person's prompt.
+
+    Only a record that starts with the markup is a shell command. Parsing the
+    quoted markup as a terminal command dropped the user message, so the web
+    message it answered was later reported as never recorded.
+    """
+    pasted_logs = (
+        '\n\n<pasted_content id="a1">\nwhy did this fail?\n'
+        "<bash-input>make test</bash-input><bash-stdout>boom</bash-stdout>\n"
+        '</pasted_content id="a1">\n'
+    )
+    records = [
+        {
+            "type": "user",
+            "uuid": "prompt",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": pasted_logs},
+        },
+        {
+            "type": "user",
+            "uuid": "shell",
+            "message": {"role": "user", "content": "<bash-input>pwd</bash-input>"},
+        },
+    ]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.claude_native.bridge"):
+        result = read_transcript_items_from_offset(
+            transcript_path, 0, start_line=0, agent_name="claude-native-ui"
+        )
+
+    by_record = {item.source_id.split(":")[0]: item for item in result.items}
+    assert by_record["prompt"].item_type == "message"
+    assert by_record["prompt"].data["role"] == "user"
+    assert by_record["prompt"].data.get("is_meta") is not True
+    assert by_record["prompt"].data["content"][0]["text"] == (
+        "why did this fail?\n<bash-input>make test</bash-input><bash-stdout>boom</bash-stdout>"
+    )
+    assert by_record["shell"].item_type == "terminal_command"
+    assert not [r for r in caplog.records if "human prompt record" in r.getMessage()]
 
 
 def test_read_transcript_items_from_offset_preserves_partial_trailing_line(
@@ -3966,7 +4131,7 @@ def test_generated_claude_subprocesses_pin_runner_tmpdir(
         for hook in entry["hooks"]
         if "/venv/bin/python" in hook["command"]
     ]
-    assert len(python_commands) == 19
+    assert len(python_commands) == 20
     expected_tmpdir = f"env TMPDIR={shlex.quote(str(runner_tmpdir))}"
     assert all(expected_tmpdir in command for command in python_commands)
 
@@ -4084,7 +4249,7 @@ def test_augment_claude_args_mirrors_launch_overrides_into_settings(
 
     settings = _load_invocation_settings(args)
     assert settings["model"] == "claude-fable-5"
-    assert settings["permissions"] == {"defaultMode": "auto"}
+    assert settings["permissions"]["defaultMode"] == "auto"
     assert settings["effortLevel"] == "xhigh"
 
 
@@ -4208,6 +4373,113 @@ def test_augment_claude_args_disables_auto_mode_setup_offer(
     assert settings.get("skillOverrides") == {"auto-mode-setup": "off"}
 
 
+def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
+    """
+    Every launch turns Claude's automatic compaction on in the settings sidecar.
+
+    A user setting of ``autoCompactEnabled: false`` makes Claude refuse each turn
+    with "Prompt is too long" once the context fills, until someone types
+    ``/compact``. Flag settings outrank user settings, so the sidecar value wins.
+    """
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+    )
+
+    settings = _load_invocation_settings(args)
+    assert settings.get("autoCompactEnabled") is True
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "default_mode"),
+    [
+        ((), None),
+        (("--permission-mode", "default"), "default"),
+        (("--permission-mode", "auto"), "auto"),
+    ],
+    ids=["none", "default", "auto"],
+)
+def test_augment_claude_args_allows_reading_session_attachments(
+    launch_args: tuple[str, ...],
+    default_mode: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude reads this session's attachment cache, outside the workspace, without a prompt."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    bridge_dir = tmp_path / "bridge"
+    attachment = materialize_attachment(
+        {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,iVBORw0KGgo=",
+            "filename": "image.png",
+        },
+        bridge_dir,
+    )
+    assert attachment is not None
+
+    settings = _load_invocation_settings(
+        augment_claude_args(
+            launch_args, bridge_dir=bridge_dir, python_executable="/venv/bin/python"
+        )
+    )
+
+    permissions = settings.get("permissions", {})
+    assert permissions.get("defaultMode") == default_mode
+    assert permissions.get("allow") == [f"Read(/{attachment.parent.as_posix()}/**)"]
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected_permissions"),
+    [((), None), (("--permission-mode", "auto"), {"defaultMode": "auto"})],
+    ids=["none", "auto"],
+)
+def test_augment_claude_args_omits_attachment_rule_for_pattern_cache_path(
+    launch_args: tuple[str, ...],
+    expected_permissions: dict[str, str] | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cache path Claude would read as a glob gets no allow rule; the launch mode stays."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data[1]"))
+
+    settings = _load_invocation_settings(
+        augment_claude_args(
+            launch_args, bridge_dir=tmp_path / "bridge", python_executable="/venv/bin/python"
+        )
+    )
+
+    assert settings.get("permissions") == expected_permissions
+
+
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        (
+            PureWindowsPath(r"C:\Users\alice\.omnigent\attachments\k"),
+            "Read(//c/Users/alice/.omnigent/attachments/k/**)",
+        ),
+        (PureWindowsPath(r"\\server\share\attachments\k"), None),
+        (PureWindowsPath(r"C:attachments\k"), None),
+        (PurePosixPath("attachments/k"), None),
+        (PurePosixPath("/home/a[1]/.omnigent/attachments/k"), None),
+    ],
+    ids=[
+        "windows-drive",
+        "windows-unc",
+        "windows-drive-relative",
+        "relative",
+        "glob-metacharacters",
+    ],
+)
+def test_claude_read_rule_only_emits_exact_absolute_patterns(
+    directory: PurePath, expected: str | None
+) -> None:
+    """Paths Claude would not match literally get no rule, so reads still prompt."""
+    assert claude_native_bridge._claude_read_rule(directory) == expected
+
+
 def test_augment_claude_args_mirrors_joined_model_arg_into_settings(
     tmp_path: Path,
 ) -> None:
@@ -4220,7 +4492,7 @@ def test_augment_claude_args_mirrors_joined_model_arg_into_settings(
 
     settings = _load_invocation_settings(args)
     assert settings["model"] == "claude-sonnet-5"
-    assert "permissions" not in settings
+    assert "defaultMode" not in settings.get("permissions", {})
     assert "effortLevel" not in settings
 
 
@@ -4247,26 +4519,112 @@ def test_augment_claude_args_uses_last_repeated_launch_override(
 
     settings = _load_invocation_settings(args)
     assert settings["model"] == "claude-new"
-    assert settings["permissions"] == {"defaultMode": "auto"}
+    assert settings["permissions"]["defaultMode"] == "auto"
     assert settings["effortLevel"] == "high"
 
 
+_FRAMEWORK_PROMPT = "Keep framework metadata separate."
+
+
+@pytest.mark.parametrize(
+    ("user_args", "merged_args"),
+    [
+        ((), None),
+        (
+            ("--append-system-prompt", "--- Reviewer profile ---"),
+            ("--append-system-prompt", f"{_FRAMEWORK_PROMPT}\n\n--- Reviewer profile ---"),
+        ),
+        (
+            ("--append-system-prompt=Review carefully.",),
+            (f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nReview carefully.",),
+        ),
+        (
+            ("--append-system-prompt", "Earlier.", "--append-system-prompt=Later."),
+            (
+                "--append-system-prompt",
+                "Earlier.",
+                f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nLater.",
+            ),
+        ),
+        (
+            ("--append-system-prompt=Earlier.", "--append-system-prompt", ""),
+            ("--append-system-prompt=Earlier.", "--append-system-prompt", _FRAMEWORK_PROMPT),
+        ),
+        (
+            ("--append-system-prompt=Earlier.", "--append-system-prompt="),
+            ("--append-system-prompt=Earlier.", f"--append-system-prompt={_FRAMEWORK_PROMPT}"),
+        ),
+        (("--append-system-prompt-file", "profile.md"), None),
+        (("--append-system-prompt-file=profile.md",), None),
+        (
+            ("--append-system-prompt-file", "profile.md", "--append-system-prompt", "Review."),
+            (
+                "--append-system-prompt-file",
+                "profile.md",
+                "--append-system-prompt",
+                f"{_FRAMEWORK_PROMPT}\n\nReview.",
+            ),
+        ),
+        (("--", "--append-system-prompt=Positional."), None),
+    ],
+    ids=[
+        "no-user-prompt",
+        "user-prompt-separate-value",
+        "user-prompt-joined-value",
+        "repeated-flags-last-wins",
+        "final-empty-value-clears",
+        "final-empty-joined-value-clears",
+        "caller-file-separate-value",
+        "caller-file-joined-value",
+        "caller-file-and-prompt",
+        "after-end-of-options",
+    ],
+)
 def test_augment_claude_args_appends_caller_system_prompt(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: tuple[str, ...],
+    merged_args: tuple[str, ...] | None,
 ) -> None:
-    """Claude native appends framework instructions supplied by its launcher."""
-    framework_instruction = "Keep framework metadata separate."
+    """Omnigent's prompt joins the caller's last prompt value, or is added when there is none."""
+    # Claude reads a caller's prompt file itself, so Omnigent must never open it.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "profile.md").write_text("Reviewer profile.\n", encoding="utf-8")
 
-    args = augment_claude_args(
+    def refuse_caller_prompt_file(real_open: Callable[..., Any]) -> Callable[..., Any]:
+        def guarded_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(file, str | os.PathLike) and os.path.basename(file) == "profile.md":
+                raise AssertionError("Omnigent opened the caller's prompt file")
+            return real_open(file, *args, **kwargs)
+
+        return guarded_open
+
+    monkeypatch.setattr("builtins.open", refuse_caller_prompt_file(io.open))
+    monkeypatch.setattr(io, "open", refuse_caller_prompt_file(io.open))
+    monkeypatch.setattr(os, "open", refuse_caller_prompt_file(os.open))
+    omnigent_args = augment_claude_args(
         (),
         bridge_dir=tmp_path,
         python_executable="/venv/bin/python",
-        append_system_prompt=framework_instruction,
+        append_system_prompt=_FRAMEWORK_PROMPT,
     )
 
-    assert args.count("--append-system-prompt") == 1
-    index = args.index("--append-system-prompt")
-    assert args[index + 1] == framework_instruction
+    args = augment_claude_args(
+        user_args,
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+    )
+
+    prompt_index = omnigent_args.index("--append-system-prompt")
+    assert omnigent_args.count("--append-system-prompt") == 1
+    assert omnigent_args[prompt_index + 1] == _FRAMEWORK_PROMPT
+    if merged_args is None:
+        assert args == [*user_args, *omnigent_args]
+    else:
+        # The caller's prompt is sent once, so the launch command does not grow by its size.
+        del omnigent_args[prompt_index : prompt_index + 2]
+        assert args == [*merged_args, *omnigent_args]
 
 
 def test_augment_claude_args_merges_caller_allowed_tools(tmp_path: Path) -> None:
@@ -4464,6 +4822,27 @@ def test_augment_claude_args_registers_user_prompt_submit_policy_hook(
     )
 
 
+def test_augment_claude_args_registers_policy_hook_for_failed_tool_calls(
+    tmp_path: Path,
+) -> None:
+    """
+    Failed tool calls reach TOOL_RESULT policies through PostToolUseFailure.
+
+    Claude Code fires PostToolUseFailure instead of PostToolUse when a tool
+    fails, so result policies such as ``detect_thrashing`` need a catch-all
+    evaluate-policy hook there too. The hook stays gated on a server URL.
+    """
+    settings = _load_invocation_settings(
+        augment_claude_args((), bridge_dir=tmp_path, ap_server_url="http://127.0.0.1:8787")
+    )
+    entries = settings["hooks"].get("PostToolUseFailure", [])
+    assert ["matcher" in entry for entry in entries] == [False]
+    assert "evaluate-policy" in entries[0]["hooks"][0]["command"]
+
+    ungoverned = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
+    assert "PostToolUseFailure" not in ungoverned["hooks"]
+
+
 def test_augment_claude_args_omits_user_prompt_submit_policy_hook_without_server(
     tmp_path: Path,
 ) -> None:
@@ -4575,6 +4954,28 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_read_tmux_target_reads_back_a_written_advertisement(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    assert claude_native_bridge.read_tmux_target(bridge_dir) is None
+    write_tmux_target(bridge_dir, socket_path=tmp_path / "tmux.sock", tmux_target="main")
+    assert claude_native_bridge.read_tmux_target(bridge_dir) == {
+        "socket_path": str(tmp_path / "tmux.sock"),
+        "tmux_target": "main",
+    }
+
+
+def test_read_tmux_target_rejects_invalid_payloads(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    tmux_file = bridge_dir / "tmux.json"
+    tmux_file.write_text("not json", encoding="utf-8")
+    assert claude_native_bridge.read_tmux_target(bridge_dir) is None
+    tmux_file.write_text(json.dumps({"socket_path": "/tmp/x.sock"}), encoding="utf-8")
+    assert claude_native_bridge.read_tmux_target(bridge_dir) is None
+    tmux_file.write_text(json.dumps({"socket_path": 1, "tmux_target": "main"}), encoding="utf-8")
+    assert claude_native_bridge.read_tmux_target(bridge_dir) is None
 
 
 def test_write_tmux_target_persists_socket_and_target(tmp_path: Path) -> None:
@@ -4739,6 +5140,51 @@ def test_inject_user_message_pastes_content_then_submits(
         "claude:0.0",
         "Enter",
     ]
+    assert not list(bridge_dir.glob("paste_*.bin"))
+
+
+@pytest.mark.parametrize("failure_phase", ["write", "close"])
+def test_paste_file_is_removed_when_payload_write_fails(
+    failure_phase: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed write or buffered close must not leave the prompt on disk."""
+    original_temporary_file = tempfile.NamedTemporaryFile
+    failure = OSError(errno.ENOSPC, "synthetic disk full")
+    created_paths: list[Path] = []
+
+    @contextmanager
+    def failing_temporary_file(**kwargs: Any) -> Iterator[Any]:
+        with original_temporary_file(**kwargs) as paste_file:
+            created_paths.append(Path(paste_file.name))
+            if failure_phase == "write":
+
+                def partial_write(payload: bytes) -> None:
+                    paste_file.file.write(payload[:3])
+                    paste_file.file.flush()
+                    raise failure
+
+                monkeypatch.setattr(paste_file, "write", partial_write)
+            yield paste_file
+        if failure_phase == "close":
+            raise failure
+
+    run_tmux = Mock()
+    monkeypatch.setattr(
+        claude_native_bridge.tempfile, "NamedTemporaryFile", failing_temporary_file
+    )
+    monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", lambda _bridge_dir: False)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", run_tmux)
+
+    with pytest.raises(OSError) as caught:
+        claude_native_bridge._paste_and_submit(
+            tmp_path, "synthetic.sock", "claude:0.0", text="synthetic prompt", needle="synthetic"
+        )
+
+    assert caught.value is failure
+    assert len(created_paths) == 1
+    assert not created_paths[0].exists()
+    run_tmux.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -5258,7 +5704,7 @@ def test_inject_user_message_raises_when_prompt_never_renders(
         del kwargs
         # Read-only queries (pane capture, liveness probe) are not
         # keystrokes — only writes must be absent on this path.
-        if "capture-pane" in cmd or "list-panes" in cmd:
+        if "capture-pane" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         send_keys.append(cmd)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -5456,6 +5902,119 @@ def test_inject_user_message_retries_enter_for_a_draft_below_the_prompt_row(
 
     assert tui["pane"] == _composer_pane(), "The draft was left unsent in the input box."
     assert tui["enters"] == 2
+
+
+@pytest.mark.parametrize(
+    "replay_captures,recovered_draft",
+    [(8, ""), (25, ""), (8, "unfinished terminal edit")],
+    ids=["composer-returned", "still-replaying", "nonempty-composer"],
+)
+def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replay_captures: int,
+    recovered_draft: str,
+) -> None:
+    """
+    A paste that lands while a resumed TUI is still replaying must not be submitted blind.
+
+    The first paste is dropped while replaying; the composer may return before
+    the paste wait ends. Delivery pastes once more and presses Enter only after
+    the draft is visible in the input box.
+    """
+
+    class FakeClock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, seconds: float) -> None:
+            self.now += seconds
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+    monkeypatch.setattr(claude_native_bridge, "time", FakeClock())
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._CLAUDE_READY_POLL_INTERVAL_S", 0.01
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._SUBMIT_RETRY_INTERVAL_S", 0.02)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_COMMIT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(
+        bridge_dir,
+        socket_path=Path("/tmp/example/tmux.sock"),
+        tmux_target="claude:0.0",
+    )
+    replay_pane = "Resuming the conversation from the transcript...\n"
+    pasted_pane = _composer_pane().replace("❯ \n", "❯\n  [Pasted text #1 +7 lines]\n")
+    tui: dict[str, Any] = {
+        "pane": _composer_pane(),
+        "replaying": False,
+        "replay_captures": 0,
+        "pastes": 0,
+        "enter_saw_draft": [],
+    }
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """
+        Simulate a TUI that drops the paste while replaying a resumed transcript.
+
+        :param cmd: Argv list passed to subprocess.run.
+        :param kwargs: Subprocess kwargs (ignored).
+        :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
+        """
+        del kwargs
+        if "capture-pane" in cmd:
+            if tui["replaying"]:
+                tui["replay_captures"] += 1
+                if tui["replay_captures"] > replay_captures:
+                    tui["replaying"] = False
+                    tui["pane"] = _composer_pane(recovered_draft)
+                else:
+                    return SimpleNamespace(returncode=0, stdout=replay_pane, stderr="")
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pastes"] += 1
+            if tui["pastes"] == 1:
+                # The first paste is swallowed while the resumed TUI replays its transcript.
+                tui["replaying"] = True
+                tui["pane"] = replay_pane
+            else:
+                tui["pane"] = pasted_pane
+        if cmd[-1] == "Enter":
+            tui["enter_saw_draft"].append("[Pasted text" in tui["pane"])
+            if "[Pasted text" in tui["pane"]:
+                tui["pane"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    if recovered_draft:
+        monkeypatch.setattr(
+            claude_native_bridge,
+            "has_pending_user_prompt",
+            lambda _bridge_dir: tui["pastes"] > 0 and not tui["replaying"],
+        )
+        with pytest.raises(claude_native_bridge.ClaudeUserPromptPending):
+            inject_user_message(
+                bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8
+            )
+        assert tui["pastes"] == 1
+        assert tui["enter_saw_draft"] == []
+        assert tui["pane"] == _composer_pane(recovered_draft)
+        return
+    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
+
+    assert tui["enter_saw_draft"] == [True], (
+        "An Enter was pressed while the composer was not showing the draft: "
+        f"{tui['enter_saw_draft']}"
+    )
+    assert tui["pastes"] == 2, "The message should be pasted again once the composer is back."
+    assert tui["pane"] == _composer_pane(), "The message was left unsent in the input box."
 
 
 _SUBMITTED_ECHO = """\
@@ -6999,6 +7558,34 @@ def test_inject_slash_command_raises_when_tmux_target_never_published(
             command="/effort high",
             timeout_s=0.0,
         )
+
+
+@pytest.mark.parametrize(
+    "advertisement",
+    [None, "{", "{}", '{"token":"token"}', '{"token":"token","socket":"/test.sock"}'],
+    ids=["missing", "malformed", "empty", "incomplete", "ready"],
+)
+def test_post_tools_changed_zero_timeout_probes_once_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advertisement: str | None
+) -> None:
+    if advertisement is not None:
+        (tmp_path / "server.json").write_text(advertisement)
+    read_json = Mock(wraps=claude_native_bridge._read_json_file)
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(claude_native_bridge, "_read_json_file", read_json)
+    monkeypatch.setattr(claude_native_bridge, "_control_connection", connect)
+
+    if advertisement is not None and "socket" in advertisement:
+        post_tools_changed(tmp_path, timeout_s=0.0)
+        connection.request.assert_called_once()
+        connection.close.assert_called_once()
+    else:
+        with pytest.raises(claude_native_bridge.ClaudeBridgeNotReady):
+            post_tools_changed(tmp_path, timeout_s=0.0)
+        connect.assert_not_called()
+    read_json.assert_called_once_with(tmp_path / "server.json")
 
 
 @pytest.mark.parametrize(
@@ -11240,18 +11827,15 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
     short. The probe gets the shared tmux budget, not a bespoke 1s a
     starved server outlasts.
 
-    An answer carrying no usable flag is inconclusive too. This is why the
-    probe runs ``list-panes`` and not ``display-message``: the latter
-    prints an empty line and still exits 0 for a target it cannot
-    resolve, so "tmux told us nothing" would read as "the pane is dead"
-    and end a healthy slow boot at the base budget.
+    An answer carrying no usable flag is inconclusive too. The conditional
+    format reports an unresolved target explicitly, even though tmux exits 0.
     """
     responses: dict[str, Any] = {}
 
     def fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
         assert kwargs["timeout"] == claude_native_bridge._TMUX_SEND_TIMEOUT_S
-        assert "list-panes" in cmd
-        assert "#{pane_dead} #{pane_dead_status}" in cmd
+        assert "display-message" in cmd
+        assert "#{?pane_id,#{pane_dead} #{pane_dead_status},missing}" in cmd
         outcome = responses["outcome"]
         if isinstance(outcome, Exception):
             raise outcome
@@ -11270,6 +11854,7 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
     assert state(returncode=0, stdout="1 \n") == (False, True, None)
     # A rejected query ends the wait without claiming the process exited.
     assert state(returncode=1, stdout="") == (False, False, None)
+    assert state(returncode=0, stdout="missing\n") == (False, False, None)
     # Answered, but said nothing about the pane.
     assert state(returncode=0, stdout="\n") == (None, False, None)
     assert state(returncode=0, stdout="what\n") == (None, False, None)
@@ -13079,6 +13664,17 @@ def test_an_effort_injection_with_no_dialog_completes_without_hanging(
     ]
 
 
+_WRAPPED_BTW_PANE = "\n".join(
+    [
+        "▔" * 50,
+        "    /btw do the checks pass?",
+        "      Yes, the checks pass.",
+        "    ↑/↓ to scroll · c to copy · f to fork · Esc to",
+        "    close",
+    ]
+)
+
+
 @pytest.mark.parametrize(
     ("occupied_pane", "after_preflight"),
     [
@@ -13091,6 +13687,8 @@ def test_an_effort_injection_with_no_dialog_completes_without_hanging(
         (_TASK_DETAILS_PANE, False),
         (_SETTINGS_PANEL_PANE, True),
         (_TASK_DETAILS_PANE, True),
+        (_WRAPPED_BTW_PANE, False),
+        (_WRAPPED_BTW_PANE, True),
     ],
     ids=[
         "reverse-search",
@@ -13102,6 +13700,8 @@ def test_an_effort_injection_with_no_dialog_completes_without_hanging(
         "task-details-panel",
         "settings-after-preflight",
         "task-details-after-preflight",
+        "wrapped-quick-answer",
+        "wrapped-quick-answer-after-preflight",
     ],
 )
 def test_inject_user_message_restores_an_occupied_input_box_first(
@@ -13696,9 +14296,15 @@ def test_occupied_input_retries_stay_outside_the_double_escape_window(
     assert min(gaps) >= 1.0, f"Escapes {gaps} apart can open Claude Code's rewind dialog"
 
 
+@pytest.mark.parametrize(
+    "occupied_pane",
+    [_REVERSE_SEARCH_PANE, _WRAPPED_BTW_PANE],
+    ids=["search", "wrapped-quick-answer"],
+)
 def test_inject_slash_command_restores_an_occupied_input_box_first(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    occupied_pane: str,
 ) -> None:
     """
     The same reclaim guards slash commands (e.g. a routed model switch).
@@ -13713,8 +14319,8 @@ def test_inject_slash_command_restores_an_occupied_input_box_first(
         # re-confirmation, idle after the Escape, then the typed command
         # renders and the submit clears it.
         [
-            _REVERSE_SEARCH_PANE,
-            _REVERSE_SEARCH_PANE,
+            occupied_pane,
+            occupied_pane,
             _IDLE_PANE,
             _composer_pane("/effort high"),
             _IDLE_PANE,
@@ -15673,6 +16279,7 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
 # ── /btw side-chat overlay parsing ─────────────────────────────────
 
 _BTW_BORDER = "▔" * 120
+_BTW_COMPLETE_FOOTER = "    ↑/↓ to scroll · c to copy · f to fork · Esc to close"
 
 
 def _btw_pane(*body_lines: str) -> str:
@@ -15690,7 +16297,28 @@ def _btw_pane(*body_lines: str) -> str:
     return "\n".join([*prefix, *body_lines])
 
 
-def test_btw_overlay_parses_completed_single_turn() -> None:
+@pytest.mark.parametrize(
+    "footer",
+    [
+        "    ↑/↓ to scroll · c to copy · f to fork · Esc to close",
+        "    ↑/↓ to scroll · c to copy · f to fork · Esc to\n    close",
+        "    ↑/↓ to scroll · c to copy · f to\n    fork · Esc to close",
+        *[
+            "\n".join(
+                _BTW_COMPLETE_FOOTER[start : start + width]
+                for start in range(0, len(_BTW_COMPLETE_FOOTER), width)
+            )
+            for width in range(20, len(_BTW_COMPLETE_FOOTER))
+        ],
+    ],
+    ids=[
+        "one-row",
+        "wrapped-close",
+        "wrapped-fork",
+        *[f"columns-{width}" for width in range(20, len(_BTW_COMPLETE_FOOTER))],
+    ],
+)
+def test_btw_overlay_parses_completed_single_turn(footer: str) -> None:
     """A settled single-turn overlay yields its question and answer."""
     pane = _btw_pane(
         "",
@@ -15698,7 +16326,7 @@ def test_btw_overlay_parses_completed_single_turn() -> None:
         "",
         "      Yes, the public API is unchanged.",
         "",
-        "    ↑/↓ to scroll · c to copy · f to fork · Esc to close",
+        footer,
     )
     overlay = claude_native_bridge._btw_overlay_from_pane(pane)
     assert overlay is not None
@@ -15768,33 +16396,35 @@ def test_btw_overlay_preserves_relative_indentation() -> None:
     assert overlay.answer == "- top\n  - nested"
 
 
-def test_btw_overlay_present_matches_settled_multiturn_and_generating() -> None:
+@pytest.mark.parametrize("close_hint", ["Esc to close", "Esc to\n    close"])
+def test_btw_overlay_present_matches_settled_multiturn_and_generating(close_hint: str) -> None:
     """The dismiss guard matches every /btw overlay state, settled or not."""
     settled = _btw_pane(
         "    /btw q",
         "",
         "      A",
         "",
-        "    ↑/↓ to scroll · c to copy · f to fork · Esc to close",
+        f"    ↑/↓ to scroll · c to copy · f to fork · {close_hint}",
     )
     multiturn = _btw_pane(
         "    /btw q1",
         "    /btw q2",
         "",
         "      A",
-        "    ←/→ to switch · c to copy · f to fork · x to clear history · Esc to close",
+        f"    ←/→ to switch · c to copy · f to fork · x to clear history · {close_hint}",
     )
     generating = _btw_pane(
         "    /btw q",
         "      ✻ Answering…",
-        "    ←/→ to switch · x to clear history · Esc to close",
+        f"    ←/→ to switch · x to clear history · {close_hint}",
     )
     assert claude_native_bridge._btw_overlay_present(settled) is True
     assert claude_native_bridge._btw_overlay_present(multiturn) is True
     assert claude_native_bridge._btw_overlay_present(generating) is True
 
 
-def test_btw_overlay_present_false_on_bare_composer() -> None:
+@pytest.mark.parametrize("quoted_overlay", ["none", "one-row", "wrapped"])
+def test_btw_overlay_present_false_on_bare_composer(quoted_overlay: str) -> None:
     """No /btw footer → no Escape (a blind Escape would cancel a turn)."""
     pane = "\n".join(
         [
@@ -15805,7 +16435,24 @@ def test_btw_overlay_present_false_on_bare_composer() -> None:
             "  Opus 4.8 (1M) │ high │ 0/1M $0.00 │ git:main",
         ]
     )
+    if quoted_overlay != "none":
+        overlay = _WRAPPED_BTW_PANE
+        if quoted_overlay == "one-row":
+            overlay = overlay.replace("Esc to\n    close", "Esc to close")
+        pane = overlay + "\n" + pane
     assert claude_native_bridge._btw_overlay_present(pane) is False
+    assert claude_native_bridge._btw_overlay_from_pane(pane) is None
+
+
+def test_dismiss_btw_overlay_closes_a_wrapped_panel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing Quick Answer in Chat also closes the narrow terminal panel."""
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    sends = _fake_tmux(monkeypatch, [_WRAPPED_BTW_PANE])
+
+    assert claude_native_bridge.dismiss_btw_overlay(bridge_dir) is True
+    assert sends == [["send-keys", "-t", "claude:0.0", "Escape"]]
 
 
 # ---------------------------------------------------------------------------

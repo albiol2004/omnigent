@@ -211,6 +211,38 @@ def test_build_claude_native_base_args(
                 "b.json",
             ),
         ),
+        (
+            None,
+            None,
+            ["--session-id", "11111111-2222-3333-4444-555555555555", "--verbose"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ["--session-id=11111111-2222-3333-4444-555555555555", "--verbose"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ["--fork-session", "--session-id", "new-id"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--fork-session", "--session-id", "new-id"),
+        ),
+        (
+            None,
+            None,
+            ["--session-id", "11111111-2222-3333-4444-555555555555"],
+            None,
+            False,
+            ("--session-id", "11111111-2222-3333-4444-555555555555"),
+        ),
     ],
     ids=[
         "resume-only",
@@ -221,6 +253,10 @@ def test_build_claude_native_base_args(
         "unconsumed-legacy-prompt-kept-on-resume",
         "legacy-prompt-omitted-without-transcript",
         "flag-values-preserved",
+        "resume-drops-session-id",
+        "resume-drops-joined-session-id",
+        "fork-session-keeps-session-id",
+        "fresh-launch-keeps-session-id",
     ],
 )
 def test_build_claude_native_base_args_resume_prefix(
@@ -1687,3 +1723,23 @@ def test_claude_terminal_env_keeps_a_user_claude_env_file(
     terminal_env = build_native_claude_terminal_env(config)
 
     assert terminal_env.get("CLAUDE_ENV_FILE", user_file) == user_file
+
+
+@pytest.mark.parametrize("source", ["ambient", "provider"])
+def test_claude_terminal_env_keeps_a_user_api_timeout(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A user's own API_TIMEOUT_MS wins over the default request timeout."""
+    config = None
+    if source == "ambient":
+        monkeypatch.setenv("API_TIMEOUT_MS", "600000")
+    else:
+        monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
+        config = ClaudeNativeUcodeConfig(env={"API_TIMEOUT_MS": "600000"})
+
+    terminal_env = build_native_claude_terminal_env(config)
+
+    if source == "provider":
+        assert terminal_env["API_TIMEOUT_MS"] == "600000"
+    else:
+        assert "API_TIMEOUT_MS" not in terminal_env

@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -479,6 +479,9 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
     assert loop_progressed == [True], f"{dependency} resolution blocked the runner's event loop"
 
 
+_FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
@@ -488,6 +491,8 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
         "cancel_launch",
         "use_envelope",
         "provider_profile",
+        "codex_args_only",
+        "app_server_version",
     ),
     [
         pytest.param(
@@ -497,6 +502,8 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
             cancel_launch,
             use_envelope,
             None,
+            False,
+            version if version is None else (0, 153, 1),
             id=f"{version}-{'cancel' if cancel_launch else 'launch'}-"
             f"{'envelope' if use_envelope else 'legacy'}",
         )
@@ -510,8 +517,30 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
     ]
     + [
         pytest.param(
-            (0, 154, 0), [], True, False, True, "configured-workspace", id="configured-provider"
-        )
+            (0, 154, 0),
+            [],
+            True,
+            False,
+            True,
+            "configured-workspace",
+            False,
+            (0, 153, 1),
+            id="configured-provider",
+        ),
+        pytest.param(
+            (0, 154, 0), [], True, False, True, None, True, (0, 154, 0), id="configured-codex-args"
+        ),
+        pytest.param(
+            (0, 153, 1),
+            ["--config", "approval_policy=on-request"],
+            False,
+            False,
+            True,
+            None,
+            False,
+            (0, 154, 0),
+            id="older-wrapper-newer-app-server",
+        ),
     ],
 )
 @pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
@@ -525,6 +554,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     use_envelope: bool,
     rotated: bool,
     provider_profile: str | None,
+    codex_args_only: bool,
+    app_server_version: tuple[int, int, int] | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
@@ -645,11 +676,20 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 request=httpx.Request("GET", url),
             )
 
+    relay_ready = False
+
+    async def _ensure_relay(sid: str, **kwargs: Any) -> None:
+        nonlocal relay_ready
+        assert sid == session_id
+        assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
+        relay_ready = True
+
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
-        codex_cli_version = version
+        # Known wrappers can differ; unknown versions retain the server's fallback.
+        codex_cli_version = app_server_version
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -668,6 +708,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 "Codex resume rollout must be synthesized in app-server CODEX_HOME "
                 "before app-server start"
             )
+            assert relay_ready, "MCP relay must precede app-server startup"
             self.started = True
 
         async def close(self) -> None:
@@ -823,6 +864,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert relay_ready, "MCP relay must precede thread resume"
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
             "loaded the resume thread"
@@ -853,16 +895,33 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         codex_app_mod, "apply_codex_thread_collaboration_mode", _fake_apply_collaboration_mode
     )
     monkeypatch.setattr(runner_app_mod, "_codex_forward_known_thread", _fake_forward_known_thread)
+    configured_args = list(_FULL_ACCESS_ARGS) if codex_args_only else ["codex", "--"]
+    harness_override = (
+        {"args": configured_args} if codex_args_only else {"command": "codex-wrapper"}
+    )
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_config",
-        lambda _cfg: (None, {"codex-native": {"command": "codex-wrapper"}}),
+        lambda _cfg: (None, {"codex-native": harness_override}),
     )
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_args",
-        lambda _harness, args, *, cfg: ["codex", "--", *args],
+        lambda _harness, args, *, cfg: [*configured_args, *args],
     )
+    import omnigent.inner.codex_executor as codex_executor_mod
+
+    monkeypatch.setattr(codex_executor_mod, "_find_codex_cli", lambda: app_server.codex_path)
+    wrapper_probes: list[tuple[str, ...]] = []
+
+    async def _fake_codex_cli_version(*argv: str) -> tuple[int, int, int] | None:
+        if argv == (app_server.codex_path,):
+            return app_server.codex_cli_version
+        assert argv == ("codex-wrapper", "codex", "--"), f"unexpected version probe: {argv!r}"
+        wrapper_probes.append(argv)
+        return version
+
+    monkeypatch.setattr(codex_executor_mod, "_codex_cli_version", _fake_codex_cli_version)
 
     agent_spec = AgentSpec(
         spec_version=1,
@@ -898,6 +957,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                     agent_spec=agent_spec,
                     server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
                     session_init=session_init,
+                    ensure_comment_relay=_ensure_relay,
                 )
             assert retained_client.closed is retain_subscription
             assert app_server.closed
@@ -920,6 +980,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             agent_spec=agent_spec,
             server_client=_SnapshotServerClient(),  # type: ignore[arg-type]
             session_init=session_init,
+            ensure_comment_relay=_ensure_relay,
         )
         await asyncio.sleep(0)
         remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
@@ -947,11 +1008,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     assert len(launched_specs) == 1
     launched = launched_specs[0]
-    assert launched.command == "codex-wrapper"
+    expected_command = app_server.codex_path if codex_args_only else "codex-wrapper"
+    assert launched.command == expected_command
+    assert wrapper_probes == ([] if codex_args_only else [("codex-wrapper", "codex", "--")])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
     assert launched.args == [
-        "codex",
-        "--",
+        *([] if codex_args_only else ["codex", "--"]),
         "-c",
         "check_for_update_on_startup=false",
         "--dangerously-bypass-hook-trust",
@@ -976,7 +1038,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     ]
     assert len(launch_events) == 1
     assert launch_events[0].session_id == session_id
-    assert launch_events[0].attributes["command"] == "codex-wrapper"
+    assert launch_events[0].attributes["command"] == expected_command
     assert launch_events[0].attributes["resume"] is True
     from omnigent.harnesses.codex_native.launch_args import redact_codex_launch_args
 
@@ -990,7 +1052,11 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         (
             app_server.listen_url,
             thread_id,
-            ["--config", "approval_policy=on-request"],
+            [
+                *(_FULL_ACCESS_ARGS if codex_args_only else []),
+                "--config",
+                "approval_policy=on-request",
+            ],
             "omnigent_databricks" if provider_profile else None,
         )
     ]
@@ -1035,8 +1101,10 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     # Resume state is published before the configured wrapper starts, so the
     # executor never needs a startup-timeout marker for this path.
     assert codex_native_bridge.read_bridge_startup_timeout(bridge_dir) is None
-    assert "bridge state is preloaded" in caplog.text
-    assert "no bridge-state wait extension is needed" in caplog.text
+    if not codex_args_only:
+        assert "bridge state is preloaded" in caplog.text
+        assert "no bridge-state wait extension is needed" in caplog.text
+        assert ("reported no Codex version" in caplog.text) is (version is None)
 
 
 @pytest.mark.asyncio
@@ -1279,7 +1347,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "fork-resume must not expose stale bridge state before preload"
         )
-        assert terminal_launch_args is None
+        assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -1569,7 +1637,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         rollout_path: Path | None = None,
     ) -> None:
         """:param transport: App-server URL. :param loaded_thread_id: Resumed thread."""
-        assert terminal_launch_args is None
+        assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -2179,7 +2247,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     rotated: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The tool relay is started at session creation, non-blocking.
+    """The first MCP tool list sees the relay without waiting for a notification.
 
     Root-cause fix for the ~30s first-turn stall: the relay (which writes
     ``tool_relay.json`` codex reads via serve-mcp) must be started when the
@@ -2189,6 +2257,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     on codex's MCP bridge ``server.json`` — a file that only appears once
     codex runs the turn — until ``post_tools_changed``'s 30s timeout.
 
+    The app-server can list tools as soon as it starts.
     Asserts ``_auto_create_codex_terminal`` invokes the injected
     ``ensure_comment_relay`` exactly once, for this session's bridge dir,
     with ``await_notify=False``. If the call regressed to the first-turn
@@ -2264,6 +2333,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
+            tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
+            assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
         async def close(self) -> None:
             """:returns: None."""
@@ -2347,10 +2418,21 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
 
     relay_calls: list[dict[str, Any]] = []
+    relays: list[claude_native_bridge.ClaudeNativeToolRelay] = []
 
     async def _spy_ensure_relay(sid: str, **kwargs: Any) -> None:
         """Record the relay-start invocation."""
+        from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
         relay_calls.append({"session_id": sid, **kwargs})
+        relays.append(
+            claude_native_bridge.start_tool_relay(
+                bridge_dir=kwargs["explicit_bridge_dir"],
+                tools=build_native_relay_tool_schemas(agent_spec),
+                tool_executor=AsyncMock(return_value={}),
+                loop=asyncio.get_running_loop(),
+            )
+        )
 
     agent_spec = AgentSpec(
         spec_version=1,
@@ -2372,6 +2454,8 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
         )
         await asyncio.sleep(0)
     finally:
+        for relay in relays:
+            relay.close()
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
 
@@ -2401,14 +2485,22 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cancel", "ready", "rejected", "expired"])
 async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
-    """A cold bridge does not block dispatch or strand a cancelled worker."""
+    """A cold bridge does not block dispatch, occupy a worker, or outlive cancellation."""
+    from omnigent.runner import app as runner_app_mod
     from omnigent.runner.slow_io import run_slow_io
+    from omnigent.util.dedicated_executor import DedicatedExecutor
     from tests._helpers.polling import poll_until_async
 
+    notification_pool = DedicatedExecutor(max_workers=1, thread_name_prefix="test-bridge-notify")
+    monkeypatch.setattr(runner_app_mod, "_BRIDGE_NOTIFICATIONS", notification_pool)
+    if outcome == "expired":
+        monkeypatch.setattr(claude_native_bridge, "TOOLS_CHANGED_READY_TIMEOUT_S", budget(2))
     session_id = uuid.uuid4().hex
     # claude-native pins the bridge tree under /tmp (see _ensure_secure_dir);
     # use the real per-user bridge dir like tests/runner/test_comment_relay.py
@@ -2424,6 +2516,9 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
     notification_task: asyncio.Task[Any] | None = None
     read_json = claude_native_bridge._read_json_file
     post_tools_changed = claude_native_bridge.post_tools_changed
+    connection = Mock()
+    connection.getresponse.return_value.status = 503 if outcome == "rejected" else 200
+    monkeypatch.setattr(claude_native_bridge, "_control_connection", lambda _: connection)
 
     def _observe_read(path: Path) -> dict[str, Any]:
         result = read_json(path)
@@ -2431,11 +2526,16 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             polling_started.set()
         return result
 
-    def _observe_notification(target: Path, *, cancelled: threading.Event) -> None:
+    def _observe_notification(
+        target: Path,
+        *,
+        cancelled: threading.Event,
+        timeout_s: float = 30.0,
+    ) -> None:
         nonlocal cancellation_event
         cancellation_event = cancelled
         try:
-            post_tools_changed(target, cancelled=cancelled)
+            post_tools_changed(target, cancelled=cancelled, timeout_s=timeout_s)
         finally:
             worker_finished.set()
 
@@ -2495,7 +2595,10 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
                     break
                 await asyncio.sleep(0.01)
             assert polling_started.is_set(), "notification never reached bridge readiness polling"
-            assert not worker_finished.is_set()
+            assert await asyncio.to_thread(worker_finished.wait, budget(1)), (
+                "cold-bridge readiness polling occupied a notification worker"
+            )
+            assert await asyncio.wait_for(notification_pool.run(lambda: True), budget(1))
 
             # The absent bridge must not prevent the first turn reaching the harness.
             for _ in range(300):
@@ -2508,7 +2611,7 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
                 "cold-bridge notification."
             )
             assert not (bridge_dir / "server.json").exists()
-            assert not worker_finished.is_set()
+            assert worker_finished.is_set()
 
             tasks = [
                 task
@@ -2517,9 +2620,30 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             ]
             assert len(tasks) == 1
             notification_task = tasks[0]
-            notification_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await notification_task
+            if outcome == "cancel":
+                notification_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await notification_task
+                connection.request.assert_not_called()
+            elif outcome == "expired":
+                await asyncio.wait_for(notification_task, budget(4))
+                connection.request.assert_not_called()
+                assert not (bridge_dir / "server.json").exists()
+            else:
+                (bridge_dir / "server.json").write_text(
+                    json.dumps({"token": "notification-token", "socket": "/unused.sock"})
+                )
+                await asyncio.wait_for(notification_task, budget(1))
+                connection.request.assert_called_once_with(
+                    "POST",
+                    "/tools-changed",
+                    body=b"{}",
+                    headers={
+                        "Authorization": "Bearer notification-token",
+                        "Content-Type": "application/json",
+                    },
+                )
+                connection.close.assert_called_once()
             assert await asyncio.to_thread(worker_finished.wait, 1.0), (
                 "cancelling the notification task left its readiness worker running"
             )
@@ -2537,6 +2661,7 @@ async def test_claude_native_first_turn_not_blocked_by_cold_bridge_notify(
             async with _runner_client(app) as cleanup_client:
                 await cleanup_client.delete(f"/v1/sessions/{session_id}")
         shutil.rmtree(bridge_dir, ignore_errors=True)
+        notification_pool._get_executor().shutdown(wait=True)
 
 
 async def _run_antigravity_auto_create(

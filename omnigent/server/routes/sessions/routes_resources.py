@@ -1673,6 +1673,7 @@ def register_resources_routes(
         session_id: str,
         offset: int = Query(default=0, ge=0),
         max_bytes: int = Query(default=65536, ge=1, le=262144),
+        command_id: str | None = None,
     ) -> dict[str, Any]:
         """Read live terminal command output from the session's runner."""
         for name in ("offset", "max_bytes"):
@@ -1696,7 +1697,11 @@ def register_resources_routes(
                     session_id,
                     f"/v1/sessions/{session_id}/terminal-command/live",
                     conv,
-                    params={"offset": str(offset), "max_bytes": str(max_bytes)},
+                    params={
+                        "offset": str(offset),
+                        "max_bytes": str(max_bytes),
+                        **({"command_id": command_id} if command_id is not None else {}),
+                    },
                     unsupported_endpoint_message="Runner does not support live terminal output",
                 ),
                 timeout=_LIVE_COMMAND_TIMEOUT_SECONDS,

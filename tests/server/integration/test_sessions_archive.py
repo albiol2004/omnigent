@@ -640,6 +640,16 @@ async def test_delete_worktree_requires_archive(
     assert resp.status_code == 400
 
 
+@pytest.mark.parametrize("field", ["force", "delete_branch"])
+async def test_worktree_options_require_deletion(client: httpx.AsyncClient, field: str) -> None:
+    """Reject destructive options when worktree deletion was not requested."""
+    session = await create_test_session(client, name="archive-invalid-option")
+    response = await client.patch(
+        f"/v1/sessions/{session['id']}", json={"archived": True, field: True}
+    )
+    assert response.status_code == 400
+
+
 @pytest.mark.parametrize("delete_worktree", [True, False])
 async def test_archive_stop_removes_worktree_when_requested(
     client: httpx.AsyncClient,

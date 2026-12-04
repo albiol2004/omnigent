@@ -411,6 +411,24 @@ def test_remove_worktree_deletes_dir_and_branch(git_repo: Path) -> None:
     assert not _branch_exists(git_repo, "feature/login")
 
 
+def test_worktree_removal_risks_detects_untracked_dirty_and_unpushed(git_repo: Path) -> None:
+    """Detect work that forced removal would otherwise silently destroy."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/risks")
+    path = Path(created.worktree_path)
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    risks = git_worktree_module.worktree_removal_risks(str(path))
+    assert risks == {"dirty": 0, "unpushed": 0, "branch": "feature/risks"}
+    (path / "new.txt").write_text("new")
+    assert git_worktree_module.worktree_removal_risks(str(path))["dirty"] == 1
+    _git(path, "add", "new.txt")
+    _git(path, "commit", "-m", "new work")
+    assert git_worktree_module.worktree_removal_risks(str(path))["unpushed"] == 1
+    (path / "new.txt").write_text("changed")
+    assert git_worktree_module.worktree_removal_risks(str(path))["dirty"] == 1
+    _git(git_repo, "update-ref", "refs/remotes/origin/feature", "feature/risks")
+    assert git_worktree_module.worktree_removal_risks(str(path))["unpushed"] == 0
+
+
 def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     """``delete_branch=False`` removes the directory but keeps the branch."""
     created = create_worktree(repo_path=str(git_repo), branch_name="feature/keep")
@@ -420,6 +438,14 @@ def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     assert not Path(created.worktree_path).exists()
     # Branch survives — only the checkout directory was removed.
     assert _branch_exists(git_repo, "feature/keep")
+
+
+def test_remove_worktree_reports_branch_failure_after_removal(git_repo: Path) -> None:
+    """Branch deletion failures must report that the worktree is already gone."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/removed")
+    with pytest.raises(git_worktree_module.WorktreeBranchDeletionError):
+        remove_worktree(worktree_path=created.worktree_path, branch="missing", delete_branch=True)
+    assert not Path(created.worktree_path).exists()
 
 
 def test_remove_worktree_missing_path_fails(git_repo: Path) -> None:

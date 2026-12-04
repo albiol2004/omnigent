@@ -72,6 +72,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWorktreeRemovalRisksFrame,
     ImportLocalSessionChunkAssembler,
     ImportSessionChunkingUnsupportedError,
     classify_launch_refusal,
@@ -2028,6 +2029,12 @@ def test_create_worktree_result_frame_failure_round_trip() -> None:
     assert isinstance(decoded, HostCreateWorktreeResultFrame)
     assert decoded.worktree_path is None
     assert decoded.error == "branch 'x' already exists"
+
+
+def test_worktree_risk_request_round_trip() -> None:
+    """The read-only risk request must never decode as a removal request."""
+    frame = HostWorktreeRemovalRisksFrame(request_id="risk", worktree_path="/repo/tree")
+    assert decode_host_frame(encode_host_frame(frame)) == frame
 
 
 def test_remove_worktree_frame_round_trip() -> None:

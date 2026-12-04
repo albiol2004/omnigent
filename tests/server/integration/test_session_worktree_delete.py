@@ -11,9 +11,11 @@ are used. See designs/SESSION_GIT_WORKTREE.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -24,6 +26,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
+    HostWorktreeRemovalRisksFrame,
     decode_host_frame,
 )
 from omnigent.host.git_worktree import (
@@ -33,19 +36,42 @@ from omnigent.host.git_worktree import (
     remove_worktree,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.routes import sessions as _sessions_facade
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
 )
+from omnigent.server.routes._sessions import orchestration as _sessions_orchestration
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
 from tests.host.test_git_worktree import _branch_exists, _git
+from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
 
 _HOST_ID = "a65b7d8e4613a95946c9134383308ac7"
+
+
+@pytest.fixture(autouse=True)
+def _immediate_archive_cleanup() -> object:
+    with patch.object(_sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0):
+        yield
+
+
+async def _finish_archive(session_id: str) -> None:
+    task = _sessions_orchestration._pending_archive_stops.get(session_id)
+    if task is not None:
+        await task
+    else:
+        await asyncio.gather(*list(_sessions_orchestration._detached_stop_tasks))
+
+
+def _cleanup_labels(db_uri: str, session_id: str) -> dict[str, str]:
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    return conv.labels
 
 
 class _FakeWebSocket:
@@ -63,6 +89,8 @@ async def _register_fake_host(
     db_uri: str,
     *,
     worktree_path: str | None = None,
+    risks: dict[str, object] | None = None,
+    branch_delete_error: bool = False,
 ) -> list[HostRemoveWorktreeFrame]:
     """Register a fake host and start a drain that captures remove frames.
 
@@ -90,11 +118,28 @@ async def _register_fake_host(
             if frame_text is None:
                 return
             frame = decode_host_frame(frame_text.data)
-            if isinstance(frame, HostRemoveWorktreeFrame):
+            if isinstance(frame, HostWorktreeRemovalRisksFrame):
+                fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        {
+                            "status": "ok",
+                            "error": json.dumps(
+                                risks or {"dirty": 0, "unpushed": 0, "branch": "feature/login"}
+                            ),
+                        }
+                    )
+            elif isinstance(frame, HostRemoveWorktreeFrame):
                 captured.append(frame)
                 fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
                 if fut is not None and not fut.done():
-                    fut.set_result({"status": "ok", "error": None})
+                    fut.set_result(
+                        {
+                            "status": "failed" if branch_delete_error else "ok",
+                            "error": "branch deletion failed" if branch_delete_error else None,
+                            "worktree_removed": branch_delete_error,
+                        }
+                    )
             elif isinstance(frame, HostListWorktreesFrame):
                 fut = conn.pending_list_worktrees.pop(frame.request_id, None)
                 if fut is not None and not fut.done():
@@ -121,7 +166,10 @@ _WORKTREE_PATH = "/Users/alice/myrepo-worktrees/feature-login"
 
 
 def _make_worktree_conversation(
-    db_uri: str, workspace: str = _WORKTREE_PATH, worktree_root: str | None = _WORKTREE_PATH
+    db_uri: str,
+    workspace: str = _WORKTREE_PATH,
+    worktree_root: str | None = _WORKTREE_PATH,
+    agent_id: str | None = None,
 ) -> str:
     """Create a session row that looks like a server-created worktree.
 
@@ -133,7 +181,7 @@ def _make_worktree_conversation(
     """
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv = conv_store.create_conversation(
-        agent_id=None,
+        agent_id=agent_id,
         host_id=_HOST_ID,
         workspace=workspace,
         git_branch="feature/login",
@@ -144,6 +192,198 @@ def _make_worktree_conversation(
         ),
     )
     return conv.id
+
+
+@pytest.mark.parametrize("delete_branch", [False, True])
+async def test_archive_guard_preserves_unsaved_work_and_force_deletes(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, delete_branch: bool
+) -> None:
+    """An archive must not destroy unpushed commits without explicit force."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="archive-worktree-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    risks = {"dirty": 0 if delete_branch else 1, "unpushed": 1, "branch": "feature/login"}
+    with (
+        patch(
+            "omnigent.server.routes._host_worktree.worktree_removal_risks_on_host",
+            new=AsyncMock(return_value=risks),
+        ),
+        patch("omnigent.server.routes.sessions._best_effort_stop", new=AsyncMock()) as stop,
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}",
+            json={"archived": True, "delete_worktree": True, "delete_branch": delete_branch},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "WORKTREE_HAS_UNSAVED_WORK"
+        assert response.json()["detail"]["dirty"] == risks["dirty"]
+        assert response.json()["detail"]["unpushed"] == 1
+        assert not SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived
+        assert captured == []
+        stop.assert_not_awaited()
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}",
+            json={
+                "archived": True,
+                "delete_worktree": True,
+                "delete_branch": delete_branch,
+                "force": True,
+            },
+        )
+        await _finish_archive(conv_id)
+    assert response.status_code == 200, response.text
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "removed"
+    assert captured[0].delete_branch is delete_branch
+
+
+async def test_archive_guard_refuses_offline_host(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An offline host cannot verify that work is safe to remove."""
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
+    conv_id = _make_worktree_conversation(db_uri)
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "HOST_OFFLINE"
+    assert not SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived
+
+
+async def test_archive_force_reports_offline_cleanup_skip(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Forced archive reports that an offline host kept its worktree."""
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
+    seed = await create_test_session(client, name="archive-offline-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={"archived": True, "delete_worktree": True, "force": True},
+    )
+    await _finish_archive(conv_id)
+    assert response.status_code == 200
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "skipped"
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == "host_offline"
+
+
+async def test_archive_clean_worktree_deletes_branch_without_force(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Clean worktrees and remotely reachable branches can be removed normally."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="archive-clean-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={
+            "archived": True,
+            "delete_worktree": True,
+            "delete_branch": True,
+        },
+    )
+    await _finish_archive(conv_id)
+    assert response.status_code == 200, response.text
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "removed"
+    assert captured[0].delete_branch is True
+
+
+async def test_archive_worktree_undo_keeps_directory_and_runner(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, tmp_path: Path
+) -> None:
+    """Undo during the grace period must cancel both stop and removal."""
+    worktree_path = tmp_path / "worktree"
+    worktree_path.mkdir()
+    captured = await _register_fake_host(app, db_uri, worktree_path=str(worktree_path))
+    seed = await create_test_session(client, name="archive-undo-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri,
+        workspace=str(worktree_path),
+        worktree_root=str(worktree_path),
+        agent_id=seed["agent_id"],
+    )
+    with (
+        patch.object(_sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 30.0),
+        patch.object(_sessions_facade, "_best_effort_stop", new=AsyncMock()) as stop,
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+        )
+        assert response.status_code == 200
+        task = _sessions_orchestration._pending_archive_stops[conv_id]
+        undo = await client.patch(f"/v1/sessions/{conv_id}", json={"archived": False})
+        assert undo.status_code == 200
+        await asyncio.gather(task, return_exceptions=True)
+    assert worktree_path.is_dir()
+    assert captured == []
+    stop.assert_not_awaited()
+    assert "omnigent.worktree.cleanup" not in _cleanup_labels(db_uri, conv_id)
+
+
+async def test_archive_keeps_work_created_during_stop(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Work appearing after preflight must not be deleted during teardown."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="archive-race-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    with patch(
+        "omnigent.server.routes._host_worktree.worktree_removal_risks_on_host",
+        new=AsyncMock(side_effect=[{"dirty": 0, "unpushed": 0}, {"dirty": 1, "unpushed": 0}]),
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+        )
+        await _finish_archive(conv_id)
+    assert response.status_code == 200
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "skipped"
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == "unsaved_work"
+    assert captured == []
+
+
+async def test_archive_reports_branch_failure_after_worktree_removal(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A branch deletion error must not claim the removed directory still exists."""
+    await _register_fake_host(app, db_uri, branch_delete_error=True)
+    seed = await create_test_session(client, name="archive-branch-error-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={
+            "archived": True,
+            "delete_worktree": True,
+            "delete_branch": True,
+        },
+    )
+    await _finish_archive(conv_id)
+    assert response.status_code == 200
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "removed"
+    assert (
+        "branch deletion failed"
+        in _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"]
+    )
+
+
+@pytest.mark.parametrize("skip_reason", ["shared_workspace", "root_mismatch"])
+async def test_archive_reports_existing_cleanup_skip(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, skip_reason: str
+) -> None:
+    """Archiving must preserve shared or repurposed worktrees and report why."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="archive-skip-seed")
+    root = "/different-root" if skip_reason == "root_mismatch" else _WORKTREE_PATH
+    conv_id = _make_worktree_conversation(db_uri, worktree_root=root, agent_id=seed["agent_id"])
+    if skip_reason == "shared_workspace":
+        _make_worktree_conversation(db_uri)
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+    )
+    await _finish_archive(conv_id)
+    assert response.status_code == 200
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "skipped"
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == skip_reason
+    assert captured == []
 
 
 async def test_delete_with_flag_sends_remove_worktree(

@@ -168,6 +168,7 @@ class HostFrameKind(str, Enum):
     CREATE_WORKTREE_RESULT = "host.create_worktree_result"
     REMOVE_WORKTREE = "host.remove_worktree"
     REMOVE_WORKTREE_RESULT = "host.remove_worktree_result"
+    WORKTREE_REMOVAL_RISKS = "host.worktree_removal_risks"
     LIST_WORKTREES = "host.list_worktrees"
     LIST_WORKTREES_RESULT = "host.list_worktrees_result"
     CREATE_DIR = "host.create_dir"
@@ -679,6 +680,14 @@ class HostCreateWorktreeResultFrame:
 
 
 @dataclass
+class HostWorktreeRemovalRisksFrame:
+    """Request a read-only removal safety check on the host."""
+
+    request_id: str
+    worktree_path: str
+
+
+@dataclass
 class HostRemoveWorktreeFrame:
     """Server → host: remove a git worktree (opt-in session cleanup).
 
@@ -716,6 +725,7 @@ class HostRemoveWorktreeResultFrame:
     request_id: str
     status: str
     error: str | None = None
+    worktree_removed: bool = False
 
 
 @dataclass
@@ -1468,6 +1478,7 @@ HostFrame = (
     | HostCreateWorktreeFrame
     | HostCreateWorktreeResultFrame
     | HostRemoveWorktreeFrame
+    | HostWorktreeRemovalRisksFrame
     | HostRemoveWorktreeResultFrame
     | HostListWorktreesFrame
     | HostListWorktreesResultFrame
@@ -1729,6 +1740,14 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace": frame.workspace,
             }
         )
+    if isinstance(frame, HostWorktreeRemovalRisksFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKTREE_REMOVAL_RISKS.value,
+                "request_id": frame.request_id,
+                "worktree_path": frame.worktree_path,
+            }
+        )
     if isinstance(frame, HostRemoveWorktreeFrame):
         return _encode_payload(
             {
@@ -1746,6 +1765,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "error": frame.error,
+                "worktree_removed": frame.worktree_removed,
             }
         )
     if isinstance(frame, HostListWorktreesFrame):
@@ -2442,6 +2462,11 @@ def _decode_known_host_frame(
             return _decode_create_worktree_result(msg)
         case HostFrameKind.REMOVE_WORKTREE:
             return _decode_remove_worktree(msg)
+        case HostFrameKind.WORKTREE_REMOVAL_RISKS:
+            return HostWorktreeRemovalRisksFrame(
+                request_id=_required_str(msg, "request_id"),
+                worktree_path=_required_str(msg, "worktree_path"),
+            )
         case HostFrameKind.REMOVE_WORKTREE_RESULT:
             return _decode_remove_worktree_result(msg)
         case HostFrameKind.LIST_WORKTREES:
@@ -2931,6 +2956,7 @@ def _decode_remove_worktree_result(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         error=_optional_nullable_str(msg, "error"),
+        worktree_removed=msg.get("worktree_removed") is True,
     )
 
 

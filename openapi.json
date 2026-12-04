@@ -10737,9 +10737,15 @@
             "description": "Per-session cost-control switch: `\"on\"` activates the spec's configured cost-control mode, `\"off\"` disables cost control for this session. Explicit JSON `null` clears the override back to the spec default; omitting the field leaves it unchanged (`\"off\"` is a real value here, so the field's *presence* \u2014 not a clear alias \u2014 is the clear signal, unlike `model_override`).",
             "title": "Cost Control Mode Override"
           },
+          "delete_branch": {
+            "default": false,
+            "description": "Delete the worktree branch after removing the directory. Requires `delete_worktree=True`.",
+            "title": "Delete Branch",
+            "type": "boolean"
+          },
           "delete_worktree": {
             "default": false,
-            "description": "With `archived=True`, also remove the session's server-created git worktree directory once the archive teardown runs (after the Undo grace). The branch is kept. Ignored for sessions with no worktree; rejected (400) without `archived=True`.",
+            "description": "With `archived=True`, also remove the session's server-created git worktree after the Undo grace. Ignored for sessions with no worktree; rejected (400) without `archived=True`.",
             "title": "Delete Worktree",
             "type": "boolean"
           },
@@ -10754,6 +10760,12 @@
             ],
             "description": "Runtime-native session id captured by a wrapper bridge (e.g. Claude Code's session uuid for `omnigent claude` sessions). Idempotent on same-value writes; the server rejects attempts to overwrite an already-set different value with `invalid_input` to surface programmer errors. `None` leaves unchanged.",
             "title": "External Session Id"
+          },
+          "force": {
+            "default": false,
+            "description": "Permit removal when safety cannot be verified or work is unsaved. Requires `delete_worktree=True`.",
+            "title": "Force",
+            "type": "boolean"
           },
           "labels": {
             "anyOf": [

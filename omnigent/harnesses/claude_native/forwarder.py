@@ -154,6 +154,7 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
 _IDLE_POLL_MAX_S = 1.0
+_WAKE_FAST_WINDOW_S = 15.0
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -1314,8 +1315,9 @@ async def _register_forwarder_wake(session_id: str) -> AsyncIterator[asyncio.Eve
     try:
         yield event
     finally:
-        if _forwarder_wakes.get(session_id) is event:
-            _forwarder_wakes.pop(session_id)
+        for registered_id, registered_event in list(_forwarder_wakes.items()):
+            if registered_event is event:
+                _forwarder_wakes.pop(registered_id)
 
 
 async def _wait_for_forwarder_wake(event: asyncio.Event, delay: float) -> bool:
@@ -1422,6 +1424,7 @@ async def forward_claude_transcript_to_session(
     transcript_diagnostics = _TranscriptDiscoveryDiagnostics(started_at=time.monotonic())
     idle_polls = 0
     previous_activity: tuple[object, ...] | None = None
+    wake_fast_until = 0.0
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     subagent_timeout = httpx.Timeout(_SUBAGENT_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
@@ -1502,6 +1505,9 @@ async def forward_claude_transcript_to_session(
                             new_session_id=rotation,
                             agent_name=agent_name,
                         )
+                        if _forwarder_wakes.get(session_id) is wake_event:
+                            _forwarder_wakes.pop(session_id)
+                        _forwarder_wakes[rotation] = wake_event
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1544,6 +1550,9 @@ async def forward_claude_transcript_to_session(
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
+                        if _forwarder_wakes.get(session_id) is wake_event:
+                            _forwarder_wakes.pop(session_id)
+                        _forwarder_wakes[rotation] = wake_event
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1735,11 +1744,6 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
-                            interval_s=(
-                                _PANE_POLL_INTERVAL_S * 2
-                                if idle_polls >= 3 and dedupe.btw_pending_key is None
-                                else _PANE_POLL_INTERVAL_S
-                            ),
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -1781,7 +1785,10 @@ async def forward_claude_transcript_to_session(
                 if (
                     active
                     or pane_changed
-                    or subagent_state.subagents
+                    or any(
+                        child.last_status not in {"idle", "finished", "failed"}
+                        for child in subagent_state.subagents.values()
+                    )
                     or dedupe.pending_settled_response_id
                 ):
                     idle_polls = 0
@@ -1789,13 +1796,14 @@ async def forward_claude_transcript_to_session(
                     idle_polls += 1
             try:
                 delay = _loop_retry_delay_s(poll_interval_s, loop_failures)
-                if not loop_failures:
+                if not loop_failures and time.monotonic() >= wake_fast_until:
                     delay = min(
                         max(poll_interval_s, _IDLE_POLL_MAX_S),
                         poll_interval_s * 2 ** min(max(idle_polls - 2, 0), 16),
                     )
                 if await _wait_for_forwarder_wake(wake_event, delay):
                     idle_polls = 0
+                    wake_fast_until = time.monotonic() + _WAKE_FAST_WINDOW_S
                     dedupe.pane_next_read = 0.0
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)

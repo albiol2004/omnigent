@@ -727,7 +727,21 @@ async def test_forward_loop_deadline_unsticks_a_stalled_iteration(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "activity", ["transcript", "hook", "delta", "pane", "subagent", "settle", "delivery"]
+    "activity",
+    [
+        "transcript",
+        "hook",
+        "delta",
+        "pane",
+        "subagent",
+        "settle",
+        "delivery",
+        "settled-child",
+        "wake-window",
+        "clear-rotation",
+        "fork-rotation",
+        "btw-overlay",
+    ],
 )
 async def test_forwarder_backs_off_idle_and_restores_fast_polling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activity: str
@@ -746,62 +760,22 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
     poll_times: list[float] = []
     now = 0.0
     delivered_at: float | None = None
+    delivered_poll_count = 0
+    real_time = forwarder.time
+
+    class Clock:
+        def monotonic(self) -> float:
+            return now
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_time, name)
+
+    monkeypatch.setattr(forwarder, "time", Clock())
 
     async def forward_items(**kwargs: Any) -> forwarder.TranscriptForwardState:
+        nonlocal delivered_at
         poll_times.append(now)
-        if activity == "settle" and len(delays) >= 7:
-            kwargs["dedupe"].pending_settled_response_id = "turn"
-        return state
-
-    monkeypatch.setattr(forwarder, "_forward_available_items", forward_items)
-    monkeypatch.setattr(forwarder, "_forward_available_deltas", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        forwarder, "_forward_available_status_events", AsyncMock(return_value=None)
-    )
-    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_clear", AsyncMock(return_value=None))
-    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_fork", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        forwarder, "_maybe_mirror_external_session_id", AsyncMock(return_value=True)
-    )
-    for name in (
-        "_prescan_precompact_edges",
-        "_forward_session_cost",
-        "_forward_model_from_status",
-        "_forward_pane_signals",
-    ):
-        monkeypatch.setattr(forwarder, name, AsyncMock())
-
-    async def pane_signals(**_kwargs: Any) -> bool:
-        return activity == "pane" and len(delays) >= 7
-
-    monkeypatch.setattr(forwarder, "_forward_pane_signals", pane_signals)
-    monkeypatch.setattr(
-        forwarder,
-        "_forward_available_subagents",
-        AsyncMock(return_value=forwarder.SubagentForwardState(subagents={})),
-    )
-
-    def subagent_state(_bridge_dir: Path) -> forwarder.SubagentForwardState:
-        if activity == "subagent" and len(delays) >= 7:
-            entry = forwarder.SubagentEntry(
-                subagent_id="child", child_conversation_id="conv_child"
-            )
-            return forwarder.SubagentForwardState(subagents={"child": entry})
-        return forwarder.SubagentForwardState(subagents={})
-
-    monkeypatch.setattr(forwarder, "_read_subagent_forward_state", subagent_state)
-    real_sleep = asyncio.sleep
-
-    async def fake_wait(event: asyncio.Event, delay: float) -> bool:
-        nonlocal now, delivered_at
-        delays.append(delay)
-        if len(delays) == 7 and activity == "transcript":
-            transcript.write_text("new bytes\n")
-        elif len(delays) == 7 and activity == "hook":
-            (bridge_dir / forwarder._HOOKS_FILE).write_text("new hook\n")
-        elif len(delays) == 7 and activity == "delta":
-            (bridge_dir / forwarder.MESSAGE_DELTAS_FILE).write_text("new delta\n")
-        elif len(delays) == 7 and activity == "delivery":
+        if activity == "delivery" and len(delays) == 7:
             from tests.runner.conftest import _build_lifecycle_app, _runner_client
 
             app, _, _ = _build_lifecycle_app()
@@ -817,18 +791,160 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
                 )
             assert response.status_code == 202
             delivered_at = now
-        if len(delays) == 8:
-            await real_sleep(0)
-            await real_sleep(0)
-            raise asyncio.CancelledError
-        await real_sleep(0)
-        if event.is_set():
-            event.clear()
-            return True
-        now += delay
-        return False
+        if activity == "settle" and len(delays) >= 7:
+            kwargs["dedupe"].pending_settled_response_id = "turn"
+        return state
 
-    monkeypatch.setattr(forwarder, "_wait_for_forwarder_wake", fake_wait)
+    monkeypatch.setattr(forwarder, "_forward_available_items", forward_items)
+    monkeypatch.setattr(forwarder, "_forward_available_deltas", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        forwarder, "_forward_available_status_events", AsyncMock(return_value=None)
+    )
+    if activity not in {"clear-rotation", "fork-rotation"}:
+        monkeypatch.setattr(
+            forwarder, "_maybe_rotate_session_on_clear", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(
+            forwarder, "_maybe_rotate_session_on_fork", AsyncMock(return_value=None)
+        )
+    monkeypatch.setattr(forwarder, "_post_clear_supersession", AsyncMock())
+    monkeypatch.setattr(
+        forwarder, "_maybe_mirror_external_session_id", AsyncMock(return_value=True)
+    )
+    for name in (
+        "_prescan_precompact_edges",
+        "_forward_session_cost",
+        "_forward_model_from_status",
+    ):
+        monkeypatch.setattr(forwarder, name, AsyncMock())
+
+    async def pane_signals(**_kwargs: Any) -> bool:
+        return activity == "pane" and len(delays) >= 7
+
+    posted: list[dict[str, Any]] = []
+    if activity == "btw-overlay":
+        import contextlib
+
+        from omnigent.harnesses.claude_native.bridge import BtwOverlay, PaneSignals
+
+        def read_pane(_bridge_dir: Path) -> PaneSignals:
+            overlay = (
+                BtwOverlay(question="/btw question", answer="answer", truncated=False)
+                if 8.25 <= now < 14.25
+                else None
+            )
+            return PaneSignals(btw_overlay=overlay)
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            posted.append(json.loads(request.content))
+            return httpx.Response(202, json={})
+
+        @contextlib.asynccontextmanager
+        async def open_client(*_args: Any, **_kwargs: Any) -> Any:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_request), base_url="http://ap"
+            ) as client:
+                yield client
+
+        monkeypatch.setattr(forwarder, "read_pane_signals", read_pane)
+        monkeypatch.setattr("omnigent.cli_auth.open_server_client", open_client)
+    else:
+        monkeypatch.setattr(forwarder, "_forward_pane_signals", pane_signals)
+    monkeypatch.setattr(
+        forwarder,
+        "_forward_available_subagents",
+        AsyncMock(return_value=forwarder.SubagentForwardState(subagents={})),
+    )
+
+    def subagent_state(_bridge_dir: Path) -> forwarder.SubagentForwardState:
+        if (activity == "subagent" and len(delays) >= 7) or activity == "settled-child":
+            entry = forwarder.SubagentEntry(
+                subagent_id="child",
+                child_conversation_id="conv_child",
+                last_status="idle" if activity == "settled-child" else None,
+            )
+            return forwarder.SubagentForwardState(subagents={"child": entry})
+        return forwarder.SubagentForwardState(subagents={})
+
+    monkeypatch.setattr(forwarder, "_read_subagent_forward_state", subagent_state)
+    loop = asyncio.get_running_loop()
+    original_call_at = loop.call_at
+    forwarder_task = asyncio.current_task()
+
+    class Timer:
+        _source_traceback = None
+        cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    def schedule_timer(when: float, callback: Any, *args: Any, context: Any = None) -> Any:
+        nonlocal delivered_at, delivered_poll_count
+        delay = when - loop.time()
+        if asyncio.current_task() is not forwarder_task or not (0 < delay <= 1.01):
+            return original_call_at(when, callback, *args, context=context)
+        delay = round(delay, 2)
+        delays.append(delay)
+        timer = Timer()
+        if len(delays) == 7 and activity in {"clear-rotation", "fork-rotation"}:
+            record_hook_event(
+                bridge_dir,
+                {
+                    "hook_event_name": "SessionStart",
+                    "source": "clear" if activity == "clear-rotation" else "resume",
+                    **(
+                        {"omnigent_clear_rotated_to": "conv_new"}
+                        if activity == "clear-rotation"
+                        else {
+                            "omnigent_fork_detected": True,
+                            "omnigent_fork_rotated_to": "conv_new",
+                        }
+                    ),
+                },
+            )
+        if len(delays) == 15 and activity in {"clear-rotation", "fork-rotation"}:
+            delivered_at = now
+            delivered_poll_count = len(poll_times)
+            transcript.write_text("new message\n")
+            forwarder.wake_forwarder("conv_new")
+        if len(delays) == 10 and activity == "wake-window":
+            delivered_at = now
+            delivered_poll_count = len(poll_times)
+            transcript.write_text("delayed delivery\n")
+        if len(delays) == 7 and activity == "wake-window":
+            forwarder.wake_forwarder("conv_test")
+        if len(delays) == 7 and activity == "transcript":
+            transcript.write_text("new bytes\n")
+        elif len(delays) == 7 and activity == "hook":
+            (bridge_dir / forwarder._HOOKS_FILE).write_text("new hook\n")
+        elif len(delays) == 7 and activity == "delta":
+            (bridge_dir / forwarder.MESSAGE_DELTAS_FILE).write_text("new delta\n")
+
+        def fire() -> None:
+            nonlocal now
+            if timer.cancelled:
+                return
+            if (activity == "btw-overlay" and now >= 17) or (
+                activity != "btw-overlay"
+                and len(delays)
+                >= (
+                    16
+                    if activity in {"clear-rotation", "fork-rotation"}
+                    else 12
+                    if activity == "wake-window"
+                    else 8
+                )
+            ):
+                assert forwarder_task is not None
+                forwarder_task.cancel()
+                return
+            now += delay
+            callback(*args)
+
+        loop.call_soon(loop.call_soon, loop.call_soon, fire)
+        return timer
+
+    monkeypatch.setattr(loop, "call_at", schedule_timer)
     with pytest.raises(asyncio.CancelledError):
         await forwarder.forward_claude_transcript_to_session(
             base_url="http://127.0.0.1:9",
@@ -839,7 +955,17 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             start_at_end=False,
         )
     assert max(delays[:7]) > 0.25
-    assert delays[-1] == 0.25
-    if activity == "delivery":
+    if activity == "btw-overlay":
+        assert any(body["type"] == "external_btw_sidechat" for body in posted)
+    elif activity in {"clear-rotation", "fork-rotation"}:
+        assert delays[-1] == 0.25
+    elif activity == "settled-child":
+        assert delays[-1] == 1.0
+    else:
+        assert delays[-1] == 0.25
+    if activity in {"delivery", "wake-window", "clear-rotation", "fork-rotation"}:
         assert delivered_at is not None
-        assert poll_times[7] - delivered_at <= 0.25
+        if activity == "delivery":
+            assert poll_times[7] - delivered_at <= 0.25
+        else:
+            assert poll_times[delivered_poll_count] - delivered_at <= 0.25

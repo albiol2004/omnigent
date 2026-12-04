@@ -6665,6 +6665,15 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
     ) -> None:
+        from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
+
+        with active_forwarder_turn(conv):
+            await _run_turn_bg_inner(msg_body, conv)
+
+    async def _run_turn_bg_inner(
+        msg_body: _JsonObject,
+        conv: str,
+    ) -> None:
         from omnigent.harnesses.claude_native.forwarder import wake_forwarder
 
         wake_forwarder(conv)
@@ -8555,8 +8564,15 @@ def create_runner_app(
                 if acceptance_request is not None:
                     _subagent_work.finish_subagent_child_acceptance(acceptance_request)
 
+        async def tracked_proxy_stream() -> AsyncIterator[bytes]:
+            from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
+
+            with active_forwarder_turn(conv_id):
+                async for chunk in proxy_stream():
+                    yield chunk
+
         return StreamingResponse(
-            proxy_stream(),
+            tracked_proxy_stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

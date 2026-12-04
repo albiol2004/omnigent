@@ -3352,6 +3352,31 @@ async def test_live_command_without_native_terminal_is_unsupported(
 
 
 @pytest.mark.asyncio
+async def test_live_command_without_terminal_skips_metadata(tmp_path: Path) -> None:
+    server_client = _SwitchableServerClient(str(tmp_path))
+    calls: list[str] = []
+    original_get = server_client.get
+
+    async def get(url: str, **kwargs: Any) -> Any:
+        calls.append(url)
+        return await original_get(url, **kwargs)
+
+    server_client.get = get  # type: ignore[method-assign]
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec | None:
+        return None
+
+    app = create_runner_app(server_client=server_client, spec_resolver=resolve_spec)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        for _ in range(3):
+            response = await client.get("/v1/sessions/conv_live/terminal-command/live")
+            assert not response.json()["supported"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume_copy", [False, True])
 async def test_live_command_uses_claude_pane_and_bridge_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_copy: bool
@@ -3362,6 +3387,7 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
 
     session_uuid = str(uuid.uuid4())
     bridge_uuid = str(uuid.uuid4()) if resume_copy else session_uuid
+    expected_bridge_uuid = bridge_uuid
     instance = _make_instance("claude", "main", tmp_path)
     monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
     pane_pid = [10]
@@ -3435,7 +3461,7 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
     assert response.status_code == 200
     assert response.json()["supported"] and response.json()["running"]
     assert response.json()["text"] == "command output"
-    native_id = calls[0][1]
+    native_id = expected_bridge_uuid
     assert calls == [
         *((10, native_id, offset, 10) for offset in (4, 5, 6, 7)),
         (11, native_id, 8, 10),
@@ -3620,6 +3646,53 @@ def live_proc_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
         ),
     )
     return output, session_uuid
+
+
+@pytest.mark.parametrize("prefix", [b"\xf0", b"\xe0"])
+def test_live_command_holds_incomplete_suffix(
+    live_proc_output: tuple[Path, str], prefix: bytes
+) -> None:
+    from omnigent.runner.live_terminal_command import read_live_command
+
+    output, session_uuid = live_proc_output
+    output.write_bytes(prefix)
+    first = read_live_command(12345, session_uuid, 0, 10)
+    assert (first["text"], first["offset"]) == ("", 0)
+    if prefix == b"\xf0":
+        output.write_bytes(prefix + b"\x9f\x98\x80")
+        second = read_live_command(12345, session_uuid, first["offset"], 10)
+        assert (second["text"], second["offset"]) == ("😀", 4)
+
+
+def test_live_command_reads_stderr_when_stdout_redirected(
+    live_proc_output: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.live_terminal_command import read_live_command
+
+    output, session_uuid = live_proc_output
+    output.write_bytes(b"stderr output")
+    readlink, stat_fn, open_fn = os.readlink, os.stat, os.open
+    stdout, stderr = "/proc/12345/fd/1", "/proc/12345/fd/2"
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda path, *a, **k: (
+            "/tmp/elsewhere"
+            if str(path) == stdout
+            else readlink(stdout if str(path) == stderr else path, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(
+        os, "stat", lambda path, *a, **k: stat_fn(stdout if str(path) == stderr else path, *a, **k)
+    )
+    monkeypatch.setattr(
+        os,
+        "open",
+        lambda path, flags, *a, **k: open_fn(
+            stdout if str(path) == stderr else path, flags, *a, **k
+        ),
+    )
+    assert read_live_command(12345, session_uuid, 0, 100)["text"] == "stderr output"
 
 
 @pytest.mark.parametrize(("payload", "expected"), [(b"ABCDQ", "A"), ("😀".encode(), "😀")])

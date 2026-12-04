@@ -1703,6 +1703,10 @@ def register_resources_routes(
             )
         except TimeoutError as exc:
             raise HTTPException(status_code=503, detail="runner unavailable") from exc
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.WRONG_REPLICA:
+                raise HTTPException(status_code=503, detail="runner unavailable") from exc
+            raise
         except HTTPException as exc:
             if exc.status_code == 502:
                 raise HTTPException(status_code=503, detail="runner unavailable") from exc

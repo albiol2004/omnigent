@@ -12,6 +12,7 @@ import pytest
 
 from omnigent.host.repo_settings import (
     REPO_CONFIG_MAX_BYTES,
+    RepoConfigError,
     list_branches,
     read_repo_config,
     run_repo_request,
@@ -221,3 +222,129 @@ def test_config_linked_worktree_writes_to_main_checkout_and_keeps_mode(
     target.chmod(0o600)
     write_repo_config(repo_path=str(linked), content="a = 2\n", if_match=created["sha256"])
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+# ── main-checkout resolution and write hardening ──
+
+
+def _no_stray_files(git_dir: Path) -> bool:
+    """True when nothing from the config feature landed in ``git_dir``."""
+    return not any(".suite" in p.parts or "worktree.toml" in p.name for p in git_dir.rglob("*"))
+
+
+def test_separate_git_dir_writes_to_work_tree_not_git_dir(tmp_path: Path) -> None:
+    """Bug: a repo whose git dir is elsewhere got .suite written into the git dir / outside."""
+    git_dir = tmp_path / "store" / "r2.git"
+    git_dir.parent.mkdir()
+    work = tmp_path / "repo2"
+    _git(tmp_path, "init", "-b", "main", "--separate-git-dir", str(git_dir), str(work))
+    _commit(work, 5)
+    nested = work / "sub"
+    nested.mkdir()
+
+    result = write_repo_config(repo_path=str(nested), content="a = 1\n", if_match=None)
+
+    assert result["repo_root"] == str(work)
+    assert (work / ".suite" / "worktree.toml").read_text() == "a = 1\n"
+    assert _no_stray_files(git_dir)
+    assert list_branches(repo_path=str(work))["repo_root"] == str(work)
+
+
+def test_gitdir_named_dot_git_outside_work_tree_is_not_trusted(tmp_path: Path) -> None:
+    """Bug: a `.git`-named common dir elsewhere made the write land beside it, outside the repo."""
+    git_dir = tmp_path / "other" / ".git"
+    git_dir.parent.mkdir()
+    work = tmp_path / "repo1"
+    _git(tmp_path, "init", "-b", "main", "--separate-git-dir", str(git_dir), str(work))
+    _commit(work, 5)
+
+    write_repo_config(repo_path=str(work), content="a = 1\n", if_match=None)
+
+    assert (work / ".suite" / "worktree.toml").exists()
+    assert not (tmp_path / "other" / ".suite").exists()
+
+
+def test_linked_worktree_of_separate_git_dir_repo_is_refused(tmp_path: Path) -> None:
+    """Git lists the git dir as the main entry here; refuse rather than write into it."""
+    git_dir = tmp_path / "store" / "r.git"
+    git_dir.parent.mkdir()
+    work = tmp_path / "repo"
+    _git(tmp_path, "init", "-b", "main", "--separate-git-dir", str(git_dir), str(work))
+    _commit(work, 5)
+    linked = tmp_path / "linked"
+    _git(work, "worktree", "add", "-b", "wt", str(linked))
+
+    outcome = run_repo_request(
+        "repo_config_write", {"path": str(linked), "content": "a = 1\n", "if_match": None}
+    )
+
+    assert outcome.code == "invalid" and "main checkout" in (outcome.error or "")
+    assert _no_stray_files(git_dir) and not (work / ".suite").exists()
+
+
+def test_submodule_writes_to_submodule_work_tree(tmp_path: Path) -> None:
+    """Bug: a submodule's git dir lives in the super repo's .git/modules; write went there."""
+    sub_origin = tmp_path / "sub_origin"
+    _git(tmp_path, "init", "-b", "main", str(sub_origin))
+    _commit(sub_origin, 5)
+    sup = tmp_path / "sup"
+    _git(tmp_path, "init", "-b", "main", str(sup))
+    _commit(sup, 6)
+    env_args = ("-c", "protocol.file.allow=always")
+    _git(sup, *env_args, "submodule", "add", str(sub_origin), "sub")
+    sub = sup / "sub"
+
+    result = write_repo_config(repo_path=str(sub), content="a = 1\n", if_match=None)
+
+    assert result["repo_root"] == str(sub)
+    assert (sub / ".suite" / "worktree.toml").read_text() == "a = 1\n"
+    assert _no_stray_files(sup / ".git" / "modules")
+
+
+def test_path_inside_git_dir_is_refused(repo: Path) -> None:
+    """A path inside the git directory has no work tree; the write is refused."""
+    outcome = run_repo_request(
+        "repo_config_write",
+        {"path": str(repo / ".git" / "refs"), "content": "a = 1\n", "if_match": None},
+    )
+    assert outcome.code == "invalid" and outcome.data is None
+    assert not (repo / ".git" / ".suite").exists()
+
+
+def test_symlink_swapped_in_after_check_is_not_followed(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug: a `.suite` symlink created between the check and the open was followed (O_NOFOLLOW)."""
+    from omnigent.host import repo_settings
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (repo / ".suite").mkdir()
+    real_check = repo_settings._require_plain
+
+    def swap_after_check(path: Path, *, want_dir: bool):
+        info = real_check(path, want_dir=want_dir)
+        if want_dir and path.name == ".suite":
+            path.rmdir()
+            path.symlink_to(elsewhere)
+        return info
+
+    monkeypatch.setattr(repo_settings, "_require_plain", swap_after_check)
+    with pytest.raises(RepoConfigError, match="refusing to use a symlink"):
+        write_repo_config(repo_path=str(repo), content="a = 1\n", if_match=None)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_unusable_existing_file_error_says_how_to_fix(repo: Path) -> None:
+    """Bug: a >64 KiB or non-UTF-8 existing file gave a dead-end 422; it must name the fix."""
+    target = repo / ".suite" / "worktree.toml"
+    target.parent.mkdir()
+    for payload in (b"\xff\xfe", b"#" * (REPO_CONFIG_MAX_BYTES + 1)):
+        target.write_bytes(payload)
+        read = run_repo_request("repo_config_read", {"path": str(repo)})
+        write = run_repo_request(
+            "repo_config_write", {"path": str(repo), "content": "a = 1\n", "if_match": None}
+        )
+        for outcome in (read, write):
+            assert outcome.code == "unprocessable"
+            assert f"edit or remove {target} on the host" in (outcome.error or "")

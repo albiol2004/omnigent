@@ -7,17 +7,20 @@ in the repo's main checkout. Nothing here ever stages or commits.
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import hashlib
 import os
 import stat
 import subprocess
-import tempfile
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from omnigent.host.git_worktree import _GIT_TIMEOUT_S, WorktreeError, _main_work_tree, _run_git
+from omnigent.host.git_worktree import _GIT_TIMEOUT_S, WorktreeError, _run_git
 
 REPO_CONFIG_DIRNAME = ".suite"
 REPO_CONFIG_FILENAME = "worktree.toml"
@@ -108,10 +111,11 @@ def list_branches(*, repo_path: str, limit: int = DEFAULT_BRANCH_LIMIT) -> dict[
         ``1..MAX_BRANCH_LIMIT``.
     :returns: ``{repo_root, default_base, local, remote, truncated}``; entries are
         newest tip commit first.
-    :raises WorktreeError: If ``repo_path`` is not in a git repository or git fails.
+    :raises RepoConfigError: If ``repo_path`` has no usable main checkout.
+    :raises WorktreeError: If git fails.
     """
     limit = max(1, min(limit, MAX_BRANCH_LIMIT))
-    repo_root = _main_work_tree(repo_path)
+    repo_root = _main_checkout(repo_path)
     result = _git_bytes(
         [
             "for-each-ref",
@@ -163,27 +167,67 @@ def list_branches(*, repo_path: str, limit: int = DEFAULT_BRANCH_LIMIT) -> dict[
     }
 
 
+def _toplevel(path: str) -> str | None:
+    """Return git's work-tree root for ``path`` (honours ``core.worktree``), else ``None``."""
+    probe = _run_git(["rev-parse", "--show-toplevel"], cwd=path)
+    top = probe.stdout.strip()
+    return top if probe.returncode == 0 and top else None
+
+
+def _absolute_git_dir(path: str, flag: str) -> str:
+    """Return ``git rev-parse <flag>`` (``--git-dir``/``--git-common-dir``) as an absolute path."""
+    probe = _run_git(["rev-parse", "--path-format=absolute", flag], cwd=path)
+    if probe.returncode != 0:
+        raise RepoConfigError(f"not a git repository: {path}")
+    return probe.stdout.strip()
+
+
 def _main_checkout(repo_path: str) -> str:
-    """Resolve the main checkout (not a linked worktree) for any path in a repo.
+    """Resolve the main checkout (not a linked worktree) from git's own view.
+
+    Works for separate git dirs, ``core.worktree`` and submodules. A result
+    inside the git common dir is refused.
 
     :param repo_path: Any directory inside the repo.
     :returns: Absolute main checkout path.
-    :raises RepoConfigError: If the path is not a git work tree or the repo is bare.
+    :raises RepoConfigError: If the path is not in a git work tree, the repo is
+        bare, or no safe main checkout can be determined.
     """
     try:
         if not Path(repo_path).is_dir():
             raise RepoConfigError(f"path is not a directory: {repo_path}")
-        probe = _run_git(
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=repo_path
-        )
-        if probe.returncode != 0:
-            raise RepoConfigError(f"not a git repository: {repo_path}")
-        common_dir = Path(probe.stdout.strip())
-        if _run_git(["rev-parse", "--is-bare-repository"], cwd=repo_path).stdout.strip() == "true":
-            raise RepoConfigError("bare repositories have no main checkout")
-        if common_dir.name == ".git":
-            return str(common_dir.parent)
-        return _main_work_tree(repo_path)
+        own_top = _toplevel(repo_path)
+        if own_top is None:
+            raise RepoConfigError(f"not inside a git work tree: {repo_path}")
+        common_dir = _absolute_git_dir(repo_path, "--git-common-dir")
+        main = own_top
+        if os.path.realpath(_absolute_git_dir(repo_path, "--git-dir")) != os.path.realpath(
+            common_dir
+        ):
+            # Linked worktree: the first `worktree list` entry is the main one.
+            listing = _run_git(["worktree", "list", "--porcelain"], cwd=repo_path)
+            first = listing.stdout.split("\n\n", 1)[0].splitlines()
+            if listing.returncode != 0 or not first or not first[0].startswith("worktree "):
+                raise RepoConfigError("could not resolve the main checkout")
+            if "bare" in first:
+                raise RepoConfigError("bare repositories have no main checkout")
+            listed = first[0][len("worktree ") :]
+            resolved = _toplevel(listed) if Path(listed).is_dir() else None
+            if resolved is None:
+                configured = _run_git(
+                    ["--git-dir", common_dir, "config", "--get", "core.worktree"], cwd=common_dir
+                ).stdout.strip()
+                if not configured:
+                    raise RepoConfigError("could not resolve the main checkout")
+                resolved = _toplevel(str((Path(common_dir) / configured).resolve()))
+            if resolved is None:
+                raise RepoConfigError("could not resolve the main checkout")
+            main = resolved
+        real_main = os.path.realpath(main)
+        real_common = os.path.realpath(common_dir)
+        if real_main == real_common or real_main.startswith(real_common + os.sep):
+            raise RepoConfigError("refusing to use a path inside the git directory")
+        return main
     except WorktreeError as exc:
         raise RepoConfigError(exc.message) from exc
 
@@ -215,6 +259,11 @@ def _require_plain(path: Path, *, want_dir: bool) -> os.stat_result | None:
     return info
 
 
+def _unusable_message(config_file: Path, reason: str) -> str:
+    """Message for an existing config that cannot be served, with the fix."""
+    return f"existing config is {reason}; edit or remove {config_file} on the host"
+
+
 def _read_current(repo_root: str) -> bytes | None:
     """Return the config bytes, ``None`` when absent; refuses unsafe targets."""
     suite_dir, config_file = _config_paths(repo_root)
@@ -225,10 +274,50 @@ def _read_current(repo_root: str) -> bytes | None:
         return None
     if info.st_size > REPO_CONFIG_MAX_BYTES:
         raise RepoConfigError(
-            f"{REPO_CONFIG_DIRNAME}/{REPO_CONFIG_FILENAME} exceeds {REPO_CONFIG_MAX_BYTES} bytes",
+            _unusable_message(config_file, f"larger than {REPO_CONFIG_MAX_BYTES} bytes"),
             code="unprocessable",
         )
     return config_file.read_bytes()
+
+
+def _read_config_at(dir_fd: int, config_file: Path) -> tuple[bytes, int] | None:
+    """Read ``worktree.toml`` relative to ``dir_fd`` without following symlinks.
+
+    :returns: ``(bytes, mode)``, or ``None`` when the file is absent.
+    :raises RepoConfigError: For a symlink, non-regular file, or oversized file.
+    """
+    try:
+        fd = os.open(
+            REPO_CONFIG_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+        )
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RepoConfigError(f"refusing to use a symlink: {config_file}") from exc
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise RepoConfigError(f"not a regular file: {config_file}")
+        if info.st_size > REPO_CONFIG_MAX_BYTES:
+            raise RepoConfigError(
+                _unusable_message(config_file, f"larger than {REPO_CONFIG_MAX_BYTES} bytes"),
+                code="unprocessable",
+            )
+        return handle.read(), stat.S_IMODE(info.st_mode)
+
+
+def _open_suite_dir(suite_dir: Path) -> int:
+    """Open ``.suite`` as a directory fd, refusing a symlink (swapped or not)."""
+    try:
+        return os.open(suite_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and suite_dir.is_symlink()):
+            raise RepoConfigError(f"refusing to use a symlink: {suite_dir}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise RepoConfigError(f"not a directory: {suite_dir}") from exc
+        raise
 
 
 def read_repo_config(*, repo_path: str) -> dict[str, Any]:
@@ -252,7 +341,10 @@ def read_repo_config(*, repo_path: str) -> dict[str, Any]:
     try:
         content = data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise RepoConfigError("existing config is not valid UTF-8", code="unprocessable") from exc
+        raise RepoConfigError(
+            _unusable_message(_config_paths(repo_root)[1], "not valid UTF-8"),
+            code="unprocessable",
+        ) from exc
     return {
         "repo_root": repo_root,
         "exists": True,
@@ -288,35 +380,49 @@ def write_repo_config(*, repo_path: str, content: str, if_match: str | None) -> 
 
     repo_root = _main_checkout(repo_path)
     suite_dir, config_file = _config_paths(repo_root)
-    current = _read_current(repo_root)
-    current_sha = hashlib.sha256(current).hexdigest() if current is not None else None
-    if if_match != current_sha:
-        raise RepoConfigError(
-            "config changed since it was read"
-            if current is not None
-            else "config does not exist yet; send if_match=null",
-            code="conflict",
-            current_sha256=current_sha,
-        )
-
     if _require_plain(suite_dir, want_dir=True) is None:
-        suite_dir.mkdir(mode=0o755)
-    existing = _require_plain(config_file, want_dir=False)
-    mode = stat.S_IMODE(existing.st_mode) if existing is not None else 0o644
-
-    fd, tmp_name = tempfile.mkstemp(dir=suite_dir, prefix=".worktree.toml.")
+        with contextlib.suppress(FileExistsError):
+            suite_dir.mkdir(mode=0o755)
+    dir_fd = _open_suite_dir(suite_dir)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fchmod(handle.fileno(), mode)
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, config_file)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    dir_fd = os.open(suite_dir, os.O_RDONLY)
-    try:
+        # Serialise writers on this host across the if_match check and the rename.
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        existing = _read_config_at(dir_fd, config_file)
+        if existing is not None:
+            try:
+                existing[0].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RepoConfigError(
+                    _unusable_message(config_file, "not valid UTF-8"), code="unprocessable"
+                ) from exc
+        current_sha = hashlib.sha256(existing[0]).hexdigest() if existing is not None else None
+        if if_match != current_sha:
+            raise RepoConfigError(
+                "config changed since it was read"
+                if existing is not None
+                else "config does not exist yet; send if_match=null",
+                code="conflict",
+                current_sha256=current_sha,
+            )
+        mode = existing[1] if existing is not None else 0o644
+        tmp_name = f".{REPO_CONFIG_FILENAME}.{uuid.uuid4().hex}"
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fchmod(handle.fileno(), mode)
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, REPO_CONFIG_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)

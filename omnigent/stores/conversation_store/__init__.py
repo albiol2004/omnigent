@@ -814,6 +814,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        session_env: dict[str, str] | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -826,6 +827,8 @@ class ConversationStore(ABC):
         (which itself ultimately resolves to the top-level
         conversation in the spawn tree).
 
+        :param session_env: Extra runner environment variables to persist (secrets;
+            never returned by reads). ``None`` stores none.
         :param kind: Conversation type. ``"default"`` for
             user-initiated, ``"sub_agent"`` for sub-agent
             execution conversations.
@@ -891,6 +894,16 @@ class ConversationStore(ABC):
             ``conversation_id`` is already in use.
         """
         ...
+
+    def get_session_env(self, conversation_id: str) -> dict[str, str]:
+        """
+        Read a session's extra runner environment variables (secrets).
+
+        :param conversation_id: Session id.
+        :returns: The stored variables; empty for stores that keep none.
+        """
+        del conversation_id
+        return {}
 
     @abstractmethod
     def get_conversation(

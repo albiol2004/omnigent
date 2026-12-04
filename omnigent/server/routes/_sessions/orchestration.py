@@ -441,6 +441,7 @@ from omnigent.server.schemas import (
     SessionResponse,
     SessionStatusEvent,
     SessionUsageEvent,
+    WorktreeSetupReport,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
@@ -13661,6 +13662,66 @@ def _creator_permission_launch_options(
     )
 
 
+WORKTREE_SETUP_LABEL_KEY = "omnigent.worktree.setup"
+WORKTREE_SETUP_DURATION_LABEL_KEY = "omnigent.worktree.setup_duration_s"
+
+
+def _reject_invalid_session_setup_options(body: SessionCreateInput) -> None:
+    """
+    Validate ``env`` / ``copy`` / ``setup`` before any session or worktree exists.
+
+    Raises the 422 shape request validation uses, but without echoing ``input``
+    (the env values are secrets).
+
+    :param body: Validated create request.
+    :raises HTTPException: 422 naming the offending field.
+    """
+    from omnigent.host.worktree_setup import (
+        MAX_SETUP_BYTES,
+        MAX_SETUP_TIMEOUT_S,
+        copy_pattern_errors,
+    )
+    from omnigent.session_env import session_env_errors
+
+    problems: list[tuple[list[str | int], str]] = []
+    if body.env:
+        if body.host_id is None:
+            problems.append((["env"], "env requires host_id"))
+        problems.extend(
+            (["env", name] if name else ["env"], message)
+            for name, message in session_env_errors(body.env)
+        )
+    wants_setup = bool(body.copy_files) or body.setup is not None
+    if wants_setup and (
+        body.git is None or body.git.existing_worktree or body.git.existing_branch
+    ):
+        problems.append(
+            (
+                ["copy" if body.copy_files else "setup"],
+                "copy and setup require git.branch_name for a new worktree "
+                "(not existing_worktree or existing_branch)",
+            )
+        )
+    problems.extend((["copy"], message) for message in copy_pattern_errors(body.copy_files))
+    if body.setup is not None and len(body.setup.encode()) > MAX_SETUP_BYTES:
+        problems.append((["setup"], f"setup exceeds {MAX_SETUP_BYTES} bytes"))
+    if body.setup_timeout_s is not None:
+        if body.setup is None:
+            problems.append((["setup_timeout_s"], "setup_timeout_s requires setup"))
+        elif not 1 <= body.setup_timeout_s <= MAX_SETUP_TIMEOUT_S:
+            problems.append(
+                (["setup_timeout_s"], f"setup_timeout_s must be 1-{MAX_SETUP_TIMEOUT_S}")
+            )
+    if problems:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {"type": "value_error", "loc": ["body", *loc], "msg": message}
+                for loc, message in problems
+            ],
+        )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -13883,6 +13944,7 @@ async def _create_session_from_existing_agent(
         created_by_session_id=created_by_session_id,
     )
     assert body.agent_id is not None
+    _reject_invalid_session_setup_options(body)
 
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
@@ -14302,6 +14364,19 @@ async def _create_session_from_existing_agent(
             request=request,
         )
 
+    if body.env and body.host_id is not None:
+        from omnigent.host.frames import CAP_SESSION_ENV
+
+        _env_registry: HostRegistry | None = getattr(request.app.state, "host_registry", None)
+        if _env_registry is not None and not _env_registry.host_may_support(
+            body.host_id, CAP_SESSION_ENV
+        ):
+            raise OmnigentError(
+                "This host is too old to apply session environment variables. Update "
+                "omnigent on the host and reconnect it, or create the session without env.",
+                code=ErrorCode.CONFLICT,
+            )
+
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
@@ -14611,9 +14686,10 @@ async def _create_session_from_existing_agent(
     # existing_worktree must never be force-removed on failure — it is
     # the user's, not an Omnigent orphan.
     created_worktree_path: str | None = None
+    worktree_setup_report: dict[str, object] | None = None
 
     async def prepare_git_worktree() -> None:
-        nonlocal canonical_workspace, git_branch, created_worktree_path
+        nonlocal canonical_workspace, git_branch, created_worktree_path, worktree_setup_report
         if body.git is not None:
             if body.git.existing_worktree:
                 # Starting in a pre-existing worktree: no worktree is created, but
@@ -14628,12 +14704,23 @@ async def _create_session_from_existing_agent(
                     raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
                 git_branch = body.git.branch_name
             else:
+                from omnigent.host.worktree_setup import DEFAULT_SETUP_TIMEOUT_S
+
                 created_worktree = await _create_session_worktree(
                     host_id=body.host_id,
                     source_repo=canonical_workspace,
                     git=body.git,
                     request=request,
+                    copy=body.copy_files,
+                    setup=body.setup,
+                    setup_timeout_s=(
+                        (body.setup_timeout_s or DEFAULT_SETUP_TIMEOUT_S)
+                        if body.setup is not None
+                        else None
+                    ),
+                    setup_env=body.env or None,
                 )
+                worktree_setup_report = created_worktree.setup_report
                 canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
                 git_branch = created_worktree.branch
                 created_worktree_path = created_worktree.worktree_path
@@ -14679,6 +14766,12 @@ async def _create_session_from_existing_agent(
         )
 
         initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(created_worktree_path)
+    if worktree_setup_report is not None and worktree_setup_report.get("setup_ran"):
+        # Outcome only; the script's output goes back in the create response.
+        initial_labels[WORKTREE_SETUP_LABEL_KEY] = "ok"
+        initial_labels[WORKTREE_SETUP_DURATION_LABEL_KEY] = (
+            f"{float(cast(float, worktree_setup_report.get('setup_duration_s') or 0)):.1f}"
+        )
     if native_agent is not None:
         initial_labels.update(native_agent.presentation_labels)
     elif (
@@ -14783,6 +14876,7 @@ async def _create_session_from_existing_agent(
                 cost_control_mode_override=cost_control_mode_override,
                 subagent_routing_override=subagent_routing_override,
                 harness_override=harness_override,
+                session_env=body.env or None,
                 **snapshot_kwargs,
             )
             persisted = conv
@@ -15100,6 +15194,10 @@ async def _create_session_from_existing_agent(
         # So the creator reads back the mute they created the session with.
         viewer_id=user_id,
     )
+    if body.env:
+        response.env_keys = sorted(body.env)
+    if worktree_setup_report is not None:
+        response.worktree_setup = WorktreeSetupReport.model_validate(worktree_setup_report)
     return response, conv, body
 
 

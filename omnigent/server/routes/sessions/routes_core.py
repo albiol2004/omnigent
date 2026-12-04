@@ -1694,6 +1694,8 @@ def register_core_routes(
                 ),
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
+                session_env=await asyncio.to_thread(conversation_store.get_session_env, session_id)
+                or None,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()

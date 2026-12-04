@@ -23,6 +23,8 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.host.frames import (
+    CAP_SESSION_ENV,
+    CAP_WORKTREE_SETUP,
     HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
     HostHelloFrame,
@@ -33,6 +35,7 @@ from omnigent.host.frames import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
+from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests.server.helpers import build_agent_bundle, create_test_agent
@@ -103,6 +106,7 @@ async def register_worktree_host(
         create_error: str | None = None,
         workspace: str | None = None,
         capabilities: list[str] | None = None,
+        setup_report: dict[str, Any] | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
@@ -150,6 +154,7 @@ async def register_worktree_host(
                                     "workspace": workspace,
                                     "branch": frame.branch_name,
                                     "error": None,
+                                    "setup_report": setup_report,
                                 }
                             )
                         else:
@@ -821,3 +826,263 @@ async def test_registry_create_persists_overrides_and_worktree_atomically(
     assert initial["labels"] == stored.labels
     assert stored.labels["omnigent.mcp_service.tracker"] == "1"
     assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+_SECRET = "hunter2-very-secret"
+_OLD_HOST_CAPABILITIES = [
+    cap for cap in HOST_CAPABILITIES if cap not in (CAP_WORKTREE_SETUP, CAP_SESSION_ENV)
+]
+
+
+async def test_create_with_env_persists_hides_values_and_reaches_every_launch(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """Session env is stored, only its names are returned, and the runner launch frame carries it.
+
+    Catches env that is dropped before the launch frame (the runner never sees
+    it), or one echoed back in a create/GET/list response.
+    """
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="env-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "env": {"API_BASE": "http://localhost:9", "TOKEN": _SECRET},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    assert resp.json()["env_keys"] == ["API_BASE", "TOKEN"]
+
+    # Every (re)launch of the session's runner carries the stored env.
+    store = SqlAlchemyConversationStore(db_uri)
+    host_conn = app.state.host_registry.get(_HOST_ID)
+    for _ in range(2):
+        conv = store.get_conversation(session_id)
+        await _launch_runner_on_host_impl(conv, store, app.state.host_registry, host_conn)
+    assert len(cap.launches) == 2
+    assert all(
+        launch.session_env == {"API_BASE": "http://localhost:9", "TOKEN": _SECRET}
+        for launch in cap.launches
+    )
+
+    for text in (
+        resp.text,
+        (await client.get(f"/v1/sessions/{session_id}")).text,
+        (await client.get("/v1/sessions")).text,
+    ):
+        assert _SECRET not in text
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"1BAD": _SECRET},
+        {"has-dash": _SECRET},
+        {"PATH": _SECRET},
+        {"OMNIGENT_RUNNER_ID": _SECRET},
+        {"TOO_BIG": "x" * (8 * 1024 + 1)},
+        {f"V{i}": "x" for i in range(101)},
+    ],
+    ids=["digit-first", "dash", "PATH", "omnigent-prefix", "value-too-big", "too-many"],
+)
+async def test_create_rejects_invalid_or_reserved_env_without_echoing_values(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    env: dict[str, str],
+) -> None:
+    """Bad env fails 422 before any worktree exists, and the 422 body never echoes a value."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="env-bad-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _SOURCE_REPO, "env": env},
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert _SECRET not in resp.text
+    assert cap.create == []
+
+
+async def test_create_with_copy_and_setup_threads_them_and_records_the_outcome(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """copy/setup/env reach the host frame; the report returns and only the outcome is labelled.
+
+    Catches fields dropped between the request and ``host.create_worktree``, or
+    the whole script log being stored in labels.
+    """
+    cap = register_worktree_host(
+        setup_report={
+            "copied": [".env"],
+            "setup_ran": True,
+            "setup_duration_s": 2.5,
+            "setup_output_tail": "installed\n",
+        }
+    )
+    agent = await create_test_agent(client, name="setup-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/setup"},
+            "copy": [".env*"],
+            "setup": "npm ci",
+            "setup_timeout_s": 120,
+            "env": {"TOKEN": _SECRET},
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    frame = cap.create[0]
+    assert frame.copy == (".env*",)
+    assert frame.setup == "npm ci"
+    assert frame.setup_timeout_s == 120
+    assert frame.setup_env == {"TOKEN": _SECRET}
+    body = resp.json()
+    assert body["worktree_setup"]["copied"] == [".env"]
+    assert body["worktree_setup"]["setup_output_tail"] == "installed\n"
+    assert body["labels"]["omnigent.worktree.setup"] == "ok"
+    assert body["labels"]["omnigent.worktree.setup_duration_s"] == "2.5"
+    assert "installed" not in json.dumps(body["labels"])
+    assert _SECRET not in resp.text
+
+
+async def test_failed_setup_fails_the_create_with_exit_code_and_output_and_no_session(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """A host-reported setup failure returns 400 with its text and creates no session."""
+    register_worktree_host(
+        create_status="failed",
+        create_error="worktree setup script failed with exit code 3\nnpm ERR! boom",
+    )
+    agent = await create_test_agent(client, name="setup-fail-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/fail"},
+            "setup": "exit 3",
+        },
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert "exit code 3" in resp.json()["error"]["message"]
+    assert "npm ERR! boom" in resp.json()["error"]["message"]
+    listing = (await client.get("/v1/sessions")).json()["data"]
+    assert [item for item in listing if item.get("git_branch") == "feature/fail"] == []
+
+
+@pytest.mark.parametrize(
+    "field", [{"setup": "echo hi"}, {"copy": [".env"]}], ids=["setup", "copy"]
+)
+async def test_old_host_refuses_copy_and_setup_instead_of_skipping_them(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    field: dict[str, Any],
+) -> None:
+    """A host without the capability fails the create (409) and is never asked for a worktree."""
+    cap = register_worktree_host(capabilities=_OLD_HOST_CAPABILITIES)
+    agent = await create_test_agent(client, name="old-host-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/old"},
+            **field,
+        },
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert "too old" in resp.json()["error"]["message"]
+    assert cap.create == []
+
+
+async def test_old_host_refuses_env(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """env on a host that would ignore it fails 409 instead of silently running without it."""
+    register_worktree_host(capabilities=_OLD_HOST_CAPABILITIES)
+    agent = await create_test_agent(client, name="old-host-env-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "env": {"A": "1"},
+        },
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert _SECRET not in resp.text
+
+
+@pytest.mark.parametrize(
+    "git",
+    [
+        None,
+        {"branch_name": "b", "existing_worktree": True},
+        {"branch_name": "b", "existing_branch": True},
+    ],
+    ids=["no-git", "existing-worktree", "existing-branch"],
+)
+async def test_copy_and_setup_require_a_new_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    git: dict[str, Any] | None,
+) -> None:
+    """copy/setup without a brand-new worktree is a 422, not a silent no-op."""
+    register_worktree_host()
+    agent = await create_test_agent(client, name="setup-nogit-agent")
+    body: dict[str, Any] = {
+        "agent_id": agent["id"],
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "setup": "echo hi",
+    }
+    if git is not None:
+        body["git"] = git
+
+    resp = await client.post("/v1/sessions", json=body)
+
+    assert resp.status_code == 422, resp.text
+
+
+async def test_create_without_new_fields_is_unchanged(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """A create that uses none of env/copy/setup sends no new frame keys and returns none."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="plain-agent")
+
+    resp = await _create_git_session(client, agent["id"], {"branch_name": "plain"})
+
+    assert resp.status_code == 201, resp.text
+    frame = cap.create[0]
+    assert (frame.copy, frame.setup, frame.setup_env) == ((), None, None)
+    body = resp.json()
+    assert body.get("env_keys") is None and body.get("worktree_setup") is None
+    assert not any(key.startswith("omnigent.worktree.setup") for key in body["labels"])

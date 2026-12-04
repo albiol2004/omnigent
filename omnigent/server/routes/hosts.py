@@ -1705,6 +1705,10 @@ def create_hosts_router(
                     else ()
                 ),
                 session_env_handoff_id=body.session_env_handoff_id,
+                session_env=await asyncio.to_thread(
+                    conversation_store.get_session_env, body.session_id
+                )
+                or None,
             )
         )
         try:

@@ -5584,6 +5584,36 @@ async def test_handle_create_worktree_uses_server_budget_or_legacy_bound(
     assert CAP_WORKTREE_CREATE_BUDGET in HOST_CAPABILITIES
 
 
+async def test_handle_create_worktree_reports_failed_setup_without_leaving_a_worktree(
+    tmp_path: Path,
+) -> None:
+    """A failing setup script answers ``failed`` with the exit code and removes the worktree.
+
+    Catches a host that answers ``ok`` (or never answers) after a setup failure.
+    """
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t"}
+    env |= {"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "i"]):
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+    host = _make_host_process()
+
+    result = await host._handle_create_worktree(
+        HostCreateWorktreeFrame(
+            request_id="r1",
+            repo_path=str(repo),
+            branch_name="feature/x",
+            setup="echo nope; exit 7",
+            setup_timeout_s=30.0,
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None and "exit code 7" in result.error and "nope" in result.error
+    assert not (tmp_path / "repo-worktrees" / "feature-x").exists()
+
+
 @pytest.mark.parametrize(
     ("raised", "expected_detail"),
     [
@@ -6173,6 +6203,35 @@ def test_build_runner_env_forwards_omnigent_prefixed_harness_credentials() -> No
     assert "OMNIGENT_ANTHROPIC_API_KEY" in HARNESS_CREDENTIAL_ENV_VARS
     assert env["OMNIGENT_ANTHROPIC_API_KEY"] == "sk-prefixed"
     assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_build_runner_env_applies_session_env_but_never_overrides_runner_wiring() -> None:
+    """Session env reaches the runner env; runner wiring and reserved names stay Omnigent's.
+
+    Catches a session env that is dropped on (re)launch, or one that can
+    repoint the runner (``OMNIGENT_RUNNER_ID``) or hijack ``PATH``.
+    """
+    env = _build_runner_env(
+        {"PATH": "/usr/bin", "HOME": "/root"},
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/w",
+        parent_pid=1,
+        launch_env={
+            "API_BASE": "http://localhost:9",
+            "PATH": "/evil",
+            "OMNIGENT_RUNNER_ID": "runner_evil",
+            "RUNNER_SERVER_URL": "http://evil",
+            "bad name": "x",
+        },
+    )
+
+    assert env["API_BASE"] == "http://localhost:9"
+    assert env["PATH"] == "/usr/bin"
+    assert env["OMNIGENT_RUNNER_ID"] == "runner_abc"
+    assert env["RUNNER_SERVER_URL"] == "http://server"
+    assert "bad name" not in env
 
 
 def test_build_runner_env_passthrough_extends_forwarded_set() -> None:

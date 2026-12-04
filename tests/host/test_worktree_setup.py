@@ -1,0 +1,221 @@
+"""Copy and setup steps of a new worktree, against real git repos.
+
+Drives ``prepare_new_worktree`` the way the host's ``host.create_worktree``
+handler does: a real ``git worktree add`` first, then the frame's ``copy`` and
+``setup``. No test sleeps: the timeout cases block on a FIFO that never gets a
+writer, under an injected short timeout.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import psutil
+import pytest
+
+from omnigent.host.frames import HostCreateWorktreeFrame
+from omnigent.host.git_worktree import CreatedWorktree, create_worktree
+from omnigent.host.worktree_setup import (
+    WorktreeSetupError,
+    copy_into_worktree,
+    copy_pattern_errors,
+    prepare_new_worktree,
+)
+from tests.host.test_git_worktree import _git
+
+_SECRET = "s3cr3t-value-xyz"
+
+
+@pytest.fixture
+def git_repo(tmp_path: Path) -> Path:
+    """One-commit repo with a tracked README, at a resolved path."""
+    repo = (tmp_path / "myrepo").resolve()
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("hi")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+def _frame(repo: Path, **fields: object) -> HostCreateWorktreeFrame:
+    return HostCreateWorktreeFrame(
+        request_id="r1", repo_path=str(repo), branch_name="feature/setup", **fields
+    )
+
+
+def _new_worktree(repo: Path) -> tuple[HostCreateWorktreeFrame, Path]:
+    frame = _frame(repo)
+    created = create_worktree(repo_path=str(repo), branch_name=frame.branch_name)
+    return frame, Path(created.worktree_path)
+
+
+def _branches(repo: Path) -> list[str]:
+    import subprocess
+
+    out = subprocess.run(
+        ["git", "branch", "--format=%(refname:short)"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.split()
+
+
+def test_copy_brings_gitignored_files_and_skips_escapes(git_repo: Path, tmp_path: Path) -> None:
+    """A copy pattern copies gitignored files but never follows a link out of the repo.
+
+    Catches a copy that dereferences a symlink pointing outside the checkout
+    (exfiltrating e.g. ``~/.ssh`` into the worktree), links instead of copying,
+    or reads ``.git``.
+    """
+    (git_repo / ".gitignore").write_text(".env*\nconfig/local.toml\n")
+    _git(git_repo, "add", ".gitignore")
+    _git(git_repo, "commit", "-q", "-m", "ignore")
+    (git_repo / ".env").write_text("A=1")
+    (git_repo / ".env.local").write_text("B=2")
+    (git_repo / "config").mkdir()
+    (git_repo / "config" / "local.toml").write_text("x=1")
+    outside = tmp_path / "outside-secret"
+    outside.write_text("nope")
+    (git_repo / ".env.escape").symlink_to(outside)
+    (git_repo / "config" / "dir-link").symlink_to(tmp_path)
+    _, worktree = _new_worktree(git_repo)
+
+    result = copy_into_worktree(
+        git_repo, worktree, [".env*", "config/local.toml", "config", "config/dir-link/*", ".git/*"]
+    )
+
+    assert result.copied == [".env", ".env.local", "config/local.toml"]
+    assert (worktree / ".env").read_text() == "A=1"
+    assert not (worktree / ".env").is_symlink()
+    assert not (worktree / ".env.escape").exists()
+    assert not (worktree / "config" / "dir-link").exists()
+    assert ".env.escape" in result.skipped
+
+
+def test_copy_respects_the_file_cap_and_copies_nothing(git_repo: Path) -> None:
+    """Exceeding the cap fails the whole copy instead of leaving a half-populated tree."""
+    for index in range(3):
+        (git_repo / f"extra{index}.env").write_text("x")
+    _, worktree = _new_worktree(git_repo)
+
+    with pytest.raises(WorktreeSetupError, match="more than 2 files"):
+        copy_into_worktree(git_repo, worktree, ["*.env"], max_files=2)
+    assert not list(worktree.glob("*.env"))
+    with pytest.raises(WorktreeSetupError, match="MiB"):
+        copy_into_worktree(git_repo, worktree, ["*.env"], max_bytes=1)
+
+
+def test_copy_never_overwrites_a_tracked_file(git_repo: Path) -> None:
+    """A pattern that matches a tracked file leaves the worktree's own copy alone."""
+    (git_repo / "README.md").write_text("edited in the main checkout")
+    _, worktree = _new_worktree(git_repo)
+
+    result = copy_into_worktree(git_repo, worktree, ["README.md"])
+
+    assert result.copied == []
+    assert (worktree / "README.md").read_text() == "hi"
+
+
+@pytest.mark.parametrize("pattern", ["/etc/passwd", "../x", "a/../../x", "~/x", "C:/x", ""])
+def test_copy_pattern_validation_rejects_paths_outside_the_repo(pattern: str) -> None:
+    """Absolute, parent-relative and empty patterns are refused before any host work."""
+    assert copy_pattern_errors([pattern])
+
+
+def test_setup_runs_in_the_worktree_with_session_and_omnigent_env(git_repo: Path) -> None:
+    """The script sees cwd=worktree, the session env and the OMNIGENT_* paths; success is reported.
+
+    Catches a script run in the main checkout, or one missing the documented
+    variables.
+    """
+    frame, worktree = _new_worktree(git_repo)
+    frame.setup = (
+        'echo "$OMNIGENT_BRANCH|$OMNIGENT_BASE_BRANCH|$OMNIGENT_ROOT_PATH|'
+        '$OMNIGENT_WORKTREE_PATH|$MY_FLAG" > marker; pwd >> marker'
+    )
+    frame.base_branch = "main"
+    frame.setup_env = {"MY_FLAG": "on"}
+    frame.copy = ()
+
+    report = prepare_new_worktree(
+        frame=frame,
+        created=CreatedWorktree(str(worktree), "feature/setup", str(worktree)),
+        host_environment=os.environ,
+    )
+
+    branch, base, root, wt, flag = (worktree / "marker").read_text().splitlines()[0].split("|")
+    assert (branch, base, flag) == ("feature/setup", "main", "on")
+    assert Path(root) == git_repo and Path(wt) == worktree
+    assert (worktree / "marker").read_text().splitlines()[1] == str(worktree.resolve())
+    assert report["setup_ran"] is True
+    assert report["copied"] == []
+    assert "setup_duration_s" in report
+
+
+def test_failed_setup_removes_the_worktree_and_reports_exit_code_and_output(
+    git_repo: Path,
+) -> None:
+    """A non-zero exit rolls the worktree and its new branch back and carries the output tail.
+
+    Catches a failed setup that leaves a half-initialised worktree behind, or
+    one that hides why it failed. Env values echoed by the script are masked.
+    """
+    frame, worktree = _new_worktree(git_repo)
+    frame.setup = f"echo building; echo {_SECRET}; echo oops >&2; exit 3"
+    frame.setup_env = {"TOKEN": _SECRET}
+    created = CreatedWorktree(str(worktree), "feature/setup", str(worktree))
+
+    with pytest.raises(WorktreeSetupError) as failure:
+        prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
+
+    message = failure.value.message
+    assert "exit code 3" in message
+    assert "building" in message and "oops" in message
+    assert _SECRET not in message
+    assert not worktree.exists()
+    assert "feature/setup" not in _branches(git_repo)
+
+
+def test_setup_timeout_kills_the_whole_process_group(git_repo: Path, tmp_path: Path) -> None:
+    """A hung script is killed with the children it started, and the worktree is rolled back.
+
+    Catches a timeout that kills only the shell and leaves a backgrounded
+    child running (and the create hanging on its open pipe).
+    """
+    frame, worktree = _new_worktree(git_repo)
+    fifo = tmp_path / "never-written"
+    pid_file = tmp_path / "child.pid"
+    os.mkfifo(fifo)
+    frame.setup = f'(read x < "{fifo}") & echo $! > "{pid_file}"; read y < "{fifo}"'
+    frame.setup_timeout_s = 0.5
+    created = CreatedWorktree(str(worktree), "feature/setup", str(worktree))
+
+    with pytest.raises(WorktreeSetupError, match=r"timed out after 0\.5s"):
+        prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
+
+    child_pid = int(pid_file.read_text())
+    try:
+        child_status = psutil.Process(child_pid).status()
+    except psutil.NoSuchProcess:
+        child_status = psutil.STATUS_DEAD
+    assert child_status in (psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE)
+    assert not worktree.exists()
+
+
+def test_copy_failure_also_rolls_back(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copy cap failure removes the new worktree like a setup failure does."""
+    (git_repo / "a.env").write_text("1")
+    (git_repo / "b.env").write_text("2")
+    frame, worktree = _new_worktree(git_repo)
+    frame.copy = ("*.env",)
+    created = CreatedWorktree(str(worktree), "feature/setup", str(worktree))
+
+    monkeypatch.setattr("omnigent.host.worktree_setup.MAX_COPY_FILES", 1)
+
+    with pytest.raises(WorktreeSetupError, match="more than 1 files"):
+        prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
+    assert not worktree.exists()

@@ -845,6 +845,10 @@ class SqlConversationMetadata(OmnigentBase):
     # The session whose Workspace rail lists this side chat; NULL = not a side chat.
     # No DB FK (Rule R032).
     side_chat_parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    # JSON object of the session's extra runner environment variables (secrets).
+    # Deferred so session reads and listings never load it; only the runner
+    # launch and the single-session read's key list do. NULL = none.
+    session_env: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True, deferred=True)
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_conversation_metadata_kind"),

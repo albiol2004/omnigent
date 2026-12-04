@@ -11199,6 +11199,8 @@ async def test_live_terminal_command_unknown_session_is_not_found(
     """Live output must not turn an unknown session into a successful response."""
     response = await client.get("/v1/sessions/does-not-exist/terminal-command/live")
     assert response.status_code == 404
+    known = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert known.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -11211,6 +11213,7 @@ async def test_live_terminal_command_runner_unreachable_returns_503(
     conversation = store.get_conversation(_PR_SESSION)
     assert conversation is not None
     conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
     set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(exc=httpx.ConnectError("offline"))))  # type: ignore[arg-type]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
@@ -11240,3 +11243,36 @@ async def test_live_terminal_command_has_items_read_access(runner_globals_reset:
         )
     assert items.status_code in (403, 404)
     assert live.status_code == items.status_code
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as authorized_client:
+        authorized = await authorized_client.get(
+            f"/v1/sessions/{_PR_SESSION}/terminal-command/live"
+        )
+    assert authorized.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_rejects_fractional_offset(client: httpx.AsyncClient) -> None:
+    """A fractional byte offset must not be silently rounded to an integer."""
+    response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live?offset=1.0")
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_host_without_runner_is_unsupported(
+    runner_globals_reset: None,
+) -> None:
+    """A host-bound session without a runner cannot provide live output."""
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 200
+    assert response.json()["supported"] is False

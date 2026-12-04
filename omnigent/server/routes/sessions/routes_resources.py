@@ -1414,8 +1414,12 @@ def register_resources_routes(
         max_bytes: int = Query(default=65536, ge=1, le=262144),
     ) -> dict[str, Any]:
         """Read live terminal command output from the session's runner."""
+        for name in ("offset", "max_bytes"):
+            value = request.query_params.get(name)
+            if value is not None and (not value.isascii() or not value.isdecimal()):
+                raise HTTPException(status_code=422, detail=f"{name} must be an integer")
         conv = await _validate_session(session_id, request, LEVEL_READ)
-        if conv.host_id is None and conv.runner_id is None:
+        if conv.runner_id is None:
             return {
                 "supported": False,
                 "running": False,

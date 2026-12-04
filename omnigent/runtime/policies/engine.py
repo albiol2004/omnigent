@@ -13,7 +13,6 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from typing import Any
 
@@ -386,7 +385,7 @@ class PolicyEngine:
             if result.state_updates:
                 accumulated_state.extend(result.state_updates)
             if result.action == PolicyAction.DENY:
-                return await self._compose_deny(
+                return self._compose_deny(
                     policy.spec.name,
                     result.reason,
                     accumulated,
@@ -423,7 +422,7 @@ class PolicyEngine:
                 data=composed_data,
             )
         if not read_only:
-            await asyncio.to_thread(self.apply_label_writes, accumulated)
+            self.apply_label_writes(accumulated)
             self.apply_state_updates(accumulated_state)
         return PolicyResult(
             action=PolicyAction.ALLOW,
@@ -433,7 +432,7 @@ class PolicyEngine:
             data=composed_data,
         )
 
-    async def _compose_deny(
+    def _compose_deny(
         self,
         deciding_policy: str,
         reason: str | None,
@@ -476,7 +475,7 @@ class PolicyEngine:
         ]
         if not read_only:
             self.apply_state_updates(accumulated_state)
-            await asyncio.to_thread(self.apply_label_writes, accumulated)
+            self.apply_label_writes(accumulated)
         return PolicyResult(
             action=PolicyAction.DENY,
             reason=reason,

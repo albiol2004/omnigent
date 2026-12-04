@@ -18,7 +18,6 @@ will start instantiating them as those phases ship.
 from __future__ import annotations
 
 import logging
-import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC
@@ -145,10 +144,6 @@ _DEFAULT_POLICY_SPECS_CACHE: WorkspaceScopedCache[str, _CachedPolicySpecs] = Wor
 _SESSION_POLICY_SPECS_CACHE: WorkspaceScopedCache[str, _CachedPolicySpecs] = WorkspaceScopedCache(
     lambda: cachetools.TTLCache(maxsize=4096, ttl=_POLICY_SPECS_CACHE_TTL_S), reset_on_error=True
 )
-
-
-_policy_specs_generation = 0
-_policy_specs_generation_lock = threading.Lock()
 
 
 def _get_cost_policy_oldest_period(specs: list[PolicySpec]) -> str | None:
@@ -1795,10 +1790,7 @@ def invalidate_session_policy_specs_cache(conversation_id: str) -> None:
     :param conversation_id: The session whose cache entry to evict,
         e.g. ``"conv_abc123"``.
     """
-    global _policy_specs_generation
-    with _policy_specs_generation_lock:
-        _policy_specs_generation += 1
-        _SESSION_POLICY_SPECS_CACHE.pop(conversation_id, None)
+    _SESSION_POLICY_SPECS_CACHE.pop(conversation_id, None)
 
 
 def _load_session_policy_specs(
@@ -1835,9 +1827,7 @@ def _load_session_policy_specs(
     """
     if policy_store is None:
         return []
-    with _policy_specs_generation_lock:
-        cached = _SESSION_POLICY_SPECS_CACHE.get(conversation_id)
-        generation = _policy_specs_generation
+    cached = _SESSION_POLICY_SPECS_CACHE.get(conversation_id)
     if cached is not None:
         return cached[0]
     loaded_at = time.monotonic()
@@ -1847,9 +1837,7 @@ def _load_session_policy_specs(
         if not policy.enabled:
             continue
         specs.append(_stored_policy_to_spec(policy))
-    with _policy_specs_generation_lock:
-        if generation == _policy_specs_generation:
-            _SESSION_POLICY_SPECS_CACHE[conversation_id] = (specs, loaded_at)
+    _SESSION_POLICY_SPECS_CACHE[conversation_id] = (specs, loaded_at)
     return specs
 
 

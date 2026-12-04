@@ -36,8 +36,6 @@ Two YAML shapes parse into a :class:`FunctionRef`:
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
-import contextvars
 import importlib
 import inspect
 from collections.abc import Awaitable, Callable
@@ -55,26 +53,6 @@ from omnigent.spec.types import (
     StateUpdate,
     StateUpdateAction,
 )
-
-factory_event_loop: contextvars.ContextVar[asyncio.AbstractEventLoop | None] = (
-    contextvars.ContextVar("policy_factory_event_loop", default=None)
-)
-
-
-def _invoke_factory(target: _DynamicCallable, arguments: dict[str, object]) -> object:
-    loop = factory_event_loop.get()
-    if loop is None:
-        return target(**arguments)
-    result: concurrent.futures.Future[object] = concurrent.futures.Future()
-
-    def invoke() -> None:
-        try:
-            result.set_result(target(**arguments))
-        except BaseException as exc:  # noqa: BLE001
-            result.set_exception(exc)
-
-    loop.call_soon_threadsafe(invoke)
-    return result.result()
 
 
 class _DynamicCallable(Protocol):
@@ -327,10 +305,10 @@ def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
     # factory — call it to produce the evaluator. Direct callables
     # (e.g. ``ask_on_os_tools(event)``) have a required first param.
     if func_ref.arguments is not None:
-        callable_obj = _invoke_factory(target, func_ref.arguments)
+        callable_obj = target(**func_ref.arguments)
     elif _has_no_required_params(target):
         # Factory with all-default params — invoke to get evaluator.
-        callable_obj = _invoke_factory(target, {})
+        callable_obj = target()
     else:
         callable_obj = target
     if not callable(callable_obj):

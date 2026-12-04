@@ -3549,7 +3549,7 @@ def _codex_policy_hook_command(
         f"t=$(mktemp {spool} 2>/dev/null) || exec {command}\n"
         'r=""\n'
         'trap \'rm -f "$t" "$r"\' EXIT\n'
-        'cat > "$t"\n'
+        f'cat > "$t" || {{ {command} --input-incomplete < "$t"; exit $?; }}\n'
         f"if [ -r {relay_env} ] && command -v curl >/dev/null 2>&1 "
         f"&& r=$(mktemp {spool} 2>/dev/null); then\n"
         f". {relay_env}\n"

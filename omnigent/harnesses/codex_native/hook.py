@@ -109,7 +109,10 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     :returns: Process exit code. Always ``0``.
     """
     args = _parse_evaluate_policy_args(argv)
-    result = evaluate_policy_hook(sys.stdin.read(), Path(args.bridge_dir))
+    if args.input_incomplete:
+        result = _incomplete_input_result(sys.stdin.buffer.read())
+    else:
+        result = evaluate_policy_hook(sys.stdin.read(), Path(args.bridge_dir))
     assert result is not None  # only a relay evaluation can be refused
     sys.stderr.write(result.stderr)
     sys.stdout.write(result.stdout)
@@ -144,6 +147,35 @@ class PolicyHookResult:
             + err
             + self.stdout.encode("utf-8", "replace")
         )
+
+
+_HOOK_EVENT_RE = re.compile(rb'"hook_event_name"\s*:\s*"(\w+)"')
+
+
+def _incomplete_input_result(raw: bytes) -> PolicyHookResult:
+    """
+    Answer a hook input the shell could not save in full, never evaluating it.
+
+    A truncated payload must not be read as "no opinion" (an allow): the
+    existing phase-aware fail-closed rule applies, and an input not shown to
+    be another event is treated as ``PreToolUse``.
+
+    :param raw: The bytes that were saved, e.g. ``b'{"hook_event_name": "Pre'``.
+    :returns: The hook's output.
+    """
+    from omnigent.native.native_policy_hook import fail_ask_hook_output
+
+    match = _HOOK_EVENT_RE.search(raw)
+    hook_event = match.group(1).decode("ascii") if match else "PreToolUse"
+    if hook_event not in ("UserPromptSubmit", "PostToolUse"):
+        hook_event = "PreToolUse"
+    detail = "policy hook input could not be saved (disk full?)"
+    out = fail_ask_hook_output(hook_event, detail)
+    return PolicyHookResult(
+        json.dumps(out) if out is not None else "",
+        f"omnigent codex evaluate-policy hook: {detail}\n",
+        0,
+    )
 
 
 def parse_hook_payload(raw: str) -> tuple[dict[str, Any] | None, str]:
@@ -379,6 +411,7 @@ def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:
         prog="python -m omnigent.harnesses.codex_native.hook evaluate-policy"
     )
     parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--input-incomplete", action="store_true")
     return parser.parse_args(argv)
 
 

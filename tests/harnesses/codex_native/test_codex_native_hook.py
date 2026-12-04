@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import hook as codex_native_hook
 from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
 from omnigent.harnesses.codex_native.bridge import (
@@ -604,7 +605,7 @@ def test_answer_for_a_switched_session_opens_no_window(
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
-    read_state = codex_native_hook.read_bridge_state
+    read_state = codex_bridge.read_bridge_state
 
     def read_then_switch(path: Path) -> CodexNativeBridgeState | None:
         state = read_state(path)
@@ -619,7 +620,7 @@ def test_answer_for_a_switched_session_opens_no_window(
         )
         return state
 
-    monkeypatch.setattr(codex_native_hook, "read_bridge_state", read_then_switch)
+    monkeypatch.setattr(codex_bridge, "read_bridge_state", read_then_switch)
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}}
 
     assert _run_hook(bridge_dir, payload, monkeypatch) == 0
@@ -1508,3 +1509,37 @@ def test_the_turn_router_advertisement_is_the_switch_for_the_hook(tmp_path: Path
         encoding="utf-8",
     )
     assert _turn_router_advertised(tmp_path) is True
+
+
+def test_importing_hook_does_not_load_bridge() -> None:
+    """Importing the entrypoint must not load the expensive bridge."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import omnigent.harnesses.codex_native.hook; "
+            "assert 'omnigent.harnesses.codex_native.bridge' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_open_lease_skips_heavy_imports(tmp_path: Path) -> None:
+    """A valid cached allow must avoid loading bridge and policy modules."""
+    (tmp_path / "policy_allow_until").write_text("2000 generation 0\n")
+    code = (
+        "import io, sys; from omnigent.harnesses.codex_native import hook; "
+        "hook.time.time = lambda: 1000; "
+        'sys.stdin = io.StringIO(\'{"hook_event_name":"PreToolUse","tool_name":"Bash"}\'); '
+        "assert hook.main(['evaluate-policy', '--bridge-dir', sys.argv[1]]) == 0; "
+        "assert 'omnigent.harnesses.codex_native.bridge' not in sys.modules; "
+        "assert 'omnigent.native.native_policy_hook' not in sys.modules"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""

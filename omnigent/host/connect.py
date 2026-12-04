@@ -2950,22 +2950,25 @@ class HostProcess:
         if handle is None:  # pragma: no cover — spawned just before us
             return
         pidfd = None
-        exit_observed = False
         try:
             if hasattr(os, "pidfd_open"):
                 with contextlib.suppress(OSError):
                     pidfd = os.pidfd_open(handle.proc.pid)
             while await asyncio.to_thread(handle.proc.poll) is None:
                 if pidfd is None:
-                    await asyncio.sleep(
-                        _RUNNER_WATCH_INTERVAL_S if exit_observed else _RUNNER_WATCH_FALLBACK_S
-                    )
+                    await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
                     continue
                 loop = asyncio.get_running_loop()
                 ready = loop.create_future()
-                loop.add_reader(
-                    pidfd, lambda ready=ready: not ready.done() and ready.set_result(None)
-                )
+                try:
+                    loop.add_reader(
+                        pidfd, lambda ready=ready: not ready.done() and ready.set_result(None)
+                    )
+                except Exception:
+                    _logger.exception("Runner exit reader unavailable; falling back to polling")
+                    os.close(pidfd)
+                    pidfd = None
+                    continue
                 try:
                     await _wait_for_runner_exit(ready, timeout=_RUNNER_WATCH_FALLBACK_S)
                 except TimeoutError:
@@ -2976,7 +2979,6 @@ class HostProcess:
                 # A ready pidfd stays readable, so avoid spinning while it does.
                 os.close(pidfd)
                 pidfd = None
-                exit_observed = True
         finally:
             if pidfd is not None:
                 os.close(pidfd)

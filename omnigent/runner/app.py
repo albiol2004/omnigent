@@ -7223,6 +7223,10 @@ def create_runner_app(
         finally:
             _session_init_envelopes.pop(conv, None)
         if isinstance(response, StreamingResponse):
+            if harness_name == "claude-native":
+                from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+                wake_forwarder(conv)
             handed_off[0] = True
             await _drain_streaming_response(response, conv)
         else:

@@ -1238,3 +1238,28 @@ class TestTimestampHelpers:
     def test_utc_day_format(self) -> None:
         result = utc_day(now_epoch())
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", result)
+
+
+def test_named_session_records_transaction_timings(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkout, immediate lock acquisition and commit retain the operation name."""
+    from omnigent import perf_metrics
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    token = perf_metrics.request_route.set("POST /sessions/{session_id}/events")
+    ticks = iter(float(value) for value in range(6))
+    monkeypatch.setattr(perf_metrics, "clock", lambda: next(ticks))
+    managed = make_named_managed_session_maker(
+        get_or_create_engine(db_uri), query_name_prefix="omnigent.test", immediate=True
+    )
+    try:
+        with managed("write") as session:
+            session.execute(text("SELECT 1"))
+    finally:
+        perf_metrics.request_route.reset(token)
+    snapshot = tracker.snapshot()
+    for category in ("db_pool_wait", "db_lock_wait", "db_commit"):
+        assert snapshot[category]["omnigent.test.write"]["sum"] == 1.0
+        assert snapshot[f"{category}_by_route"]["POST /sessions/{session_id}/events"]["sum"] == 1.0

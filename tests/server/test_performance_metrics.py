@@ -1017,3 +1017,58 @@ async def test_create_app_websocket_metrics_count_accepted_connections(
 
     after = app.state.server_metrics.snapshot()
     assert after.active_websockets == before.active_websockets
+
+
+def test_baseline_metrics_bounded_histogram_and_disable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The baseline retains bounded samples and the switch suppresses recording."""
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    metrics = PerformanceMetrics(enabled=True, reservoir_size=3)
+    for value in (1.0, 2.0, 3.0, 4.0):
+        metrics.record("request", "GET /health", value)
+    stats = metrics.snapshot()["request"]["GET /health"]
+    assert stats == {"count": 4, "sum": 10.0, "max": 4.0, "p50": 3.0, "p95": 4.0}
+    monkeypatch.setenv("OMNIGENT_PERF_METRICS", "0")
+    disabled = PerformanceMetrics()
+    disabled.record("request", "GET /health", 1.0)
+    assert disabled.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_baseline_loop_lag_sampler_uses_injected_clock() -> None:
+    """A delayed wake contributes only its lateness to the lag distribution."""
+    from omnigent.perf_metrics import PerformanceMetrics, sample_event_loop_lag
+
+    metrics = PerformanceMetrics(enabled=True)
+    times = iter((1.0, 1.15, 2.0))
+
+    async def sleep(_interval: float) -> None:
+        if metrics.snapshot():
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await sample_event_loop_lag(metrics, interval=0.1, clock=lambda: next(times), sleep=sleep)
+    assert metrics.snapshot()["loop_lag"]["event_loop"]["max"] == pytest.approx(0.05)
+
+
+@pytest.mark.asyncio
+async def test_baseline_summary_logs_only_recorded_aggregates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Summary logs do not include request body fields."""
+    from omnigent.perf_metrics import PerformanceMetrics, log_performance_summary
+
+    metrics = PerformanceMetrics(enabled=True)
+    metrics.record("request", "POST /v1/events", 0.1)
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        await log_performance_summary(metrics, sleep=sleep)
+    assert "POST /v1/events" in caplog.text
+    assert "payload" not in caplog.text

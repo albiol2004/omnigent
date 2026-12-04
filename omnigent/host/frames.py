@@ -113,6 +113,8 @@ CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
 # The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
 # for its host-owned Chrome:
 CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host answers ``host.repo_request`` (branch list, shared repo config):
+CAP_REPO_REQUESTS = "repo_requests"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -132,6 +134,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_REPO_REQUESTS,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_CLONE_REPOSITORY,
@@ -273,6 +276,8 @@ class HostFrameKind(str, Enum):
     WORKTREE_REMOVAL_RISKS = "host.worktree_removal_risks"
     LIST_WORKTREES = "host.list_worktrees"
     LIST_WORKTREES_RESULT = "host.list_worktrees_result"
+    REPO_REQUEST = "host.repo_request"
+    REPO_RESULT = "host.repo_result"
     CREATE_DIR = "host.create_dir"
     CREATE_DIR_RESULT = "host.create_dir_result"
     CLONE_REPOSITORY = "host.clone_repository"
@@ -940,6 +945,44 @@ class HostListWorktreesResultFrame:
     status: str
     worktrees: list[_JsonObject] | None = None
     error: str | None = None
+
+
+@dataclass
+class HostRepoRequestFrame:
+    """Server → host: a read-only branch list or a shared repo-config read/write.
+
+    Backs ``GET /v1/hosts/{id}/branches`` and ``GET|PUT /v1/hosts/{id}/repo-config``.
+    The host picks the file path itself; the server never sends one.
+
+    :param request_id: Correlates the result, e.g. ``"req_repo_1"``.
+    :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
+    :param params: Operation arguments: ``path`` plus ``limit`` (branches) or
+        ``content`` / ``if_match`` (write).
+    """
+
+    request_id: str
+    op: str
+    params: _JsonObject
+
+
+@dataclass
+class HostRepoResultFrame:
+    """Host → server: outcome of a :class:`HostRepoRequestFrame`.
+
+    :param request_id: Correlates to the request.
+    :param status: ``"ok"`` or ``"failed"``.
+    :param data: Operation payload on success, else ``None``.
+    :param error: Failure message, else ``None``.
+    :param code: Failure class (``invalid``/``conflict``/``unprocessable``), else ``None``.
+    :param current_sha256: Current file digest accompanying a ``conflict``.
+    """
+
+    request_id: str
+    status: str
+    data: _JsonObject | None = None
+    error: str | None = None
+    code: str | None = None
+    current_sha256: str | None = None
 
 
 @dataclass
@@ -1916,6 +1959,8 @@ HostFrame = (
     | HostRemoveWorktreeResultFrame
     | HostListWorktreesFrame
     | HostListWorktreesResultFrame
+    | HostRepoRequestFrame
+    | HostRepoResultFrame
     | HostCreateDirFrame
     | HostCreateDirResultFrame
     | HostCloneRepositoryFrame
@@ -2299,6 +2344,27 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "worktrees": frame.worktrees,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostRepoRequestFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.REPO_REQUEST.value,
+                "request_id": frame.request_id,
+                "op": frame.op,
+                "params": frame.params,
+            }
+        )
+    if isinstance(frame, HostRepoResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.REPO_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "data": frame.data,
+                "error": frame.error,
+                "code": frame.code,
+                "current_sha256": frame.current_sha256,
             }
         )
     if isinstance(frame, HostCreateDirFrame):
@@ -3170,6 +3236,10 @@ def _decode_known_host_frame(
             return _decode_list_worktrees(msg)
         case HostFrameKind.LIST_WORKTREES_RESULT:
             return _decode_list_worktrees_result(msg)
+        case HostFrameKind.REPO_REQUEST:
+            return _decode_repo_request(msg)
+        case HostFrameKind.REPO_RESULT:
+            return _decode_repo_result(msg)
         case HostFrameKind.CREATE_DIR:
             return _decode_create_dir(msg)
         case HostFrameKind.CREATE_DIR_RESULT:
@@ -3849,6 +3919,41 @@ def _decode_list_worktrees_result(
         status=_required_str(msg, "status"),
         worktrees=raw,
         error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_repo_request(msg: _JsonObject) -> HostRepoRequestFrame:
+    """Decode a host.repo_request frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.repo_request frame.
+    """
+    params = msg.get("params")
+    if not isinstance(params, dict):
+        raise ValueError("frame field must be an object: 'params'")
+    return HostRepoRequestFrame(
+        request_id=_required_str(msg, "request_id"),
+        op=_required_str(msg, "op"),
+        params=params,
+    )
+
+
+def _decode_repo_result(msg: _JsonObject) -> HostRepoResultFrame:
+    """Decode a host.repo_result frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.repo_result frame.
+    """
+    data = msg.get("data")
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("frame field must be an object or null: 'data'")
+    return HostRepoResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        data=data,
+        error=_optional_nullable_str(msg, "error"),
+        code=_optional_nullable_str(msg, "code"),
+        current_sha256=_optional_nullable_str(msg, "current_sha256"),
     )
 
 

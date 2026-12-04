@@ -4598,12 +4598,25 @@ def inject_user_message(
     # box mounts a few seconds later. Block until the prompt renders so
     # the first message isn't typed into a still-booting TUI and dropped.
     delivery_diagnostics.set_stage("waiting_for_prompt")
-    _wait_for_claude_prompt_ready(
-        info["socket_path"],
-        info["tmux_target"],
-        timeout_s=timeout_s,
-        bridge_dir=bridge_dir,
-    )
+    try:
+        _wait_for_claude_prompt_ready(
+            info["socket_path"],
+            info["tmux_target"],
+            timeout_s=timeout_s,
+            bridge_dir=bridge_dir,
+        )
+    except ClaudeTerminalExited:
+        raise
+    except ClaudePromptTimeout:
+        # This gate precedes all message pastes. Later readiness waits must not retry.
+        _logger.info("claude-native: readiness timeout before paste; retrying attempt 2")
+        _request_claude_repaint(info["socket_path"], info["tmux_target"], bridge_dir)
+        _wait_for_claude_prompt_ready(
+            info["socket_path"],
+            info["tmux_target"],
+            timeout_s=timeout_s,
+            bridge_dir=bridge_dir,
+        )
     # Escape unsupported slash commands (e.g. ``/help``, ``/exit``) so the
     # Claude Code TUI treats them as user text instead of invoking a state
     # that Omnigent cannot drive. Allowed commands (``/clear``,

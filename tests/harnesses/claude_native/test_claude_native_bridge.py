@@ -14517,6 +14517,89 @@ def test_wait_for_input_ready_times_out_at_its_cap(
     assert pane.composer_keys() == []
 
 
+def _setup_message_readiness_retry(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    tmux = Mock()
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", tmux)
+    monkeypatch.setattr(claude_native_bridge, "_restore_occupied_input", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", lambda *a: False)
+    monkeypatch.setattr(
+        claude_native_bridge, "_capture_pane", lambda *a, **k: _composer_pane("hello")
+    )
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    return tmux
+
+
+def test_message_retries_readiness_before_pasting_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt that renders after one timeout receives exactly one paste and Enter."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    claude_native_bridge.inject_user_message(
+        _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+    )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert sum(call.args[-1] == "Enter" for call in tmux.call_args_list) == 1
+
+
+def test_message_does_not_retry_readiness_after_a_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout after a paste must not cause another copy to be pasted."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(
+        side_effect=[
+            claude_native_bridge.ClaudePromptTimeout("before paste"),
+            None,
+            claude_native_bridge.ClaudePromptTimeout("after paste"),
+        ]
+    )
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a, **k: "")
+    monkeypatch.setattr(claude_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(_picker_bridge_dir(tmp_path), content="hello")
+
+    assert ready.call_count == 3
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert not any(call.args[-1] == "Enter" for call in tmux.call_args_list)
+
+
+def test_message_readiness_retries_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two readiness timeouts end the delivery without pasting or a retry loop."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=claude_native_bridge.ClaudePromptTimeout("timeout"))
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(
+            _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+        )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    tmux.assert_not_called()
+
+
 def test_wait_for_input_ready_reports_a_dead_pane_within_its_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -4405,6 +4405,8 @@ def register_core_routes(
         archived: bool,
         *,
         delete_worktree: bool = False,
+        delete_branch: bool = False,
+        guard_unsaved_work: bool = False,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
@@ -4448,6 +4450,8 @@ def register_core_routes(
                 runner_router,
                 getattr(request.app.state, "host_registry", None),
                 delete_worktree=delete_worktree,
+                delete_branch=delete_branch,
+                guard_unsaved_work=guard_unsaved_work,
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
@@ -4507,6 +4511,11 @@ def register_core_routes(
         if body.delete_worktree and body.archived is not True:
             raise OmnigentError(
                 "delete_worktree is only valid with archived=true",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if {"force", "delete_branch"} & body.model_fields_set and not body.delete_worktree:
+            raise OmnigentError(
+                "force and delete_branch require delete_worktree=true",
                 code=ErrorCode.INVALID_INPUT,
             )
         # This PATCH gates at the least level the request actually needs, in
@@ -4591,6 +4600,93 @@ def register_core_routes(
         if body.archived is True:
             await _require_archive_spares_source_runner(request, session_id, conversation_store)
             await _require_archive_teardown_replica(request, session_id, conversation_store)
+        if body.delete_worktree and not body.force:
+            from omnigent.server.routes._host_worktree import (
+                WORKTREE_ROOT_LABEL_KEY,
+                WorktreeHostUnavailableError,
+                WorktreeProxyError,
+                list_worktrees_on_host,
+                recorded_worktree_root,
+                worktree_removal_risks_on_host,
+                worktree_root_fingerprint,
+            )
+            from omnigent.server.routes._workspace_validation import _is_subpath_of
+
+            worktree_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            if (
+                worktree_conv
+                and worktree_conv.git_branch
+                and worktree_conv.workspace
+                and not worktree_conv.host_id
+            ):
+                raise HTTPException(status_code=409, detail={"code": "HOST_OFFLINE"})
+            if (
+                worktree_conv
+                and worktree_conv.git_branch
+                and worktree_conv.workspace
+                and worktree_conv.host_id
+            ):
+                root = recorded_worktree_root(
+                    worktree_conv.workspace, worktree_conv.labels.get(WORKTREE_ROOT_LABEL_KEY)
+                )
+                shared = root is not None and await asyncio.to_thread(
+                    conversation_store.has_other_live_session_in_workspace,
+                    host_id=worktree_conv.host_id,
+                    workspace=root,
+                    exclude_conversation_id=session_id,
+                    include_subdirectories=True,
+                    include_archived=True,
+                )
+                if root is not None and not shared:
+                    registry = getattr(request.app.state, "host_registry", None)
+                    conn = registry.get(worktree_conv.host_id) if registry else None
+                    if registry is None or conn is None:
+                        raise HTTPException(status_code=409, detail={"code": "HOST_OFFLINE"})
+                    try:
+                        worktrees = await list_worktrees_on_host(
+                            host_registry=registry,
+                            host_conn=conn,
+                            repo_path=worktree_conv.workspace,
+                            for_cleanup=True,
+                        )
+                        expected = worktree_conv.labels.get(WORKTREE_ROOT_LABEL_KEY) or (
+                            worktree_root_fingerprint(worktree_conv.workspace)
+                        )
+                        roots = [
+                            path
+                            for tree in worktrees
+                            if isinstance(path := tree.get("path"), str)
+                            and _is_subpath_of(worktree_conv.workspace, path)
+                            and worktree_root_fingerprint(path) == expected
+                            and tree.get("branch") == worktree_conv.git_branch
+                            and not tree.get("is_main", True)
+                        ]
+                        risks = (
+                            await worktree_removal_risks_on_host(
+                                host_registry=registry,
+                                host_conn=conn,
+                                worktree_path=max(roots, key=len),
+                            )
+                            if roots
+                            else None
+                        )
+                    except (WorktreeHostUnavailableError, WorktreeProxyError) as exc:
+                        raise HTTPException(
+                            status_code=409, detail={"code": "HOST_OFFLINE", "reason": str(exc)}
+                        ) from exc
+                    if risks and (risks["dirty"] or risks["unpushed"]):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "WORKTREE_HAS_UNSAVED_WORK",
+                                "dirty": risks["dirty"],
+                                "unpushed": risks["unpushed"],
+                                "branch": risks.get("branch"),
+                                "path": root,
+                            },
+                        )
         if body.runner_id is not None and permission_store is not None:
             if not await asyncio.to_thread(
                 check_session_access,
@@ -5622,7 +5718,12 @@ def register_core_routes(
                 raise _session_not_found()
         if body.archived is not None:
             await _set_session_archived(
-                request, session_id, body.archived, delete_worktree=body.delete_worktree
+                request,
+                session_id,
+                body.archived,
+                delete_worktree=body.delete_worktree,
+                delete_branch=body.delete_branch,
+                guard_unsaved_work=not body.force,
             )
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned

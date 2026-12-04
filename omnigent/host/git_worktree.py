@@ -73,6 +73,10 @@ class WorktreeError(Exception):
         self.message = message
 
 
+class WorktreeBranchDeletionError(WorktreeError):
+    """The worktree was removed, but branch deletion failed."""
+
+
 def validate_branch_name(name: str) -> None:
     """Validate a git branch name against ``git check-ref-format`` rules.
 
@@ -932,6 +936,24 @@ def _main_repo_for_worktree(worktree_path: str, *, timeout: float | None = None)
     return str(common_dir.parent)
 
 
+def worktree_removal_risks(worktree_path: str) -> dict[str, int | str | None]:
+    """Count changes and commits absent from remote refs before removal."""
+
+    def git(*args: str) -> str:
+        result = _run_git(list(args), cwd=worktree_path, timeout=_GIT_TIMEOUT_S)
+        if result.returncode != 0:
+            raise _git_error("could not inspect worktree", result)
+        return result.stdout.strip()
+
+    status = git("status", "--porcelain", "--untracked-files=all")
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    return {
+        "dirty": len(status.splitlines()),
+        "unpushed": int(git("rev-list", "--count", "HEAD", "--not", "--remotes")),
+        "branch": None if branch == "HEAD" else branch,
+    }
+
+
 def remove_worktree(
     *,
     worktree_path: str,
@@ -988,10 +1010,13 @@ def remove_worktree(
     if remove_result.returncode != 0:
         raise _git_error("git worktree remove failed", remove_result)
     if delete_branch and branch is not None:
-        branch_result = _run_git(
-            ["branch", "-D", "--end-of-options", branch],
-            cwd=main_repo,
-            timeout=bound(_GIT_TIMEOUT_S),
-        )
-        if branch_result.returncode != 0:
-            raise _git_error("git branch -D failed", branch_result)
+        try:
+            branch_result = _run_git(
+                ["branch", "-D", "--end-of-options", branch],
+                cwd=main_repo,
+                timeout=bound(_GIT_TIMEOUT_S),
+            )
+            if branch_result.returncode != 0:
+                raise _git_error("git branch -D failed", branch_result)
+        except WorktreeError as exc:
+            raise WorktreeBranchDeletionError(exc.message) from exc

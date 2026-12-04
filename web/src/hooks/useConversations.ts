@@ -1053,8 +1053,9 @@ export async function archiveConversation(
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
+    // TODO(WT): confirm before force once the web archive prompt shows unsaved work.
     body: JSON.stringify(
-      archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
+      archived && deleteWorktree ? { archived, delete_worktree: true, force: true } : { archived },
     ),
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

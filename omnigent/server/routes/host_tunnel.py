@@ -1125,6 +1125,7 @@ async def _receive_loop(
                     {
                         "status": frame.status,
                         "error": frame.error,
+                        "worktree_removed": frame.worktree_removed,
                     }
                 )
             continue

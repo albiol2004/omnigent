@@ -160,6 +160,7 @@ from omnigent.host.frames import (
     HostStoreSecretResultFrame,
     HostWorkspaceCallFrame,
     HostWorkspaceCancelFrame,
+    HostWorktreeRemovalRisksFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
@@ -170,10 +171,12 @@ from omnigent.host.frames import (
 )
 from omnigent.host.git_clone import clone_repository
 from omnigent.host.git_worktree import (
+    WorktreeBranchDeletionError,
     WorktreeError,
     create_worktree,
     list_worktrees,
     remove_worktree,
+    worktree_removal_risks,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
@@ -5255,6 +5258,7 @@ class HostProcess:
                 request_id=frame.request_id,
                 status="failed",
                 error=exc.message,
+                worktree_removed=isinstance(exc, WorktreeBranchDeletionError),
             )
         _logger.info(
             "Removed worktree %s (delete_branch=%s, branch=%s)",
@@ -6867,6 +6871,18 @@ class HostProcess:
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))
             )
+        elif isinstance(frame, HostWorktreeRemovalRisksFrame):
+            try:
+                with self._host_subprocess_op():
+                    risks = await asyncio.to_thread(worktree_removal_risks, frame.worktree_path)
+                result = HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id, status="ok", error=json.dumps(risks)
+                )
+            except WorktreeError as exc:
+                result = HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id, status="failed", error=exc.message
+                )
+            await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRemoveWorktreeFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_remove_worktree(frame))

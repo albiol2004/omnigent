@@ -106,6 +106,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWorktreeRemovalRisksFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -7368,6 +7369,22 @@ async def test_dispatch_store_secret_uses_orphan_reaper_guard(
 
     assert len(guarded) == 1
     assert decode_host_frame(tunnel.sent[0]) == expected
+
+
+async def test_dispatch_worktree_risk_request_is_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A risk request must return counts without dispatching destructive removal."""
+    host = _make_host_process()
+    tunnel = _FakeTunnel()
+    risks = {"dirty": 1, "unpushed": 2, "branch": "feature"}
+    monkeypatch.setattr("omnigent.host.connect.worktree_removal_risks", lambda _path: risks)
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        tunnel, HostWorktreeRemovalRisksFrame("request", "/repo/tree")
+    )
+    result = decode_host_frame(tunnel.sent[0])
+    assert result.status == "ok"
+    assert json.loads(result.error) == risks
 
 
 @pytest.mark.parametrize("operation", ["install", "credential"])

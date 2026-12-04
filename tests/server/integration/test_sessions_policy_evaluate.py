@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +250,50 @@ def _llm_response_payload(
 
 
 # ── Tests ───────────────────────────────────────────────────
+
+
+async def test_slow_engine_build_does_not_block_event_loop(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow engine build must let another coroutine run before it finishes."""
+    from omnigent.server.routes.sessions import routes_hooks
+
+    policy = FunctionPolicySpec(
+        name="admin__deny_bash",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._deny_bash_tool"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0.0, default_policies=[policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    original = routes_hooks.build_policy_engine
+    ran_on_loop = False
+
+    def slow_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ran_on_loop
+        ran_on_loop = threading.get_ident() == loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        if not ran_on_loop:
+            release.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes_hooks, "build_policy_engine", slow_build)
+    task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+        )
+    )
+    try:
+        await entered.wait()
+        assert not ran_on_loop
+        assert not task.done()
+    finally:
+        release.set()
+    assert (await task).status_code == 200
 
 
 async def test_tool_call_allow_when_no_matching_policy(

@@ -533,6 +533,138 @@ def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
     )
 
 
+def test_list_status_counts_each_untracked_file_despite_config(git_repo: Path) -> None:
+    """Hidden untracked files and directory collapsing must not undercount changes."""
+    _git(git_repo, "config", "status.showUntrackedFiles", "no")
+    directory = git_repo / "new-dir"
+    directory.mkdir()
+    (directory / "one").write_text("1")
+    (directory / "two").write_text("2")
+    assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 2
+
+
+def test_list_status_rejects_recreated_nested_checkout(git_repo: Path, tmp_path: Path) -> None:
+    """A missing nested worktree must not inherit the parent repository status."""
+    nested = git_repo / "nested"
+    _git(git_repo, "worktree", "add", "-b", "nested", str(nested))
+    nested.rename(tmp_path / "moved-nested")
+    nested.mkdir()
+    result = list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert next(tree for tree in result if tree.path == str(nested)).dirty is None
+
+
+def test_list_status_uses_remote_ref_when_tag_shadows_origin_head(git_repo: Path) -> None:
+    """A similarly named tag must not override the remote default base."""
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(git_repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    (git_repo / "new").write_text("new")
+    _git(git_repo, "add", "new")
+    _git(git_repo, "commit", "-q", "-m", "new")
+    _git(git_repo, "tag", "origin/HEAD")
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert (tree.upstream, tree.ahead, tree.behind) == ("origin/HEAD", 1, 0)
+
+
+def test_list_status_isolates_git_decoding_error(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A decoding error in one checkout must not abort the listing."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="encoding")
+    original = git_worktree_module._run_git
+
+    def run(
+        args: list[str], *, cwd: str, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        if cwd == created.worktree_path:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+        return original(args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    trees = list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert trees[0].dirty == 0
+    assert trees[1].dirty is None
+
+
+def test_list_status_decodes_non_utf8_git_output(git_repo: Path) -> None:
+    """A configured non-UTF-8 log encoding must not abort the list."""
+    _git(git_repo, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+    _git(git_repo, "commit", "--allow-empty", "-q", "-m", "café")
+    assert (
+        list_worktrees(repo_path=str(git_repo), with_status=True)[0].last_commit_subject == "café"
+    )
+
+
+def test_list_status_bounds_each_git_call(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slow git commands must receive a short timeout within the overall budget."""
+    original = git_worktree_module._run_git
+    bounds: list[float] = []
+
+    def run(
+        args: list[str], *, cwd: str, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["-c", "i18n.logOutputEncoding=UTF-8"]:
+            assert timeout is not None
+            bounds.append(timeout)
+        return original(args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 0
+    assert bounds and all(0 < bound <= 15 for bound in bounds)
+
+
+def test_list_status_stops_slow_git_at_budget(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow git runner must not start more status commands after the budget."""
+    original = git_worktree_module._run_git
+    clock = [0.0]
+    commands: list[str] = []
+
+    def run(
+        args: list[str], *, cwd: str, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        result = original(args, cwd=cwd, timeout=timeout)
+        if args[:2] == ["-c", "i18n.logOutputEncoding=UTF-8"]:
+            commands.append(args[2])
+            clock[0] += 61.0
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.dirty is None
+    assert commands == ["rev-parse"]
+
+
+def test_list_status_budget_returns_unfinished_worktrees(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled status worker must not block or mutate the returned listing."""
+    from concurrent.futures import Future
+
+    calls: list[object] = []
+
+    class Executor:
+        def __init__(self, *, max_workers: int) -> None:
+            calls.append(max_workers)
+
+        def submit(self, *args: object) -> Future[Any]:
+            return Future()
+
+        def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+            calls.append((wait, cancel_futures))
+
+    def wait(futures: object, *, timeout: float) -> tuple[set[Any], set[Any]]:
+        calls.append(timeout)
+        return set(), set(futures)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_worktree_module, "ThreadPoolExecutor", Executor, raising=False)
+    monkeypatch.setattr(git_worktree_module, "wait", wait, raising=False)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.dirty is None
+    assert calls == [4, 60.0, (False, True)]
+
+
 def test_list_worktrees_fetches_all_timestamps_with_one_git_command(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

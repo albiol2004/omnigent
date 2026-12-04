@@ -13,8 +13,9 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 _logger = logging.getLogger(__name__)
@@ -131,6 +132,8 @@ def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.Comple
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -311,42 +314,61 @@ class WorktreeInfo:
     last_commit_subject: str | None = None
 
 
-def _populate_worktree_status(tree: WorktreeInfo) -> None:
-    """Populate optional status, leaving a broken checkout's fields empty."""
+def _populate_worktree_status(tree: WorktreeInfo, deadline: float) -> WorktreeInfo:
+    """Collect status in a private copy, bounded by the listing deadline."""
+    result_tree = replace(tree)
+
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorktreeError("worktree status budget exhausted")
+        return _run_git(
+            ["-c", "i18n.logOutputEncoding=UTF-8", *args],
+            cwd=tree.path,
+            timeout=min(15.0, remaining),
+        )
+
     try:
-        result = _run_git(["status", "--porcelain=v2", "--branch"], cwd=tree.path)
+        root = run(["rev-parse", "--show-toplevel"])
+        if root.returncode != 0 or os.path.realpath(root.stdout.strip()) != os.path.realpath(
+            tree.path
+        ):
+            return tree
+        result = run(["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
         if result.returncode != 0:
-            return
+            return tree
         lines = result.stdout.splitlines()
-        tree.dirty = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in lines)
+        result_tree.dirty = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in lines)
         for line in lines:
             if line.startswith("# branch.upstream "):
-                tree.upstream = line[len("# branch.upstream ") :]
-                tree.upstream_kind = "tracking"
+                result_tree.upstream = line[len("# branch.upstream ") :]
+                result_tree.upstream_kind = "tracking"
             elif line.startswith("# branch.ab "):
                 match = re.fullmatch(r"# branch\.ab \+(\d+) -(\d+)", line)
                 if match:
-                    tree.ahead, tree.behind = map(int, match.groups())
-        if tree.upstream is None:
-            for base in ("origin/HEAD", "origin/main", "main"):
-                probe = _run_git(
-                    ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], cwd=tree.path
-                )
+                    result_tree.ahead, result_tree.behind = map(int, match.groups())
+        if result_tree.upstream is None:
+            for base, ref in (
+                ("origin/HEAD", "refs/remotes/origin/HEAD"),
+                ("origin/main", "refs/remotes/origin/main"),
+                ("main", "refs/heads/main"),
+            ):
+                probe = run(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
                 if probe.returncode == 0:
-                    tree.upstream, tree.upstream_kind = base, "base"
-                    counts = _run_git(
-                        ["rev-list", "--left-right", "--count", f"{base}...HEAD"], cwd=tree.path
-                    )
+                    result_tree.upstream, result_tree.upstream_kind = base, "base"
+                    counts = run(["rev-list", "--left-right", "--count", f"{ref}...HEAD"])
                     if counts.returncode == 0:
                         parts = counts.stdout.split()
                         if len(parts) == 2 and all(part.isdigit() for part in parts):
-                            tree.behind, tree.ahead = map(int, parts)
+                            result_tree.behind, result_tree.ahead = map(int, parts)
                     break
-        subject = _run_git(["log", "-1", "--format=%s"], cwd=tree.path)
+        subject = run(["log", "-1", "--format=%s"])
         if subject.returncode == 0:
-            tree.last_commit_subject = subject.stdout.rstrip("\n")
-    except (WorktreeError, OSError):
-        return
+            result_tree.last_commit_subject = subject.stdout.rstrip("\n")
+        return result_tree
+    except Exception:
+        _logger.debug("Could not collect worktree status for %s", tree.path, exc_info=True)
+        return tree
 
 
 def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, int]:
@@ -442,8 +464,21 @@ def list_worktrees(
         )
     ]
     if with_status:
-        for tree in trees:
-            _populate_worktree_status(tree)
+        deadline = time.monotonic() + 60.0
+        executor = ThreadPoolExecutor(max_workers=4)
+        try:
+            futures = {
+                executor.submit(_populate_worktree_status, tree, deadline): index
+                for index, tree in enumerate(trees)
+            }
+            done, _ = wait(futures, timeout=60.0)
+            for future in done:
+                try:
+                    trees[futures[future]] = future.result()
+                except Exception:
+                    _logger.debug("Could not collect worktree status", exc_info=True)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     return trees
 
 

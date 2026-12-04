@@ -303,6 +303,50 @@ class WorktreeInfo:
     is_main: bool
     detached: bool
     updated_at: int | None = None
+    ahead: int | None = None
+    behind: int | None = None
+    upstream: str | None = None
+    upstream_kind: str | None = None
+    dirty: int | None = None
+    last_commit_subject: str | None = None
+
+
+def _populate_worktree_status(tree: WorktreeInfo) -> None:
+    """Populate optional status, leaving a broken checkout's fields empty."""
+    try:
+        result = _run_git(["status", "--porcelain=v2", "--branch"], cwd=tree.path)
+        if result.returncode != 0:
+            return
+        lines = result.stdout.splitlines()
+        tree.dirty = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in lines)
+        for line in lines:
+            if line.startswith("# branch.upstream "):
+                tree.upstream = line[len("# branch.upstream ") :]
+                tree.upstream_kind = "tracking"
+            elif line.startswith("# branch.ab "):
+                match = re.fullmatch(r"# branch\.ab \+(\d+) -(\d+)", line)
+                if match:
+                    tree.ahead, tree.behind = map(int, match.groups())
+        if tree.upstream is None:
+            for base in ("origin/HEAD", "origin/main", "main"):
+                probe = _run_git(
+                    ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], cwd=tree.path
+                )
+                if probe.returncode == 0:
+                    tree.upstream, tree.upstream_kind = base, "base"
+                    counts = _run_git(
+                        ["rev-list", "--left-right", "--count", f"{base}...HEAD"], cwd=tree.path
+                    )
+                    if counts.returncode == 0:
+                        parts = counts.stdout.split()
+                        if len(parts) == 2 and all(part.isdigit() for part in parts):
+                            tree.behind, tree.ahead = map(int, parts)
+                    break
+        subject = _run_git(["log", "-1", "--format=%s"], cwd=tree.path)
+        if subject.returncode == 0:
+            tree.last_commit_subject = subject.stdout.rstrip("\n")
+    except (WorktreeError, OSError):
+        return
 
 
 def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, int]:
@@ -328,7 +372,9 @@ def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, in
     return timestamps
 
 
-def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[WorktreeInfo]:
+def list_worktrees(
+    *, repo_path: str, for_cleanup: bool = False, with_status: bool = False
+) -> list[WorktreeInfo]:
     """List the git worktrees of the repository containing ``repo_path``.
 
     Resolves the main work tree first (so a linked worktree resolves the
@@ -341,6 +387,7 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
         If removed or replaced by a file, resolve from a surviving parent.
     :param for_cleanup: Recover a stored canonical workspace without following
         replacement symlinks. The caller must verify the recorded cleanup root.
+    :param with_status: Include per-worktree divergence, changes, and commit subject.
     :returns: One :class:`WorktreeInfo` per worktree, main first.
     :raises WorktreeError: If ``repo_path`` is not a directory or not
         inside a git work tree, or if ``git worktree list`` fails.
@@ -385,7 +432,7 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
     if path is not None:
         records.append((path, branch, detached, head))
     updated_ats = _commit_updated_ats(repo_root, [record[3] for record in records])
-    return [
+    trees = [
         WorktreeInfo(
             path=worktree_path,
             branch=worktree_branch,
@@ -397,6 +444,10 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
             records
         )
     ]
+    if with_status:
+        for tree in trees:
+            _populate_worktree_status(tree)
+    return trees
 
 
 def _local_branch_exists(repo_root: str, branch_name: str) -> bool:

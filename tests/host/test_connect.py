@@ -80,6 +80,7 @@ from omnigent.host.frames import (
     HostLaunchRunnerResultFrame,
     HostListDirFrame,
     HostListDirResultFrame,
+    HostListWorktreesFrame,
     HostMcpServersFrame,
     HostMcpServersResultFrame,
     HostMcpToolsFrame,
@@ -5511,6 +5512,39 @@ def test_host_subprocess_op_guard_is_reentrant_and_balanced(tmp_path: Path) -> N
             assert host._owned_subprocess_ops == 1
             raise RuntimeError("worktree op blew up")
     assert host._owned_subprocess_ops == 0, "guard leaked a ref on exception — reaper wedged"
+
+
+async def test_handle_list_worktrees_includes_status_only_when_requested(tmp_path: Path) -> None:
+    """The host must forward the status request and serialize the result."""
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    (tmp_path / "file").write_text("initial")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    (tmp_path / "file").write_text("changed")
+    host = _make_host_process()
+    plain = await host._handle_list_worktrees(
+        HostListWorktreesFrame(request_id="1", repo_path=str(tmp_path))
+    )
+    detailed = await host._handle_list_worktrees(
+        HostListWorktreesFrame(request_id="2", repo_path=str(tmp_path), with_status=True)
+    )
+    assert plain.worktrees is not None and "dirty" not in plain.worktrees[0]
+    assert detailed.worktrees is not None
+    assert detailed.worktrees[0]["dirty"] == 1
+    assert detailed.worktrees[0]["last_commit_subject"] == "initial"
 
 
 @pytest.mark.parametrize(

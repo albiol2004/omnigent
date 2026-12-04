@@ -514,6 +514,61 @@ def test_list_worktrees_includes_linked(git_repo: Path) -> None:
     assert isinstance(linked.updated_at, int)
 
 
+def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Status must not lose divergence or let one missing checkout break the list."""
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-q", str(origin))
+    _git(git_repo, "remote", "add", "origin", str(origin))
+    _git(git_repo, "push", "-u", "origin", "main")
+    _git(git_repo, "remote", "set-head", "origin", "main")
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/status")
+    linked = Path(created.worktree_path)
+    _git(linked, "branch", "--set-upstream-to=origin/main")
+    for index in range(2):
+        (linked / f"commit-{index}").write_text("content")
+        _git(linked, "add", ".")
+        _git(linked, "commit", "-q", "-m", f"feature {index}")
+    (git_repo / "upstream").write_text("upstream")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "upstream")
+    _git(git_repo, "push", "origin", "main")
+    (linked / "README.md").write_text("modified")
+    (linked / "untracked").write_text("new")
+    missing = create_worktree(repo_path=str(git_repo), branch_name="feature/missing")
+    Path(missing.worktree_path).rename(tmp_path / "moved")
+
+    trees = {tree.path: tree for tree in list_worktrees(repo_path=str(git_repo), with_status=True)}
+    status = trees[str(linked)]
+    assert (status.ahead, status.behind, status.upstream, status.upstream_kind) == (
+        2,
+        1,
+        "origin/main",
+        "tracking",
+    )
+    assert (status.dirty, status.last_commit_subject) == (2, "feature 1")
+    failed = trees[missing.worktree_path]
+    assert (failed.ahead, failed.behind, failed.dirty, failed.last_commit_subject) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    _git(linked, "branch", "--unset-upstream")
+    status = next(
+        t
+        for t in list_worktrees(repo_path=str(git_repo), with_status=True)
+        if t.path == str(linked)
+    )
+    assert (status.ahead, status.behind, status.upstream, status.upstream_kind) == (
+        2,
+        1,
+        "origin/HEAD",
+        "base",
+    )
+
+
 def test_list_worktrees_fetches_all_timestamps_with_one_git_command(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

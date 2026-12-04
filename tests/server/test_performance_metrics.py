@@ -1170,3 +1170,34 @@ def test_empty_reservoir_is_rejected() -> None:
 
     with pytest.raises(ValueError):
         PerformanceMetrics(reservoir_size=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["set", "reset"])
+async def test_route_context_failure_does_not_change_health_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A broken metrics context cannot turn a healthy response into an error."""
+    from omnigent import perf_metrics
+
+    reset_calls: list[object] = []
+
+    class BrokenRouteContext:
+        def set(self, value: str) -> object:
+            if failure == "set":
+                raise RuntimeError("set failed")
+            return object()
+
+        def reset(self, token: object) -> None:
+            reset_calls.append(token)
+            if failure == "reset":
+                raise RuntimeError("reset failed")
+
+        def get(self) -> None:
+            return None
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics, "request_route", BrokenRouteContext())
+    response = await client.get("/health")
+    assert response.status_code == 200
+    assert len(reset_calls) == (0 if failure == "set" else 1)

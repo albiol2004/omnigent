@@ -75,6 +75,7 @@ request_route: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 
 _recorder_errors: dict[str, int] = {}
+_RECORDER_ERROR_TYPE_LIMIT = 16
 _recorder_errors_lock = Lock()
 _commit_started: WeakKeyDictionary[Any, float] = WeakKeyDictionary()
 _commit_started_lock = Lock()
@@ -88,6 +89,11 @@ def safely_record(recorder: Callable[..., None], *args: object) -> None:
         try:
             with _recorder_errors_lock:
                 name = type(exc).__name__
+                if (
+                    name not in _recorder_errors
+                    and len(_recorder_errors) >= _RECORDER_ERROR_TYPE_LIMIT
+                ):
+                    name = "<other>"
                 _recorder_errors[name] = _recorder_errors.get(name, 0) + 1
         except BaseException:  # noqa: BLE001
             pass
@@ -96,8 +102,7 @@ def safely_record(recorder: Callable[..., None], *args: object) -> None:
 def record_database(category: str, value: float) -> None:
     """Record only fixed categories and the matched request route."""
     route = request_route.get()
-    if route is not None:
-        metrics.record(category, route, value)
+    metrics.record(category, route if route is not None else "<background>", value)
 
 
 def install_engine_listeners(engine: Engine) -> None:

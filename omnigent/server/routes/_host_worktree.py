@@ -17,10 +17,12 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
+    CAP_REPO_REQUESTS,
     CAP_WORKTREE_CREATE_BUDGET,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
+    HostRepoRequestFrame,
     encode_host_frame,
 )
 from omnigent.host.git_worktree import WORKTREE_CREATE_BUDGET_S
@@ -355,3 +357,76 @@ async def list_worktrees_on_host(
     if not isinstance(worktrees, list):
         raise WorktreeProxyError("host returned an incomplete worktree list")
     return worktrees
+
+
+class RepoRequestFailedError(WorktreeProxyError):
+    """
+    The host rejected a repo request (branch list / repo config).
+
+    :param message: Host-reported reason.
+    :param code: ``"invalid"``, ``"conflict"`` or ``"unprocessable"``.
+    :param current_sha256: Current config digest accompanying a ``"conflict"``.
+    """
+
+    def __init__(self, message: str, *, code: str, current_sha256: str | None) -> None:
+        """
+        Initialize with the host's classified failure.
+
+        :param message: Host-reported reason.
+        :param code: Failure class.
+        :param current_sha256: Current config digest, if any.
+        """
+        super().__init__(message)
+        self.code = code
+        self.current_sha256 = current_sha256
+
+
+async def repo_request_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    op: str,
+    params: dict[str, object],
+) -> dict[str, object]:
+    """
+    Send a ``host.repo_request`` frame and await the result.
+
+    :param host_registry: Registry used to enqueue the outbound frame.
+    :param host_conn: Live host connection.
+    :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
+    :param params: Operation arguments (``path`` plus op-specific fields).
+    :returns: The host's result payload.
+    :raises WorktreeHostUnavailableError: If the host is offline, does not
+        advertise ``CAP_REPO_REQUESTS`` (an older daemon would drop the frame
+        and never reply), or does not answer in time.
+    :raises RepoRequestFailedError: If the host reports a failure.
+    """
+    if CAP_REPO_REQUESTS not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError(
+            f"host '{host_conn.hello.name}' runs omnigent {host_conn.hello.version}, which "
+            "does not support branch lists or repo config; update omnigent on the host and retry"
+        )
+    request_id = secrets.token_hex(8)
+    frame = encode_host_frame(HostRepoRequestFrame(request_id=request_id, op=op, params=params))
+    result = await _await_host_worktree_result(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        pending=host_conn.pending_repo_requests,
+        request_id=request_id,
+        frame=frame,
+        op=op.replace("_", " "),
+        timeout=_WORKTREE_TIMEOUT_S,
+        older_host_hint=False,
+    )
+    if result.get("status") != "ok":
+        code = result.get("code")
+        sha = result.get("current_sha256")
+        raise RepoRequestFailedError(
+            str(result.get("error") or "host reported no detail"),
+            code=code if isinstance(code, str) else "invalid",
+            current_sha256=sha if isinstance(sha, str) else None,
+        )
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise WorktreeProxyError("host returned an incomplete repo result")
+    return data

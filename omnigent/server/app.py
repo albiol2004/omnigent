@@ -2215,8 +2215,15 @@ def create_app(
             else []
         )
         try:
-            with monitor_event_loop():
-                yield
+            try:
+                with monitor_event_loop():
+                    yield
+            finally:
+                for task in perf_tasks:
+                    task.cancel()
+                for task in perf_tasks:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
         finally:
             if durable_inputs_sweeper is not None:
                 durable_inputs_sweeper.cancel()
@@ -2238,11 +2245,6 @@ def create_app(
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
-            for task in perf_tasks:
-                task.cancel()
-            for task in perf_tasks:
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown, after giving
             # unbound ones the deployment's drain to bind their host (see the

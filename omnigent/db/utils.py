@@ -46,7 +46,7 @@ from omnigent.db.cockroachdb import (
     _verify_crdb_read_committed,
 )
 from omnigent.db.metrics import record_transaction_retry
-from omnigent.db.query_context import current_query_name, query_name_scope
+from omnigent.db.query_context import query_name_scope
 from omnigent.entities import NewConversationItem
 
 _logger = logging.getLogger(__name__)
@@ -343,6 +343,7 @@ def _create_engine(db_uri: str) -> Engine:
             finally:
                 cur.close()
 
+        perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
         return engine
     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
     # re-minted per connection; everything else uses the static URI as-is. The
@@ -408,6 +409,7 @@ def _create_engine(db_uri: str) -> Engine:
         raise
     if token_provider:
         _install_lakebase_token_refresh(engine, token_provider)
+    perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
     return engine
 
 
@@ -942,6 +944,7 @@ def make_managed_session_maker(
     # is short-lived and single-writer, so there is no cross-session stale
     # data concern.
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    perf_metrics.safely_record(perf_metrics.install_session_listeners, factory)
     is_sqlite = engine.dialect.name == "sqlite"
 
     @contextmanager
@@ -968,16 +971,6 @@ def make_managed_session_maker(
                     # checkout, so if one raises the scope must already track the
                     # session to close it (otherwise the connection would leak).
                     shared[key] = session
-                    operation = current_query_name()
-                    if is_sqlite and perf_metrics.metrics.enabled and operation is not None:
-                        started = perf_metrics.clock()
-                        session.connection()
-                        perf_metrics.safely_record(
-                            perf_metrics.record_database,
-                            "db_pool_wait",
-                            operation,
-                            perf_metrics.clock() - started,
-                        )
                     if is_sqlite:
                         session.execute(text("PRAGMA foreign_keys = ON"))
                         session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
@@ -985,60 +978,14 @@ def make_managed_session_maker(
                 return
         with factory() as session:
             try:
-                started = 0.0
                 if is_sqlite:
-                    # PRAGMAs must run before BEGIN IMMEDIATE: foreign_keys is
-                    # a no-op inside a transaction, and busy_timeout must be
-                    # set before lock acquisition or it doesn't apply.
-                    operation = current_query_name()
-                    instrument = perf_metrics.metrics.enabled and operation is not None
-                    if instrument and operation is not None:
-                        started = perf_metrics.clock()
-                        session.connection()
-                        perf_metrics.safely_record(
-                            perf_metrics.record_database,
-                            "db_pool_wait",
-                            operation,
-                            perf_metrics.clock() - started,
-                        )
+                    # PRAGMAs must run before BEGIN IMMEDIATE.
                     session.execute(text("PRAGMA foreign_keys = ON"))
-                    session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
+                    session.execute(text("PRAGMA busy_timeout = 20000"))
                     if immediate:
-                        # Acquire write lock before any read to prevent
-                        # concurrent check-then-insert races on SQLite.
-                        if instrument:
-                            started = perf_metrics.clock()
-                        try:
-                            session.execute(text("BEGIN IMMEDIATE"))
-                        except Exception:
-                            if instrument and operation is not None:
-                                perf_metrics.safely_record(
-                                    perf_metrics.record_database,
-                                    "db_lock_wait_error",
-                                    operation,
-                                    perf_metrics.clock() - started,
-                                )
-                            raise
-                        if instrument and operation is not None:
-                            perf_metrics.safely_record(
-                                perf_metrics.record_database,
-                                "db_lock_wait",
-                                operation,
-                                perf_metrics.clock() - started,
-                            )
+                        session.execute(text("BEGIN IMMEDIATE"))
                 yield session
-                operation = current_query_name()
-                instrument = perf_metrics.metrics.enabled and operation is not None
-                if instrument:
-                    started = perf_metrics.clock()
                 session.commit()
-                if instrument and operation is not None:
-                    perf_metrics.safely_record(
-                        perf_metrics.record_database,
-                        "db_commit",
-                        operation,
-                        perf_metrics.clock() - started,
-                    )
             except Exception:
                 session.rollback()
                 raise

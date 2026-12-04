@@ -222,3 +222,32 @@ async def test_perf_sampler_failure_does_not_break_shutdown(
     monkeypatch.setattr(perf_metrics, "sample_event_loop_lag", fail)
     async with app.router.lifespan_context(app):
         await started.wait()
+
+
+async def test_perf_tasks_stop_when_refresher_close_fails(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+
+    async def fail_close(self: PullRequestRefresher) -> None:
+        raise RuntimeError("refresher shutdown failure")
+
+    monkeypatch.setattr(PullRequestRefresher, "aclose", fail_close)
+    tasks: list[asyncio.Task[object]] = []
+    with pytest.raises(RuntimeError, match="refresher shutdown failure"):
+        async with app.router.lifespan_context(app):
+            tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if task.get_coro().__name__ in {"sample_event_loop_lag", "log_performance_summary"}
+            ]
+            assert len(tasks) == 2
+    try:
+        assert all(task.done() for task in tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

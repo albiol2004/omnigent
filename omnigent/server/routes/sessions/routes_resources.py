@@ -556,6 +556,7 @@ def register_resources_routes(
         params: dict[str, str] | None = None,
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
+        threaded_lookup: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -572,10 +573,16 @@ def register_resources_routes(
             ``session_agent_missing`` (410) re-derived from the runner body.
         :raises HTTPException: 502 on any other runner failure.
         """
-        runner_client = await _get_runner_client_for_resource_access(
-            session_id,
-            conversation=conversation,
-        )
+        if threaded_lookup:
+            runner_client = await asyncio.to_thread(
+                lambda: asyncio.run(
+                    _get_runner_client_for_resource_access(session_id, conversation=conversation)
+                )
+            )
+        else:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation
+            )
         if runner_client is None:
             raise HTTPException(
                 status_code=502,
@@ -1436,6 +1443,7 @@ def register_resources_routes(
                 conv,
                 params={"offset": str(offset), "max_bytes": str(max_bytes)},
                 unsupported_endpoint_message="Runner does not support live terminal output",
+                threaded_lookup=True,
             )
         except HTTPException as exc:
             if exc.status_code == 502:

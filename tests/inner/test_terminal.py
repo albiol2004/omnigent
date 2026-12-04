@@ -1082,7 +1082,7 @@ def test_pane_pid_sync_returns_pane_process_pid(tmp_path: Path) -> None:
         private_dir=tmp_path,
         running=True,
     )
-    instance._tmux_output_sync = lambda *args: "54321\n"  # type: ignore[method-assign]
+    instance._tmux_output_sync = lambda *args: "54321 0\n"  # type: ignore[method-assign]
     assert instance.pane_pid_sync() == 54321
 
     # A tmux failure (server gone) yields ``None`` rather than raising.

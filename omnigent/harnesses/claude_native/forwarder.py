@@ -153,6 +153,7 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
+_IDLE_POLL_MAX_S = 1.0
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -163,8 +164,8 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # Minimum spacing between pane reads. One ``tmux capture-pane`` subprocess per
 # window feeds every footer-derived signal (permission mode + /btw overlay), so
 # the cost is one subprocess regardless of how many signals are parsed. Both
-# signals change only on a human action (shift+tab, a /btw), so 2s of lag is
-# imperceptible and keeps the subprocess rate low.
+# Signals change only on a human action (shift+tab, a /btw). Idle sessions
+# double this spacing until activity resumes.
 _PANE_POLL_INTERVAL_S = 2.0
 # Statuses with which a server rejects an ``external_permission_mode_change``
 # whose mode it does not know (a server older than this bridge). Unlike a
@@ -934,6 +935,7 @@ class _ForwardDedupeState:
     # single ``capture-pane`` subprocess (feeding both the permission-mode and
     # /btw signals) spawns at _PANE_POLL_INTERVAL_S, not every poll.
     pane_next_read: float = 0.0
+    pane_last_signals: object = None
     # Turn-settle latch driving the scheduled-wake boundary. The Stop edge
     # records the ended turn's id as PENDING; it activates (moves to
     # ``settled_response_id``) only once a fully-consumed transcript batch
@@ -1295,6 +1297,36 @@ async def _forward_claude_diagnostics(
                 raise
 
 
+_forwarder_wakes: dict[str, asyncio.Event] = {}
+
+
+def wake_forwarder(session_id: str) -> None:
+    """Wake a running session forwarder when the runner receives input."""
+    event = _forwarder_wakes.get(session_id)
+    if event is not None:
+        event.set()
+
+
+@contextlib.asynccontextmanager
+async def _register_forwarder_wake(session_id: str) -> AsyncIterator[asyncio.Event]:
+    event = asyncio.Event()
+    _forwarder_wakes[session_id] = event
+    try:
+        yield event
+    finally:
+        if _forwarder_wakes.get(session_id) is event:
+            _forwarder_wakes.pop(session_id)
+
+
+async def _wait_for_forwarder_wake(event: asyncio.Event, delay: float) -> bool:
+    try:
+        await asyncio.wait_for(event.wait(), timeout=delay)
+    except TimeoutError:
+        return False
+    event.clear()
+    return True
+
+
 async def forward_claude_transcript_to_session(
     *,
     base_url: str,
@@ -1388,11 +1420,14 @@ async def forward_claude_transcript_to_session(
     subagent_task: asyncio.Task[SubagentForwardState] | None = None
     observer_stderr_offset = 0
     transcript_diagnostics = _TranscriptDiscoveryDiagnostics(started_at=time.monotonic())
+    idle_polls = 0
+    previous_activity: tuple[object, ...] | None = None
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     subagent_timeout = httpx.Timeout(_SUBAGENT_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
 
     async with (
+        _register_forwarder_wake(session_id) as wake_event,
         _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostic_health,
         open_server_client(
             base_url,
@@ -1413,6 +1448,7 @@ async def forward_claude_transcript_to_session(
         loop_failure_logged_at = 0.0
         while True:
             try:
+                pane_changed = False
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
@@ -1551,6 +1587,16 @@ async def forward_claude_transcript_to_session(
                     # context.json (one stat when nothing changed).
                     status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
                     transcript_path = read_transcript_path(bridge_dir)
+                    activity = tuple(
+                        _activity_signature(path)
+                        for path in (
+                            transcript_path,
+                            bridge_dir / _HOOKS_FILE,
+                            bridge_dir / MESSAGE_DELTAS_FILE,
+                        )
+                    )
+                    active = previous_activity != activity
+                    previous_activity = activity
                     _observe_transcript_discovery(
                         bridge_dir=bridge_dir,
                         session_id=current_session_id,
@@ -1684,11 +1730,16 @@ async def forward_claude_transcript_to_session(
                         # throttled capture feeds both, so a shift+tab switch and
                         # a settled /btw exchange both reach the web view without
                         # spawning a capture-pane subprocess per signal.
-                        await _forward_pane_signals(
+                        pane_changed = await _forward_pane_signals(
                             client=client,
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
+                            interval_s=(
+                                _PANE_POLL_INTERVAL_S * 2
+                                if idle_polls >= 3 and dedupe.btw_pending_key is None
+                                else _PANE_POLL_INTERVAL_S
+                            ),
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -1727,11 +1778,38 @@ async def forward_claude_transcript_to_session(
                         extra={"session_id": session_id},
                     )
                 loop_failures = 0
+                if (
+                    active
+                    or pane_changed
+                    or subagent_state.subagents
+                    or dedupe.pending_settled_response_id
+                ):
+                    idle_polls = 0
+                else:
+                    idle_polls += 1
             try:
-                await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                delay = _loop_retry_delay_s(poll_interval_s, loop_failures)
+                if not loop_failures:
+                    delay = min(
+                        max(poll_interval_s, _IDLE_POLL_MAX_S),
+                        poll_interval_s * 2 ** min(max(idle_polls - 2, 0), 16),
+                    )
+                if await _wait_for_forwarder_wake(wake_event, delay):
+                    idle_polls = 0
+                    dedupe.pane_next_read = 0.0
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
+
+
+def _activity_signature(path: Path | None) -> tuple[int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
 def _loop_retry_delay_s(poll_interval_s: float, consecutive_failures: int) -> float:
@@ -6304,15 +6382,16 @@ async def _forward_pane_signals(
     session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
-) -> None:
+    interval_s: float | None = None,
+) -> bool:
     """
     Capture the Claude pane ONCE per window and relay every footer signal.
 
     Neither the permission mode nor a ``/btw`` side-chat is observable to
     Omnigent through the transcript, deltas, or hooks — both live only in the
     rendered pane. Rather than each spawning its own ``tmux capture-pane``
-    subprocess, this reads the pane a single time (throttled to
-    :data:`_PANE_POLL_INTERVAL_S`) and hands the one snapshot to each relay,
+    subprocess, this reads the pane a single time (throttled by
+    ``interval_s``) and hands the one snapshot to each relay,
     so the always-on cost is one subprocess per window regardless of how many
     signals are parsed.
 
@@ -6320,18 +6399,22 @@ async def _forward_pane_signals(
     :param session_id: Omnigent session/conversation id.
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param interval_s: Minimum spacing between pane captures.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
-        return
-    dedupe.pane_next_read = now + _PANE_POLL_INTERVAL_S
+        return False
+    dedupe.pane_next_read = now + (interval_s if interval_s is not None else _PANE_POLL_INTERVAL_S)
     signals = await asyncio.to_thread(read_pane_signals, bridge_dir)
+    changed = dedupe.pane_last_signals != signals
+    dedupe.pane_last_signals = signals
     await _relay_permission_mode(
         client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
     )
+    return changed
 
 
 async def _relay_permission_mode(

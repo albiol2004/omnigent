@@ -5620,6 +5620,9 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
     ) -> None:
+        from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+        wake_forwarder(conv)
         _subagent_wake_pending.discard(conv)
         _queued_wake_bodies.pop(conv, None)
         # Capture our own task so the finally floor can identity-compare before
@@ -7524,6 +7527,10 @@ def create_runner_app(
                 )
             message_body = dict(body)
             message_body["conversation_id"] = conversation_id
+
+            from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+            wake_forwarder(conversation_id)
 
             if _is_native_harness(conversation_id):
                 resource_registry.note_session_turn_started(conversation_id)

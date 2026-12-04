@@ -17109,41 +17109,148 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
     assert run.call_count == 3, "restore even if the timed-out resize may have taken effect"
 
 
-@pytest.mark.parametrize("owned", [True, False], ids=["own-paste", "foreign-draft"])
+@pytest.mark.parametrize(
+    ("content", "top", "visible", "bottom", "owned", "post_transcript"),
+    [
+        (
+            "hidden line\nour distinctive ending",
+            "↑ 1 more",
+            "our distinctive ending",
+            "",
+            True,
+            False,
+        ),
+        (
+            "our distinctive start\nhidden line",
+            "",
+            "our distinctive start",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        (
+            "hidden\nour visible middle\nhidden",
+            "↑ 1 more",
+            "our visible middle",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        ("hidden\n──────\nour ending", "↑ 1 more", "──────\n  our ending", "", True, False),
+        ("hidden\n你好世界🙂🚀", "↑ 1 more", "你好世界🙂🚀", "", True, False),
+        ("hello", "", "❯ hello", "", True, False),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "foreign our very distinctive and lengthy ending",
+            "",
+            False,
+            False,
+        ),
+        (
+            "our very distinctive and lengthy text",
+            "↑ 1 more",
+            "our very distinctive and lengthy text Human continuation",
+            "",
+            False,
+            False,
+        ),
+        ("our very distinctive and lengthy text", "", "❯ foreign draft", "", False, True),
+        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", False, False),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            False,
+            "replacement",
+        ),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            True,
+            "stuck",
+        ),
+        (
+            "our very distinctive and lengthy text",
+            "",
+            "❯ our very distinctive and lengthy text",
+            "",
+            True,
+            True,
+        ),
+    ],
+    ids=[
+        "top",
+        "bottom",
+        "both",
+        "indented-rule",
+        "wide",
+        "short",
+        "same-ending",
+        "continuation",
+        "transcript-foreign",
+        "foreign-bottom",
+        "replacement-before-enter",
+        "stuck-overflow",
+        "transcript-after-submit",
+    ],
+)
 def test_inject_submits_its_overflowing_paste(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    top: str,
+    visible: str,
+    bottom: str,
+    owned: bool,
+    post_transcript: bool | str,
 ) -> None:
-    """An overflow marker must not make a committed paste look dropped."""
+    """Only a complete visible window of our paste may receive Enter."""
     monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
-    content = (
-        "first line hidden\n" + "middle line\n" * 10 + "a distinctive ending for this delivery"
+    pane = {"value": _composer_pane(), "enters": 0, "captures_after_paste": -1}
+    transcript = (
+        (
+            "─── ↑ 5 more ───────────────────\n"
+            "  our very distinctive and lengthy text\n"
+            "─────────────────────────────────\n"
+        )
+        if post_transcript is True
+        else ""
     )
-    pane = {"value": _composer_pane(), "enters": 0}
 
     def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "capture-pane" in cmd:
+            if pane["captures_after_paste"] >= 0:
+                pane["captures_after_paste"] += 1
+                if post_transcript == "replacement" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane(
+                        "foreign our very distinctive and lengthy ending"
+                    )
             return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
         if "paste-buffer" in cmd:
-            tail = (
-                "a distinctive ending for this delivery"
-                if owned
-                else "a different human draft should remain here"
-            )
+            pane["captures_after_paste"] = 0
             pane["value"] = (
-                "─── ↑ 5 more ───────────────────\n"
-                f"  {tail}\n"
-                "─────────────────────────────────\n  ⏵⏵ auto mode on\n"
+                transcript + f"───{f' {top} ' if top else ''}───────────────────\n  {visible}\n"
+                f"───{f' {bottom} ' if bottom else ''}───────────────────\n  ⏵⏵ auto mode on\n"
             )
         if cmd[-1] == "Enter":
             pane["enters"] += 1
-            pane["value"] = _composer_pane()
+            if post_transcript != "stuck":
+                pane["value"] = transcript + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", run)
-    if owned:
+    if post_transcript == "stuck":
+        with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    elif owned:
         inject_user_message(bridge_dir, content=content)
         assert pane["enters"] == 1
     else:

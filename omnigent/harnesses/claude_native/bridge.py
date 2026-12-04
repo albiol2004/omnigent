@@ -4751,12 +4751,27 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    overflow_delivery = _has_live_overflow_border(pane)
+    if overflow_delivery:
+        pane = _capture_pane(socket_path, tmux_target)
+        if (
+            not draft_seen
+            or _live_overflow_box(pane) is None
+            or not _draft_in_input_box(pane, needle, submitted_text=text)
+        ):
+            raise ClaudePromptTimeout("Claude's composer did not show the exact pasted draft.")
+    elif not draft_seen:
+        box = _composer_box(pane)
+        if (
+            box is not None
+            and box.framed
+            and any(row.strip().lstrip(_CLAUDE_PROMPT_GLYPH).strip() for row in box.rows)
+        ):
+            raise ClaudePromptTimeout("Claude's composer contains an unrecognized draft.")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
-        # The draft was never observed, so its absence proves nothing —
-        # verification would trivially "pass". Submit blind as before.
         return
     # Verify the submit took: a successful Enter clears the input box.
     # If the draft is still sitting there the Enter was swallowed into
@@ -4774,6 +4789,7 @@ def _paste_and_submit(
             bridge_dir=bridge_dir,
             submit_boundary=submit_boundary,
             submitted_text=text,
+            overflow_delivery=overflow_delivery,
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -4870,6 +4886,7 @@ def _verify_submit_accepted(
     bridge_dir: Path | None = None,
     submit_boundary: SubmitBoundary | None = None,
     submitted_text: str | None = None,
+    overflow_delivery: bool = False,
 ) -> bool:
     """
     Wait for a submitted draft to leave the input box, re-sending Enter.
@@ -4936,7 +4953,9 @@ def _verify_submit_accepted(
         # neither that the draft cleared nor that another Enter is safe.
         if not pane.strip():
             continue
-        if not _draft_in_input_box(pane, needle, submitted_text=submitted_text):
+        if (overflow_delivery and _live_overflow_box(pane) is None) or not _draft_in_input_box(
+            pane, needle, submitted_text=submitted_text
+        ):
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
                 pane=pane,
@@ -4958,12 +4977,13 @@ def _verify_submit_accepted(
             warned = True
             _logger.warning(
                 "claude-native: %s not accepted after %.0fs (the draft is "
-                "still in the input box); retrying for up to %.0fs",
+                "still in the input box); %s for up to %.0fs",
                 what,
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
+                "waiting" if overflow_delivery else "retrying",
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        if now - last_enter >= retry_interval:
+        if not overflow_delivery and now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
@@ -7213,6 +7233,65 @@ def _submit_needle(content: str) -> str:
     return ""
 
 
+def _has_live_overflow_border(pane: str) -> bool:
+    """Check only the last two full-width frame rules for overflow."""
+    rules = [
+        line
+        for line in pane.splitlines()
+        if re.fullmatch(r"─+(?:\s+[↑↓]\s+\d+\s+more\s+─+)?\s*", line)
+    ]
+    return len(rules) >= 2 and ("↑" in rules[-2] or "↓" in rules[-1])
+
+
+def _live_overflow_box(pane: str) -> tuple[str, str, list[str]] | None:
+    """Return the last framed composer when one of its borders shows overflow."""
+    lines = pane.splitlines()
+    rules = [
+        i
+        for i, line in enumerate(lines)
+        if re.fullmatch(r"─+(?:\s+[↑↓]\s+\d+\s+more\s+─+)?\s*", line)
+    ]
+    if len(rules) < 2:
+        return None
+    top, bottom = rules[-2:]
+    if "↑" not in lines[top] and "↓" not in lines[bottom]:
+        return None
+    footer = [line.strip() for line in lines[bottom + 1 :] if line.strip()]
+    if any(
+        not (
+            line.startswith(
+                (
+                    "⏵",
+                    "▸",
+                    "⏸",
+                    "✻",
+                    "✽",
+                    "✢",
+                    "✱",
+                    "⎿",
+                    "○",
+                    "◯",
+                    "●",
+                    "❯ ◯",
+                    "❯ ●",
+                    "↑/↓",
+                    "? for shortcuts",
+                    "auto-update",
+                )
+            )
+            or (" │ " in line and "git:" in line)
+        )
+        for line in footer
+    ):
+        return None
+    rows = lines[top + 1 : bottom]
+    if not rows or any(
+        row and not row.startswith("  ") and not row.startswith("❯") for row in rows
+    ):
+        return None
+    return lines[top], lines[bottom], rows
+
+
 def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = None) -> bool:
     """
     Return whether the pasted draft is visible in Claude's input box.
@@ -7237,22 +7316,23 @@ def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = 
         only the paste placeholder is then considered.
     :returns: ``True`` when the draft is still sitting in the input box.
     """
-    lines = pane.splitlines()
-    overflow = next(
-        (
-            i
-            for i, line in enumerate(lines)
-            if re.fullmatch(r"\s*─+\s+↑\s+\d+\s+more\s+─+\s*", line)
-        ),
-        None,
-    )
-    if overflow is not None and submitted_text:
-        end = next((i for i in range(overflow + 1, len(lines)) if _is_box_rule(lines[i])), None)
-        if end is not None:
-            target = _comparable_draft_text(submitted_text)
-            visible = _comparable_draft_text("\n".join(lines[overflow + 1 : end]))
-            if len(target) >= 24 and len(visible) >= 24 and target[-24:] in visible:
-                return True
+    overflow = _live_overflow_box(pane)
+    if submitted_text is not None and _has_live_overflow_border(pane):
+        if overflow is None:
+            return False
+        top, bottom, rows = overflow
+        rows = [row[2:] if row.startswith("  ") else row for row in rows]
+        if rows and rows[0].startswith("❯"):
+            rows[0] = rows[0][1:].removeprefix(" ")
+        visible = "".join(row.expandtabs().rstrip() for row in rows)
+        target = "".join(row.expandtabs().rstrip() for row in submitted_text.splitlines())
+        above, below = "↑" in top, "↓" in bottom
+        width = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in visible)
+        if width < 8:
+            return False
+        if above and below:
+            return visible in target
+        return target.endswith(visible) if above else target.startswith(visible)
     rows = _composer_rows(pane)
     if rows and _CLAUDE_PROMPT_GLYPH in rows[0]:
         tail = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])

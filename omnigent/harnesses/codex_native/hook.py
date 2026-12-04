@@ -19,21 +19,6 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from omnigent.harnesses.codex_native.bridge import (
-    read_bridge_state,
-    read_codex_config_model,
-    read_policy_hook_config,
-)
-from omnigent.native.native_policy_hook import (
-    evaluation_response_to_hook_output,
-    fail_ask_hook_output,
-    hook_payload_to_evaluation_request,
-    policy_hook_reauth,
-    post_evaluate_with_retry,
-    read_relay_policy_config,
-    relay_policy_evaluate_url,
-)
-
 if TYPE_CHECKING:
     from omnigent.harnesses.codex_native.app_server import CodexAppServerClient
 
@@ -123,15 +108,40 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     bridge_dir = Path(args.bridge_dir)
     from omnigent.native import policy_allow_cache
 
-    # Read before the session identity: a session switch picks a new
-    # generation, so an answer for the previous session opens no window.
+    hook_event = payload.get("hook_event_name", "")
+    tool_name = payload.get("tool_name")
+    if (
+        hook_event == "UserPromptSubmit"
+        or (
+            hook_event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+            and isinstance(tool_name, str)
+            and bool(tool_name)
+        )
+    ) and policy_allow_cache.is_allowed(bridge_dir):
+        return 0
+
+    from omnigent.harnesses.codex_native.bridge import (
+        read_bridge_state,
+        read_codex_config_model,
+        read_policy_hook_config,
+    )
+    from omnigent.native.native_policy_hook import (
+        evaluation_response_to_hook_output,
+        fail_ask_hook_output,
+        hook_payload_to_evaluation_request,
+        policy_hook_reauth,
+        post_evaluate_with_retry,
+        read_relay_policy_config,
+        relay_policy_evaluate_url,
+    )
+
+    # Read before the session identity so a switch invalidates an old answer.
     cache_generation = policy_allow_cache.generation(bridge_dir)
     state = read_bridge_state(bridge_dir)
     if state is None:
         return 0
     session_id = state.session_id
 
-    hook_event = payload.get("hook_event_name", "")
     eval_request = hook_payload_to_evaluation_request(hook_event, payload)
     if eval_request is None:
         # Unrecognized hook event or an mcp__omnigent__* tool (relay-enforced).
@@ -302,6 +312,8 @@ def _main_route_turn(argv: list[str]) -> int:
     if endpoint is None:
         trace_turn_routing(bridge_dir, "fail-open", f"no usable {ADVERTISEMENT_FILE}")
         return 0
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
     state = read_bridge_state(bridge_dir)
     session_id = endpoint.session_id or (state.session_id if state is not None else None)
     if not session_id:
@@ -482,6 +494,7 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
     )
     from omnigent.harnesses.codex_native.bridge import (
         mirror_applied_codex_settings,
+        read_bridge_state,
         read_codex_config_effort,
         read_unmirrored_codex_settings,
     )

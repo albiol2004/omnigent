@@ -119,6 +119,17 @@ def allow_cache_seconds(response: object) -> float | None:
     return min(float(seconds), MAX_ALLOW_CACHE_SECONDS)
 
 
+def is_allowed(bridge_dir: Path) -> bool:
+    """Return whether the existing shell guard would see an open window."""
+    if _revoked(bridge_dir):
+        return False
+    try:
+        expiry, _, _ = _read_state(bridge_dir)
+    except UnicodeError:
+        return False
+    return expiry > 0 and int(time.time()) < expiry
+
+
 def generation(bridge_dir: Path) -> str | None:
     """
     Return the cache generation, to pass to :func:`record` after the request.

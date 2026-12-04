@@ -27,6 +27,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
+from omnigent.policies.function import factory_event_loop
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     get_agent_cache,
@@ -1032,6 +1033,8 @@ def register_hooks_routes(
             _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
         )
 
+        factory_loop = asyncio.get_running_loop()
+
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
             """
             Build a policy engine for this session from the loaded spec.
@@ -1048,39 +1051,44 @@ def register_hooks_routes(
             :returns: A :class:`PolicyEngine` seeded with the latest
                 persisted state for ``session_id``.
             """
-            return build_policy_engine(
-                spec=loaded.spec,
-                conversation_id=session_id,
-                conversation_store=conversation_store,
-                conversation=preloaded_conv,
-                # ``agent`` below was resolved from conv.agent_id; the builder
-                # re-reads the row and fails closed if it was rebound since.
-                expected_agent_id=agent.id,
-                default_policies=_caps.default_policies,
-                policy_store=get_policy_store(),
-                server_llm=_caps.llm,
-                host_connection=_host_conn,
-            )
+            token = factory_event_loop.set(factory_loop)
+            try:
+                return build_policy_engine(
+                    spec=loaded.spec,
+                    conversation_id=session_id,
+                    conversation_store=conversation_store,
+                    conversation=preloaded_conv,
+                    # ``agent`` below was resolved from conv.agent_id; the builder
+                    # re-reads the row and fails closed if it was rebound since.
+                    expected_agent_id=agent.id,
+                    default_policies=_caps.default_policies,
+                    policy_store=get_policy_store(),
+                    server_llm=_caps.llm,
+                    host_connection=_host_conn,
+                )
+            finally:
+                factory_event_loop.reset(token)
 
-        # The build makes several synchronous store reads.
-        engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
-        # Use the turn-initiating human's identity (persisted at forward time)
-        # so per-user policies gate on the correct actor even when the HTTP
-        # caller is the runner's service-account credential.  Falls back to
-        # user_id for direct API callers and native-terminal sessions (whose
-        # turns go via _dispatch_session_event_to_runner, which does not write
-        # this label).
-        # Read the actor from the engine's label snapshot, not from the row
-        # fetched at the top of this handler: the engine's labels come from a
-        # read taken after the agent/spec load, so a turn-actor label written
-        # in that window still gates on the right principal. (``agent_id``
-        # cannot be treated the same way — it selects the spec the engine is
-        # built from, so it is necessarily read first.)
-        turn_actor = engine.labels.get(_TURN_ACTOR_LABEL)
-        ctx = _build_evaluation_context(
-            phase, data, event, actor=_build_actor(turn_actor or user_id)
-        )
-        result = await engine.evaluate(ctx, read_only=is_read_only)
+        async with _native_ask_gate_lock(session_id, "\0policy-evaluation"):
+            # The build makes several synchronous store reads.
+            engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
+            # Use the turn-initiating human's identity (persisted at forward time)
+            # so per-user policies gate on the correct actor even when the HTTP
+            # caller is the runner's service-account credential.  Falls back to
+            # user_id for direct API callers and native-terminal sessions (whose
+            # turns go via _dispatch_session_event_to_runner, which does not write
+            # this label).
+            # Read the actor from the engine's label snapshot, not from the row
+            # fetched at the top of this handler: the engine's labels come from a
+            # read taken after the agent/spec load, so a turn-actor label written
+            # in that window still gates on the right principal. (``agent_id``
+            # cannot be treated the same way — it selects the spec the engine is
+            # built from, so it is necessarily read first.)
+            turn_actor = engine.labels.get(_TURN_ACTOR_LABEL)
+            ctx = _build_evaluation_context(
+                phase, data, event, actor=_build_actor(turn_actor or user_id)
+            )
+            result = await engine.evaluate(ctx, read_only=is_read_only)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1187,9 +1195,6 @@ def register_hooks_routes(
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
                 # below with the rebuilt engine and updated result.
-
-        if result.set_labels and not is_read_only:
-            engine.apply_label_writes(result.set_labels)
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),

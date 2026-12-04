@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1726,3 +1727,148 @@ async def test_authenticated_evaluate_route_sql_budget(
     assert len(statements) == _EVALUATE_ROUTE_SQL_BUDGET, [
         s.split("\n")[0][:80] for s in statements
     ]
+
+
+def _running_loop_factory() -> Any:
+    asyncio.get_running_loop()
+
+    async def evaluate(event: dict[str, Any]) -> dict[str, Any]:
+        return {"result": "DENY", "reason": "factory ran on loop"}
+
+    return evaluate
+
+
+async def test_function_factory_can_access_running_loop(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Factories depending on the active event loop remain usable."""
+    policy = FunctionPolicySpec(
+        name="loop_factory",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._running_loop_factory", arguments={}),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0.0, default_policies=[policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    response = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+    )
+    assert response.json()["result"] == "POLICY_ACTION_DENY"
+
+
+def _label_tool(event: dict[str, Any]) -> dict[str, Any]:
+    return {"result": "ALLOW", "set_labels": {"last_tool": event["target"]}}
+
+
+async def test_label_writes_are_single_and_ordered(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed write must not duplicate or overwrite a later evaluation."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions import routes_hooks
+
+    policy = FunctionPolicySpec(
+        name="label_tool", on=None, function=FunctionRef(path=f"{__name__}._label_tool")
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0.0, default_policies=[policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    original = SqlAlchemyConversationStore.set_labels
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    writes: list[str] = []
+    second_discovered = asyncio.Event()
+    original_discovery = routes_hooks.any_policies_apply
+    discoveries = 0
+
+    def observe_discovery(*args: Any, **kwargs: Any) -> Any:
+        nonlocal discoveries
+        discoveries += 1
+        if discoveries == 2:
+            loop.call_soon_threadsafe(second_discovered.set)
+        return original_discovery(*args, **kwargs)
+
+    monkeypatch.setattr(routes_hooks, "any_policies_apply", observe_discovery)
+
+    def pause_write(self: Any, conversation_id: str, labels: dict[str, str]) -> Any:
+        value = labels.get("last_tool")
+        if value:
+            writes.append(value)
+            if value == "Read":
+                loop.call_soon_threadsafe(entered.set)
+                if threading.current_thread() is not threading.main_thread():
+                    release.wait()
+        return original(self, conversation_id, labels)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", pause_write)
+    url = f"/v1/sessions/{session_id}/policies/evaluate"
+    first = asyncio.create_task(client.post(url, json=_tool_call_request("Read")))
+    second = None
+    try:
+        entered_task = asyncio.create_task(entered.wait())
+        await asyncio.wait({first, entered_task}, return_when=asyncio.FIRST_COMPLETED)
+        if first.done():
+            await first
+        assert entered.is_set(), (writes, first.result().text if first.done() else None)
+        second = asyncio.create_task(client.post(url, json=_tool_call_request("Search")))
+        await second_discovered.wait()
+        assert not second.done()
+    finally:
+        release.set()
+    assert (await first).status_code == 200
+    assert second is not None and (await second).status_code == 200
+    assert writes == ["Read", "Search"]
+    assert store.get_conversation(session_id).labels["last_tool"] == "Search"
+
+
+POLICY_REGISTRY = [{"handler": f"{__name__}._deny_bash_tool", "kind": "callable"}]
+
+
+async def test_policy_created_during_discovery_is_not_hidden_by_stale_cache(
+    policy_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """An invalidation must win over a discovery already in flight."""
+    from omnigent.policies.registry import load_registry
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+    client = policy_client
+    load_registry([__name__])
+    request.addfinalizer(load_registry)
+    _patch_allow_cache(monkeypatch, lambda: 0.0)
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    original = SqlAlchemyPolicyStore.list_for_session
+
+    def pause_discovery(self: Any, requested_id: str) -> Any:
+        policies = original(self, requested_id)
+        if requested_id == session_id and not policies and not entered.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait()
+        return policies
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "list_for_session", pause_discovery)
+    url = f"/v1/sessions/{session_id}/policies/evaluate"
+    first = asyncio.create_task(client.post(url, json=_tool_call_request("Bash")))
+    try:
+        entered_task = asyncio.create_task(entered.wait())
+        await asyncio.wait({first, entered_task}, return_when=asyncio.FIRST_COMPLETED)
+        if first.done():
+            await first
+        assert entered.is_set()
+        created = await client.post(
+            f"/v1/sessions/{session_id}/policies",
+            json={"name": "deny", "type": "python", "handler": f"{__name__}._deny_bash_tool"},
+        )
+        assert created.status_code == 200, created.text
+    finally:
+        release.set()
+    await first
+    response = await client.post(url, json=_tool_call_request("Bash"))
+    assert response.json()["result"] == "POLICY_ACTION_DENY"

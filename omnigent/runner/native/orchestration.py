@@ -10398,6 +10398,12 @@ async def _auto_create_claude_terminal(
                     session_id,
                     exc_info=True,
                 )
+    if resume_external_session_id is not None:
+        from omnigent.harnesses.claude_native.bridge import write_claude_resume_copy
+
+        await asyncio.to_thread(
+            write_claude_resume_copy, bridge_dir, session_id, resume_external_session_id
+        )
     _logger.info(
         "Claude terminal cold-resume decision: session=%s external_session_id_set=%s "
         "fork_source_set=%s resume_enabled=%s",

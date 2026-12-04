@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import time
+import urllib.parse
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
@@ -3214,6 +3215,10 @@ def register_core_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if conv.external_session_id:
+            response.headers["X-Omnigent-External-Session-Id"] = urllib.parse.quote(
+                conv.external_session_id, safe=""
+            )
         return SessionLabelsResponse(
             id=conv.id,
             # Collapse per-user pin keys for this caller (never leak another

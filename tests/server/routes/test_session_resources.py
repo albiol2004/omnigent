@@ -97,6 +97,7 @@ class _ConversationStore:
                 updated_at=1,
                 root_conversation_id="64a784c3aa907d1774f44313546947c6",
                 agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+                external_session_id="claude-test-id",
                 labels={
                     "omnigent.ui": "terminal",
                     "omnigent.wrapper": "claude-code-native-ui",
@@ -636,6 +637,7 @@ async def test_get_session_labels_uses_labels_only_path(
 
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["x-omnigent-external-session-id"] == "claude-test-id"
     assert resp.json() == {
         "id": "64a784c3aa907d1774f44313546947c6",
         "labels": {
@@ -13097,13 +13099,40 @@ async def test_live_terminal_command_hung_runner_times_out(
     runner_globals_reset: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A connected runner that never sends headers must not hang the route."""
+    from types import SimpleNamespace
+
     from omnigent.server.routes.sessions import routes_resources
+
+    reached_runner = asyncio.Event()
+    blocked_runner = asyncio.Event()
 
     class HungRunner(_FakeRunnerClient):
         async def get(self, *args: Any, **kwargs: Any) -> Any:
-            await asyncio.Event().wait()
+            reached_runner.set()
+            await blocked_runner.wait()
 
-    monkeypatch.setattr(routes_resources, "_LIVE_COMMAND_TIMEOUT_SECONDS", 0.001, raising=False)
+    async def expire_after_runner(awaitable: Any, timeout: float) -> Any:
+        assert timeout == 123.0
+        task = asyncio.create_task(awaitable)
+        reached_task = asyncio.create_task(reached_runner.wait())
+        await asyncio.wait({task, reached_task}, return_when=asyncio.FIRST_COMPLETED)
+        if not reached_runner.is_set():
+            reached_task.cancel()
+            await task
+            pytest.fail("runner request was not reached")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        raise TimeoutError
+
+    monkeypatch.setattr(routes_resources, "_LIVE_COMMAND_TIMEOUT_SECONDS", 123.0)
+    monkeypatch.setattr(
+        routes_resources,
+        "asyncio",
+        SimpleNamespace(
+            wait_for=expire_after_runner, to_thread=asyncio.to_thread, run=asyncio.run
+        ),
+    )
     store = _ConversationStore()
     conversation = store.get_conversation(_PR_SESSION)
     assert conversation is not None
@@ -13115,3 +13144,4 @@ async def test_live_terminal_command_hung_runner_times_out(
     ) as client:
         response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
     assert response.status_code == 503
+    assert reached_runner.is_set()

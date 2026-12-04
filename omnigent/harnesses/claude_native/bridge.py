@@ -3742,6 +3742,28 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
         _write_json_file(bridge_dir / _STATE_FILE, state)
 
 
+def write_claude_resume_copy(bridge_dir: Path, session_id: str, claude_id: str) -> None:
+    """Record the native id selected by this session's launch."""
+    with _bridge_metadata_write_lock(bridge_dir):
+        state = _read_json_file(bridge_dir / _STATE_FILE)
+        if not isinstance(state, dict):
+            state = {}
+        state["launch_resume"] = {"session_id": session_id, "claude_id": claude_id}
+        _write_json_file(bridge_dir / _STATE_FILE, state)
+
+
+def read_claude_resume_copy(bridge_dir: Path) -> tuple[str, str] | None:
+    """Return the session and native id selected at launch, if recorded."""
+    state = _read_json_file(bridge_dir / _STATE_FILE)
+    launch = state.get("launch_resume") if isinstance(state, dict) else None
+    if not isinstance(launch, dict):
+        return None
+    session_id, claude_id = launch.get("session_id"), launch.get("claude_id")
+    if not isinstance(session_id, str) or not isinstance(claude_id, str):
+        return None
+    return session_id, claude_id
+
+
 def read_transcript_path(bridge_dir: Path) -> Path | None:
     """
     Return the transcript path last reported by Claude hooks.

@@ -603,6 +603,7 @@ class _SwitchableServerClient:
         self.external_session_id = external_session_id
         self.agent_id = "agent_a"
         self._workspace = workspace
+        self.label_reads = 0
 
     async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
         """Report the session snapshot with the current ``agent_id`` binding.
@@ -611,8 +612,8 @@ class _SwitchableServerClient:
         :param kwargs: Extra kwargs (ignored).
         :returns: A 200 snapshot whose ``agent_id`` reflects the current binding.
         """
-        del url, kwargs
-        return self._Response(
+        del kwargs
+        response = self._Response(
             {
                 "created_at": 0.0,
                 "workspace": self._workspace,
@@ -620,6 +621,10 @@ class _SwitchableServerClient:
                 "external_session_id": self.external_session_id,
             }
         )
+        response.headers = {"x-omnigent-external-session-id": self.external_session_id or ""}
+        if url.endswith("/labels"):
+            self.label_reads += 1
+        return response
 
     async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
         """Stub POST returning an empty 200."""
@@ -3347,17 +3352,20 @@ async def test_live_command_without_native_terminal_is_unsupported(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume_copy", [False, True])
 async def test_live_command_uses_claude_pane_and_bridge_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume_copy: bool
 ) -> None:
     """The endpoint must query the owning Claude pane with its bridge UUID."""
     from omnigent.harnesses.claude_native import bridge
     from omnigent.runner import live_terminal_command, resource_routes
 
     session_uuid = str(uuid.uuid4())
+    bridge_uuid = str(uuid.uuid4()) if resume_copy else session_uuid
     instance = _make_instance("claude", "main", tmp_path)
     monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
-    instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
+    pane_pid = [10]
+    instance.pane_pid_sync = lambda **kwargs: pane_pid[0]  # type: ignore[method-assign]
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     _seed_registry(registry, "conv_live", [instance])
     spec = AgentSpec(
@@ -3373,7 +3381,15 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
         return "bridge-live"
 
     monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
-    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: bridge_uuid)
+    monkeypatch.setattr(bridge, "bridge_dir_for_bridge_id", lambda _: tmp_path)
+    if resume_copy:
+        monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+        monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path.parent)
+        bridge.write_claude_resume_copy(tmp_path, "conv_live", bridge_uuid)
+    monkeypatch.setattr(bridge, "read_active_session_id", lambda _: "conv_live")
+    clock = [0.0]
+    monkeypatch.setattr(resource_routes, "_live_identity_clock", lambda: clock[0])
     calls: list[tuple[int, str, int, int]] = []
 
     def read(
@@ -3382,18 +3398,19 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
         calls.append((pid, native_id, offset, max_bytes))
         return {
             "supported": True,
-            "running": False,
+            "running": True,
             "command_id": None,
             "offset": offset,
-            "text": "",
+            "text": "command output",
             "truncated": False,
             "reset": False,
         }
 
     monkeypatch.setattr(live_terminal_command, "read_live_command", read)
+    server_client = _SwitchableServerClient(str(tmp_path), session_uuid)
     app = create_runner_app(
         terminal_registry=registry,
-        server_client=_SwitchableServerClient(str(tmp_path), session_uuid),
+        server_client=server_client,
         spec_resolver=resolve_spec,
     )
     async with httpx.AsyncClient(
@@ -3402,9 +3419,28 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
         response = await client.get(
             "/v1/sessions/conv_live/terminal-command/live?offset=4&max_bytes=10"
         )
+        await client.get("/v1/sessions/conv_live/terminal-command/live?offset=5&max_bytes=10")
+        await client.get("/v1/sessions/conv_live/terminal-command/live?offset=6&max_bytes=10")
+        assert server_client.label_reads == 1
+        clock[0] = 10.0
+        await client.get("/v1/sessions/conv_live/terminal-command/live?offset=7&max_bytes=10")
+        pane_pid[0] = 11
+        await client.get("/v1/sessions/conv_live/terminal-command/live?offset=8&max_bytes=10")
+        if resume_copy:
+            bridge_uuid = str(uuid.uuid4())
+            rotated = await client.get(
+                "/v1/sessions/conv_live/terminal-command/live?offset=9&max_bytes=10"
+            )
+            assert rotated.json()["supported"] is False
     assert response.status_code == 200
-    assert response.json()["supported"] and not response.json()["running"]
-    assert calls == [(10, session_uuid, 4, 10)]
+    assert response.json()["supported"] and response.json()["running"]
+    assert response.json()["text"] == "command output"
+    native_id = calls[0][1]
+    assert calls == [
+        *((10, native_id, offset, 10) for offset in (4, 5, 6, 7)),
+        (11, native_id, 8, 10),
+    ]
+    assert server_client.label_reads == (4 if resume_copy else 3)
 
 
 @pytest.mark.asyncio
@@ -3708,6 +3744,7 @@ async def test_live_command_refreshes_uuid_for_same_pane(
     assert rotated.json()["text"] == ""
     assert len(calls) == 1
     assert calls[0][1] == session_uuid
+    assert server_client.label_reads == (1 if case == "missing_bridge" else 2)
 
 
 def test_live_command_process_walk_stops_reading_at_budget(
@@ -4121,10 +4158,21 @@ def test_live_command_arbitrary_bytes_make_progress(monkeypatch: pytest.MonkeyPa
         for length in range(5)
         for parts in itertools.product(alphabet, repeat=length)
     )
-    for payload in itertools.chain(samples, ("é".encode(), "€".encode(), "😀".encode())):
+    for payload in itertools.chain(
+        samples,
+        (
+            "é".encode(),
+            "€".encode(),
+            "😀".encode(),
+            b"\xed\xa0",
+            b"\xf4\x90",
+            b"\xc0\x80",
+            b"\xe0\x80",
+        ),
+    ):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         decoder.decode(payload, final=False)
-        if decoder.getstate()[0]:
+        if decoder.getstate()[0] and payload not in (b"\xed\xa0", b"\xf4\x90", b"\xe0\x80"):
             continue
         for limit in range(1, 6):
             offset = 0

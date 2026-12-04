@@ -2230,6 +2230,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
     monkeypatch.setattr(claude_native, "attach_local_terminal", fake_attach)
     monkeypatch.setattr(claude_native, "prepare_bridge_dir", lambda *a, **k: tmp_path / "bridge")
     monkeypatch.setattr(claude_native, "reset_transcript_forward_state", lambda bridge_dir: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.write_claude_resume_copy", lambda *a: None
+    )
     monkeypatch.setattr(claude_native, "open_conversation_link_if_enabled", lambda **kwargs: None)
 
     claude_native._run_with_local_server(
@@ -7043,6 +7046,10 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     ``_resolve_cold_resume_args`` in isolation cannot catch this.
     """
     captured_terminal_args: dict[str, Any] = {}
+    from omnigent.harnesses.claude_native import bridge
+
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path.parent)
 
     async def _fake_find_running(_client: object, _session_id: str) -> str | None:
         """
@@ -7172,6 +7179,10 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     # fails, the wrapper minted a new session id on cold resume —
     # exactly what the user told us NOT to do.
     assert prepared.session_id == "conv_abc"
+    assert bridge.read_claude_resume_copy(prepared.bridge_dir) == (
+        "conv_abc",
+        "claude-sid-abc",
+    )
     assert captured_terminal_args["session_id"] == "conv_abc"
     # Cold-resume args land at the FRONT of claude's argv, with the
     # user's passthrough args after. A regression that appended

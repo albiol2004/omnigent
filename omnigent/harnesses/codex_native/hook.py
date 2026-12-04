@@ -109,17 +109,6 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     from omnigent.native import policy_allow_cache
 
     hook_event = payload.get("hook_event_name", "")
-    tool_name = payload.get("tool_name")
-    if (
-        hook_event == "UserPromptSubmit"
-        or (
-            hook_event in ("PreToolUse", "PostToolUse", "PostToolUseFailure")
-            and isinstance(tool_name, str)
-            and bool(tool_name)
-        )
-    ) and policy_allow_cache.is_allowed(bridge_dir):
-        return 0
-
     from omnigent.harnesses.codex_native.bridge import (
         read_bridge_state,
         read_codex_config_model,

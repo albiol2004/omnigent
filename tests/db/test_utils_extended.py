@@ -952,3 +952,41 @@ def test_each_metric_clock_failure_preserves_committed_write(
     finally:
         perf_metrics.request_route.reset(token)
         engine.dispose()
+
+
+def test_named_transaction_without_request_records_background_metrics(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Background transactions must not disappear from database observations."""
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = _create_engine(db_uri)
+    try:
+        with make_named_managed_session_maker(engine, query_name_prefix="test")("read") as session:
+            session.execute(text("SELECT 1"))
+        snapshot = tracker.snapshot()
+        assert snapshot["db_statement"]["<background>"]["count"] >= 1
+        assert snapshot["db_commit"]["<background>"]["count"] == 1
+    finally:
+        engine.dispose()
+
+
+def test_recorder_error_types_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many exception types must not grow recorder error storage without bound."""
+    from omnigent import perf_metrics
+
+    errors: dict[str, int] = {}
+    monkeypatch.setattr(perf_metrics, "_recorder_errors", errors)
+    for index in range(1024):
+        error_type = type(f"SyntheticError{index}", (Exception,), {})
+
+        def fail(error_type: type[Exception] = error_type) -> None:
+            raise error_type()
+
+        perf_metrics.safely_record(fail)
+    assert len(errors) <= 17
+    assert errors["<other>"] == 1008
+    assert sum(errors.values()) == 1024

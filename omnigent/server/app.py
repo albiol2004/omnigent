@@ -2696,16 +2696,19 @@ def create_app(
             else "<other>"
         )
         try:
-            route_token = (
-                perf_metrics.request_route.set(f"{method} {audit_route}")
-                if perf_metrics.metrics.enabled
-                else None
-            )
+            route_token = None
+
+            def set_metrics_route() -> None:
+                nonlocal route_token
+                route_token = perf_metrics.request_route.set(f"{method} {audit_route}")
+
+            if perf_metrics.metrics.enabled:
+                perf_metrics.safely_record(set_metrics_route)
             try:
                 response = await call_next(request)
             finally:
                 if route_token is not None:
-                    perf_metrics.request_route.reset(route_token)
+                    perf_metrics.safely_record(perf_metrics.request_route.reset, route_token)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response

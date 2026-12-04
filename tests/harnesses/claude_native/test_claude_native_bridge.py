@@ -17340,10 +17340,13 @@ def _codex_python_hook(tmp_path: Path, bridge_dir: Path) -> str:
         "import omnigent.native.native_policy_hook as m;"
         "m._EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 0.0;"
         "from omnigent.harnesses.codex_native import hook;"
-        f"sys.exit(hook.main(['evaluate-policy', '--bridge-dir', {str(bridge_dir)!r}]))"
+        f"extra = [a for a in sys.argv[1:] if a == '--input-incomplete'];"
+        f"sys.exit(hook.main(['evaluate-policy', '--bridge-dir', {str(bridge_dir)!r}, *extra]))"
     )
     wrapper = tmp_path / "python-hook"
-    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(script)}\n")
+    wrapper.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(script)} "$@"\n'
+    )
     wrapper.chmod(0o755)
     return str(wrapper)
 
@@ -17559,3 +17562,36 @@ async def test_codex_command_runs_python_when_the_bridge_dir_is_unwritable(
     finally:
         bridge_dir.chmod(0o700)
         relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        ("PreToolUse", {"hookSpecificOutput": {"permissionDecision": "ask"}}),
+        ("UserPromptSubmit", {"decision": "block"}),
+        ("PostToolUse", None),
+    ],
+)
+async def test_codex_command_applies_the_fail_closed_rule_to_input_it_could_not_save(
+    tmp_path: Path, event: str, expected: dict[str, dict[str, str]] | None
+) -> None:
+    """A spool cut short by a file-size limit is never evaluated, and never read as an allow."""
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    _write_codex_state(bridge_dir)
+    payload = {**_PRE_TOOL_USE_PAYLOAD, "hook_event_name": event, "padding": "x" * 20000}
+    python = _codex_python_hook(tmp_path, bridge_dir)
+    command = f"ulimit -f 2; {_codex_policy_hook_command(bridge_dir, python)}"
+    result = await _run_codex_hook(command, json.dumps(payload).encode("utf-8"))
+    assert result.returncode == 0
+    assert b"could not be saved" in result.stderr
+    if expected is None:
+        assert result.stdout == b""
+    else:
+        output = json.loads(result.stdout)
+        for key, value in expected.items():
+            assert output[key] == value or all(output[key][k] == v for k, v in value.items())
+    assert _hook_scratch_files(bridge_dir) == []

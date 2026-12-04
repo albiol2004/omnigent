@@ -4854,7 +4854,7 @@ def _paste_and_await_draft(
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
         empty_captures += not pane.strip()
-        if _draft_in_input_box(pane, needle):
+        if _draft_in_input_box(pane, needle, submitted_text=text):
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
@@ -4917,7 +4917,9 @@ def _verify_submit_accepted(
             and _fresh_matching_hook_block(bridge_dir, submit_boundary, submitted_text)
         ):
             delivery_diagnostics.record_verification(
-                draft_still_present=_draft_in_input_box(pane, needle),
+                draft_still_present=_draft_in_input_box(
+                    pane, needle, submitted_text=submitted_text
+                ),
                 pane=pane,
                 needle=needle,
                 prompt_glyph=_CLAUDE_PROMPT_GLYPH,
@@ -4934,7 +4936,7 @@ def _verify_submit_accepted(
         # neither that the draft cleared nor that another Enter is safe.
         if not pane.strip():
             continue
-        if not _draft_in_input_box(pane, needle):
+        if not _draft_in_input_box(pane, needle, submitted_text=submitted_text):
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
                 pane=pane,
@@ -4969,7 +4971,7 @@ def _verify_submit_accepted(
             last_enter = now
             retry_interval = min(retry_interval * 2, _SUBMIT_RETRY_MAX_INTERVAL_S)
     delivery_diagnostics.record_verification(
-        draft_still_present=_draft_in_input_box(pane, needle),
+        draft_still_present=_draft_in_input_box(pane, needle, submitted_text=submitted_text),
         pane=pane,
         needle=needle,
         prompt_glyph=_CLAUDE_PROMPT_GLYPH,
@@ -7211,7 +7213,7 @@ def _submit_needle(content: str) -> str:
     return ""
 
 
-def _draft_in_input_box(pane: str, needle: str) -> bool:
+def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = None) -> bool:
     """
     Return whether the pasted draft is visible in Claude's input box.
 
@@ -7235,6 +7237,22 @@ def _draft_in_input_box(pane: str, needle: str) -> bool:
         only the paste placeholder is then considered.
     :returns: ``True`` when the draft is still sitting in the input box.
     """
+    lines = pane.splitlines()
+    overflow = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if re.fullmatch(r"\s*─+\s+↑\s+\d+\s+more\s+─+\s*", line)
+        ),
+        None,
+    )
+    if overflow is not None and submitted_text:
+        end = next((i for i in range(overflow + 1, len(lines)) if _is_box_rule(lines[i])), None)
+        if end is not None:
+            target = _comparable_draft_text(submitted_text)
+            visible = _comparable_draft_text("\n".join(lines[overflow + 1 : end]))
+            if len(target) >= 24 and len(visible) >= 24 and target[-24:] in visible:
+                return True
     rows = _composer_rows(pane)
     if rows and _CLAUDE_PROMPT_GLYPH in rows[0]:
         tail = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])

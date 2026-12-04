@@ -17107,3 +17107,46 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         with claude_native_bridge._usable_composer_height("/tmp/sock", "main"):
             pytest.fail("delivery continued after a failed resize")
     assert run.call_count == 3, "restore even if the timed-out resize may have taken effect"
+
+
+@pytest.mark.parametrize("owned", [True, False], ids=["own-paste", "foreign-draft"])
+def test_inject_submits_its_overflowing_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned: bool
+) -> None:
+    """An overflow marker must not make a committed paste look dropped."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
+    content = (
+        "first line hidden\n" + "middle line\n" * 10 + "a distinctive ending for this delivery"
+    )
+    pane = {"value": _composer_pane(), "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            tail = (
+                "a distinctive ending for this delivery"
+                if owned
+                else "a different human draft should remain here"
+            )
+            pane["value"] = (
+                "─── ↑ 5 more ───────────────────\n"
+                f"  {tail}\n"
+                "─────────────────────────────────\n  ⏵⏵ auto mode on\n"
+            )
+        if cmd[-1] == "Enter":
+            pane["enters"] += 1
+            pane["value"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    if owned:
+        inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    else:
+        with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 0

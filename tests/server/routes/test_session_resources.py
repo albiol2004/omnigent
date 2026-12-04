@@ -8759,9 +8759,9 @@ async def test_turnless_setup_failure_settles_by_stable_id_without_a_second_card
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("undelivered", [True, False])
+@pytest.mark.parametrize("undelivered", [True, False, "claude_timeout"])
 async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
-    undelivered: bool,
+    undelivered: bool | str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Preserve one real error without a second missing-transcript error on the next turn."""
     from omnigent.inner.executor import ExecutorError, MockExecutor
@@ -8787,10 +8787,21 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
     )
     next_pending = pending_inputs.record(sid, next_content, created_by="alice@example.com")
     # Script only the executor boundary; the real adapter must transport its evidence.
-    executor = MockExecutor()
-    executor.enqueue_events(
-        [ExecutorError(message="Terminal is not ready", undelivered=undelivered)]
-    )
+    if undelivered == "claude_timeout":
+        from omnigent.harnesses.claude_native.bridge import ClaudePromptTimeout
+        from omnigent.inner import claude_native_executor
+
+        def timeout(*args: object, **kwargs: object) -> None:
+            raise ClaudePromptTimeout("Terminal is not ready")
+
+        monkeypatch.setattr(claude_native_executor, "inject_user_message", timeout)
+        monkeypatch.setattr(claude_native_executor, "kill_session", lambda *a, **k: None)
+        executor = claude_native_executor.ClaudeNativeExecutor(tmp_path)
+    else:
+        executor = MockExecutor()
+        executor.enqueue_events(
+            [ExecutorError(message="Terminal is not ready", undelivered=undelivered)]
+        )
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
     ctx = TurnContext(
         response_id="resp_not_ready", event_queue=asyncio.Queue(), cancelled=asyncio.Event()

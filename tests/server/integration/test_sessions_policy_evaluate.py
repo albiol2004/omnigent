@@ -24,15 +24,18 @@ Uses the shared ``client`` fixture from ``tests/server/conftest.py``
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_caps, session_stream
@@ -251,6 +254,140 @@ def _llm_response_payload(
 
 
 # ── Tests ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("read", ["agent", "bundle"])
+async def test_slow_agent_read_does_not_block_event_loop(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    """A blocked agent lookup or bundle load must leave the event loop free."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    owner, method = (SqlAlchemyAgentStore, "get") if read == "agent" else (AgentCache, "load")
+    original = getattr(owner, method)
+    ran_on_loop = False
+
+    def slow_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ran_on_loop
+        ran_on_loop = threading.get_ident() == loop_thread
+        loop.call_soon_threadsafe(entered.set)
+        if not ran_on_loop:
+            release.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, method, slow_read)
+    task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+        )
+    )
+    try:
+        await entered.wait()
+        assert not ran_on_loop
+        assert not task.done()
+    finally:
+        release.set()
+    assert (await task).status_code == 200
+
+
+def _label_tool_name(event: dict[str, Any]) -> dict[str, Any]:
+    return {"result": "ALLOW", "set_labels": {"last_tool": event["data"]["name"]}}
+
+
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+async def test_policy_evaluations_preserve_arrival_order_when_load_pauses(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_waiter: bool,
+) -> None:
+    """A delayed load and a cancelled waiter must not reorder persisted labels."""
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+    from omnigent.server.routes.sessions import routes_hooks
+
+    policy = FunctionPolicySpec(
+        name="admin__label_tool",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._label_tool_name"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0, [policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    first_load = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+    writes = []
+    original_set_labels = SqlAlchemyConversationStore.set_labels
+
+    async def controlled_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        if func.__qualname__ == "SqlAlchemyAgentStore.get":
+            calls += 1
+            if calls == 1:
+                first_load.set()
+                await release.wait()
+        return func(*args, **kwargs)
+
+    async def immediate_access(*args: Any, **kwargs: Any) -> Any:
+        return require_access_and_level_sync(*args, **kwargs)
+
+    def record_labels(store: Any, conversation_id: str, labels: dict[str, str]) -> Any:
+        if "last_tool" in labels:
+            writes.append(labels["last_tool"])
+        return original_set_labels(store, conversation_id, labels)
+
+    monkeypatch.setattr(
+        routes_hooks,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"to_thread": controlled_to_thread})),
+    )
+    monkeypatch.setattr(routes_hooks, "_require_access_and_level", immediate_access)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", record_labels)
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", "").endswith("/sessions/{session_id}/policies/evaluate")
+    )
+
+    async def evaluate(tool: str) -> Any:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": json.dumps(_tool_call_request(tool)).encode()}
+
+        request = Request(
+            {"type": "http", "method": "POST", "path": "/", "headers": [], "app": app}, receive
+        )
+        return await endpoint(request, session_id)
+
+    first = asyncio.create_task(evaluate("Read"))
+    await first_load.wait()
+    second = asyncio.create_task(evaluate("Search"))
+    turn = asyncio.Event()
+    asyncio.get_running_loop().call_soon(turn.set)
+    await turn.wait()
+    if cancel_waiter:
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        second = asyncio.create_task(evaluate("Search"))
+        turn.clear()
+        asyncio.get_running_loop().call_soon(turn.set)
+        await turn.wait()
+    release.set()
+    assert (await first).status_code == 200
+    assert (await second).status_code == 200
+    assert (
+        SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels["last_tool"]
+        == "Search"
+    )
+    assert writes == ["Read", "Search"]
 
 
 async def test_tool_call_allow_when_no_matching_policy(
@@ -1758,69 +1895,6 @@ async def test_function_factory_can_access_running_loop(
 
 def _label_tool(event: dict[str, Any]) -> dict[str, Any]:
     return {"result": "ALLOW", "set_labels": {"last_tool": event["target"]}}
-
-
-async def test_label_writes_are_single_and_ordered(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A delayed write must not duplicate or overwrite a later evaluation."""
-    from omnigent.runtime import get_conversation_store
-    from omnigent.server.routes.sessions import routes_hooks
-
-    policy = FunctionPolicySpec(
-        name="label_tool", on=None, function=FunctionRef(path=f"{__name__}._label_tool")
-    )
-    _patch_allow_cache(monkeypatch, lambda: 0.0, default_policies=[policy])
-    agent = await create_test_agent(client)
-    session_id = await _create_session(client, agent["id"])
-    store = get_conversation_store()
-    original = SqlAlchemyConversationStore.set_labels
-    loop = asyncio.get_running_loop()
-    entered = asyncio.Event()
-    release = threading.Event()
-    writes: list[str] = []
-    second_discovered = asyncio.Event()
-    original_discovery = routes_hooks.any_policies_apply
-    discoveries = 0
-
-    def observe_discovery(*args: Any, **kwargs: Any) -> Any:
-        nonlocal discoveries
-        discoveries += 1
-        if discoveries == 2:
-            loop.call_soon_threadsafe(second_discovered.set)
-        return original_discovery(*args, **kwargs)
-
-    monkeypatch.setattr(routes_hooks, "any_policies_apply", observe_discovery)
-
-    def pause_write(self: Any, conversation_id: str, labels: dict[str, str]) -> Any:
-        value = labels.get("last_tool")
-        if value:
-            writes.append(value)
-            if value == "Read":
-                loop.call_soon_threadsafe(entered.set)
-                if threading.current_thread() is not threading.main_thread():
-                    release.wait()
-        return original(self, conversation_id, labels)
-
-    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", pause_write)
-    url = f"/v1/sessions/{session_id}/policies/evaluate"
-    first = asyncio.create_task(client.post(url, json=_tool_call_request("Read")))
-    second = None
-    try:
-        entered_task = asyncio.create_task(entered.wait())
-        await asyncio.wait({first, entered_task}, return_when=asyncio.FIRST_COMPLETED)
-        if first.done():
-            await first
-        assert entered.is_set(), (writes, first.result().text if first.done() else None)
-        second = asyncio.create_task(client.post(url, json=_tool_call_request("Search")))
-        await second_discovered.wait()
-        assert not second.done()
-    finally:
-        release.set()
-    assert (await first).status_code == 200
-    assert second is not None and (await second).status_code == 200
-    assert writes == ["Read", "Search"]
-    assert store.get_conversation(session_id).labels["last_tool"] == "Search"
 
 
 POLICY_REGISTRY = [{"handler": f"{__name__}._deny_bash_tool", "kind": "callable"}]

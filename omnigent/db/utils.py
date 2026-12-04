@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from alembic.config import Config
 from sqlalchemy.orm import Session, sessionmaker
 
+from omnigent import perf_metrics
 from omnigent.db.cockroachdb import (
     _crdb_server_version,
     _initialize_or_verify_crdb_schema,
@@ -45,7 +46,7 @@ from omnigent.db.cockroachdb import (
     _verify_crdb_read_committed,
 )
 from omnigent.db.metrics import record_transaction_retry
-from omnigent.db.query_context import query_name_scope
+from omnigent.db.query_context import current_query_name, query_name_scope
 from omnigent.entities import NewConversationItem
 
 _logger = logging.getLogger(__name__)
@@ -974,18 +975,41 @@ def make_managed_session_maker(
                 return
         with factory() as session:
             try:
+                started = 0.0
                 if is_sqlite:
                     # PRAGMAs must run before BEGIN IMMEDIATE: foreign_keys is
                     # a no-op inside a transaction, and busy_timeout must be
                     # set before lock acquisition or it doesn't apply.
+                    operation = current_query_name()
+                    instrument = perf_metrics.metrics.enabled and operation is not None
+                    if instrument and operation is not None:
+                        started = perf_metrics.clock()
+                        session.connection()
+                        perf_metrics.record_database(
+                            "db_pool_wait", operation, perf_metrics.clock() - started
+                        )
                     session.execute(text("PRAGMA foreign_keys = ON"))
                     session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
                     if immediate:
                         # Acquire write lock before any read to prevent
                         # concurrent check-then-insert races on SQLite.
+                        if instrument:
+                            started = perf_metrics.clock()
                         session.execute(text("BEGIN IMMEDIATE"))
+                        if instrument and operation is not None:
+                            perf_metrics.record_database(
+                                "db_lock_wait", operation, perf_metrics.clock() - started
+                            )
                 yield session
+                operation = current_query_name()
+                instrument = perf_metrics.metrics.enabled and operation is not None
+                if instrument:
+                    started = perf_metrics.clock()
                 session.commit()
+                if instrument and operation is not None:
+                    perf_metrics.record_database(
+                        "db_commit", operation, perf_metrics.clock() - started
+                    )
             except Exception:
                 session.rollback()
                 raise

@@ -31,6 +31,7 @@ from starlette.responses import Response
 from starlette.routing import Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from omnigent import perf_metrics
 from omnigent._platform import resolve_repo_symlink
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.debug_logging import (
@@ -2060,6 +2061,14 @@ def create_app(
                 otel_publisher=server_metrics_otel,
             )
         )
+        perf_tasks = (
+            [
+                asyncio.create_task(perf_metrics.sample_event_loop_lag(perf_metrics.metrics)),
+                asyncio.create_task(perf_metrics.log_performance_summary(perf_metrics.metrics)),
+            ]
+            if perf_metrics.metrics.enabled
+            else []
+        )
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2229,6 +2238,11 @@ def create_app(
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
+            for task in perf_tasks:
+                task.cancel()
+            for task in perf_tasks:
+                with suppress(asyncio.CancelledError):
+                    await task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown, after giving
             # unbound ones the deployment's drain to bind their host (see the
@@ -2674,8 +2688,17 @@ def create_app(
         failed = False
         status_code: int | None = None
         started_at = server_metrics.request_started()
+        method = (
+            request.method
+            if request.method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+            else "<other>"
+        )
         try:
-            response = await call_next(request)
+            route_token = perf_metrics.request_route.set(f"{method} {audit_route}")
+            try:
+                response = await call_next(request)
+            finally:
+                perf_metrics.request_route.reset(route_token)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response
@@ -2711,6 +2734,7 @@ def create_app(
             )
             set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
+            perf_metrics.metrics.record("request", f"{method} {route}", duration_seconds)
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
             # routes with no {session_id} path param) puts it in the bag; the

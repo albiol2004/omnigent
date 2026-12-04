@@ -11,6 +11,10 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from threading import Lock
+from typing import Any
+
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 
 
 class PerformanceMetrics:
@@ -77,22 +81,99 @@ def safely_record(recorder: Callable[..., None], *args: object) -> None:
     global _last_record_error
     try:
         recorder(*args)
-    except Exception:  # noqa: BLE001
+    except BaseException as exc:  # noqa: BLE001
         try:
             now = time.monotonic()
             if now - _last_record_error >= 60:
                 _last_record_error = now
-                logging.getLogger(__name__).debug("Performance recorder failed", exc_info=True)
-        except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "Performance recorder failed: %s", type(exc).__name__
+                )
+        except BaseException:  # noqa: BLE001
             pass
 
 
-def record_database(category: str, operation: str, value: float) -> None:
-    """Record an operation and, when available, its request route template."""
-    metrics.record(category, operation, value)
+def record_database(category: str, value: float) -> None:
+    """Record only fixed categories and the matched request route."""
     route = request_route.get()
     if route is not None:
-        metrics.record(f"{category}_by_route", route, value)
+        metrics.record(category, route, value)
+
+
+def install_engine_listeners(engine: Engine) -> None:
+    """Observe database events without changing the transaction flow."""
+    if not metrics.enabled:
+        return
+
+    def checkout(*_args: object) -> None:
+        safely_record(record_database, "db_checkout", 0.0)
+
+    def before_cursor(
+        _conn: Any,
+        _cursor: Any,
+        _statement: str,
+        _parameters: Any,
+        context: Any,
+        _executemany: bool,
+    ) -> None:
+        def start() -> None:
+            context._perf_started = clock()
+
+        safely_record(start)
+
+    def finish(context: Any) -> None:
+        started = getattr(context, "_perf_started", None)
+        if started is not None:
+            category = (
+                "db_lock_wait"
+                if (
+                    engine.dialect.name == "sqlite"
+                    and context.statement.strip().upper() in {"BEGIN", "BEGIN IMMEDIATE"}
+                )
+                else "db_statement"
+            )
+            record_database(category, clock() - started)
+
+    def after_cursor(
+        _conn: Any,
+        _cursor: Any,
+        _statement: str,
+        _parameters: Any,
+        context: Any,
+        _executemany: bool,
+    ) -> None:
+        safely_record(finish, context)
+
+    def handle_error(exception_context: Any) -> None:
+        safely_record(lambda: finish(exception_context.execution_context))
+
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "before_cursor_execute", before_cursor)
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    event.listen(engine, "handle_error", handle_error)
+
+
+def install_session_listeners(factory: Any) -> None:
+    """Measure ORM commits, including commits owned by shared read scopes."""
+    if not metrics.enabled:
+        return
+
+    def before_commit(session: Any) -> None:
+        def start() -> None:
+            session.info["_perf_commit_started"] = clock()
+
+        safely_record(start)
+
+    def after_commit(session: Any) -> None:
+        def finish() -> None:
+            started = session.info.pop("_perf_commit_started", None)
+            if started is not None:
+                record_database("db_commit", clock() - started)
+
+        safely_record(finish)
+
+    event.listen(factory, "before_commit", before_commit)
+    event.listen(factory, "after_commit", after_commit)
 
 
 async def sample_event_loop_lag(

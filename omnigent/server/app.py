@@ -2935,17 +2935,16 @@ def create_app(
             if perf_metrics.metrics.enabled
             else []
         )
-        perf_tasks = (
-            [
-                asyncio.create_task(perf_metrics.sample_event_loop_lag(perf_metrics.metrics)),
-                asyncio.create_task(perf_metrics.log_performance_summary(perf_metrics.metrics)),
-            ]
-            if perf_metrics.metrics.enabled
-            else []
-        )
         try:
-            with monitor_event_loop():
-                yield
+            try:
+                with monitor_event_loop():
+                    yield
+            finally:
+                for task in perf_tasks:
+                    task.cancel()
+                for task in perf_tasks:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
         finally:
             if stuck_tool_calls is not None:
                 if conversation_store is not None:
@@ -2989,11 +2988,6 @@ def create_app(
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
-            for task in perf_tasks:
-                task.cancel()
-            for task in perf_tasks:
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
             # Stop in-flight background managed-sandbox launches so a
             # slow provision doesn't outlive the ASGI shutdown, after giving
             # unbound ones the deployment's drain to bind their host (see the

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
+from omnigent import perf_metrics
 from omnigent.db.cockroachdb import (
     _crdb_server_version,
     _initialize_or_verify_crdb_schema,
@@ -345,6 +346,7 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             finally:
                 cur.close()
 
+        perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
         return engine
     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
     # re-minted per connection; everything else uses the static URI as-is. The
@@ -411,6 +413,7 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
         raise
     if token_provider:
         _install_lakebase_token_refresh(engine, token_provider)
+    perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
     return engine
 
 
@@ -1250,6 +1253,7 @@ def make_managed_session_maker(
     is_sqlite = engine.dialect.name == "sqlite"
     if isinstance(engine.pool, (StaticPool, SingletonThreadPool)):
         engine_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        perf_metrics.safely_record(perf_metrics.install_session_listeners, engine_factory)
 
         def open_session() -> Session:
             return engine_factory()
@@ -1257,6 +1261,7 @@ def make_managed_session_maker(
     else:
         _install_write_tracking(engine)
         connection_factory = sessionmaker(class_=_ConnectionBoundSession, expire_on_commit=False)
+        perf_metrics.safely_record(perf_metrics.install_session_listeners, connection_factory)
 
         def open_session() -> Session:
             connection = engine.connect()

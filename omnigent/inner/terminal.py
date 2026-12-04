@@ -2987,7 +2987,7 @@ class TerminalInstance:
             usable value (server gone, pane dead).
         """
         try:
-            args = ("list-panes", "-t", self.tmux_target, "-F", "#{pane_pid}")
+            args = ("list-panes", "-t", self.tmux_target, "-F", "#{pane_pid} #{pane_dead}")
             out = (
                 self._tmux_output_sync(*args)
                 if timeout is None
@@ -2996,7 +2996,7 @@ class TerminalInstance:
         except (RuntimeError, subprocess.TimeoutExpired):
             return None
         first = out.split()
-        if not first:
+        if len(first) != 2 or first[1] != "0":
             return None
         try:
             return int(first[0])

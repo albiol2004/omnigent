@@ -1020,16 +1020,21 @@ def register_resource_routes(
         _logger.info("terminal file staged (%d bytes)", len(content))
         return JSONResponse(status_code=200, content={"path": str(path)})
 
-    live_identity: dict[str, tuple[int, str, str | None]] = {}
+    live_identity: dict[str, tuple[int, str]] = {}
     live_inflight: dict[tuple[str, int, int], asyncio.Task[dict[str, Any]]] = {}
 
     @app.get("/v1/sessions/{session_id}/terminal-command/live")
     async def get_live_terminal_command(
         session_id: str,
+        request: Request,
         offset: int = Query(default=0, ge=0),
         max_bytes: int = Query(default=65536, ge=1, le=262144),
     ) -> dict[str, Any]:
         """Read a bounded chunk from the live Claude terminal command."""
+        for name in ("offset", "max_bytes"):
+            value = request.query_params.get(name)
+            if value is not None and (not value.isascii() or not value.isdecimal()):
+                raise HTTPException(status_code=422, detail=f"{name} must be an integer")
         from omnigent.harnesses.claude_native.bridge import (
             bridge_dir_for_bridge_id,
             read_claude_session_id,
@@ -1058,17 +1063,14 @@ def register_resource_routes(
             cached = live_identity.get(session_id)
 
             def probe(
-                identity: tuple[int, str, str | None] | None,
+                identity: tuple[int, str] | None,
             ) -> tuple[int | None, dict[str, Any] | None]:
                 pane_pid = instance.pane_pid_sync(timeout=1.0)
                 if pane_pid is None or identity is None or identity[0] != pane_pid:
                     return pane_pid, None
-                claude_id = identity[2] or read_claude_session_id(
-                    bridge_dir_for_bridge_id(identity[1])
-                )
+                claude_id = read_claude_session_id(bridge_dir_for_bridge_id(identity[1]))
                 if not claude_id:
                     return pane_pid, {**empty, "supported": True}
-                live_identity[session_id] = (pane_pid, identity[1], claude_id)
                 return pane_pid, read_live_command(pane_pid, claude_id, offset, max_bytes)
 
             pane_pid, result = await asyncio.to_thread(probe, cached)
@@ -1084,7 +1086,8 @@ def register_resource_routes(
 
             def resolve_and_read() -> dict[str, Any]:
                 claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
-                live_identity[session_id] = (pane_pid, bridge_id, claude_id)
+                if bridge_id != session_id:
+                    live_identity[session_id] = (pane_pid, bridge_id)
                 if not claude_id:
                     return {**empty, "supported": True}
                 return read_live_command(pane_pid, claude_id, offset, max_bytes)

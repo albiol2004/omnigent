@@ -13473,3 +13473,44 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notification", [True, False])
+async def test_runner_watcher_detects_exit_without_frequent_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notification: bool
+) -> None:
+    """A pidfd exit or a lost notification must both report a runner crash."""
+    host = _make_host_process()
+    host._report_runner_exit = AsyncMock()  # type: ignore[method-assign]
+    proc = Mock(pid=12345, returncode=None)
+
+    def poll() -> int | None:
+        result = next(results)
+        proc.returncode = result
+        return result
+
+    results = iter([None, 3])
+    proc.poll.side_effect = poll
+    host._runners["runner_test"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    read_fd, write_fd = os.pipe()
+    open_pidfd = Mock(return_value=read_fd)
+    monkeypatch.setattr(os, "pidfd_open", open_pidfd, raising=False)
+    loop = asyncio.get_running_loop()
+    if notification:
+        loop.call_soon(os.write, write_fd, b"x")
+    else:
+
+        async def timeout_wait(awaitable: object, timeout: float) -> None:
+            assert timeout == 30.0
+            awaitable.cancel()  # type: ignore[attr-defined]
+            raise TimeoutError
+
+        monkeypatch.setattr("omnigent.host.connect._wait_for_runner_exit", timeout_wait)
+    try:
+        await host._watch_runner("runner_test")
+    finally:
+        os.close(write_fd)
+    assert proc.poll.call_count == 2
+    open_pidfd.assert_called_once_with(12345)
+    host._report_runner_exit.assert_awaited_once()

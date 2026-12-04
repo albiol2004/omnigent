@@ -723,3 +723,123 @@ async def test_forward_loop_deadline_unsticks_a_stalled_iteration(
     assert stall_warnings, "the deadline trip must be loudly logged, never silent"
     # The warning's traceback names the stalled await for next-time forensics.
     assert stall_warnings[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "activity", ["transcript", "hook", "delta", "pane", "subagent", "settle", "delivery"]
+)
+async def test_forwarder_backs_off_idle_and_restores_fast_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, activity: str
+) -> None:
+    """Idle polls slow down, but new transcript bytes restore streaming cadence."""
+    from unittest.mock import AsyncMock
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("")
+    monkeypatch.setattr(forwarder, "read_transcript_path", lambda _: transcript)
+    state = forwarder.TranscriptForwardState(transcript_path=transcript, line_cursor=0)
+    monkeypatch.setattr(forwarder, "_ensure_state_for_transcript", AsyncMock(return_value=state))
+    delays: list[float] = []
+    poll_times: list[float] = []
+    now = 0.0
+    delivered_at: float | None = None
+
+    async def forward_items(**kwargs: Any) -> forwarder.TranscriptForwardState:
+        poll_times.append(now)
+        if activity == "settle" and len(delays) >= 7:
+            kwargs["dedupe"].pending_settled_response_id = "turn"
+        return state
+
+    monkeypatch.setattr(forwarder, "_forward_available_items", forward_items)
+    monkeypatch.setattr(forwarder, "_forward_available_deltas", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        forwarder, "_forward_available_status_events", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_clear", AsyncMock(return_value=None))
+    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_fork", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        forwarder, "_maybe_mirror_external_session_id", AsyncMock(return_value=True)
+    )
+    for name in (
+        "_prescan_precompact_edges",
+        "_forward_session_cost",
+        "_forward_model_from_status",
+        "_forward_pane_signals",
+    ):
+        monkeypatch.setattr(forwarder, name, AsyncMock())
+
+    async def pane_signals(**_kwargs: Any) -> bool:
+        return activity == "pane" and len(delays) >= 7
+
+    monkeypatch.setattr(forwarder, "_forward_pane_signals", pane_signals)
+    monkeypatch.setattr(
+        forwarder,
+        "_forward_available_subagents",
+        AsyncMock(return_value=forwarder.SubagentForwardState(subagents={})),
+    )
+
+    def subagent_state(_bridge_dir: Path) -> forwarder.SubagentForwardState:
+        if activity == "subagent" and len(delays) >= 7:
+            entry = forwarder.SubagentEntry(
+                subagent_id="child", child_conversation_id="conv_child"
+            )
+            return forwarder.SubagentForwardState(subagents={"child": entry})
+        return forwarder.SubagentForwardState(subagents={})
+
+    monkeypatch.setattr(forwarder, "_read_subagent_forward_state", subagent_state)
+    real_sleep = asyncio.sleep
+
+    async def fake_wait(event: asyncio.Event, delay: float) -> bool:
+        nonlocal now, delivered_at
+        delays.append(delay)
+        if len(delays) == 7 and activity == "transcript":
+            transcript.write_text("new bytes\n")
+        elif len(delays) == 7 and activity == "hook":
+            (bridge_dir / forwarder._HOOKS_FILE).write_text("new hook\n")
+        elif len(delays) == 7 and activity == "delta":
+            (bridge_dir / forwarder.MESSAGE_DELTAS_FILE).write_text("new delta\n")
+        elif len(delays) == 7 and activity == "delivery":
+            from tests.runner.conftest import _build_lifecycle_app, _runner_client
+
+            app, _, _ = _build_lifecycle_app()
+            async with _runner_client(app) as client:
+                response = await client.post(
+                    "/v1/sessions/conv_test/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "agent_id": "test-agent",
+                        "content": [{"type": "input_text", "text": "continue"}],
+                    },
+                )
+            assert response.status_code == 202
+            delivered_at = now
+        if len(delays) == 8:
+            await real_sleep(0)
+            await real_sleep(0)
+            raise asyncio.CancelledError
+        await real_sleep(0)
+        if event.is_set():
+            event.clear()
+            return True
+        now += delay
+        return False
+
+    monkeypatch.setattr(forwarder, "_wait_for_forwarder_wake", fake_wait)
+    with pytest.raises(asyncio.CancelledError):
+        await forwarder.forward_claude_transcript_to_session(
+            base_url="http://127.0.0.1:9",
+            headers={},
+            session_id="conv_test",
+            bridge_dir=bridge_dir,
+            agent_name="test",
+            start_at_end=False,
+        )
+    assert max(delays[:7]) > 0.25
+    assert delays[-1] == 0.25
+    if activity == "delivery":
+        assert delivered_at is not None
+        assert poll_times[7] - delivered_at <= 0.25

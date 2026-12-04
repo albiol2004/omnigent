@@ -4559,6 +4559,7 @@ class HostProcess:
                     list_worktrees,
                     repo_path=frame.repo_path,
                     for_cleanup=frame.for_cleanup,
+                    with_status=frame.with_status,
                 )
         except WorktreeError as exc:
             return HostListWorktreesResultFrame(
@@ -4576,6 +4577,18 @@ class HostProcess:
                     "is_main": wt.is_main,
                     "detached": wt.detached,
                     "updated_at": wt.updated_at,
+                    **(
+                        {
+                            "ahead": wt.ahead,
+                            "behind": wt.behind,
+                            "upstream": wt.upstream,
+                            "upstream_kind": wt.upstream_kind,
+                            "dirty": wt.dirty,
+                            "last_commit_subject": wt.last_commit_subject,
+                        }
+                        if frame.with_status
+                        else {}
+                    ),
                 }
                 for wt in worktrees
             ],

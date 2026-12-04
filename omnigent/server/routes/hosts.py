@@ -2375,6 +2375,7 @@ def create_hosts_router(
         request: Request,
         host_id: str,
         path: str = Query(...),
+        status: bool = Query(False),
     ) -> dict[str, Any]:
         """
         List the git worktrees of a repository on a host.
@@ -2389,6 +2390,7 @@ def create_hosts_router(
         :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
         :param path: Absolute path inside the repo on the host to list
             worktrees for, e.g. ``"/Users/alice/myrepo"``.
+        :param status: Include per-worktree git status when supported by the host.
         :returns: ``{"object": "list", "data": [{path, branch,
             is_main, detached, updated_at?}, ...]}`` (main first).
         :raises HTTPException: 404 if host not found, 403 if not owned
@@ -2425,6 +2427,7 @@ def create_hosts_router(
                 host_registry=host_registry,
                 host_conn=conn,
                 repo_path=path,
+                with_status=status,
             )
         except WorktreeHostUnavailableError as exc:
             raise HTTPException(status_code=409, detail=exc.message) from exc

@@ -17221,6 +17221,13 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         ),
         ("hidden\n──────\nour ending", "↑ 1 more", "──────\n  our ending", "", True, False),
         ("hidden\n你好世界🙂🚀", "↑ 1 more", "你好世界🙂🚀", "", True, False),
+        ("hidden\nwords wrap at space", "↑ 1 more", "words wrap\n  at space", "", True, False),
+        ("hidden\n界🙂", "↑ 1 more", "界🙂", "", True, False),
+        ("hidden\n界\ttext after tab", "↑ 1 more", "界      text after tab", "", True, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "status"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "clipped"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "disappeared"),
+        ("our visible text", "", "❯ our visible text", "", True, "appeared"),
         ("hello", "", "❯ hello", "", True, False),
         (
             "hidden\nour very distinctive and lengthy ending",
@@ -17235,17 +17242,17 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
             "↑ 1 more",
             "our very distinctive and lengthy text Human continuation",
             "",
-            False,
+            True,
             False,
         ),
-        ("our very distinctive and lengthy text", "", "❯ foreign draft", "", False, True),
-        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", False, False),
+        ("our very distinctive and lengthy text", "", "❯ foreign draft", "", True, True),
+        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", True, False),
         (
             "hidden\nour very distinctive and lengthy ending",
             "↑ 1 more",
             "our very distinctive and lengthy ending",
             "",
-            False,
+            True,
             "replacement",
         ),
         (
@@ -17271,6 +17278,13 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         "both",
         "indented-rule",
         "wide",
+        "wrap-at-space",
+        "wide-short-tail",
+        "wide-tab",
+        "status-footer",
+        "clipped-composer",
+        "overflow-disappeared",
+        "overflow-appeared",
         "short",
         "same-ending",
         "continuation",
@@ -17322,17 +17336,28 @@ def test_inject_submits_its_overflowing_paste(
                 transcript + f"───{f' {top} ' if top else ''}───────────────────\n  {visible}\n"
                 f"───{f' {bottom} ' if bottom else ''}───────────────────\n  ⏵⏵ auto mode on\n"
             )
+            if post_transcript == "status":
+                pane["value"] += "Session title · Opus\n"
+            elif post_transcript == "clipped":
+                pane["value"] += "❯ ● a human's draft\n"
         if cmd[-1] == "Enter":
             pane["enters"] += 1
-            if post_transcript != "stuck":
+            if post_transcript == "disappeared":
+                pane["value"] = _composer_pane("our visible text")
+            elif post_transcript == "appeared":
+                pane["value"] = (
+                    "─── ↑ 1 more ───────────────────\n"
+                    "  our visible text\n─────────────────────────────────\n"
+                )
+            elif post_transcript != "stuck":
                 pane["value"] = transcript + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", run)
-    if post_transcript == "stuck":
+    if post_transcript in {"stuck", "disappeared", "appeared"}:
         with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
             inject_user_message(bridge_dir, content=content)
-        assert pane["enters"] == 1
+        assert pane["enters"] == (2 if post_transcript == "stuck" else 1)
     elif owned:
         inject_user_message(bridge_dir, content=content)
         assert pane["enters"] == 1
@@ -17340,3 +17365,46 @@ def test_inject_submits_its_overflowing_paste(
         with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
             inject_user_message(bridge_dir, content=content)
         assert pane["enters"] == 0
+
+
+def test_message_readiness_retry_has_a_30_second_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow-boot retry must not add another 180 seconds before pasting."""
+    _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", Mock())
+
+    inject_user_message(_picker_bridge_dir(tmp_path), content="hello", timeout_s=180)
+
+    assert ready.call_args_list[1].kwargs["timeout_s"] == 30
+    assert ready.call_args_list[1].kwargs["extend_for_slow_boot"] is False
+
+
+@pytest.mark.parametrize("top,bottom", [(True, False), (False, True), (True, True)])
+def test_overflow_without_empty_observation_uses_base_blind_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top: bool, bottom: bool
+) -> None:
+    """An occupied pre-paste capture must not authorize overflow retries."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    state = {"pane": _composer_pane("human draft"), "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            state["pane"] = (
+                f"───{' ↑ 1 more ' if top else ''}───────────────────\n"
+                f"❯ our visible text\n───{' ↓ 1 more ' if bottom else ''}───────────────────\n"
+            )
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    inject_user_message(bridge_dir, content="hidden line\nour visible text")
+    assert state["enters"] == 1

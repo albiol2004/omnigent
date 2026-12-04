@@ -302,6 +302,7 @@ _MAX_CONCURRENT_MCP_REQUESTS = 64
 # ``tmux.json`` after the Claude terminal launches; the harness
 # tails it and shells out to tmux.
 _TMUX_READY_TIMEOUT_S = 30.0
+_PRE_PASTE_RETRY_TIMEOUT_S = 30.0
 # Hard cap on waiting for a slow-booting terminal whose process is still
 # alive.
 _TMUX_READY_SLOW_BOOT_TIMEOUT_S = 180.0
@@ -4614,8 +4615,9 @@ def inject_user_message(
         _wait_for_claude_prompt_ready(
             info["socket_path"],
             info["tmux_target"],
-            timeout_s=timeout_s,
+            timeout_s=min(timeout_s, _PRE_PASTE_RETRY_TIMEOUT_S),
             bridge_dir=bridge_dir,
+            extend_for_slow_boot=False,
         )
     # Escape unsupported slash commands (e.g. ``/help``, ``/exit``) so the
     # Claude Code TUI treats them as user text instead of invoking a state
@@ -4709,12 +4711,17 @@ def _paste_and_submit(
             nothing_typed=True,
         )
     delivery_diagnostics.set_stage("pasting")
-    # Clear stale text first, or the paste lands inside the person's draft and
-    # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
+    empty_before_paste = _empty_live_composer(transcript_before_paste)
+    delivery_diagnostics.record_details(composer_empty_before_paste=empty_before_paste)
     draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-        bridge_dir, socket_path, tmux_target, text=text, needle=needle
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        text=text,
+        needle=needle,
+        identify_overflow=empty_before_paste,
     )
     box = _composer_box(pane)
     # A TUI that submits the paste itself leaves an empty box and a new transcript line.
@@ -4737,8 +4744,14 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        empty_before_paste = _empty_live_composer(_capture_pane(socket_path, tmux_target))
         draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-            bridge_dir, socket_path, tmux_target, text=text, needle=needle
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            text=text,
+            needle=needle,
+            identify_overflow=empty_before_paste,
         )
     delivery_diagnostics.record_draft(
         pane=pane,
@@ -4765,22 +4778,18 @@ def _paste_and_submit(
         else None
     )
     overflow_delivery = _has_live_overflow_border(pane)
+    overflow_fallback = False
     if overflow_delivery:
         pane = _capture_pane(socket_path, tmux_target)
-        if (
-            not draft_seen
-            or _live_overflow_box(pane) is None
-            or not _draft_in_input_box(pane, needle, submitted_text=text)
+        if not (
+            empty_before_paste
+            and draft_seen
+            and _live_overflow_box(pane) is not None
+            and _draft_in_input_box(pane, needle, submitted_text=text)
         ):
-            raise ClaudePromptTimeout("Claude's composer did not show the exact pasted draft.")
-    elif not draft_seen:
-        box = _composer_box(pane)
-        if (
-            box is not None
-            and box.framed
-            and any(row.strip().lstrip(_CLAUDE_PROMPT_GLYPH).strip() for row in box.rows)
-        ):
-            raise ClaudePromptTimeout("Claude's composer contains an unrecognized draft.")
+            overflow_delivery = False
+            overflow_fallback = True
+            draft_seen = _draft_in_input_box(pane, needle)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
@@ -4803,6 +4812,7 @@ def _paste_and_submit(
             submit_boundary=submit_boundary,
             submitted_text=text,
             overflow_delivery=overflow_delivery,
+            overflow_verification=not overflow_fallback,
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -4825,6 +4835,7 @@ def _paste_and_await_draft(
     *,
     text: str,
     needle: str,
+    identify_overflow: bool = True,
 ) -> tuple[bool, str, int, int, float]:
     """
     Paste *text* into the composer, then poll until its draft shows or the paste budget ends.
@@ -4883,7 +4894,7 @@ def _paste_and_await_draft(
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
         empty_captures += not pane.strip()
-        if _draft_in_input_box(pane, needle, submitted_text=text):
+        if _draft_in_input_box(pane, needle, submitted_text=text if identify_overflow else None):
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
@@ -4900,6 +4911,7 @@ def _verify_submit_accepted(
     submit_boundary: SubmitBoundary | None = None,
     submitted_text: str | None = None,
     overflow_delivery: bool = False,
+    overflow_verification: bool = True,
 ) -> bool:
     """
     Wait for a submitted draft to leave the input box, re-sending Enter.
@@ -4966,9 +4978,27 @@ def _verify_submit_accepted(
         # neither that the draft cleared nor that another Enter is safe.
         if not pane.strip():
             continue
-        if (overflow_delivery and _live_overflow_box(pane) is None) or not _draft_in_input_box(
-            pane, needle, submitted_text=submitted_text
-        ):
+        started_overflowing = (
+            overflow_verification and not overflow_delivery and _has_live_overflow_border(pane)
+        )
+        overflow_delivery = overflow_delivery or started_overflowing
+        if overflow_delivery:
+            overflow_box = _live_overflow_box(pane)
+            box = _composer_box(pane)
+            rows = overflow_box[2] if overflow_box is not None else (box.rows if box else None)
+            if rows is None or (overflow_box is None and (box is None or not box.framed)):
+                continue
+            empty = not "".join(rows).replace(_CLAUDE_PROMPT_GLYPH, "").strip()
+            if started_overflowing and not empty:
+                return False
+            matching = submitted_text is not None and _rows_match_submitted_text(
+                rows, submitted_text, window=overflow_box is not None
+            )
+            if not empty and not matching:
+                return False
+        else:
+            empty = not _draft_in_input_box(pane, needle, submitted_text=submitted_text)
+        if empty:
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
                 pane=pane,
@@ -4996,7 +5026,7 @@ def _verify_submit_accepted(
                 "waiting" if overflow_delivery else "retrying",
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        if not overflow_delivery and now - last_enter >= retry_interval:
+        if (not overflow_delivery or retries < 1) and now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
@@ -6968,6 +6998,18 @@ def _composer_reads_clear(box: _ComposerBox | None) -> bool:
     return box is not None and box.framed and not any(row.strip() for row in box.rows[1:])
 
 
+def _empty_live_composer(pane: str) -> bool:
+    """Require a complete, empty chat composer before modifying its input."""
+    box = _composer_box(pane)
+    return (
+        _claude_prompt_rendered(pane)
+        and box is not None
+        and box.framed
+        and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH
+        and not _has_live_overflow_border(pane)
+    )
+
+
 def _first_non_blank(lines: list[str], start: int, end: int) -> int:
     """Return the index of the first non-blank line in ``lines[start:end]``, else *end*."""
     return next((idx for idx in range(start, end) if lines[idx].strip()), end)
@@ -7285,14 +7327,13 @@ def _live_overflow_box(pane: str) -> tuple[str, str, list[str]] | None:
                     "○",
                     "◯",
                     "●",
-                    "❯ ◯",
-                    "❯ ●",
                     "↑/↓",
                     "? for shortcuts",
                     "auto-update",
                 )
             )
             or (" │ " in line and "git:" in line)
+            or re.fullmatch(r".+ · (?:Opus|Sonnet|Haiku)(?:\s.*)?", line)
         )
         for line in footer
     ):
@@ -7333,19 +7374,7 @@ def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = 
     if submitted_text is not None and _has_live_overflow_border(pane):
         if overflow is None:
             return False
-        top, bottom, rows = overflow
-        rows = [row[2:] if row.startswith("  ") else row for row in rows]
-        if rows and rows[0].startswith("❯"):
-            rows[0] = rows[0][1:].removeprefix(" ")
-        visible = "".join(row.expandtabs().rstrip() for row in rows)
-        target = "".join(row.expandtabs().rstrip() for row in submitted_text.splitlines())
-        above, below = "↑" in top, "↓" in bottom
-        width = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in visible)
-        if width < 8:
-            return False
-        if above and below:
-            return visible in target
-        return target.endswith(visible) if above else target.startswith(visible)
+        return _rows_match_submitted_text(overflow[2], submitted_text, window=True)
     rows = _composer_rows(pane)
     if rows and _CLAUDE_PROMPT_GLYPH in rows[0]:
         tail = "\n".join([rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *rows[1:]])
@@ -7360,6 +7389,19 @@ def _draft_in_input_box(pane: str, needle: str, *, submitted_text: str | None = 
     tail = tail.replace(_QUEUED_MESSAGE_HINT, "")
     target = _comparable_draft_text(needle)
     return bool(target) and target in _comparable_draft_text(tail)
+
+
+def _rows_match_submitted_text(rows: list[str], text: str, *, window: bool) -> bool:
+    """Match composer rows against the submitted text, allowing soft wraps."""
+    rows = [row[2:] if row.startswith("  ") else row for row in rows]
+    if rows and rows[0].startswith(_CLAUDE_PROMPT_GLYPH):
+        rows[0] = rows[0][1:].removeprefix(" ")
+    parts = [" ".join(row.split()) for row in rows if row.strip()]
+    if not parts:
+        return False
+    pattern = r"\s*".join(re.escape(part).replace(r"\ ", r"\s+") for part in parts)
+    target = " ".join(text.split())
+    return (re.search(pattern, target) if window else re.fullmatch(pattern, target)) is not None
 
 
 def _comparable_draft_text(text: str) -> str:

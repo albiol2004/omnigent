@@ -185,6 +185,32 @@ def _create_route_decision_id(
     return None
 
 
+class _EvaluationTurn:
+    """A session's place in policy-evaluation order; ``release`` is idempotent."""
+
+    def __init__(
+        self, locks: weakref.WeakValueDictionary[str, asyncio.Lock], session_id: str
+    ) -> None:
+        self._locks = locks
+        self._session_id = session_id
+        self._lock: asyncio.Lock | None = None
+
+    async def acquire(self) -> None:
+        if not self._session_id:
+            return
+        lock = self._locks.get(self._session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[self._session_id] = lock
+        await lock.acquire()
+        self._lock = lock
+
+    def release(self) -> None:
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.release()
+
+
 def register_hooks_routes(
     router: APIRouter,
     *,
@@ -710,18 +736,16 @@ def register_hooks_routes(
         request: Request,
         session_id: str,
     ) -> Response:
-        if not session_id:
-            return await _evaluate_policy(request, session_id)
-        lock = policy_evaluation_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            policy_evaluation_locks[session_id] = lock
-        async with lock:
-            return await _evaluate_policy(request, session_id)
+        turn = _EvaluationTurn(policy_evaluation_locks, session_id)
+        try:
+            return await _evaluate_policy(request, session_id, turn)
+        finally:
+            turn.release()
 
     async def _evaluate_policy(
         request: Request,
         session_id: str,
+        turn: _EvaluationTurn,
     ) -> Response:
         """
         Generic policy evaluation endpoint (proto-compatible).
@@ -783,6 +807,9 @@ def register_hooks_routes(
                 "Policy evaluate body must be a JSON object.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # Order same-session evaluations from here (body parsed) to the label
+        # write; released before any approval hold.
+        await turn.acquire()
         event = payload.get("event")
         if not isinstance(event, dict):
             raise OmnigentError(
@@ -1057,6 +1084,7 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                turn.release()
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     engine = _build_engine()
                     result = await engine.evaluate(ctx, read_only=is_read_only)

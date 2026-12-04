@@ -389,6 +389,42 @@ async def test_policy_evaluations_preserve_arrival_order_when_load_pauses(
     assert writes == ["Read", "Read", "Search", "Search"]
 
 
+async def test_incomplete_body_does_not_block_same_session_evaluation(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+) -> None:
+    """A request whose body is still arriving must not stall a complete one."""
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    body_requested = asyncio.Event()
+    body_released = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        body_requested.set()
+        await body_released.wait()
+        return {"type": "http.request", "body": json.dumps(_tool_call_request("Read")).encode()}
+
+    endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", "").endswith("/sessions/{session_id}/policies/evaluate")
+    )
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/", "headers": [], "app": app}, receive
+    )
+    slow = asyncio.create_task(endpoint(request, session_id))
+    await body_requested.wait()
+    fast = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Search")
+        ),
+        timeout=5.0,
+    )
+    assert fast.status_code == 200
+    body_released.set()
+    assert (await slow).status_code == 200
+
+
 async def test_tool_call_allow_when_no_matching_policy(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -1044,6 +1080,39 @@ async def test_tool_call_ask_holds_gate_and_returns_allow_on_accept(
     resp = await evaluate
     assert resp.status_code == 200, resp.text
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
+
+
+async def test_parked_ask_does_not_block_later_same_session_evaluation(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Bash evaluation waiting on approval must not delay a Read in its session."""
+    _patch_default_policies(monkeypatch, f"{__name__}._ask_for_bash")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    await asyncio.sleep(0.05)
+    bash = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Bash")
+        )
+    )
+    elicitation_id = await drain
+
+    read = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+        ),
+        timeout=5.0,
+    )
+    assert read.json()["result"] == "POLICY_ACTION_ALLOW"
+    assert not bash.done()
+
+    await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+        json={"action": "accept"},
+    )
+    assert (await bash).json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 async def test_tool_call_ask_returns_deny_on_decline(

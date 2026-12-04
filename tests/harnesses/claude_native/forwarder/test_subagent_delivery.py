@@ -1330,6 +1330,78 @@ async def test_concurrent_subagent_502s_recover_without_phantom_completion(
 
 
 @pytest.mark.asyncio
+async def test_rejected_open_turn_item_fails_child_after_idle_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rejected tool call must not delay the child's failure for ten minutes."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    _seed_subagent_on_disk(
+        transcript_path=transcript_path,
+        subagent_id="rejected",
+        agent_type="Explore",
+        description="rejected tool call",
+        tool_use_id="toolu_parent",
+        transcript_records=[
+            {
+                "isSidechain": True,
+                "type": "assistant",
+                "uuid": "child-tool",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_child",
+                            "name": "Bash",
+                            "input": {"command": "true"},
+                        }
+                    ],
+                },
+            }
+        ],
+    )
+    statuses: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if isinstance(body, dict) and body.get("type") == "external_subagent_start":
+            return httpx.Response(200, json={"child_session_id": "conv_child"})
+        if isinstance(body, list) or body.get("type") == "external_conversation_item":
+            return httpx.Response(400, json={"error": "rejected"})
+        statuses.append(body)
+        return httpx.Response(202, json={})
+
+    now = [1000.0]
+    monkeypatch.setattr(forwarder.time, "time", lambda: now[0])
+    state = forwarder.SubagentForwardState(subagents={})
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        kwargs = {
+            "client": client,
+            "parent_session_id": "conv_parent",
+            "bridge_dir": bridge_dir,
+            "transcript_path": transcript_path,
+            "state": state,
+            "agent_name": "claude-native-ui",
+            "start_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+            "item_retry_tracker": forwarder._PostRetryTracker(
+                base_delay_s=0.0, max_permanent_attempts=1
+            ),
+            "status_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+        }
+        state = await forwarder._forward_available_subagents(**kwargs)
+        kwargs["state"] = state
+        now[0] += 6
+        await forwarder._forward_available_subagents(**kwargs)
+
+    assert any(body.get("data", {}).get("status") == "failed" for body in statuses), statuses
+
+
+@pytest.mark.asyncio
 async def test_subagent_item_drop_writes_dead_letter(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,

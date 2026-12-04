@@ -2597,7 +2597,9 @@ async def _forward_one_subagent(
 
     delivery_pending = any(item.item.source_id not in seen for item in pending)
     idle_threshold_s = (
-        _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S if new_entry.mid_turn else _SUBAGENT_IDLE_THRESHOLD_S
+        _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S
+        if new_entry.mid_turn and not new_entry.delivery_error
+        else _SUBAGENT_IDLE_THRESHOLD_S
     )
     desired_status: str | None = None
     if had_item:

@@ -1080,7 +1080,10 @@ async def test_recorder_failure_preserves_http_response_and_handler_error(
 ) -> None:
     from omnigent import perf_metrics
 
+    calls: list[tuple[object, ...]] = []
+
     def fail(*args: object) -> None:
+        calls.append(args)
         raise ValueError("recorder failure")
 
     monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
@@ -1095,6 +1098,7 @@ async def test_recorder_failure_preserves_http_response_and_handler_error(
     assert (await client.get("/health")).status_code == 200
     with pytest.raises(RuntimeError, match="handler failure"):
         await client.get("/metrics-test-error")
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio
@@ -1103,13 +1107,17 @@ async def test_recorder_failure_does_not_log_request_context(
 ) -> None:
     from omnigent import perf_metrics
 
+    calls: list[tuple[object, ...]] = []
+
     def fail(*args: object) -> None:
+        calls.append(args)
         raise ValueError("secret-message")
 
     monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
     monkeypatch.setattr(perf_metrics.metrics, "record", fail)
     with caplog.at_level(logging.DEBUG, logger="omnigent.perf_metrics"):
         await client.get("/v1/sessions/conv_synthetic_secret/events")
+    assert calls
     assert not [record for record in caplog.records if record.name == "omnigent.perf_metrics"]
 
 
@@ -1173,9 +1181,12 @@ def test_empty_reservoir_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["set", "reset"])
+@pytest.mark.parametrize("failure", ["set", "reset", "reset_lookup"])
 async def test_route_context_failure_does_not_change_health_response(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, failure: str
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A broken metrics context cannot turn a healthy response into an error."""
     from omnigent import perf_metrics
@@ -1188,10 +1199,17 @@ async def test_route_context_failure_does_not_change_health_response(
                 raise RuntimeError("set failed")
             return object()
 
-        def reset(self, token: object) -> None:
-            reset_calls.append(token)
-            if failure == "reset":
-                raise RuntimeError("reset failed")
+        @property
+        def reset(self):
+            if failure == "reset_lookup":
+                raise RuntimeError("secret reset lookup")
+
+            def reset(token: object) -> None:
+                reset_calls.append(token)
+                if failure == "reset":
+                    raise RuntimeError("reset failed")
+
+            return reset
 
         def get(self) -> None:
             return None
@@ -1200,4 +1218,5 @@ async def test_route_context_failure_does_not_change_health_response(
     monkeypatch.setattr(perf_metrics, "request_route", BrokenRouteContext())
     response = await client.get("/health")
     assert response.status_code == 200
-    assert len(reset_calls) == (0 if failure == "set" else 1)
+    assert len(reset_calls) == (1 if failure == "reset" else 0)
+    assert "secret reset lookup" not in caplog.text

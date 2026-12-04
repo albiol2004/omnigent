@@ -251,3 +251,29 @@ async def test_perf_tasks_stop_when_refresher_close_fails(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_lifespan_cancels_metrics_task_when_second_task_creation_fails(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    original_create_task = asyncio.create_task
+    created: list[asyncio.Task] = []
+
+    def create_task(coro, *args, **kwargs):
+        if coro.cr_code is perf_metrics.log_performance_summary.__code__:
+            coro.close()
+            raise RuntimeError("task creation failed")
+        task = original_create_task(coro, *args, **kwargs)
+        if coro.cr_code is perf_metrics.sample_event_loop_lag.__code__:
+            created.append(task)
+        return task
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(asyncio, "create_task", create_task)
+    with pytest.raises(RuntimeError, match="task creation failed"):
+        async with app.router.lifespan_context(app):
+            pass
+    assert len(created) == 1
+    assert created[0].done()

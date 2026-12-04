@@ -2927,16 +2927,20 @@ def create_app(
             if durable_native_inputs is not None
             else None
         )
-        perf_tasks = (
-            [
-                asyncio.create_task(perf_metrics.sample_event_loop_lag(perf_metrics.metrics)),
-                asyncio.create_task(perf_metrics.log_performance_summary(perf_metrics.metrics)),
-            ]
-            if perf_metrics.metrics.enabled
-            else []
-        )
+        perf_tasks: list[asyncio.Task] = []
         try:
             try:
+                if perf_metrics.metrics.enabled:
+                    perf_tasks.append(
+                        asyncio.create_task(
+                            perf_metrics.sample_event_loop_lag(perf_metrics.metrics)
+                        )
+                    )
+                    perf_tasks.append(
+                        asyncio.create_task(
+                            perf_metrics.log_performance_summary(perf_metrics.metrics)
+                        )
+                    )
                 with monitor_event_loop():
                     yield
             finally:
@@ -3770,19 +3774,7 @@ def create_app(
             else "<other>"
         )
         try:
-            route_token = None
-
-            def set_metrics_route() -> None:
-                nonlocal route_token
-                route_token = perf_metrics.request_route.set(f"{method} {audit_route}")
-
-            if perf_metrics.metrics.enabled:
-                perf_metrics.safely_record(set_metrics_route)
-            try:
-                response = await call_next(request)
-            finally:
-                if route_token is not None:
-                    perf_metrics.safely_record(perf_metrics.request_route.reset, route_token)
+            response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-Id"] = request_id
             return response
@@ -6870,6 +6862,33 @@ def create_app(
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
+
+    @app.middleware("http")
+    async def _bind_metrics_route(request: Request, call_next: _FastAPICallNext) -> Response:
+        route_token = None
+
+        def set_metrics_route() -> None:
+            nonlocal route_token
+            _, route, _ = _resolve_audit_route(request)
+            method = (
+                request.method
+                if request.method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+                else "<other>"
+            )
+            route_token = perf_metrics.request_route.set(f"{method} {route}")
+
+        if perf_metrics.metrics.enabled:
+            perf_metrics.safely_record(set_metrics_route)
+        try:
+            return await call_next(request)
+        finally:
+            if route_token is not None:
+
+                def reset_metrics_route() -> None:
+                    perf_metrics.request_route.reset(route_token)
+
+                perf_metrics.safely_record(reset_metrics_route)
+
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.

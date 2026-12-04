@@ -1072,3 +1072,60 @@ async def test_baseline_summary_logs_only_recorded_aggregates(
         await log_performance_summary(metrics, sleep=sleep)
     assert "POST /v1/events" in caplog.text
     assert "payload" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_recorder_failure_preserves_http_response_and_handler_error(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    def fail(*args: object) -> None:
+        raise ValueError("recorder failure")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+
+    @app.get("/metrics-test-error")
+    async def broken() -> None:
+        raise RuntimeError("handler failure")
+
+    # Ahead of the web UI catch-all.
+    app.router.routes.insert(0, app.router.routes.pop())
+    assert (await client.get("/health")).status_code == 200
+    with pytest.raises(RuntimeError, match="handler failure"):
+        await client.get("/metrics-test-error")
+
+
+@pytest.mark.asyncio
+async def test_disabled_recorder_is_not_called(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", False)
+
+    def fail(*args: object) -> None:
+        raise AssertionError("disabled recorder called")
+
+    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+    assert (await client.get("/health")).status_code == 200
+
+
+def test_metric_key_cardinality_is_bounded() -> None:
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    tracker = PerformanceMetrics(enabled=True)
+    for number in range(2500):
+        tracker.record("db_commit", f"operation-{number}", 1.0)
+    keys = tracker.snapshot()["db_commit"]
+    assert len(keys) <= 257
+    assert keys["<other>"]["count"] > 0
+    assert "operation-2499" not in keys
+
+
+def test_empty_reservoir_is_rejected() -> None:
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    with pytest.raises(ValueError):
+        PerformanceMetrics(reservoir_size=0)

@@ -188,33 +188,33 @@ def read_live_command(
             start = 0 if reset else offset
             data = os.pread(fd, max_bytes, start)
             decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            decoder.decode(data, final=False)
-            if data and len(decoder.getstate()[0]) == len(data):
-                # Only extend a window consisting solely of a partial first character.
-                data += os.pread(fd, 3, start + len(data))
+            text = decoder.decode(data, final=False)
+            if decoder.getstate()[0] and start + len(data) < info.st_size:
+                for byte in os.pread(fd, 3, start + len(data)):
+                    state = decoder.getstate()
+                    decoded = decoder.decode(bytes([byte]), final=False)
+                    if len(decoded) > 1:
+                        decoder.setstate(state)
+                        text += decoder.decode(b"", final=True)
+                        break
+                    data += bytes([byte])
+                    text += decoded
+                    if not decoder.getstate()[0]:
+                        break
+            suffix = decoder.getstate()[0]
+            if suffix and start + len(data) == info.st_size:
+                probe = codecs.getincrementaldecoder("utf-8")("strict")
+                try:
+                    probe.decode(suffix + b"\x80" * 3, final=False)
+                except UnicodeDecodeError as exc:
+                    if exc.start < len(suffix):
+                        text += decoder.decode(b"", final=True)
+                        suffix = b""
         finally:
             os.close(fd)
     except OSError:
         return result
-    # Decode the requested byte window without aligning its starting offset.
-    window = data[:max_bytes]
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    text = decoder.decode(window, final=False)
-    suffix = decoder.getstate()[0]
-    consumed = len(window) - len(suffix)
-    if suffix and consumed == 0 and len(data) > max_bytes:
-        # Look ahead to distinguish an invalid sequence from a split character.
-        for end in range(max_bytes + 1, min(len(data), 4) + 1):
-            candidate = data[:end]
-            try:
-                decoded = candidate.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
-                if exc.reason == "unexpected end of data":
-                    continue
-                text, consumed = "\ufffd", exc.end
-                break
-            text, consumed = decoded, end
-            break
+    consumed = len(data) - len(suffix)
     end = start + consumed
     result.update(
         running=True,

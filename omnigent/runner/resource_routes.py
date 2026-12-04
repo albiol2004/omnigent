@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import os
+import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from pathlib import Path
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
 _logger = logging.getLogger("omnigent.runner.app")
+_live_identity_clock = time.monotonic
 
 
 class _EnsureCommentRelayStartedFn(Protocol):
@@ -823,6 +825,7 @@ def register_resource_routes(
         )
 
     live_identity: dict[str, tuple[int, str]] = {}
+    live_session_ids: dict[str, tuple[int, int, str, str, float, str]] = {}
     live_inflight: dict[tuple[str, int, int], asyncio.Task[dict[str, Any]]] = {}
 
     @app.get("/v1/sessions/{session_id}/terminal-command/live")
@@ -839,10 +842,11 @@ def register_resource_routes(
                 raise HTTPException(status_code=422, detail=f"{name} must be an integer")
         from omnigent.harnesses.claude_native.bridge import (
             bridge_dir_for_bridge_id,
+            read_active_session_id,
+            read_claude_resume_copy,
             read_claude_session_id,
         )
         from omnigent.runner.live_terminal_command import _start_time, read_live_command
-        from omnigent.runner.native.orchestration import _SESSION_METADATA_PARAMS
 
         empty: dict[str, Any] = {
             "supported": False,
@@ -865,81 +869,81 @@ def register_resource_routes(
         key = (session_id, offset, max_bytes)
 
         async def read() -> dict[str, Any]:
-            try:
-                response = await server_client.get(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    params=_SESSION_METADATA_PARAMS,
-                    timeout=5.0,
-                )
-                snapshot = response.json() if response.status_code == 200 else None
-            except (httpx.HTTPError, ValueError):
-                return empty
-            session_uuid = (
-                snapshot.get("external_session_id") if isinstance(snapshot, dict) else None
-            )
-            if not isinstance(session_uuid, str) or not session_uuid:
-                return empty
             cached = live_identity.get(session_id)
 
-            def probe(
-                identity: tuple[int, str] | None,
-            ) -> tuple[int | None, int | None, str | None, dict[str, Any] | None]:
+            def probe() -> tuple[int | None, int | None]:
                 pane_pid = instance.pane_pid_sync(timeout=1.0)
                 try:
                     pane_start = _start_time(pane_pid) if pane_pid is not None else None
                 except (OSError, ValueError, IndexError):
                     pane_start = None
-                if (
-                    pane_pid is None
-                    or pane_start is None
-                    or identity is None
-                    or identity[0] != pane_pid
-                ):
-                    return pane_pid, pane_start, None, None
-                claude_id = read_claude_session_id(bridge_dir_for_bridge_id(identity[1]))
-                if claude_id is None or claude_id != session_uuid:
-                    return pane_pid, pane_start, claude_id, empty
-                return (
-                    pane_pid,
-                    pane_start,
-                    claude_id,
-                    read_live_command(pane_pid, claude_id, offset, max_bytes, pane_start),
-                )
+                return pane_pid, pane_start
 
-            pane_pid, pane_start, claude_id, result = await asyncio.to_thread(probe, cached)
+            pane_pid, pane_start = await asyncio.to_thread(probe)
             if pane_pid is None or pane_start is None:
                 live_identity.pop(session_id, None)
+                live_session_ids.pop(session_id, None)
                 return empty
-            bridge_id = cached[1] if cached else None
-            if result is None:
+            bridge_id = cached[1] if cached and cached[0] == pane_pid else None
+            if bridge_id is None:
                 live_identity.pop(session_id, None)
                 bridge_id = await _claude_native_bridge_id_for_session(
                     server_client=server_client, session_id=session_id
                 )
+            bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+            claude_id = await asyncio.to_thread(read_claude_session_id, bridge_dir)
+            if bridge_id != session_id:
+                live_identity[session_id] = (pane_pid, bridge_id)
+            if not claude_id:
+                live_session_ids.pop(session_id, None)
+                return empty
+            identity = (pane_pid, pane_start, bridge_id, claude_id)
+            session_cache = live_session_ids.get(session_id)
+            now = _live_identity_clock()
+            if (
+                session_cache is not None
+                and session_cache[:4] == identity
+                and now < session_cache[4]
+            ):
+                session_uuid = session_cache[5]
+            else:
+                live_session_ids.pop(session_id, None)
+                try:
+                    response = await server_client.get(
+                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
+                        timeout=5.0,
+                    )
+                    session_uuid = (
+                        response.headers.get("x-omnigent-external-session-id")
+                        if response.status_code == 200
+                        else None
+                    )
+                except httpx.HTTPError:
+                    return empty
+                if not session_uuid:
+                    return empty
+                session_uuid = urllib.parse.unquote(session_uuid)
+                live_session_ids[session_id] = (*identity, now + 10.0, session_uuid)
 
-            assert bridge_id is not None
-
-            def resolve_and_read() -> tuple[str | None, dict[str, Any]]:
-                claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
-                if bridge_id != session_id:
-                    live_identity[session_id] = (pane_pid, bridge_id)
-                if claude_id is None or claude_id != session_uuid:
-                    return claude_id, empty
-                return claude_id, read_live_command(
-                    pane_pid, claude_id, offset, max_bytes, pane_start
-                )
-
-            if result is None:
-                claude_id, result = await asyncio.to_thread(resolve_and_read)
-            current_uuid = await asyncio.to_thread(
-                read_claude_session_id, bridge_dir_for_bridge_id(bridge_id)
+            if claude_id != session_uuid:
+                resume = await asyncio.to_thread(read_claude_resume_copy, bridge_dir)
+                active = await asyncio.to_thread(read_active_session_id, bridge_dir)
+                if resume != (session_id, claude_id) or active != session_id:
+                    return empty
+            result = await asyncio.to_thread(
+                read_live_command, pane_pid, claude_id, offset, max_bytes, pane_start
             )
+            current_uuid = await asyncio.to_thread(read_claude_session_id, bridge_dir)
             if (
                 registry.get(session_id, "claude", "main") is not instance
                 or current_uuid != claude_id
-                or current_uuid != session_uuid
+                or (
+                    claude_id != session_uuid
+                    and await asyncio.to_thread(read_active_session_id, bridge_dir) != session_id
+                )
             ):
                 live_identity.pop(session_id, None)
+                live_session_ids.pop(session_id, None)
                 return empty
             return result
 

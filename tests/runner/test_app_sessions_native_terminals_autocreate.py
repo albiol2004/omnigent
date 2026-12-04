@@ -3632,6 +3632,9 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
     resume_index = launched_args.index("--resume")
     assert launched_args[resume_index + 1] == copy_session_id
     assert session_external_id not in launched_args
+    assert claude_native_bridge.read_claude_resume_copy(
+        bridge_dir_for_bridge_id("5cdbea97a2fb0c659bc09605401e2bb2")
+    ) == ("5cdbea97a2fb0c659bc09605401e2bb2", copy_session_id)
 
 
 @pytest.mark.asyncio

@@ -5477,6 +5477,10 @@ async def _prepare_claude_terminal(
             startup_progress=startup_progress,
         )
         reset_transcript_forward_state(bridge_dir)
+        if len(cold_resume_args) == 2 and cold_resume_args[0] == "--resume":
+            from omnigent.harnesses.claude_native.bridge import write_claude_resume_copy
+
+            write_claude_resume_copy(bridge_dir, session_id, cold_resume_args[1])
         _mark_startup_step(
             startup_profiler,
             "transcript forward state reset",

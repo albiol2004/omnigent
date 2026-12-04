@@ -8,6 +8,7 @@ import dataclasses
 import json
 import secrets
 import time
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -1766,6 +1767,10 @@ def register_core_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if conv.external_session_id:
+            response.headers["X-Omnigent-External-Session-Id"] = urllib.parse.quote(
+                conv.external_session_id, safe=""
+            )
         return SessionLabelsResponse(
             id=conv.id,
             # Collapse per-user pin keys for this caller (never leak another

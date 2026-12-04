@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import stat
 from pathlib import Path
@@ -9,20 +10,38 @@ from typing import Any
 from uuid import UUID
 
 
-def _children(pid: int, budget: int) -> list[int]:
-    children: set[int] = set()
+class _ReadBudget:
+    def __init__(self) -> None:
+        self.remaining = 512
+
+    def take(self) -> None:
+        if self.remaining <= 0:
+            raise StopIteration
+        self.remaining -= 1
+
+
+def _children(pid: int, budget: _ReadBudget):
+    seen: set[int] = set()
     try:
+        budget.take()
         for task in Path(f"/proc/{pid}/task").iterdir():
             try:
+                budget.take()
                 for child in (task / "children").read_text().split():
-                    children.add(int(child))
-                    if len(children) >= budget:
-                        return list(children)
+                    child_pid = int(child)
+                    if child_pid not in seen:
+                        seen.add(child_pid)
+                        if len(seen) > 256:
+                            return
+                        try:
+                            budget.take()
+                            yield child_pid, _start_time(child_pid)
+                        except (OSError, ValueError, IndexError):
+                            continue
             except (OSError, ValueError):
                 continue
-    except OSError:
-        pass
-    return list(children)
+    except (OSError, StopIteration):
+        return
 
 
 def _argv(pid: int) -> list[str]:
@@ -42,14 +61,20 @@ def _start_time(pid: int) -> int:
     return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
 
 
-def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
+def _find_output(
+    pane_pid: int, session_uuid: str, pane_start: int | None = None
+) -> tuple[str, int] | None:
     """Open the newest matching shell descriptor within a bounded process tree."""
     try:
         UUID(session_uuid)
     except ValueError:
         return None
+    budget = _ReadBudget()
     try:
-        pending = [(pane_pid, 0, _start_time(pane_pid))]
+        budget.take()  # The pane identity read also counts when captured by the caller.
+        if pane_start is None:
+            pane_start = _start_time(pane_pid)
+        pending = [(pane_pid, 0, pane_start)]
     except (OSError, ValueError, IndexError):
         return None
     seen: set[int] = set()
@@ -60,17 +85,22 @@ def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
             continue
         seen.add(pid)
         try:
+            budget.take()
             if _start_time(pid) != visited_start:
                 continue
             if depth < 8:
-                budget = 256 - len(seen) - len(pending)
-                for child in _children(pid, budget) if budget > 0 else []:
-                    try:
-                        pending.append((child, depth + 1, _start_time(child)))
-                    except (OSError, ValueError, IndexError):
-                        continue
+                for child, child_start in _children(pid, budget):
+                    if len(seen) + len(pending) >= 256:
+                        break
+                    pending.append((child, depth + 1, child_start))
         except (OSError, ValueError, IndexError):
             continue
+        except StopIteration:
+            break
+        try:
+            budget.take()
+        except StopIteration:
+            break
         argv = _argv(pid)
         if (
             len(argv) < 2
@@ -81,9 +111,11 @@ def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
         proc_fd = f"/proc/{pid}/fd/1"
         fd = None
         try:
+            budget.take()
             start = _start_time(pid)
             if start != visited_start:
                 continue
+            budget.take()
             link1 = os.readlink(proc_fd)
             path = Path(link1)
             relative = path.relative_to(Path(f"/tmp/claude-{os.getuid()}"))
@@ -95,10 +127,14 @@ def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
                 or path.name == ".output"
             ):
                 continue
+            budget.take()
             fd = os.open(proc_fd, os.O_RDONLY | os.O_NONBLOCK)
             opened = os.fstat(fd)
+            budget.take()
             link2 = os.readlink(proc_fd)
+            budget.take()
             after = os.stat(proc_fd)
+            budget.take()
             if (
                 not stat.S_ISREG(opened.st_mode)
                 # A same-uid process could flip A to B to A between these checks;
@@ -112,6 +148,8 @@ def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
             fd = None
         except (OSError, ValueError, IndexError):
             continue
+        except StopIteration:
+            break
         finally:
             if fd is not None:
                 os.close(fd)
@@ -125,7 +163,7 @@ def _find_output(pane_pid: int, session_uuid: str) -> tuple[str, int] | None:
 
 
 def read_live_command(
-    pane_pid: int, session_uuid: str, offset: int, max_bytes: int
+    pane_pid: int, session_uuid: str, offset: int, max_bytes: int, pane_start: int | None = None
 ) -> dict[str, Any]:
     """Read one bounded chunk, leaving an incomplete UTF-8 suffix for the next poll."""
     result: dict[str, Any] = {
@@ -137,7 +175,7 @@ def read_live_command(
         "truncated": False,
         "reset": False,
     }
-    found = _find_output(pane_pid, session_uuid)
+    found = _find_output(pane_pid, session_uuid, pane_start)
     if found is None:
         return result
     command_id, fd = found
@@ -148,54 +186,34 @@ def read_live_command(
                 return result
             reset = offset > info.st_size
             start = 0 if reset else offset
-            data = os.pread(fd, max_bytes + 3, start)
+            data = os.pread(fd, max_bytes, start)
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            decoder.decode(data, final=False)
+            if data and len(decoder.getstate()[0]) == len(data):
+                # Only extend a window consisting solely of a partial first character.
+                data += os.pread(fd, 3, start + len(data))
         finally:
             os.close(fd)
     except OSError:
         return result
-    skip = 0
-    if start > 0:
-        while skip < min(4, len(data)) and data[skip] & 0xC0 == 0x80:
-            skip += 1
-        if skip > 3:
-            skip = 0
-    start += skip
-    data = data[skip:]
-    text_parts: list[str] = []
-    consumed = 0
-    while consumed < len(data):
-        first = data[consumed]
-        width = (
-            1
-            if first < 0x80
-            else 2
-            if 0xC2 <= first <= 0xDF
-            else 3
-            if 0xE0 <= first <= 0xEF
-            else 4
-            if 0xF0 <= first <= 0xF4
-            else 1
-        )
-        chunk = data[consumed : consumed + width]
-        if len(chunk) < width:
-            try:
-                chunk.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
-                if exc.reason == "unexpected end of data":
+    # Decode the requested byte window without aligning its starting offset.
+    window = data[:max_bytes]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text = decoder.decode(window, final=False)
+    suffix = decoder.getstate()[0]
+    consumed = len(window) - len(suffix)
+    if suffix and consumed == 0 and len(data) > max_bytes:
+        # A first character wider than the budget is a deliberate soft cap.
+        for end in range(max_bytes + 1, min(len(data), 4) + 1):
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            candidate = decoder.decode(data[:end], final=False)
+            if not decoder.getstate()[0]:
+                try:
+                    data[:end].decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
                     break
-            width = 1
-        try:
-            character = data[consumed : consumed + width].decode("utf-8")
-        except UnicodeDecodeError:
-            width = 1
-            character = "\ufffd"
-        if consumed + width > max_bytes and text_parts:
-            break
-        text_parts.append(character)
-        consumed += width
-        if consumed >= max_bytes:
-            break
-    text = "".join(text_parts)
+                text, consumed = candidate, end
+                break
     end = start + consumed
     result.update(
         running=True,

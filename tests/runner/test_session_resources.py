@@ -3347,6 +3347,7 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
 
     session_uuid = str(uuid.uuid4())
     instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
     instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     _seed_registry(registry, "conv_live", [instance])
@@ -3366,7 +3367,9 @@ async def test_live_command_uses_claude_pane_and_bridge_identity(
     monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
     calls: list[tuple[int, str, int, int]] = []
 
-    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+    def read(
+        pid: int, native_id: str, offset: int, max_bytes: int, pane_start: int
+    ) -> dict[str, Any]:
         calls.append((pid, native_id, offset, max_bytes))
         return {
             "supported": True,
@@ -3401,32 +3404,58 @@ async def test_live_command_rejects_fractional_bounds(client: httpx.AsyncClient)
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("reused", [False, True])
 def test_live_command_rejects_reused_process_identity(
-    live_proc_output: tuple[Path, str], monkeypatch: pytest.MonkeyPatch, reused: bool
+    live_proc_output: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.runner.live_terminal_command import read_live_command
 
     output, session_uuid = live_proc_output
-    output.write_bytes("a€z".encode())
-    real_read_text = Path.read_text
-    reads = 0
+    output.write_bytes(b"secret")
+    real_read_text, real_iterdir = Path.read_text, Path.iterdir
+    reused = False
+
+    def iterdir(path: Path) -> Any:
+        if str(path) == "/proc/12345/task":
+            return iter([path / "1", path / "2"])
+        return real_iterdir(path)
 
     def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
-        nonlocal reads
-        result = real_read_text(path, *args, **kwargs)
-        if str(path) == "/proc/12345/stat":
-            reads += 1
-            if reused and reads > 1:
-                return result.rsplit(" ", 1)[0] + " 43"
-        return result
+        nonlocal reused
+        if str(path) == "/proc/12345/task/1/children":
+            return "12346"
+        if str(path) == "/proc/12345/task/2/children":
+            reused = True
+            return ""
+        if str(path) == "/proc/12346/stat":
+            return "12346 (bash) " + " ".join(["0"] * 19 + ["43" if reused else "42"])
+        return real_read_text(path, *args, **kwargs)
 
+    monkeypatch.setattr(Path, "iterdir", iterdir)
     monkeypatch.setattr(Path, "read_text", read_text)
-    result = read_live_command(12345, session_uuid, 2, 1)
-    if reused:
-        assert not result["running"]
-    else:
-        assert (result["text"], result["offset"]) == ("z", 5)
+    # The pane itself is not a shell; only the child could produce output.
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda path: b"bash\0-c\0command\0" if str(path) == "/proc/12346/cmdline" else b"",
+    )
+    real_readlink = os.readlink
+    monkeypatch.setattr(
+        os,
+        "readlink",
+        lambda path, *a, **k: real_readlink(str(path).replace("12346", "12345"), *a, **k),
+    )
+    real_open, real_stat = os.open, os.stat
+    monkeypatch.setattr(
+        os,
+        "open",
+        lambda path, flags, *a, **k: real_open(
+            str(path).replace("12346", "12345"), flags, *a, **k
+        ),
+    )
+    monkeypatch.setattr(
+        os, "stat", lambda path, *a, **k: real_stat(str(path).replace("12346", "12345"), *a, **k)
+    )
+    assert not read_live_command(12345, session_uuid, 0, 10)["running"]
 
 
 @pytest.mark.asyncio
@@ -3438,7 +3467,10 @@ async def test_live_command_concurrent_polls_share_read(
     from omnigent.runner import live_terminal_command as live
     from omnigent.runner import resource_routes
 
+    live_terminal_command = live
+
     instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
     instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     _seed_registry(registry, "conv_live", [instance])
@@ -3457,7 +3489,9 @@ async def test_live_command_concurrent_polls_share_read(
     async def bridge_id(**kwargs: Any) -> str:
         return "bridge-live"
 
-    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+    def read(
+        pid: int, native_id: str, offset: int, max_bytes: int, pane_start: int
+    ) -> dict[str, Any]:
         calls.append(pid)
         entered.set()
         release.wait()
@@ -3472,7 +3506,7 @@ async def test_live_command_concurrent_polls_share_read(
         }
 
     monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
-    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: str(uuid.uuid4()))
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: str(uuid.UUID(int=1)))
     monkeypatch.setattr(live, "read_live_command", read)
     app = create_runner_app(
         terminal_registry=registry,
@@ -3571,7 +3605,7 @@ def test_live_command_long_continuation_run_is_not_discarded(
     monkeypatch.setattr(os, "pread", pread)
     result = read_live_command(12345, session_uuid, 1, 1)
     assert result["text"] == "\ufffd"
-    assert calls == [4]
+    assert calls == [1]
 
 
 def test_live_command_changed_descriptor_link_is_rejected(
@@ -3607,6 +3641,7 @@ async def test_live_command_refreshes_uuid_for_same_pane(
 
     session_uuid = str(uuid.uuid4())
     instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
     instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     _seed_registry(registry, "conv_live", [instance])
@@ -3623,11 +3658,13 @@ async def test_live_command_refreshes_uuid_for_same_pane(
         return "bridge-live"
 
     monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
-    uuids = [session_uuid, str(uuid.uuid4())]
+    uuids = [session_uuid, session_uuid, str(uuid.uuid4()), str(uuid.uuid4())]
     monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: uuids.pop(0))
     calls: list[tuple[int, str, int, int]] = []
 
-    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+    def read(
+        pid: int, native_id: str, offset: int, max_bytes: int, pane_start: int
+    ) -> dict[str, Any]:
         calls.append((pid, native_id, offset, max_bytes))
         return {
             "supported": True,
@@ -3694,6 +3731,7 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
 
     session_uuid = str(uuid.uuid4())
     instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
     instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
     registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
     _seed_registry(registry, "conv_live", [instance])
@@ -3721,7 +3759,9 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
     monkeypatch.setattr(bridge, "read_claude_session_id", read_uuid)
     calls: list[tuple[int, str, int, int]] = []
 
-    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+    def read(
+        pid: int, native_id: str, offset: int, max_bytes: int, pane_start: int
+    ) -> dict[str, Any]:
         calls.append((pid, native_id, offset, max_bytes))
         return {
             "supported": True,
@@ -3747,8 +3787,8 @@ async def test_live_command_retries_bridge_lookup_after_fallback(
         await client.get(path)
     assert response.status_code == 200
     assert response.json()["supported"] and not response.json()["running"]
-    assert len(bridge_paths) == 2
-    assert bridge_paths[0] != bridge_paths[1]
+    assert len(bridge_paths) == 4
+    assert bridge_paths[0] != bridge_paths[2]
 
 
 @pytest.mark.asyncio
@@ -3780,7 +3820,9 @@ async def test_live_command_dead_retained_pane_is_unsupported(
     monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
     calls: list[tuple[int, str, int, int]] = []
 
-    def read(pid: int, native_id: str, offset: int, max_bytes: int) -> dict[str, Any]:
+    def read(
+        pid: int, native_id: str, offset: int, max_bytes: int, pane_start: int
+    ) -> dict[str, Any]:
         calls.append((pid, native_id, offset, max_bytes))
         return {
             "supported": True,
@@ -3807,3 +3849,223 @@ async def test_live_command_dead_retained_pane_is_unsupported(
     assert response.status_code == 200
     assert not response.json()["supported"]
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "offset", "expected"),
+    [
+        (b"a\x80z", 1, "\ufffdz"),
+        (b"\xe2\x82Z", 0, "\ufffdZ"),
+    ],
+)
+def test_live_command_decodes_invalid_utf8_at_requested_offset(
+    live_proc_output: tuple[Path, str], payload: bytes, offset: int, expected: str
+) -> None:
+    from omnigent.runner.live_terminal_command import read_live_command
+
+    output, session_uuid = live_proc_output
+    output.write_bytes(payload)
+    assert read_live_command(12345, session_uuid, offset, 10)["text"] == expected
+
+
+def test_live_command_bounds_thread_proc_reads(
+    live_proc_output: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.live_terminal_command import read_live_command
+
+    _, session_uuid = live_proc_output
+    real_iterdir, real_read_text = Path.iterdir, Path.read_text
+    reads = 0
+
+    def iterdir(path: Path) -> Any:
+        if str(path) == "/proc/12345/task":
+            return (path / str(number) for number in range(5000))
+        return real_iterdir(path)
+
+    def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal reads
+        if str(path).startswith("/proc/12345/task/"):
+            reads += 1
+            return ""
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    read_live_command(12345, session_uuid, 0, 10)
+    assert reads <= 512
+
+
+@pytest.mark.asyncio
+async def test_live_command_discards_output_after_terminal_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import live_terminal_command, resource_routes
+
+    instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
+    instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
+    registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    _seed_registry(registry, "conv_live", [instance])
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
+        return spec
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def bridge_id(**kwargs: Any) -> str:
+        entered.set()
+        await release.wait()
+        return "bridge-live"
+
+    monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: str(uuid.UUID(int=1)))
+    monkeypatch.setattr(
+        live_terminal_command,
+        "read_live_command",
+        lambda *args, **kwargs: {
+            "supported": True,
+            "running": True,
+            "command_id": "cmd",
+            "offset": 6,
+            "text": "secret",
+            "truncated": False,
+            "reset": False,
+        },
+    )
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=_SwitchableServerClient(str(tmp_path)),
+        spec_resolver=resolve_spec,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        pending = asyncio.create_task(client.get("/v1/sessions/conv_live/terminal-command/live"))
+        await entered.wait()
+        assert registry.transfer("conv_live", "conv_new", "claude", "main")
+        release.set()
+        response = await pending
+    assert not response.json()["supported"]
+    assert response.json()["text"] == ""
+
+
+@pytest.mark.asyncio
+async def test_live_command_rejects_reused_pane_during_bridge_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_proc_output: tuple[Path, str]
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import resource_routes
+
+    output, session_uuid = live_proc_output
+    output.write_bytes(b"secret")
+    instance = _make_instance("claude", "main", tmp_path)
+    instance.pane_pid_sync = lambda **kwargs: 12345  # type: ignore[method-assign]
+    registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    _seed_registry(registry, "conv_live", [instance])
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
+        return spec
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def bridge_id(**kwargs: Any) -> str:
+        entered.set()
+        await release.wait()
+        return "bridge-live"
+
+    monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: session_uuid)
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=_SwitchableServerClient(str(tmp_path)),
+        spec_resolver=resolve_spec,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        pending = asyncio.create_task(client.get("/v1/sessions/conv_live/terminal-command/live"))
+        await entered.wait()
+        real_read_text = Path.read_text
+
+        def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            value = real_read_text(path, *args, **kwargs)
+            if str(path) == "/proc/12345/stat":
+                return value.rsplit(" ", 1)[0] + " 43"
+            return value
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        release.set()
+        response = await pending
+    assert not response.json()["running"]
+    assert response.json()["text"] == ""
+
+
+@pytest.mark.asyncio
+async def test_live_command_discards_output_after_uuid_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import live_terminal_command, resource_routes
+
+    instance = _make_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(live_terminal_command, "_start_time", lambda pid: 42)
+    instance.pane_pid_sync = lambda **kwargs: 10  # type: ignore[method-assign]
+    registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    _seed_registry(registry, "conv_live", [instance])
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None) -> AgentSpec:
+        return spec
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def bridge_id(**kwargs: Any) -> str:
+        entered.set()
+        await release.wait()
+        return "bridge-live"
+
+    monkeypatch.setattr(resource_routes, "_claude_native_bridge_id_for_session", bridge_id)
+    identifiers = iter([str(uuid.UUID(int=1)), str(uuid.UUID(int=2))])
+    monkeypatch.setattr(bridge, "read_claude_session_id", lambda _: next(identifiers))
+    monkeypatch.setattr(
+        live_terminal_command,
+        "read_live_command",
+        lambda *args, **kwargs: {
+            "supported": True,
+            "running": True,
+            "command_id": "cmd",
+            "offset": 6,
+            "text": "secret",
+            "truncated": False,
+            "reset": False,
+        },
+    )
+    app = create_runner_app(
+        terminal_registry=registry,
+        server_client=_SwitchableServerClient(str(tmp_path)),
+        spec_resolver=resolve_spec,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        pending = asyncio.create_task(client.get("/v1/sessions/conv_live/terminal-command/live"))
+        await entered.wait()
+        release.set()
+        response = await pending
+    assert not response.json()["supported"]
+    assert response.json()["text"] == ""

@@ -13090,3 +13090,28 @@ async def test_live_terminal_command_host_without_runner_is_unsupported(
         response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
     assert response.status_code == 200
     assert response.json()["supported"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_hung_runner_times_out(
+    runner_globals_reset: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connected runner that never sends headers must not hang the route."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    class HungRunner(_FakeRunnerClient):
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(routes_resources, "_LIVE_COMMAND_TIMEOUT_SECONDS", 0.001, raising=False)
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+    set_runner_router(_FakeRunnerRouter(HungRunner()))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 503

@@ -151,6 +151,8 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
 from omnigent.terminals.shell_inspection import ShellInspection
 
+_LIVE_COMMAND_TIMEOUT_SECONDS = 5.0
+
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
 
@@ -1689,13 +1691,18 @@ def register_resources_routes(
                 "reset": False,
             }
         try:
-            return await _proxy_get_to_runner(
-                session_id,
-                f"/v1/sessions/{session_id}/terminal-command/live",
-                conv,
-                params={"offset": str(offset), "max_bytes": str(max_bytes)},
-                unsupported_endpoint_message="Runner does not support live terminal output",
+            return await asyncio.wait_for(
+                _proxy_get_to_runner(
+                    session_id,
+                    f"/v1/sessions/{session_id}/terminal-command/live",
+                    conv,
+                    params={"offset": str(offset), "max_bytes": str(max_bytes)},
+                    unsupported_endpoint_message="Runner does not support live terminal output",
+                ),
+                timeout=_LIVE_COMMAND_TIMEOUT_SECONDS,
             )
+        except TimeoutError as exc:
+            raise HTTPException(status_code=503, detail="runner unavailable") from exc
         except HTTPException as exc:
             if exc.status_code == 502:
                 raise HTTPException(status_code=503, detail="runner unavailable") from exc

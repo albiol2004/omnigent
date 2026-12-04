@@ -1040,6 +1040,7 @@ def register_resource_routes(
             read_claude_session_id,
         )
         from omnigent.runner.live_terminal_command import _start_time, read_live_command
+        from omnigent.runner.native.orchestration import _SESSION_METADATA_PARAMS
 
         empty: dict[str, Any] = {
             "supported": False,
@@ -1062,6 +1063,20 @@ def register_resource_routes(
         key = (session_id, offset, max_bytes)
 
         async def read() -> dict[str, Any]:
+            try:
+                response = await server_client.get(
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                    params=_SESSION_METADATA_PARAMS,
+                    timeout=5.0,
+                )
+                snapshot = response.json() if response.status_code == 200 else None
+            except (httpx.HTTPError, ValueError):
+                return empty
+            session_uuid = (
+                snapshot.get("external_session_id") if isinstance(snapshot, dict) else None
+            )
+            if not isinstance(session_uuid, str) or not session_uuid:
+                return empty
             cached = live_identity.get(session_id)
 
             def probe(
@@ -1080,8 +1095,8 @@ def register_resource_routes(
                 ):
                     return pane_pid, pane_start, None, None
                 claude_id = read_claude_session_id(bridge_dir_for_bridge_id(identity[1]))
-                if not claude_id:
-                    return pane_pid, pane_start, None, {**empty, "supported": True}
+                if claude_id is None or claude_id != session_uuid:
+                    return pane_pid, pane_start, claude_id, empty
                 return (
                     pane_pid,
                     pane_start,
@@ -1106,8 +1121,8 @@ def register_resource_routes(
                 claude_id = read_claude_session_id(bridge_dir_for_bridge_id(bridge_id))
                 if bridge_id != session_id:
                     live_identity[session_id] = (pane_pid, bridge_id)
-                if not claude_id:
-                    return None, {**empty, "supported": True}
+                if claude_id is None or claude_id != session_uuid:
+                    return claude_id, empty
                 return claude_id, read_live_command(
                     pane_pid, claude_id, offset, max_bytes, pane_start
                 )
@@ -1120,6 +1135,7 @@ def register_resource_routes(
             if (
                 registry.get(session_id, "claude", "main") is not instance
                 or current_uuid != claude_id
+                or current_uuid != session_uuid
             ):
                 live_identity.pop(session_id, None)
                 return empty

@@ -12,7 +12,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -1299,6 +1299,32 @@ async def _forward_claude_diagnostics(
 
 
 _forwarder_wakes: dict[str, asyncio.Event] = {}
+_forwarder_turns: dict[str, dict[object, float]] = {}
+_FORWARDER_TURN_MAX_S = 15 * 60
+
+
+@contextlib.contextmanager
+def active_forwarder_turn(session_id: str) -> Iterator[None]:
+    """Keep the forwarder responsive while a runner turn is in flight."""
+    token = object()
+    turns = _forwarder_turns.setdefault(session_id, {})
+    turns[token] = time.monotonic()
+    wake_forwarder(session_id)
+    try:
+        yield
+    finally:
+        turns.pop(token, None)
+        if not turns and _forwarder_turns.get(session_id) is turns:
+            _forwarder_turns.pop(session_id)
+
+
+def forwarder_turn_active(session_id: str) -> bool:
+    """Return whether an unexpired turn lease exists for the session."""
+    now = time.monotonic()
+    return any(
+        now - started < _FORWARDER_TURN_MAX_S
+        for started in _forwarder_turns.get(session_id, {}).values()
+    )
 
 
 def wake_forwarder(session_id: str) -> None:
@@ -1429,8 +1455,10 @@ async def forward_claude_transcript_to_session(
     subagent_timeout = httpx.Timeout(_SUBAGENT_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
 
+    current_session_id = read_active_session_id(bridge_dir) or session_id
+    registered_session_id = current_session_id
     async with (
-        _register_forwarder_wake(session_id) as wake_event,
+        _register_forwarder_wake(registered_session_id) as wake_event,
         _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostic_health,
         open_server_client(
             base_url,
@@ -1450,6 +1478,7 @@ async def forward_claude_transcript_to_session(
         loop_failures = 0
         loop_failure_logged_at = 0.0
         while True:
+            pane_polled = False
             try:
                 pane_changed = False
                 if subagent_task is not None and subagent_task.done():
@@ -1468,6 +1497,11 @@ async def forward_claude_transcript_to_session(
                     subagent_task = None
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
                     current_session_id = read_active_session_id(bridge_dir) or session_id
+                    if current_session_id != registered_session_id:
+                        if _forwarder_wakes.get(registered_session_id) is wake_event:
+                            _forwarder_wakes.pop(registered_session_id)
+                        _forwarder_wakes[current_session_id] = wake_event
+                        registered_session_id = current_session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
                         bridge_dir=bridge_dir,
@@ -1505,9 +1539,10 @@ async def forward_claude_transcript_to_session(
                             new_session_id=rotation,
                             agent_name=agent_name,
                         )
-                        if _forwarder_wakes.get(session_id) is wake_event:
-                            _forwarder_wakes.pop(session_id)
+                        if _forwarder_wakes.get(registered_session_id) is wake_event:
+                            _forwarder_wakes.pop(registered_session_id)
                         _forwarder_wakes[rotation] = wake_event
+                        registered_session_id = rotation
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1550,9 +1585,10 @@ async def forward_claude_transcript_to_session(
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
-                        if _forwarder_wakes.get(session_id) is wake_event:
-                            _forwarder_wakes.pop(session_id)
+                        if _forwarder_wakes.get(registered_session_id) is wake_event:
+                            _forwarder_wakes.pop(registered_session_id)
                         _forwarder_wakes[rotation] = wake_event
+                        registered_session_id = rotation
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1739,6 +1775,7 @@ async def forward_claude_transcript_to_session(
                         # throttled capture feeds both, so a shift+tab switch and
                         # a settled /btw exchange both reach the web view without
                         # spawning a capture-pane subprocess per signal.
+                        pane_polled = True
                         pane_changed = await _forward_pane_signals(
                             client=client,
                             session_id=current_session_id,
@@ -1796,15 +1833,20 @@ async def forward_claude_transcript_to_session(
                     idle_polls += 1
             try:
                 delay = _loop_retry_delay_s(poll_interval_s, loop_failures)
-                if not loop_failures and time.monotonic() >= wake_fast_until:
+                if (
+                    not loop_failures
+                    and time.monotonic() >= wake_fast_until
+                    and not forwarder_turn_active(current_session_id)
+                ):
                     delay = min(
                         max(poll_interval_s, _IDLE_POLL_MAX_S),
                         poll_interval_s * 2 ** min(max(idle_polls - 2, 0), 16),
                     )
+                if pane_polled and dedupe.pane_next_read:
+                    delay = min(delay, max(0.0, dedupe.pane_next_read - time.monotonic()))
                 if await _wait_for_forwarder_wake(wake_event, delay):
                     idle_polls = 0
                     wake_fast_until = time.monotonic() + _WAKE_FAST_WINDOW_S
-                    dedupe.pane_next_read = 0.0
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
@@ -6412,7 +6454,12 @@ async def _forward_pane_signals(
     now = time.monotonic()
     if now < dedupe.pane_next_read:
         return False
-    dedupe.pane_next_read = now + (interval_s if interval_s is not None else _PANE_POLL_INTERVAL_S)
+    interval = interval_s if interval_s is not None else _PANE_POLL_INTERVAL_S
+    if dedupe.pane_next_read and interval > 0:
+        missed = int((now - dedupe.pane_next_read) // interval)
+        dedupe.pane_next_read += (missed + 1) * interval
+    else:
+        dedupe.pane_next_read = now + interval
     signals = await asyncio.to_thread(read_pane_signals, bridge_dir)
     changed = dedupe.pane_last_signals != signals
     dedupe.pane_last_signals = signals

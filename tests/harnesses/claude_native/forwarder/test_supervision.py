@@ -741,6 +741,8 @@ async def test_forward_loop_deadline_unsticks_a_stalled_iteration(
         "clear-rotation",
         "fork-rotation",
         "btw-overlay",
+        "restart-rotation",
+        "held-turn",
     ],
 )
 async def test_forwarder_backs_off_idle_and_restores_fast_polling(
@@ -751,6 +753,11 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
 
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
+    if activity == "restart-rotation":
+        from omnigent.harnesses.claude_native.bridge import write_active_session_id
+
+        (bridge_dir / "bridge.json").write_text('{"conversation_id": "conv_test"}')
+        write_active_session_id(bridge_dir, "conv_new")
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_text("")
     monkeypatch.setattr(forwarder, "read_transcript_path", lambda _: transcript)
@@ -773,8 +780,10 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
     monkeypatch.setattr(forwarder, "time", Clock())
 
     async def forward_items(**kwargs: Any) -> forwarder.TranscriptForwardState:
-        nonlocal delivered_at
+        nonlocal delivered_at, now
         poll_times.append(now)
+        if activity == "btw-overlay":
+            now += 0.02
         if activity == "delivery" and len(delays) == 7:
             from tests.runner.conftest import _build_lifecycle_app, _runner_client
 
@@ -830,7 +839,7 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
         def read_pane(_bridge_dir: Path) -> PaneSignals:
             overlay = (
                 BtwOverlay(question="/btw question", answer="answer", truncated=False)
-                if 8.25 <= now < 14.25
+                if 0.20 <= now < 4.38
                 else None
             )
             return PaneSignals(btw_overlay=overlay)
@@ -867,6 +876,10 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
         return forwarder.SubagentForwardState(subagents={})
 
     monkeypatch.setattr(forwarder, "_read_subagent_forward_state", subagent_state)
+    turn_lease = forwarder.active_forwarder_turn("conv_test") if activity == "held-turn" else None
+    if turn_lease is not None:
+        turn_lease.__enter__()
+        now = 60.0
     loop = asyncio.get_running_loop()
     original_call_at = loop.call_at
     forwarder_task = asyncio.current_task()
@@ -911,8 +924,10 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             delivered_at = now
             delivered_poll_count = len(poll_times)
             transcript.write_text("delayed delivery\n")
-        if len(delays) == 7 and activity == "wake-window":
-            forwarder.wake_forwarder("conv_test")
+        if len(delays) == 7 and turn_lease is not None:
+            turn_lease.__exit__(None, None, None)
+        if len(delays) == 7 and activity in {"wake-window", "restart-rotation"}:
+            forwarder.wake_forwarder("conv_new" if activity == "restart-rotation" else "conv_test")
         if len(delays) == 7 and activity == "transcript":
             transcript.write_text("new bytes\n")
         elif len(delays) == 7 and activity == "hook":
@@ -924,11 +939,13 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             nonlocal now
             if timer.cancelled:
                 return
-            if (activity == "btw-overlay" and now >= 17) or (
+            if (activity == "btw-overlay" and now >= 6) or (
                 activity != "btw-overlay"
                 and len(delays)
                 >= (
-                    16
+                    14
+                    if activity == "held-turn"
+                    else 16
                     if activity in {"clear-rotation", "fork-rotation"}
                     else 12
                     if activity == "wake-window"
@@ -954,10 +971,14 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             agent_name="test",
             start_at_end=False,
         )
+    if activity == "held-turn":
+        assert delays[:7] == [0.25] * 7
+        assert delays[-1] == 1.0
+        return
     assert max(delays[:7]) > 0.25
     if activity == "btw-overlay":
         assert any(body["type"] == "external_btw_sidechat" for body in posted)
-    elif activity in {"clear-rotation", "fork-rotation"}:
+    elif activity in {"clear-rotation", "fork-rotation", "restart-rotation"}:
         assert delays[-1] == 0.25
     elif activity == "settled-child":
         assert delays[-1] == 1.0
@@ -969,3 +990,25 @@ async def test_forwarder_backs_off_idle_and_restores_fast_polling(
             assert poll_times[7] - delivered_at <= 0.25
         else:
             assert poll_times[delivered_poll_count] - delivered_at <= 0.25
+
+
+@pytest.mark.asyncio
+async def test_forwarder_turn_lease_clears_after_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn blocked on permission stays fast and a crash releases its lease."""
+    now = 0.0
+    real_time = forwarder.time
+
+    class Clock:
+        def monotonic(self) -> float:
+            return now
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_time, name)
+
+    monkeypatch.setattr(forwarder, "time", Clock())
+    with pytest.raises(RuntimeError, match="crash"):
+        with forwarder.active_forwarder_turn("conv_test"):
+            now = 60.0
+            assert forwarder.forwarder_turn_active("conv_test")
+            raise RuntimeError("crash")
+    assert not forwarder.forwarder_turn_active("conv_test")

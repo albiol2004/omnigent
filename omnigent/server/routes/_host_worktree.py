@@ -100,6 +100,14 @@ class WorktreeProxyError(Exception):
         self.message = message
 
 
+class WorktreeUnsavedError(WorktreeProxyError):
+    """The host refused removal because work is at risk."""
+
+    def __init__(self, risks: dict[str, object]) -> None:
+        super().__init__("unsaved work")
+        self.risks = risks
+
+
 class WorktreeHostUnavailableError(WorktreeProxyError):
     """
     Raised when the host can't be reached for a worktree operation.
@@ -297,6 +305,7 @@ async def remove_worktree_on_host(
     worktree_path: str,
     branch: str | None,
     delete_branch: bool,
+    force: bool = True,
 ) -> None:
     """
     Send a ``host.remove_worktree`` frame and await the result.
@@ -322,6 +331,7 @@ async def remove_worktree_on_host(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=force,
         )
     )
     result = await _await_host_worktree_result(
@@ -333,6 +343,16 @@ async def remove_worktree_on_host(
         op="worktree removal",
         timeout=_WORKTREE_TIMEOUT_S,
     )
+    if result.get("status") == "skipped":
+        try:
+            risks = json.loads(str(result.get("error")))
+            if not isinstance(risks, dict) or not all(
+                type(risks.get(key)) is int and risks[key] >= 0 for key in ("dirty", "unpushed")
+            ):
+                raise ValueError("invalid risks")
+        except (ValueError, TypeError) as exc:
+            raise WorktreeProxyError("invalid skipped removal response") from exc
+        raise WorktreeUnsavedError(risks)
     if result.get("status") != "ok":
         error_type = (
             WorktreeBranchRemovalError

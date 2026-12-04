@@ -11184,6 +11184,90 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "WorktreeConflictDetail": {
+        "description": "Reason a worktree operation could not safely proceed.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dirty"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "unpushed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unpushed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "WorktreeConflictDetail",
+        "type": "object"
+      },
+      "WorktreeConflictResponse": {
+        "description": "Worktree conflict in FastAPI's error envelope.",
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/WorktreeConflictDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "WorktreeConflictResponse",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -14761,7 +14845,7 @@
             }
           },
           {
-            "description": "Opt-in git cleanup, as a query param (`?delete_branch=true`). When `True` and the session has a server-created worktree (`git_branch` set), the host removes the worktree directory and deletes its branch (`git worktree remove --force` then `git branch -D`). Ignored for sessions with no worktree. If the host tunnel is down (typically `runner_online: false`), the delete is rejected with 409 so the caller can retry without cleanup rather than receiving a misleading 404. A host-reported git failure is still logged and does not block the delete. Defaults to `False` (worktree and branch left untouched). See designs/SESSION_GIT_WORKTREE.md.",
+            "description": "Opt-in git cleanup, as a query param (`?delete_branch=true`). When `True` and the session has a server-created worktree (`git_branch` set), the host removes the worktree directory and deletes its branch. Unsaved work and unsafe host errors reject the delete unless `force` is set. Ignored for sessions with no worktree. Defaults to `False` (worktree and branch left untouched).",
             "in": "query",
             "name": "delete_branch",
             "required": false,
@@ -14781,6 +14865,17 @@
               "title": "Capture Logs",
               "type": "boolean"
             }
+          },
+          {
+            "description": "Allow removal of worktrees containing unsaved work.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -14793,6 +14888,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -14953,6 +15058,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {

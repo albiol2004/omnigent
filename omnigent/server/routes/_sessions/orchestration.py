@@ -948,6 +948,7 @@ async def _archive_stop(
     delete_worktree: bool = False,
     delete_branch: bool = False,
     guard_unsaved_work: bool = False,
+    archive_generation: str | None = None,
 ) -> tuple[bool, str | None] | None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1004,7 +1005,14 @@ async def _archive_stop(
             await asyncio.sleep(_ARCHIVE_STOP_LOOKUP_RETRY_S)
     # Confirmed read: skip when the session is no longer archived (an Undo,
     # possibly on another replica) — it's live again, so leave its runner alone.
-    if conv is None or not conv.archived:
+    if (
+        conv is None
+        or not conv.archived
+        or (
+            archive_generation is not None
+            and conv.labels.get("omnigent.archive.generation") != archive_generation
+        )
+    ):
         return None
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
@@ -1038,6 +1046,18 @@ async def _archive_stop(
     if delete_worktree and conv.git_branch and conv.workspace and conv.host_id:
         from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 
+        if archive_generation is not None:
+            try:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            except Exception:  # noqa: BLE001
+                _logger.warning("Archive cleanup lookup failed for %s", session_id, exc_info=True)
+                return None
+            if (
+                current is None
+                or not current.archived
+                or current.labels.get("omnigent.archive.generation") != archive_generation
+            ):
+                return None
         try:
             return await _facade._remove_session_worktree_best_effort(
                 host_id=conv.host_id,
@@ -1064,6 +1084,11 @@ async def _archive_stop(
     return None
 
 
+async def _wait_archive_grace(seconds: float) -> None:
+    """Wait for the archive undo window."""
+    await asyncio.sleep(seconds)
+
+
 def _spawn_archive_stop(
     session_id: str,
     conversation_store: ConversationStore,
@@ -1073,6 +1098,7 @@ def _spawn_archive_stop(
     delete_worktree: bool = False,
     delete_branch: bool = False,
     guard_unsaved_work: bool = False,
+    archive_generation: str | None = None,
 ) -> None:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1113,7 +1139,7 @@ def _spawn_archive_stop(
         from omnigent.server.routes import sessions as _facade
 
         try:
-            await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
+            await _wait_archive_grace(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
         except asyncio.CancelledError:
             return
         outcome = await _archive_stop(
@@ -1124,6 +1150,7 @@ def _spawn_archive_stop(
             delete_worktree=delete_worktree,
             delete_branch=delete_branch,
             guard_unsaved_work=guard_unsaved_work,
+            archive_generation=archive_generation,
         )
         if delete_worktree and outcome is not None:
             removed, reason = outcome

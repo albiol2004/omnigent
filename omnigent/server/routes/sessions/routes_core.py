@@ -221,6 +221,7 @@ from omnigent.server.schemas import (
     SessionPullRequestSummary,
     SessionResponse,
     UpdateSessionRequest,
+    WorktreeConflictResponse,
 )
 from omnigent.server.session_orchestration import require_orchestration_source
 from omnigent.stores import AgentStore, ConversationStore
@@ -2743,7 +2744,7 @@ def register_core_routes(
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
-        responses={200: {"model": SessionResponse}},
+        responses={200: {"model": SessionResponse}, 409: {"model": WorktreeConflictResponse}},
     )
     async def update_session(
         request: Request,
@@ -3465,6 +3466,12 @@ def register_core_routes(
                 request, conv, conversation_store, runner_router
             )
 
+        archive_generation = secrets.token_hex(16) if body.archived is True else ""
+        archive_labels = (
+            {"omnigent.archive.generation": archive_generation}
+            if body.archived is not None
+            else {}
+        )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -3484,11 +3491,15 @@ def register_core_routes(
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
             archived=body.archived,
-            label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
-            ),
+            label_updates={
+                **archive_labels,
+                **(
+                    {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
+                    if defer_side_settings and (clear_effort or effort is not None)
+                    else {}
+                ),
+            }
+            or None,
         )
         if update_result is None:
             raise _session_not_found()
@@ -3518,6 +3529,7 @@ def register_core_routes(
                 delete_worktree=body.delete_worktree,
                 delete_branch=body.delete_branch,
                 guard_unsaved_work=not body.force,
+                archive_generation=archive_generation,
             )
         elif body.archived is False:
             # Unarchive (including Undo, which re-PATCHes archived=false within

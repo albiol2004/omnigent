@@ -464,6 +464,75 @@ async def test_undo_within_grace_keeps_runner_alive(
         _sessions_common._session_status_cache.pop(session_id, None)
 
 
+async def test_old_forced_archive_timer_cannot_stop_new_archive(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An earlier replica's forced timer must not act on a later archive."""
+    session = await create_test_session(client, name="archive-generation")
+    session_id = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    with patch("omnigent.server.routes.sessions.routes_core._spawn_archive_stop") as spawn:
+        await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": True, "delete_worktree": True, "force": True},
+        )
+        first = spawn.call_args.kwargs["archive_generation"]
+        assert spawn.call_args.kwargs["guard_unsaved_work"] is False
+        await client.patch(f"/v1/sessions/{session_id}", json={"archived": False})
+        await client.patch(
+            f"/v1/sessions/{session_id}", json={"archived": True, "delete_worktree": True}
+        )
+        assert spawn.call_args.kwargs["archive_generation"] != first
+        assert spawn.call_args.kwargs["guard_unsaved_work"] is True
+        with patch.object(_sessions_facade, "_best_effort_stop", new=AsyncMock()) as stop:
+            await _sessions_orchestration._archive_stop(
+                session_id, store, None, None, delete_worktree=True, archive_generation=first
+            )
+            stop.assert_not_awaited()
+
+
+async def test_archive_generation_rechecked_after_runner_stop(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Undo and re-archive during runner stop must cancel the old cleanup."""
+    session = await create_test_session(client, name="archive-generation-stop")
+    session_id = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    with patch("omnigent.server.routes.sessions.routes_core._spawn_archive_stop") as spawn:
+        await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+        first = spawn.call_args.kwargs["archive_generation"]
+        real_conv = store.get_conversation(session_id)
+        assert real_conv is not None
+        conv = dataclasses.replace(
+            real_conv, git_branch="feature", workspace="/repo/tree", host_id="host"
+        )
+
+        async def change_generation(*_args: object) -> None:
+            store.set_labels(session_id, {"omnigent.archive.generation": "new-generation"})
+
+        with (
+            patch.object(
+                store,
+                "get_conversation",
+                side_effect=[
+                    conv,
+                    dataclasses.replace(
+                        conv,
+                        labels={**conv.labels, "omnigent.archive.generation": "new-generation"},
+                    ),
+                ],
+            ),
+            patch.object(_sessions_facade, "_best_effort_stop", side_effect=change_generation),
+            patch.object(
+                _sessions_facade, "_remove_session_worktree_best_effort", new=AsyncMock()
+            ) as remove,
+        ):
+            await _sessions_orchestration._archive_stop(
+                session_id, store, None, None, delete_worktree=True, archive_generation=first
+            )
+            remove.assert_not_awaited()
+
+
 async def test_archive_stop_skips_when_row_unarchived(
     client: httpx.AsyncClient,
     db_uri: str,

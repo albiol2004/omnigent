@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -55,7 +56,7 @@ _HOST_ID = "a65b7d8e4613a95946c9134383308ac7"
 
 
 @pytest.fixture(autouse=True)
-def _immediate_archive_cleanup() -> object:
+def _immediate_archive_cleanup() -> Iterator[None]:
     with patch.object(_sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0):
         yield
 
@@ -125,7 +126,13 @@ async def _register_fake_host(
                         {
                             "status": "ok",
                             "error": json.dumps(
-                                risks or {"dirty": 0, "unpushed": 0, "branch": "feature/login"}
+                                {
+                                    **(
+                                        risks
+                                        or {"dirty": 0, "unpushed": 0, "branch": "feature/login"}
+                                    ),
+                                    "guarded_remove": True,
+                                }
                             ),
                         }
                     )
@@ -218,7 +225,8 @@ async def test_archive_guard_preserves_unsaved_work_and_force_deletes(
         assert response.json()["detail"]["code"] == "WORKTREE_HAS_UNSAVED_WORK"
         assert response.json()["detail"]["dirty"] == risks["dirty"]
         assert response.json()["detail"]["unpushed"] == 1
-        assert not SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived
+        conv = SqlAlchemyConversationStore(db_uri).get_conversation(conv_id)
+        assert conv is not None and not conv.archived
         assert captured == []
         stop.assert_not_awaited()
         response = await client.patch(
@@ -247,7 +255,8 @@ async def test_archive_guard_refuses_offline_host(
     )
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "HOST_OFFLINE"
-    assert not SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(conv_id)
+    assert conv is not None and not conv.archived
 
 
 async def test_archive_force_reports_offline_cleanup_skip(
@@ -265,6 +274,27 @@ async def test_archive_force_reports_offline_cleanup_skip(
     assert response.status_code == 200
     assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "skipped"
     assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == "host_offline"
+
+
+async def test_archive_does_not_send_unforced_removal_to_old_host(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An old host must never receive a removal it would force."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="old-host-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    old_reply = {"dirty": 0, "unpushed": 0, "branch": "feature/login"}
+    with patch(
+        "omnigent.server.routes._host_worktree.worktree_removal_risks_on_host",
+        new=AsyncMock(return_value=old_reply),
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+        )
+        await _finish_archive(conv_id)
+    assert response.status_code == 200
+    assert captured == []
+    assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == "unsafe_host"
 
 
 async def test_archive_clean_worktree_deletes_branch_without_force(
@@ -302,8 +332,12 @@ async def test_archive_worktree_undo_keeps_directory_and_runner(
         worktree_root=str(worktree_path),
         agent_id=seed["agent_id"],
     )
+
+    async def wait_for_undo(_seconds: float) -> None:
+        await asyncio.Event().wait()
+
     with (
-        patch.object(_sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 30.0),
+        patch.object(_sessions_orchestration, "_wait_archive_grace", new=wait_for_undo),
         patch.object(_sessions_facade, "_best_effort_stop", new=AsyncMock()) as stop,
     ):
         response = await client.patch(
@@ -384,6 +418,30 @@ async def test_archive_reports_existing_cleanup_skip(
     assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup"] == "skipped"
     assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == skip_reason
     assert captured == []
+
+
+async def test_delete_guard_preserves_unsaved_work_and_session(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Permanent deletion must not stop or delete a session with unsaved work."""
+    captured = await _register_fake_host(
+        app, db_uri, risks={"dirty": 2, "unpushed": 1, "branch": "feature/login"}
+    )
+    seed = await create_test_session(client, name="delete-guard-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    with patch(
+        "omnigent.server.routes.sessions.routes_events._best_effort_stop", new=AsyncMock()
+    ) as stop:
+        response = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "WORKTREE_HAS_UNSAVED_WORK"
+        assert response.json()["detail"]["dirty"] == 2
+        assert SqlAlchemyConversationStore(db_uri).get_conversation(conv_id) is not None
+        stop.assert_not_awaited()
+    assert captured == []
+    forced = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true&force=true")
+    assert forced.status_code == 200
+    assert len(captured) == 1 and captured[0].force is True
 
 
 async def test_delete_with_flag_sends_remove_worktree(
@@ -851,17 +909,15 @@ async def test_delete_with_flag_when_host_drops_during_remove_returns_conflict(
     _assert_session_still_exists(db_uri, conv_id)
 
 
-async def test_delete_with_flag_still_succeeds_on_host_git_failure(
+@pytest.mark.parametrize("force", [False, True])
+async def test_delete_git_failure_requires_force(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    force: bool,
 ) -> None:
-    """A reachable host that reports a git error must not block the delete.
-
-    Unavailability is the caller's problem (retry without the flag).
-    A git failure after we reached the host is still best-effort.
-    """
+    """An unforced delete must treat host errors as unsafe."""
     from omnigent.server.routes._host_worktree import WorktreeProxyError
 
     await _register_fake_host(app, db_uri)
@@ -875,10 +931,12 @@ async def test_delete_with_flag_still_succeeds_on_host_git_failure(
         _git_failed,
     )
 
-    resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
-    assert resp.status_code == 200, resp.text
-    get_resp = await client.get(f"/v1/sessions/{conv_id}")
-    assert get_resp.status_code == 404
+    resp = await client.delete(
+        f"/v1/sessions/{conv_id}?delete_branch=true&force={str(force).lower()}"
+    )
+    assert resp.status_code == (200 if force else 409), resp.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(conv_id)
+    assert (conv is None) is force
 
 
 @pytest.mark.parametrize(

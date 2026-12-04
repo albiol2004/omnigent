@@ -34,6 +34,8 @@ _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
 # ``(deadline, budget_s)`` of the create running in this context. Every git
 # command it runs, metadata included, is cut off at that time.monotonic() deadline.
+_REPLACE_GIT_ERRORS: ContextVar[bool] = ContextVar("_REPLACE_GIT_ERRORS", default=False)
+
 _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
     "_CREATE_DEADLINE", default=None
 )
@@ -135,6 +137,7 @@ def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.Comple
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        errors="replace" if _REPLACE_GIT_ERRORS.get() else None,
         timeout=timeout,
         check=False,
     )
@@ -745,26 +748,37 @@ def worktree_removal_risks(worktree_path: str) -> dict[str, int | str | None]:
             raise _git_error("could not inspect worktree", result)
         return result.stdout.strip()
 
-    status = git("status", "--porcelain", "--untracked-files=all")
-    branch = git("rev-parse", "--abbrev-ref", "HEAD")
-    return {
-        "dirty": len(status.splitlines()),
-        "unpushed": int(git("rev-list", "--count", "HEAD", "--not", "--remotes")),
-        "branch": None if branch == "HEAD" else branch,
-    }
+    token = _REPLACE_GIT_ERRORS.set(True)
+    try:
+        status = git("status", "--porcelain", "--untracked-files=all")
+        flagged = git("ls-files", "-v")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        return {
+            "dirty": len(status.splitlines())
+            + sum(
+                1
+                for line in flagged.splitlines()
+                if line and (line[0].islower() or line[0] == "S")
+            ),
+            "unpushed": int(git("rev-list", "--count", "HEAD", "--not", "--remotes")),
+            "branch": None if branch == "HEAD" else branch,
+        }
+    finally:
+        _REPLACE_GIT_ERRORS.reset(token)
 
 
-def remove_worktree(
+def _remove_worktree(
     *,
     worktree_path: str,
     branch: str | None = None,
     delete_branch: bool = False,
     deadline: float | None = None,
+    force: bool = True,
 ) -> None:
     """Remove a git worktree and optionally delete its branch.
 
-    Removes the directory with ``--force``, then (if requested) deletes
-    the branch — in that order, since git refuses to delete a branch
+    Removes the directory, then (if requested) deletes the branch in
+    that order, since git refuses to delete a branch
     still checked out in a linked worktree. ``git worktree remove``
     refuses to remove the main work tree.
 
@@ -773,8 +787,8 @@ def remove_worktree(
     :param branch: Branch to delete when ``delete_branch`` is
         ``True``, e.g. ``"feature/login"``. ``None`` skips branch
         deletion.
-    :param delete_branch: When ``True``, run ``git branch -D`` on
-        ``branch`` after removing the worktree directory.
+    :param delete_branch: Delete ``branch`` after removing the worktree.
+    :param force: Use forced removal and branch deletion.
     :param deadline: :func:`time.monotonic` value by which a create's
         rollback must finish. ``git worktree remove`` may then use all the
         remaining time, which can outlast the metadata bound on a large
@@ -800,7 +814,7 @@ def remove_worktree(
     if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
         raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
     remove_result = _run_git(
-        ["worktree", "remove", "--force", root.stdout.strip()],
+        ["worktree", "remove", *(["--force"] if force else []), root.stdout.strip()],
         cwd=main_repo,
         timeout=bound(None),
     )
@@ -809,9 +823,33 @@ def remove_worktree(
     if delete_branch and branch is not None:
         try:
             branch_result = _run_git(
-                ["branch", "-D", branch], cwd=main_repo, timeout=bound(_GIT_TIMEOUT_S)
+                ["branch", "-D" if force else "-d", branch],
+                cwd=main_repo,
+                timeout=bound(_GIT_TIMEOUT_S),
             )
             if branch_result.returncode != 0:
-                raise _git_error("git branch -D failed", branch_result)
+                raise _git_error("git branch deletion failed", branch_result)
         except WorktreeError as exc:
             raise WorktreeBranchDeletionError(exc.message) from exc
+
+
+def remove_worktree(
+    *,
+    worktree_path: str,
+    branch: str | None = None,
+    delete_branch: bool = False,
+    deadline: float | None = None,
+    force: bool = True,
+) -> None:
+    """Remove a worktree while decoding git diagnostics safely."""
+    token = _REPLACE_GIT_ERRORS.set(True)
+    try:
+        _remove_worktree(
+            worktree_path=worktree_path,
+            branch=branch,
+            delete_branch=delete_branch,
+            deadline=deadline,
+            force=force,
+        )
+    finally:
+        _REPLACE_GIT_ERRORS.reset(token)

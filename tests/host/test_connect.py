@@ -79,6 +79,8 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRemoveWorktreeFrame,
+    HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -96,7 +98,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
-from omnigent.host.git_worktree import CreatedWorktree
+from omnigent.host.git_worktree import CreatedWorktree, WorktreeError
 from omnigent.host.identity import HostIdentity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteUnavailable
@@ -5867,11 +5869,86 @@ async def test_dispatch_worktree_risk_request_is_read_only(
     risks = {"dirty": 1, "unpushed": 2, "branch": "feature"}
     monkeypatch.setattr("omnigent.host.connect.worktree_removal_risks", lambda _path: risks)
     await host._dispatch_host_frame(  # type: ignore[arg-type]
-        tunnel, HostWorktreeRemovalRisksFrame("request", "/repo/tree")
+        tunnel,  # type: ignore[arg-type]
+        HostWorktreeRemovalRisksFrame("request", "/repo/tree"),
     )
     result = decode_host_frame(tunnel.sent[0])
+    assert isinstance(result, HostRemoveWorktreeResultFrame)
     assert result.status == "ok"
-    assert json.loads(result.error) == risks
+    assert result.error is not None
+    assert json.loads(result.error) == {**risks, "guarded_remove": True}
+
+
+async def test_guarded_remove_refuses_work_created_after_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The destructive host request checks again before removing."""
+    host = _make_host_process()
+    monkeypatch.setattr(
+        "omnigent.host.connect.worktree_removal_risks",
+        lambda _path: {"dirty": 1, "unpushed": 0, "branch": "feature"},
+    )
+    remove = Mock()
+    monkeypatch.setattr("omnigent.host.connect.remove_worktree", remove)
+    result = await host._handle_remove_worktree(HostRemoveWorktreeFrame("r", "/repo/tree"))
+    assert result.status == "skipped"
+    assert json.loads(result.error or "{}")["dirty"] == 1
+    remove.assert_not_called()
+
+
+async def test_guarded_remove_reports_work_written_during_git_removal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dirty refusal from git reports the new work instead of losing it."""
+    host = _make_host_process()
+    risks = Mock(
+        side_effect=[
+            {"dirty": 0, "unpushed": 0, "branch": "feature"},
+            {"dirty": 1, "unpushed": 0, "branch": "feature"},
+        ]
+    )
+    monkeypatch.setattr("omnigent.host.connect.worktree_removal_risks", risks)
+    monkeypatch.setattr(
+        "omnigent.host.connect.remove_worktree", Mock(side_effect=WorktreeError("dirty"))
+    )
+    result = await host._handle_remove_worktree(HostRemoveWorktreeFrame("r", "/repo/tree"))
+    assert result.status == "skipped"
+    assert json.loads(result.error or "{}")["dirty"] == 1
+
+
+async def test_force_remove_is_explicit_and_unexpected_failure_is_structured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forced requests propagate force, and errors do not tear down the tunnel."""
+    host = _make_host_process()
+    remove = Mock(side_effect=UnicodeError("bad output"))
+    monkeypatch.setattr("omnigent.host.connect.remove_worktree", remove)
+    result = await host._handle_remove_worktree(
+        HostRemoveWorktreeFrame("r", "/repo/tree", force=True)
+    )
+    assert result.status == "failed"
+    assert "bad output" in (result.error or "")
+    assert remove.call_args.kwargs["force"] is True
+
+
+async def test_dispatch_worktree_risk_failure_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected inspection failures must not break the host tunnel."""
+    host = _make_host_process()
+    tunnel = _FakeTunnel()
+
+    def fail(_path: str) -> dict[str, int | str | None]:
+        raise UnicodeError("invalid git output")
+
+    monkeypatch.setattr("omnigent.host.connect.worktree_removal_risks", fail)
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        tunnel,  # type: ignore[arg-type]
+        HostWorktreeRemovalRisksFrame("request", "/repo/tree"),
+    )
+    result = decode_host_frame(tunnel.sent[0])
+    assert isinstance(result, HostRemoveWorktreeResultFrame)
+    assert result.status == "failed"
 
 
 @pytest.mark.parametrize("operation", ["install", "credential"])

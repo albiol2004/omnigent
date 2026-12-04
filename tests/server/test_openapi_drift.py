@@ -316,3 +316,12 @@ def test_openapi_json_numeric_schemas_declare_width_format() -> None:
     assert not formatless_integer, "formatless or non-int64 integer schemas: " + ", ".join(
         formatless_integer[:12]
     )
+
+
+def test_session_worktree_conflicts_are_documented() -> None:
+    """Both archive and permanent deletion expose the worktree 409 schema."""
+    spec = json.loads(_OPENAPI_JSON_PATH.read_text())
+    route = spec["paths"]["/v1/sessions/{session_id}"]
+    for method in ("patch", "delete"):
+        assert "409" in route[method]["responses"]
+        assert "schema" in route[method]["responses"]["409"]["content"]["application/json"]

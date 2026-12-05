@@ -112,7 +112,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
-from omnigent.host.git_worktree import CreatedWorktree, WorktreeError
+from omnigent.host.git_worktree import CreatedWorktree
 from omnigent.host.identity import HostIdentity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
@@ -7392,47 +7392,26 @@ async def test_dispatch_worktree_risk_request_is_read_only(
     assert json.loads(result.error) == {**risks, "guarded_remove": True}
 
 
-async def test_guarded_remove_refuses_work_created_after_preflight(
+async def test_guarded_remove_reports_kept_work_as_skipped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The destructive host request checks again before removing."""
-    host = _make_host_process()
-    monkeypatch.setattr(
-        "omnigent.host.connect.worktree_removal_risks",
-        lambda _path: {"dirty": 1, "unpushed": 0, "branch": "feature"},
+    """A kept worktree must reach the server as a skip with its risk counts."""
+    risks = {"dirty": 1, "unpushed": 0, "branch": "feature"}
+    monkeypatch.setattr("omnigent.host.connect.remove_worktree_if_safe", lambda **_: risks)
+    force_remove = Mock()
+    monkeypatch.setattr("omnigent.host.connect.remove_worktree", force_remove)
+    result = await _make_host_process()._handle_remove_worktree(
+        HostRemoveWorktreeFrame("r", "/repo/tree")
     )
-    remove = Mock()
-    monkeypatch.setattr("omnigent.host.connect.remove_worktree", remove)
-    result = await host._handle_remove_worktree(HostRemoveWorktreeFrame("r", "/repo/tree"))
     assert result.status == "skipped"
-    assert json.loads(result.error or "{}")["dirty"] == 1
-    remove.assert_not_called()
-
-
-async def test_guarded_remove_reports_work_written_during_git_removal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dirty refusal from git reports the new work instead of losing it."""
-    host = _make_host_process()
-    risks = Mock(
-        side_effect=[
-            {"dirty": 0, "unpushed": 0, "branch": "feature"},
-            {"dirty": 1, "unpushed": 0, "branch": "feature"},
-        ]
-    )
-    monkeypatch.setattr("omnigent.host.connect.worktree_removal_risks", risks)
-    monkeypatch.setattr(
-        "omnigent.host.connect.remove_worktree", Mock(side_effect=WorktreeError("dirty"))
-    )
-    result = await host._handle_remove_worktree(HostRemoveWorktreeFrame("r", "/repo/tree"))
-    assert result.status == "skipped"
-    assert json.loads(result.error or "{}")["dirty"] == 1
+    assert json.loads(result.error or "{}") == risks
+    force_remove.assert_not_called()
 
 
 async def test_force_remove_is_explicit_and_unexpected_failure_is_structured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Forced requests propagate force, and errors do not tear down the tunnel."""
+    """Only a forced request may force-remove, and errors do not tear down the tunnel."""
     host = _make_host_process()
     remove = Mock(side_effect=UnicodeError("bad output"))
     monkeypatch.setattr("omnigent.host.connect.remove_worktree", remove)
@@ -7441,7 +7420,21 @@ async def test_force_remove_is_explicit_and_unexpected_failure_is_structured(
     )
     assert result.status == "failed"
     assert "bad output" in (result.error or "")
-    assert remove.call_args.kwargs["force"] is True
+    remove.assert_called_once()
+
+
+async def test_list_worktrees_unexpected_failure_is_structured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unanswered listing would stall the archive preflight until its timeout."""
+    monkeypatch.setattr(
+        "omnigent.host.connect.list_worktrees", Mock(side_effect=UnicodeError("raw bytes"))
+    )
+    result = await _make_host_process()._handle_list_worktrees(
+        HostListWorktreesFrame(request_id="r", repo_path="/repo", for_cleanup=True)
+    )
+    assert result.status == "failed"
+    assert "UnicodeError" in (result.error or "")
 
 
 async def test_dispatch_worktree_risk_failure_returns_error(

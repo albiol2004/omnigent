@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import jsonschema
 import pytest
 from fastapi import FastAPI
 
@@ -444,6 +445,45 @@ async def test_delete_guard_preserves_unsaved_work_and_session(
     assert len(captured) == 1 and captured[0].force is True
 
 
+@pytest.mark.parametrize("change", ["undone", "rearchived", "session_attached"])
+async def test_archive_cleanup_rechecks_after_its_last_await(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, change: str
+) -> None:
+    """A forced removal must not follow an Undo, a newer archive or a new sharer
+    that arrives while the host is still listing worktrees."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="archive-recheck-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    async def change_during_listing(**_: object) -> list[dict[str, object]]:
+        if change == "undone":
+            store.update_conversation_with_changes(conv_id, archived=False)
+        elif change == "rearchived":
+            store.set_labels(conv_id, {"omnigent.archive.generation": "newer"})
+        else:
+            _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+        return [{"path": _WORKTREE_PATH, "branch": "feature/login", "is_main": False}]
+
+    with patch(
+        "omnigent.server.routes._host_worktree.list_worktrees_on_host",
+        new=change_during_listing,
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}",
+            json={"archived": True, "delete_worktree": True, "force": True},
+        )
+        await _finish_archive(conv_id)
+
+    assert response.status_code == 200, response.text
+    assert captured == []
+    labels = _cleanup_labels(db_uri, conv_id)
+    if change == "session_attached":
+        assert labels["omnigent.worktree.cleanup_reason"] == "shared_workspace"
+    else:
+        assert "omnigent.worktree.cleanup" not in labels
+
+
 async def test_delete_with_flag_sends_remove_worktree(
     app: FastAPI,
     client: httpx.AsyncClient,
@@ -741,6 +781,21 @@ def _assert_session_still_exists(db_uri: str, conv_id: str) -> None:
     assert conv is not None, (
         f"session {conv_id} was deleted; it must remain after a refused worktree cleanup"
     )
+
+
+async def test_delete_offline_conflict_body_matches_openapi(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Generated clients decode the 409 from openapi.json, so it must describe it."""
+    _upsert_host_row(db_uri)
+    conv_id = _make_worktree_conversation(db_uri)
+    response = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+    assert response.status_code == 409
+
+    spec = json.loads((Path(__file__).parents[3] / "openapi.json").read_text())
+    operation = spec["paths"]["/v1/sessions/{session_id}"]["delete"]
+    schema = operation["responses"]["409"]["content"]["application/json"]["schema"]
+    jsonschema.validate(response.json(), {**schema, "components": spec["components"]})
 
 
 async def test_delete_with_flag_when_host_offline_returns_conflict(
@@ -1180,7 +1235,7 @@ async def test_legacy_root_session_still_cleans_up(
 async def test_cleanup_uses_one_sharing_lookup_for_recorded_root(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Root recovery must reuse the existing sharer lookup rather than add a second scan."""
+    """Root recovery adds no scan: one lookup up front, one recheck before the send."""
     captured = await _register_fake_host(app, db_uri)
     session_id = _make_worktree_conversation(db_uri, f"{_WORKTREE_PATH}/web")
     calls: list[tuple[str, bool]] = []
@@ -1208,7 +1263,7 @@ async def test_cleanup_uses_one_sharing_lookup_for_recorded_root(
     monkeypatch.setattr(SqlAlchemyConversationStore, "has_other_live_session_in_workspace", check)
     response = await client.delete(f"/v1/sessions/{session_id}?delete_branch=true")
     assert response.status_code == 200, response.text
-    assert calls == [(_WORKTREE_PATH, True)]
+    assert calls == [(_WORKTREE_PATH, True)] * 2
     assert len(captured) == 1
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import secrets
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -39,10 +40,14 @@ WORKTREE_CREATE_BUDGET_S: float = 3600.0
 # failed pinned checkout, so even the failure reply arrives within the budget.
 _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
+# Decode error handler for the git calls of the cleanup path; ``None`` is strict.
+_GIT_DECODE_ERRORS: ContextVar[str | None] = ContextVar("_GIT_DECODE_ERRORS", default=None)
+
+# Sibling of a worktree where it is held while its removal is checked.
+_QUARANTINE_DIR_NAME = ".omnigent-quarantine"
+
 # ``(deadline, budget_s)`` of the create running in this context. Every git
 # command it runs, metadata included, is cut off at that time.monotonic() deadline.
-_REPLACE_GIT_ERRORS: ContextVar[bool] = ContextVar("_REPLACE_GIT_ERRORS", default=False)
-
 _CREATE_DEADLINE: ContextVar[tuple[float, float] | None] = ContextVar(
     "_CREATE_DEADLINE", default=None
 )
@@ -148,7 +153,7 @@ def _exec_git(
         capture_output=True,
         text=True,
         encoding="utf-8" if lossy_utf8 else None,
-        errors="replace" if lossy_utf8 or _REPLACE_GIT_ERRORS.get() else None,
+        errors="replace" if lossy_utf8 else _GIT_DECODE_ERRORS.get(),
         timeout=timeout,
         check=False,
     )
@@ -492,6 +497,17 @@ def list_worktrees(
     :raises WorktreeError: If ``repo_path`` is not a directory or not
         inside a git work tree, or if ``git worktree list`` fails or times out.
     """
+    # Another worktree's non-UTF-8 branch name must not fail a cleanup listing.
+    token = _GIT_DECODE_ERRORS.set("replace" if for_cleanup else None)
+    try:
+        return _list_worktrees(
+            repo_path=repo_path, for_cleanup=for_cleanup, with_status=with_status
+        )
+    finally:
+        _GIT_DECODE_ERRORS.reset(token)
+
+
+def _list_worktrees(*, repo_path: str, for_cleanup: bool, with_status: bool) -> list[WorktreeInfo]:
     deadline = time.monotonic() + _LIST_BUDGET_S
     search_path = Path(repo_path)
     # Picker paths may use symlinks; stored cleanup paths were already canonicalized.
@@ -938,48 +954,245 @@ def _main_repo_for_worktree(worktree_path: str, *, timeout: float | None = None)
     return str(common_dir.parent)
 
 
-def worktree_removal_risks(worktree_path: str) -> dict[str, int | str | None]:
-    """Count changes and commits absent from remote refs before removal."""
+def _git_output(cwd: str, *args: str) -> str:
+    """Return a git command's stdout, raising :class:`WorktreeError` on failure."""
+    result = _run_git(list(args), cwd=cwd, timeout=_GIT_TIMEOUT_S)
+    if result.returncode != 0:
+        raise _git_error("could not inspect worktree", result)
+    return result.stdout
 
-    def git(*args: str) -> str:
-        result = _run_git(list(args), cwd=worktree_path, timeout=_GIT_TIMEOUT_S)
-        if result.returncode != 0:
-            raise _git_error("could not inspect worktree", result)
-        return result.stdout.strip()
 
-    token = _REPLACE_GIT_ERRORS.set(True)
+def _hidden_edit_count(worktree_path: str) -> int:
+    """Count assume-unchanged/skip-worktree files that differ from the index."""
+    # Paths are passed back to git, so their raw bytes must survive decoding.
+    token = _GIT_DECODE_ERRORS.set("surrogateescape")
     try:
-        status = git("status", "--porcelain", "--untracked-files=all")
-        flagged = git("ls-files", "-v")
-        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        flagged = {
+            entry[2:]: entry[0]
+            for entry in _git_output(worktree_path, "ls-files", "-v", "-z").split("\0")
+            if entry and (entry[0].islower() or entry[0] == "S")
+        }
+        if not flagged:
+            return 0
+        count = 0
+        for entry in _git_output(worktree_path, "ls-files", "-s", "-z").split("\0"):
+            metadata, _, name = entry.partition("\t")
+            if name not in flagged:
+                continue
+            mode, blob, _stage = metadata.split()
+            path = Path(worktree_path) / name
+            if not os.path.lexists(path):
+                # A skip-worktree file is normally absent (sparse checkout).
+                count += flagged[name].upper() != "S"
+            elif mode == "120000" and path.is_symlink():
+                count += os.readlink(path) != _git_output(worktree_path, "cat-file", "blob", blob)
+            elif mode.startswith("100") and path.is_file() and not path.is_symlink():
+                count += _git_output(worktree_path, "hash-object", "--", name).strip() != blob
+            else:
+                count += 1
+        return count
+    finally:
+        _GIT_DECODE_ERRORS.reset(token)
+
+
+def _commits_lost_with_worktree(worktree_path: str) -> set[str]:
+    """Return commits only this worktree's HEAD reflog still reaches."""
+    logged = list(
+        dict.fromkeys(_git_output(worktree_path, "rev-list", "--walk-reflogs", "HEAD").split())
+    )
+    # Per-worktree refs are deleted with the worktree, so they do not keep a commit.
+    other_refs = [
+        "--exclude=refs/worktree/*",
+        "--exclude=refs/bisect/*",
+        "--exclude=refs/rewritten/*",
+        "--glob=refs/*",
+    ]
+    lost: set[str] = set()
+    for start in range(0, len(logged), 1000):
+        chunk = logged[start : start + 1000]
+        lost.update(_git_output(worktree_path, "rev-list", *chunk, "--not", *other_refs).split())
+    return lost
+
+
+def worktree_removal_risks(worktree_path: str) -> dict[str, int | str | None]:
+    """Count the changes and commits that removing a worktree could lose.
+
+    ``unpushed`` covers HEAD's commits absent from remote refs, plus commits
+    that only the worktree's HEAD reflog still reaches.
+    """
+    token = _GIT_DECODE_ERRORS.set("replace")
+    try:
+        status = _git_output(
+            worktree_path,
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=no",
+        )
+        unpushed = set(
+            _git_output(worktree_path, "rev-list", "HEAD", "--not", "--remotes").split()
+        )
+        branch = _git_output(worktree_path, "rev-parse", "--abbrev-ref", "HEAD").strip()
         return {
-            "dirty": len(status.splitlines())
-            + sum(
-                1
-                for line in flagged.splitlines()
-                if line and (line[0].islower() or line[0] == "S")
-            ),
-            "unpushed": int(git("rev-list", "--count", "HEAD", "--not", "--remotes")),
+            "dirty": len(status.splitlines()) + _hidden_edit_count(worktree_path),
+            "unpushed": len(unpushed | _commits_lost_with_worktree(worktree_path)),
             "branch": None if branch == "HEAD" else branch,
         }
     finally:
-        _REPLACE_GIT_ERRORS.reset(token)
+        _GIT_DECODE_ERRORS.reset(token)
 
 
-def _remove_worktree(
+def _resolve_removable_worktree(
+    worktree_path: str, *, deadline: float | None = None
+) -> tuple[str, str]:
+    """Return ``(main_repo, root)`` after checking the path is a worktree root."""
+
+    def bound() -> float | None:
+        return None if deadline is None else _rollback_timeout(deadline, _GIT_TIMEOUT_S)
+
+    if not Path(worktree_path).exists():
+        raise WorktreeError(f"worktree path does not exist: {worktree_path}")
+    if not Path(worktree_path).is_dir():
+        raise WorktreeError(f"worktree path is not a directory: {worktree_path}")
+    main_repo = _main_repo_for_worktree(worktree_path, timeout=bound())
+    root = _run_git(["rev-parse", "--show-toplevel"], cwd=worktree_path, timeout=bound())
+    if root.returncode != 0:
+        raise _git_error("could not resolve worktree root", root)
+    if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
+        raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
+    return main_repo, root.stdout.strip()
+
+
+def _delete_branch(main_repo: str, branch: str, flag: str, *, timeout: float | None) -> None:
+    """Delete ``branch``, reporting that its worktree is already gone on failure."""
+    try:
+        result = _run_git(
+            ["branch", flag, "--end-of-options", branch], cwd=main_repo, timeout=timeout
+        )
+        if result.returncode != 0:
+            raise _git_error("git branch deletion failed", result)
+    except WorktreeError as exc:
+        raise WorktreeBranchDeletionError(exc.message) from exc
+
+
+def _safe_branch_delete_flag(main_repo: str, branch: str, worktree_path: str) -> str | None:
+    """Pick how ``branch`` can be deleted without losing commits.
+
+    :returns: ``"-d"`` when git would accept it, ``"-D"`` when git would refuse
+        but a remote ref holds every commit, ``None`` when neither is true.
+    :raises WorktreeError: If the branch is missing or checked out elsewhere.
+    """
+    ref = f"refs/heads/{branch}"
+    if not _local_branch_exists(main_repo, branch):
+        raise WorktreeError(f"git branch deletion failed: no local branch {branch!r}")
+    holder = _git_output(main_repo, "for-each-ref", "--format=%(worktreepath)", ref).strip()
+    if holder and os.path.realpath(holder) != os.path.realpath(worktree_path):
+        raise WorktreeError(f"git branch deletion failed: {branch!r} is checked out at {holder}")
+    upstream = _run_git(
+        ["rev-parse", "--verify", "--quiet", f"{branch}@{{upstream}}"], cwd=main_repo
+    )
+    target = upstream.stdout.strip() if upstream.returncode == 0 else "HEAD"
+    if _run_git(["merge-base", "--is-ancestor", ref, target], cwd=main_repo).returncode == 0:
+        return "-d"
+    if _git_output(main_repo, "rev-list", "--count", ref, "--not", "--remotes").strip() == "0":
+        return "-D"
+    return None
+
+
+def _restore_quarantined_worktree(main_repo: str, quarantine: str, root: str) -> None:
+    """Move a quarantined worktree back, never into or over new content."""
+    try:
+        if os.path.lexists(root):
+            os.rmdir(root)  # Succeeds only for an empty directory.
+        result = _run_git(["worktree", "move", quarantine, root], cwd=main_repo)
+        if result.returncode != 0:
+            raise _git_error("git worktree move failed", result)
+    except (OSError, WorktreeError) as exc:
+        raise WorktreeError(f"worktree kept at {quarantine}; could not restore {root}") from exc
+
+
+def remove_worktree_if_safe(
+    *,
+    worktree_path: str,
+    branch: str | None = None,
+    delete_branch: bool = False,
+) -> dict[str, int | str | None] | None:
+    """Remove a worktree only if nothing would be lost.
+
+    The directory is first renamed aside so nothing can write to its path
+    between the risk check and the removal.
+
+    :param worktree_path: Canonical absolute root of the worktree.
+    :param branch: Branch to delete when ``delete_branch`` is ``True``.
+    :param delete_branch: Delete ``branch`` if that cannot lose commits.
+    :returns: ``None`` once removed, or the risk counts when the worktree and
+        branch were kept.
+    :raises WorktreeError: If git fails; the message names the quarantine path
+        when the worktree could not be moved back.
+    """
+    token = _GIT_DECODE_ERRORS.set("replace")
+    try:
+        main_repo, root = _resolve_removable_worktree(worktree_path)
+        quarantine_parent = Path(root).parent / _QUARANTINE_DIR_NAME
+        quarantine_parent.mkdir(exist_ok=True)
+        quarantine = str(quarantine_parent / f"{Path(root).name}-{secrets.token_hex(8)}")
+        moved = _run_git(["worktree", "move", root, quarantine], cwd=main_repo)
+        if moved.returncode != 0:
+            raise _git_error("could not quarantine worktree", moved)
+        removed = False
+        flag: str | None = None
+        try:
+            risks = worktree_removal_risks(quarantine)
+            if risks["dirty"] or risks["unpushed"]:
+                return risks
+            if delete_branch and branch is not None:
+                flag = _safe_branch_delete_flag(main_repo, branch, quarantine)
+                if flag is None:
+                    count = _git_output(
+                        main_repo,
+                        "rev-list",
+                        "--count",
+                        f"refs/heads/{branch}",
+                        "--not",
+                        "--remotes",
+                    )
+                    return {"dirty": 0, "unpushed": int(count), "branch": branch}
+            result = _run_git(
+                ["-c", "status.showUntrackedFiles=all", "worktree", "remove", quarantine],
+                cwd=main_repo,
+            )
+            if result.returncode != 0:
+                risks = worktree_removal_risks(quarantine)
+                if risks["dirty"] or risks["unpushed"]:
+                    return risks
+                raise _git_error("git worktree remove failed", result)
+            removed = True
+        finally:
+            if not removed:
+                _restore_quarantined_worktree(main_repo, quarantine, root)
+        if flag is not None and branch is not None:
+            _delete_branch(main_repo, branch, flag, timeout=_GIT_TIMEOUT_S)
+        return None
+    finally:
+        _GIT_DECODE_ERRORS.reset(token)
+
+
+def remove_worktree(
     *,
     worktree_path: str,
     branch: str | None = None,
     delete_branch: bool = False,
     deadline: float | None = None,
-    force: bool = True,
 ) -> None:
-    """Remove a git worktree and optionally delete its branch.
+    """Forcibly remove a git worktree and optionally delete its branch.
 
-    Removes the directory, then (if requested) deletes the branch in
-    that order, since git refuses to delete a branch
-    still checked out in a linked worktree. ``git worktree remove``
-    refuses to remove the main work tree.
+    Removes the directory with ``--force``, then (if requested) deletes the
+    branch with ``-D``, in that order since git refuses to delete a branch
+    still checked out in a linked worktree. ``git worktree remove`` refuses
+    to remove the main work tree. Use :func:`remove_worktree_if_safe` when
+    unsaved work must be preserved.
 
     :param worktree_path: Canonical absolute root of the worktree to remove,
         e.g. ``"/Users/alice/myrepo-worktrees/feature-login"``.
@@ -987,7 +1200,6 @@ def _remove_worktree(
         ``True``, e.g. ``"feature/login"``. ``None`` skips branch
         deletion.
     :param delete_branch: Delete ``branch`` after removing the worktree.
-    :param force: Use forced removal and branch deletion.
     :param deadline: :func:`time.monotonic` value by which a create's
         rollback must finish. ``git worktree remove`` may then use all the
         remaining time, which can outlast the metadata bound on a large
@@ -1003,55 +1215,16 @@ def _remove_worktree(
     if delete_branch and branch is not None:
         validate_branch_name(branch)
 
-    if not Path(worktree_path).exists():
-        raise WorktreeError(f"worktree path does not exist: {worktree_path}")
-    if not Path(worktree_path).is_dir():
-        raise WorktreeError(f"worktree path is not a directory: {worktree_path}")
-    main_repo = _main_repo_for_worktree(worktree_path, timeout=bound(_GIT_TIMEOUT_S))
-    root = _run_git(
-        ["rev-parse", "--show-toplevel"], cwd=worktree_path, timeout=bound(_GIT_TIMEOUT_S)
-    )
-    if root.returncode != 0:
-        raise _git_error("could not resolve worktree root", root)
-    if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
-        raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
-    remove_result = _run_git(
-        ["worktree", "remove", *(["--force"] if force else []), "--", root.stdout.strip()],
-        cwd=main_repo,
-        timeout=bound(None),
-    )
-    if remove_result.returncode != 0:
-        raise _git_error("git worktree remove failed", remove_result)
-    if delete_branch and branch is not None:
-        try:
-            branch_result = _run_git(
-                ["branch", "-D" if force else "-d", "--end-of-options", branch],
-                cwd=main_repo,
-                timeout=bound(_GIT_TIMEOUT_S),
-            )
-            if branch_result.returncode != 0:
-                raise _git_error("git branch deletion failed", branch_result)
-        except WorktreeError as exc:
-            raise WorktreeBranchDeletionError(exc.message) from exc
-
-
-def remove_worktree(
-    *,
-    worktree_path: str,
-    branch: str | None = None,
-    delete_branch: bool = False,
-    deadline: float | None = None,
-    force: bool = True,
-) -> None:
-    """Remove a worktree; a guarded removal decodes git diagnostics safely."""
-    token = _REPLACE_GIT_ERRORS.set(not force)
+    # A forced removal decodes strictly: it must not silently rewrite paths or refs.
+    token = _GIT_DECODE_ERRORS.set(None)
     try:
-        _remove_worktree(
-            worktree_path=worktree_path,
-            branch=branch,
-            delete_branch=delete_branch,
-            deadline=deadline,
-            force=force,
+        main_repo, root = _resolve_removable_worktree(worktree_path, deadline=deadline)
+        remove_result = _run_git(
+            ["worktree", "remove", "--force", "--", root], cwd=main_repo, timeout=bound(None)
         )
+        if remove_result.returncode != 0:
+            raise _git_error("git worktree remove failed", remove_result)
+        if delete_branch and branch is not None:
+            _delete_branch(main_repo, branch, "-D", timeout=bound(_GIT_TIMEOUT_S))
     finally:
-        _REPLACE_GIT_ERRORS.reset(token)
+        _GIT_DECODE_ERRORS.reset(token)

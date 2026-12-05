@@ -14517,6 +14517,89 @@ def test_wait_for_input_ready_times_out_at_its_cap(
     assert pane.composer_keys() == []
 
 
+def _setup_message_readiness_retry(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    tmux = Mock()
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", tmux)
+    monkeypatch.setattr(claude_native_bridge, "_restore_occupied_input", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", lambda *a: False)
+    monkeypatch.setattr(
+        claude_native_bridge, "_capture_pane", lambda *a, **k: _composer_pane("hello")
+    )
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    return tmux
+
+
+def test_message_retries_readiness_before_pasting_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt that renders after one timeout receives exactly one paste and Enter."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    claude_native_bridge.inject_user_message(
+        _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+    )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert sum(call.args[-1] == "Enter" for call in tmux.call_args_list) == 1
+
+
+def test_message_does_not_retry_readiness_after_a_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout after a paste must not cause another copy to be pasted."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(
+        side_effect=[
+            claude_native_bridge.ClaudePromptTimeout("before paste"),
+            None,
+            claude_native_bridge.ClaudePromptTimeout("after paste"),
+        ]
+    )
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a, **k: "")
+    monkeypatch.setattr(claude_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(_picker_bridge_dir(tmp_path), content="hello")
+
+    assert ready.call_count == 3
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert not any(call.args[-1] == "Enter" for call in tmux.call_args_list)
+
+
+def test_message_readiness_retries_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two readiness timeouts end the delivery without pasting or a retry loop."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=claude_native_bridge.ClaudePromptTimeout("timeout"))
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(
+            _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+        )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    tmux.assert_not_called()
+
+
 def test_wait_for_input_ready_reports_a_dead_pane_within_its_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -17107,3 +17190,278 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         with claude_native_bridge._usable_composer_height("/tmp/sock", "main"):
             pytest.fail("delivery continued after a failed resize")
     assert run.call_count == 3, "restore even if the timed-out resize may have taken effect"
+
+
+@pytest.mark.parametrize(
+    ("content", "top", "visible", "bottom", "owned", "post_transcript"),
+    [
+        (
+            "hidden line\nour distinctive ending",
+            "↑ 1 more",
+            "our distinctive ending",
+            "",
+            True,
+            False,
+        ),
+        (
+            "our distinctive start\nhidden line",
+            "",
+            "our distinctive start",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        (
+            "hidden\nour visible middle\nhidden",
+            "↑ 1 more",
+            "our visible middle",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        ("hidden\n──────\nour ending", "↑ 1 more", "──────\n  our ending", "", True, False),
+        ("hidden\n你好世界🙂🚀", "↑ 1 more", "你好世界🙂🚀", "", True, False),
+        ("hidden\nwords wrap at space", "↑ 1 more", "words wrap\n  at space", "", True, False),
+        ("hidden\n界🙂", "↑ 1 more", "界🙂", "", True, False),
+        ("hidden\n界\ttext after tab", "↑ 1 more", "界      text after tab", "", True, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "status"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "clipped"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "disappeared"),
+        ("our visible text", "", "❯ our visible text", "", True, "appeared"),
+        ("hello", "", "❯ hello", "", True, False),
+        (
+            "A long opening paragraph that Claude wraps across several rows before the tail "
+            "of the same paragraph ends here for good",
+            "↑ 2 more",
+            "rows before the tail\n  of the same paragraph ends here for good",
+            "",
+            True,
+            False,
+        ),
+        (
+            "intro line\nthe broker freezes, which the update fixes (pushed as fork branch "
+            "live-2026-12-04; the user will update). Keep your cache scout going: Suite should "
+            "still paint cached rows instantly when the broker is slow",
+            "↑ 5 more",
+            "freezes, which the update fixes (pushed as fork branch\n"
+            "  live-2026-12-04; the user will update). Keep your cache scout going: Suite should\n"
+            "  still paint cached rows instantly when the broker is slow",
+            "",
+            True,
+            False,
+        ),
+        (
+            "first paragraph that is long enough to wrap onto more than one row\n\n"
+            "second paragraph that is also long enough to wrap onto more rows\n\n"
+            "third paragraph closes the message with its own wrapped sentence",
+            "↑ 4 more",
+            "is also long enough to wrap onto more rows\n\n  third paragraph closes the message "
+            "with its own wrapped sentence",
+            "",
+            True,
+            False,
+        ),
+        (
+            "A long opening paragraph that Claude wraps across several rows before it ends",
+            "↑ 2 more",
+            "wraps across several rows before it ends but foreign",
+            "",
+            False,
+            False,
+        ),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "foreign our very distinctive and lengthy ending",
+            "",
+            False,
+            False,
+        ),
+        (
+            "our very distinctive and lengthy text",
+            "↑ 1 more",
+            "our very distinctive and lengthy text Human continuation",
+            "",
+            False,
+            False,
+        ),
+        ("our very distinctive and lengthy text", "", "❯ foreign draft", "", True, True),
+        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", False, False),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            False,
+            "replacement",
+        ),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            True,
+            "stuck",
+        ),
+        ("hidden\nvisible\nlast", "↑ 1 more", "visible", "", False, False),
+        ("hidden\nlongword", "↑ 1 more", "word", "", False, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "bullet"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "literal"),
+        ("our visible text", "↑ 1 more", "foreign", "", False, "transient"),
+        (
+            "our very distinctive and lengthy text",
+            "",
+            "❯ our very distinctive and lengthy text",
+            "",
+            True,
+            True,
+        ),
+    ],
+    ids=[
+        "top",
+        "bottom",
+        "both",
+        "indented-rule",
+        "wide",
+        "wrap-at-space",
+        "wide-short-tail",
+        "wide-tab",
+        "status-footer",
+        "clipped-composer",
+        "overflow-disappeared",
+        "overflow-appeared",
+        "short",
+        "wrapped-paragraph-window",
+        "incident-pane",
+        "wrapped-paragraphs-window",
+        "wrapped-window-foreign-tail",
+        "same-ending",
+        "continuation",
+        "transcript-foreign",
+        "foreign-bottom",
+        "replacement-before-enter",
+        "stuck-overflow",
+        "missing-final-line",
+        "partial-word",
+        "bullet-continuation",
+        "literal-prompt-after-enter",
+        "transient-overflow",
+        "transcript-after-submit",
+    ],
+)
+def test_inject_submits_its_overflowing_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    top: str,
+    visible: str,
+    bottom: str,
+    owned: bool,
+    post_transcript: bool | str,
+) -> None:
+    """Only a complete visible window of our paste may receive Enter."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
+    pane = {"value": _composer_pane(), "enters": 0, "captures_after_paste": -1}
+    transcript = (
+        (f"─── ↑ 5 more ───────────────────\n  {content}\n─────────────────────────────────\n")
+        if post_transcript is True or post_transcript == "clipped"
+        else ""
+    )
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if pane["captures_after_paste"] >= 0:
+                pane["captures_after_paste"] += 1
+                if post_transcript == "transient" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane("our visible text")
+                if post_transcript == "replacement" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane(
+                        "foreign our very distinctive and lengthy ending"
+                    )
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["captures_after_paste"] = 0
+            pane["value"] = (
+                transcript + f"───{f' {top} ' if top else ''}───────────────────\n  {visible}\n"
+                f"───{f' {bottom} ' if bottom else ''}───────────────────\n  ⏵⏵ auto mode on\n"
+            )
+            if post_transcript == "status":
+                pane["value"] += "Session title · Opus\n"
+            elif post_transcript == "clipped":
+                pane["value"] += "❯ ● a human's draft\n"
+            elif post_transcript == "bullet":
+                pane["value"] += "● human continuation\n"
+        if cmd[-1] == "Enter":
+            pane["enters"] += 1
+            if post_transcript == "disappeared":
+                pane["value"] = _composer_pane("our visible text")
+            elif post_transcript == "appeared":
+                pane["value"] = (
+                    "─── ↑ 1 more ───────────────────\n"
+                    "  our visible text\n─────────────────────────────────\n"
+                )
+            elif post_transcript == "literal":
+                pane["value"] = _composer_pane("❯")
+            elif post_transcript != "stuck":
+                pane["value"] = transcript + _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    if post_transcript in {"stuck", "disappeared", "appeared", "literal"}:
+        with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    elif owned:
+        inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    else:
+        with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 0
+
+
+def test_message_readiness_retry_has_a_30_second_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow-boot retry must not add another 180 seconds before pasting."""
+    _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", Mock())
+
+    inject_user_message(_picker_bridge_dir(tmp_path), content="hello", timeout_s=180)
+
+    assert ready.call_args_list[1].kwargs["timeout_s"] == 30
+    assert ready.call_args_list[1].kwargs["extend_for_slow_boot"] is False
+
+
+@pytest.mark.parametrize("top,bottom", [(True, False), (False, True), (True, True)])
+def test_overflow_without_empty_observation_never_submits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top: bool, bottom: bool
+) -> None:
+    """An occupied pre-paste capture must not authorize overflow retries."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    state = {"pane": _composer_pane("human draft"), "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            state["pane"] = (
+                f"───{' ↑ 1 more ' if top else ''}───────────────────\n"
+                f"❯ our visible text\n───{' ↓ 1 more ' if bottom else ''}───────────────────\n"
+            )
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        inject_user_message(bridge_dir, content="hidden line\nour visible text")
+    assert state["enters"] == 0

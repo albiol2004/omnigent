@@ -12,7 +12,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -24,6 +24,7 @@ from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
+    FORWARDER_WAKE_FILE,
     OBSERVER_HOOK_STDERR_FILE,
     BtwOverlay,
     ClaudeHookRecord,
@@ -34,6 +35,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
+    bridge_dir_for_conversation_id,
     compute_transcript_cumulative_cost,
     read_active_session_id,
     read_bridge_id,
@@ -47,6 +49,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    signal_forwarder_wake_file,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -153,6 +156,8 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
+_IDLE_POLL_MAX_S = 1.0
+_WAKE_FAST_WINDOW_S = 15.0
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -163,8 +168,8 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # Minimum spacing between pane reads. One ``tmux capture-pane`` subprocess per
 # window feeds every footer-derived signal (permission mode + /btw overlay), so
 # the cost is one subprocess regardless of how many signals are parsed. Both
-# signals change only on a human action (shift+tab, a /btw), so 2s of lag is
-# imperceptible and keeps the subprocess rate low.
+# Signals change only on a human action (shift+tab, a /btw). Idle sessions
+# double this spacing until activity resumes.
 _PANE_POLL_INTERVAL_S = 2.0
 # Statuses with which a server rejects an ``external_permission_mode_change``
 # whose mode it does not know (a server older than this bridge). Unlike a
@@ -934,6 +939,7 @@ class _ForwardDedupeState:
     # single ``capture-pane`` subprocess (feeding both the permission-mode and
     # /btw signals) spawns at _PANE_POLL_INTERVAL_S, not every poll.
     pane_next_read: float = 0.0
+    pane_last_signals: object = None
     # Turn-settle latch driving the scheduled-wake boundary. The Stop edge
     # records the ended turn's id as PENDING; it activates (moves to
     # ``settled_response_id``) only once a fully-consumed transcript batch
@@ -1295,6 +1301,95 @@ async def _forward_claude_diagnostics(
                 raise
 
 
+_forwarder_wakes: dict[str, list[asyncio.Event]] = {}
+_forwarder_turns: dict[str, dict[object, float]] = {}
+_FORWARDER_TURN_MAX_S = 15 * 60
+
+
+@contextlib.contextmanager
+def active_forwarder_turn(session_id: str) -> Iterator[None]:
+    """Keep the forwarder responsive while a runner turn is in flight."""
+    token = object()
+    turns = _forwarder_turns.setdefault(session_id, {})
+    turns[token] = time.monotonic()
+    wake_forwarder(session_id)
+    try:
+        yield
+    finally:
+        turns.pop(token, None)
+        if not turns and _forwarder_turns.get(session_id) is turns:
+            _forwarder_turns.pop(session_id)
+        # Releasing the lease opens a fresh fast window for the next line.
+        wake_forwarder(session_id)
+
+
+def forwarder_turn_active(session_id: str) -> bool:
+    """Return whether an unexpired turn lease exists for the session."""
+    now = time.monotonic()
+    return any(
+        now - started < _FORWARDER_TURN_MAX_S
+        for started in _forwarder_turns.get(session_id, {}).values()
+    )
+
+
+def wake_forwarder(session_id: str) -> None:
+    """
+    Wake the forwarders of a session, in this process or another one.
+
+    An id no forwarder has registered yet (a just-rotated session) wakes every
+    forwarder here; the wake file reaches a forwarder owned by another process.
+    """
+    events = _forwarder_wakes.get(session_id)
+    if events is None:
+        events = [event for registered in _forwarder_wakes.values() for event in registered]
+    for event in events:
+        event.set()
+    signal_forwarder_wake_file(bridge_dir_for_conversation_id(session_id))
+
+
+def _wake_file_mtime_ns(bridge_dir: Path) -> int:
+    try:
+        return (bridge_dir / FORWARDER_WAKE_FILE).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _add_forwarder_wake(session_id: str, event: asyncio.Event) -> None:
+    events = _forwarder_wakes.setdefault(session_id, [])
+    if event not in events:
+        events.append(event)
+
+
+def _remove_forwarder_wake(session_id: str, event: asyncio.Event) -> None:
+    events = _forwarder_wakes.get(session_id)
+    if events is None:
+        return
+    if event in events:
+        events.remove(event)
+    if not events:
+        _forwarder_wakes.pop(session_id, None)
+
+
+@contextlib.asynccontextmanager
+async def _register_forwarder_wake(session_id: str) -> AsyncIterator[asyncio.Event]:
+    event = asyncio.Event()
+    _add_forwarder_wake(session_id, event)
+    try:
+        yield event
+    finally:
+        for registered_id in list(_forwarder_wakes):
+            _remove_forwarder_wake(registered_id, event)
+
+
+async def _wait_for_forwarder_wake(event: asyncio.Event, delay: float) -> bool:
+    try:
+        await asyncio.wait_for(event.wait(), timeout=delay)
+    except TimeoutError:
+        return False
+    event.clear()
+    return True
+
+
 async def forward_claude_transcript_to_session(
     *,
     base_url: str,
@@ -1388,11 +1483,18 @@ async def forward_claude_transcript_to_session(
     subagent_task: asyncio.Task[SubagentForwardState] | None = None
     observer_stderr_offset = 0
     transcript_diagnostics = _TranscriptDiscoveryDiagnostics(started_at=time.monotonic())
+    idle_polls = 0
+    previous_activity: tuple[object, ...] | None = None
+    wake_fast_until = 0.0
+    seen_wake_file_mtime_ns = _wake_file_mtime_ns(bridge_dir)
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     subagent_timeout = httpx.Timeout(_SUBAGENT_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
 
+    current_session_id = read_active_session_id(bridge_dir) or session_id
+    registered_session_id = current_session_id
     async with (
+        _register_forwarder_wake(registered_session_id) as wake_event,
         _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostic_health,
         open_server_client(
             base_url,
@@ -1412,7 +1514,9 @@ async def forward_claude_transcript_to_session(
         loop_failures = 0
         loop_failure_logged_at = 0.0
         while True:
+            pane_polled = False
             try:
+                pane_changed = False
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
@@ -1429,6 +1533,10 @@ async def forward_claude_transcript_to_session(
                     subagent_task = None
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
                     current_session_id = read_active_session_id(bridge_dir) or session_id
+                    if current_session_id != registered_session_id:
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(current_session_id, wake_event)
+                        registered_session_id = current_session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
                         bridge_dir=bridge_dir,
@@ -1466,6 +1574,9 @@ async def forward_claude_transcript_to_session(
                             new_session_id=rotation,
                             agent_name=agent_name,
                         )
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(rotation, wake_event)
+                        registered_session_id = rotation
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1508,6 +1619,9 @@ async def forward_claude_transcript_to_session(
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
+                        _remove_forwarder_wake(registered_session_id, wake_event)
+                        _add_forwarder_wake(rotation, wake_event)
+                        registered_session_id = rotation
                         session_id = rotation
                         state = None
                         hook_state = None
@@ -1551,6 +1665,16 @@ async def forward_claude_transcript_to_session(
                     # context.json (one stat when nothing changed).
                     status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
                     transcript_path = read_transcript_path(bridge_dir)
+                    activity = tuple(
+                        _activity_signature(path)
+                        for path in (
+                            transcript_path,
+                            bridge_dir / _HOOKS_FILE,
+                            bridge_dir / MESSAGE_DELTAS_FILE,
+                        )
+                    )
+                    active = previous_activity != activity
+                    previous_activity = activity
                     _observe_transcript_discovery(
                         bridge_dir=bridge_dir,
                         session_id=current_session_id,
@@ -1684,7 +1808,8 @@ async def forward_claude_transcript_to_session(
                         # throttled capture feeds both, so a shift+tab switch and
                         # a settled /btw exchange both reach the web view without
                         # spawning a capture-pane subprocess per signal.
-                        await _forward_pane_signals(
+                        pane_polled = True
+                        pane_changed = await _forward_pane_signals(
                             client=client,
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
@@ -1727,11 +1852,53 @@ async def forward_claude_transcript_to_session(
                         extra={"session_id": session_id},
                     )
                 loop_failures = 0
+                if (
+                    active
+                    or pane_changed
+                    or any(
+                        child.last_status not in {"idle", "finished", "failed"}
+                        for child in subagent_state.subagents.values()
+                    )
+                    or dedupe.pending_settled_response_id
+                ):
+                    idle_polls = 0
+                else:
+                    idle_polls += 1
             try:
-                await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                delay = _loop_retry_delay_s(poll_interval_s, loop_failures)
+                wake_file_mtime_ns = _wake_file_mtime_ns(bridge_dir)
+                if wake_file_mtime_ns != seen_wake_file_mtime_ns:
+                    # Another process (runner, hook) signalled this bridge.
+                    seen_wake_file_mtime_ns = wake_file_mtime_ns
+                    idle_polls = 0
+                    wake_fast_until = time.monotonic() + _WAKE_FAST_WINDOW_S
+                if (
+                    not loop_failures
+                    and time.monotonic() >= wake_fast_until
+                    and not forwarder_turn_active(current_session_id)
+                ):
+                    delay = min(
+                        max(poll_interval_s, _IDLE_POLL_MAX_S),
+                        poll_interval_s * 2 ** min(max(idle_polls - 2, 0), 16),
+                    )
+                if pane_polled and dedupe.pane_next_read:
+                    delay = min(delay, max(0.0, dedupe.pane_next_read - time.monotonic()))
+                if await _wait_for_forwarder_wake(wake_event, delay):
+                    idle_polls = 0
+                    wake_fast_until = time.monotonic() + _WAKE_FAST_WINDOW_S
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
+
+
+def _activity_signature(path: Path | None) -> tuple[int, int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
 def _loop_retry_delay_s(poll_interval_s: float, consecutive_failures: int) -> float:
@@ -6304,15 +6471,16 @@ async def _forward_pane_signals(
     session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
-) -> None:
+    interval_s: float | None = None,
+) -> bool:
     """
     Capture the Claude pane ONCE per window and relay every footer signal.
 
     Neither the permission mode nor a ``/btw`` side-chat is observable to
     Omnigent through the transcript, deltas, or hooks — both live only in the
     rendered pane. Rather than each spawning its own ``tmux capture-pane``
-    subprocess, this reads the pane a single time (throttled to
-    :data:`_PANE_POLL_INTERVAL_S`) and hands the one snapshot to each relay,
+    subprocess, this reads the pane a single time (throttled by
+    ``interval_s``) and hands the one snapshot to each relay,
     so the always-on cost is one subprocess per window regardless of how many
     signals are parsed.
 
@@ -6320,18 +6488,27 @@ async def _forward_pane_signals(
     :param session_id: Omnigent session/conversation id.
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param interval_s: Minimum spacing between pane captures.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
-        return
-    dedupe.pane_next_read = now + _PANE_POLL_INTERVAL_S
+        return False
+    interval = interval_s if interval_s is not None else _PANE_POLL_INTERVAL_S
+    if dedupe.pane_next_read and interval > 0:
+        missed = int((now - dedupe.pane_next_read) // interval)
+        dedupe.pane_next_read += (missed + 1) * interval
+    else:
+        dedupe.pane_next_read = now + interval
     signals = await asyncio.to_thread(read_pane_signals, bridge_dir)
+    changed = dedupe.pane_last_signals != signals
+    dedupe.pane_last_signals = signals
     await _relay_permission_mode(
         client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
     )
+    return changed
 
 
 async def _relay_permission_mode(

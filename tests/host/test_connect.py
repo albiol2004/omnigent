@@ -11180,3 +11180,114 @@ async def test_host_publishes_stored_workspace_at_startup(
 
     assert host._origin_workspace_id == "1965859176160743"
     assert os.environ[debug_logging.ORIGIN_WORKSPACE_ID_ENV_VAR] == "1965859176160743"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notification", [True, False])
+async def test_runner_watcher_detects_exit_without_frequent_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notification: bool
+) -> None:
+    """A pidfd exit or a lost notification must both report a runner crash."""
+    from omnigent.host import connect
+
+    sleeps: list[float] = []
+    real_asyncio = asyncio
+
+    class AsyncioProxy:
+        def __getattr__(self, name: str) -> object:
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            sleeps.append(delay)
+
+    monkeypatch.setattr(connect, "asyncio", AsyncioProxy())
+    host = _make_host_process()
+    host._report_runner_exit = AsyncMock()  # type: ignore[method-assign]
+    proc = Mock(pid=12345, returncode=None)
+
+    def poll() -> int | None:
+        result = next(results)
+        proc.returncode = result
+        return result
+
+    results = iter([None, 3])
+    proc.poll.side_effect = poll
+    host._runners["runner_test"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    read_fd, write_fd = os.pipe()
+    open_pidfd = Mock(return_value=read_fd)
+    monkeypatch.setattr(os, "pidfd_open", open_pidfd, raising=False)
+    loop = asyncio.get_running_loop()
+    if notification:
+        loop.call_soon(os.write, write_fd, b"x")
+    else:
+        original_call_at = loop.call_at
+
+        def expire_timer(when, callback, *args, context=None):
+            if 29.0 < when - loop.time() <= 30.0:
+                return original_call_at(loop.time(), callback, *args, context=context)
+            return original_call_at(when, callback, *args, context=context)
+
+        monkeypatch.setattr(loop, "call_at", expire_timer)
+    try:
+        await host._watch_runner("runner_test")
+    finally:
+        os.close(write_fd)
+    assert proc.poll.call_count == 2
+    assert sleeps == []
+    host._report_runner_exit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["pidfd-unavailable", "os-error", "runtime-error"])
+async def test_runner_watcher_falls_back_to_prompt_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """An unavailable pidfd or reader must not delay or lose a runner exit."""
+    from omnigent.host import connect
+
+    host = _make_host_process()
+    host._report_runner_exit = AsyncMock()  # type: ignore[method-assign]
+    proc = Mock(pid=12345, returncode=None)
+    elapsed = 0.0
+    delays: list[float] = []
+
+    def poll() -> int | None:
+        proc.returncode = 3 if elapsed >= 0.5 else None
+        return proc.returncode
+
+    proc.poll.side_effect = poll
+    host._runners["runner_test"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    real_asyncio = asyncio
+
+    class AsyncioProxy:
+        def __getattr__(self, name: str) -> object:
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            nonlocal elapsed
+            delays.append(delay)
+            elapsed += delay
+
+    monkeypatch.setattr(connect, "asyncio", AsyncioProxy())
+    if failure != "pidfd-unavailable":
+        read_fd, write_fd = os.pipe()
+        monkeypatch.setattr(os, "pidfd_open", lambda _pid: read_fd, raising=False)
+        loop = asyncio.get_running_loop()
+        error = (
+            OSError("reader unavailable")
+            if failure == "os-error"
+            else RuntimeError("reader unavailable")
+        )
+        monkeypatch.setattr(loop, "add_reader", Mock(side_effect=error))
+    else:
+        write_fd = None
+        monkeypatch.setattr(
+            os, "pidfd_open", Mock(side_effect=OSError("pidfd unavailable")), raising=False
+        )
+    try:
+        await host._watch_runner("runner_test")
+    finally:
+        if write_fd is not None:
+            os.close(write_fd)
+    assert delays == [0.5]
+    host._report_runner_exit.assert_awaited_once()

@@ -137,6 +137,7 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 CURSOR_SESSION_BRIDGE_ENV_VAR = "OMNIGENT_CURSOR_SESSION_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
 BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+FORWARDER_WAKE_FILE = "forwarder-wake"
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
@@ -2306,6 +2307,14 @@ def read_bridge_id(bridge_dir: Path) -> str | None:
     return bridge_id if isinstance(bridge_id, str) and bridge_id else None
 
 
+def signal_forwarder_wake_file(bridge_dir: Path) -> None:
+    """Advance the bridge's wake-file mtime so other processes' forwarders go fast."""
+    if not bridge_dir.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        (bridge_dir / FORWARDER_WAKE_FILE).touch()
+
+
 def write_active_session_id(bridge_dir: Path, session_id: str) -> None:
     """
     Atomically update the bridge's active Omnigent session.
@@ -2326,6 +2335,8 @@ def write_active_session_id(bridge_dir: Path, session_id: str) -> None:
         _write_json_file(bridge_dir / _CONFIG_FILE, config)
     # The new session's policies were never checked.
     policy_allow_cache.invalidate(bridge_dir)
+    # A sleeping forwarder (possibly in another process) re-reads the id promptly.
+    signal_forwarder_wake_file(bridge_dir)
 
 
 def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:

@@ -5620,6 +5620,22 @@ def create_runner_app(
         msg_body: _JsonObject,
         conv: str,
     ) -> None:
+        from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
+
+        if _session_harness_name(conv) != "claude-native":
+            await _run_turn_bg_inner(msg_body, conv)
+            return
+        with active_forwarder_turn(conv):
+            await _run_turn_bg_inner(msg_body, conv)
+
+    async def _run_turn_bg_inner(
+        msg_body: _JsonObject,
+        conv: str,
+    ) -> None:
+        if _session_harness_name(conv) in ("claude-native", None):
+            from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+            wake_forwarder(conv)
         _subagent_wake_pending.discard(conv)
         _queued_wake_bodies.pop(conv, None)
         # Capture our own task so the finally floor can identity-compare before
@@ -6137,6 +6153,10 @@ def create_runner_app(
         finally:
             _session_init_envelopes.pop(conv, None)
         if isinstance(response, StreamingResponse):
+            if harness_name == "claude-native":
+                from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+                wake_forwarder(conv)
             handed_off[0] = True
             await _drain_streaming_response(response, conv)
         else:
@@ -7319,8 +7339,19 @@ def create_runner_app(
                     _report_held_refusal()
                 raise
 
+        async def tracked_proxy_stream() -> AsyncIterator[bytes]:
+            from omnigent.harnesses.claude_native.forwarder import active_forwarder_turn
+
+            if _session_harness_name(conv_id) != "claude-native":
+                async for chunk in proxy_stream():
+                    yield chunk
+                return
+            with active_forwarder_turn(conv_id):
+                async for chunk in proxy_stream():
+                    yield chunk
+
         return StreamingResponse(
-            proxy_stream(),
+            tracked_proxy_stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -7524,6 +7555,11 @@ def create_runner_app(
                 )
             message_body = dict(body)
             message_body["conversation_id"] = conversation_id
+
+            if _session_harness_name(conversation_id) in ("claude-native", None):
+                from omnigent.harnesses.claude_native.forwarder import wake_forwarder
+
+                wake_forwarder(conversation_id)
 
             if _is_native_harness(conversation_id):
                 resource_registry.note_session_turn_started(conversation_id)

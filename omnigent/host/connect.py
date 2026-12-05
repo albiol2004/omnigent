@@ -371,10 +371,16 @@ _LOG_TAIL_MAX_LINES = 15
 # steady-state online-poll cadence (daemon_launch.DAEMON_POLL_INTERVAL_S),
 # so a crashed runner is reported within about one client poll.
 _RUNNER_WATCH_INTERVAL_S = 0.5
+_RUNNER_WATCH_FALLBACK_S = 30.0
 
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+
+async def _wait_for_runner_exit(ready: asyncio.Future[None], timeout: float) -> None:
+    """Wait for a runner exit notification, bounded by the safety poll."""
+    await asyncio.wait_for(ready, timeout=timeout)
 
 
 def _connect_marker_path(log_path: Path) -> Path:
@@ -2607,7 +2613,7 @@ class HostProcess:
     async def _watch_runner(self, runner_id: str) -> None:
         """Watch a spawned runner and report an unexpected exit.
 
-        Polls the runner subprocess until it exits. An exit while the
+        Watches the runner subprocess until it exits. An exit while the
         runner is still tracked in ``self._runners`` is unexpected (a
         ``host.stop_runner`` pops the entry *before* terminating), so
         the watcher composes the exit error — code plus log tail — and
@@ -2625,12 +2631,39 @@ class HostProcess:
         handle = self._runners.get(runner_id)
         if handle is None:  # pragma: no cover — spawned just before us
             return
-        # poll() is a lock-free waitpid for a direct-Popen runner, but a
-        # blocking control-socket round-trip (with lock contention against a
-        # booting zygote) for a zygote-forked one — so run it off the event
-        # loop to avoid freezing the daemon on the enabled path.
-        while await asyncio.to_thread(handle.proc.poll) is None:
-            await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
+        pidfd = None
+        try:
+            if hasattr(os, "pidfd_open"):
+                with contextlib.suppress(OSError):
+                    pidfd = os.pidfd_open(handle.proc.pid)
+            while await asyncio.to_thread(handle.proc.poll) is None:
+                if pidfd is None:
+                    await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
+                    continue
+                loop = asyncio.get_running_loop()
+                ready = loop.create_future()
+                try:
+                    loop.add_reader(
+                        pidfd, lambda ready=ready: not ready.done() and ready.set_result(None)
+                    )
+                except Exception:
+                    _logger.exception("Runner exit reader unavailable; falling back to polling")
+                    os.close(pidfd)
+                    pidfd = None
+                    continue
+                try:
+                    await _wait_for_runner_exit(ready, timeout=_RUNNER_WATCH_FALLBACK_S)
+                except TimeoutError:
+                    continue
+                finally:
+                    loop.remove_reader(pidfd)
+                # The zygote may still need a moment to reap the exited child.
+                # A ready pidfd stays readable, so avoid spinning while it does.
+                os.close(pidfd)
+                pidfd = None
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
         if self._runners.get(runner_id) is not handle:
             # _handle_stop (or _cleanup_runners) removed it first —
             # an intentional termination, not a crash to report.

@@ -33,7 +33,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests._helpers.live_server import isolated_local_server
+from tests._helpers.live_server import isolated_local_server, use_test_runtime_dirs
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -125,13 +125,11 @@ def _launch_env(home: Path) -> dict[str, str]:
     :returns: Environment for the ``omnigent run`` subprocess.
     """
     env = os.environ.copy()
-    harness_tmp_parent = env.get("OMNIGENT_HARNESS_TMP_PARENT")
     for key in _ENV_TO_CLEAR:
         env.pop(key, None)
     for key in [k for k in env if k.startswith(_ENV_PREFIXES_TO_CLEAR)]:
         env.pop(key, None)
-    if harness_tmp_parent is not None:
-        env["OMNIGENT_HARNESS_TMP_PARENT"] = harness_tmp_parent
+    use_test_runtime_dirs(env)
     env["HOME"] = str(home)
     env["OMNIGENT_DATA_DIR"] = str(home / ".omnigent")
     env["OMNIGENT_AUTH_PROVIDER"] = "header"

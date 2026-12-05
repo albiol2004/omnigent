@@ -26,6 +26,7 @@ import pytest
 from playwright.async_api import async_playwright, expect
 
 from tests._helpers.async_thread import run_in_fresh_loop as _run_in_fresh_loop
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests.e2e_ui.chat.test_credentialless_host_harness_readiness import (
     _REPO_ROOT,
     _fetch_host_row,
@@ -81,12 +82,12 @@ def bedrock_opencode_host(
                 str(_REPO_ROOT / "sdks" / "ui"),
             ]
         ),
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "OMNIGENT_HOST_NAME": host_name,
         "OMNIGENT_HOST_ID": uuid.uuid4().hex,
         **_AWS_PLACEHOLDER_ENV,
     }
+    use_test_runtime_dirs(env)
     log_path = tmp / "host.log"
     with log_path.open("w") as log_handle:
         argv = [sys.executable, "-m", "omnigent", "host", "--server", live_server]

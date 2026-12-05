@@ -38,7 +38,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
-from tests._helpers.live_server import terminate_process
+from tests._helpers.live_server import follow_child_claude_bridges, terminate_process
 from tests._helpers.native_session import create_native_session
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner
@@ -282,6 +282,7 @@ def test_compacted_history_stays_compacted_after_restart(
     built_spa: None,
     mock_llm_server_url: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cold resume after a restart must not bring the compacted history back."""
     for binary in ("claude", "tmux"):
@@ -296,6 +297,7 @@ def test_compacted_history_stays_compacted_after_restart(
     post_marker, resume_marker = f"POST-1-{nonce}", f"RESUME-1-{nonce}"
     summary = f"SUMMARY-{nonce} the earlier turns were about context markers."
     reset_mock_llm(mock_llm_server_url)
+    follow_child_claude_bridges(monkeypatch)
 
     with (
         httpx.Client(trust_env=False) as client,

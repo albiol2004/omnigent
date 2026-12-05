@@ -40,7 +40,7 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, expect
 
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import find_free_port, use_test_runtime_dirs
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -220,7 +220,7 @@ def _sanitized_env() -> dict[str, str]:
     env["OMNIGENT_SKIP_ONBOARD"] = "1"
     env["OMNIGENT_NO_UPDATE_CHECK"] = "1"
     env["PYTHONPATH"] = _subprocess_pythonpath()
-    return env
+    return use_test_runtime_dirs(env)
 
 
 def _build_codex_source_home(

@@ -40,7 +40,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import find_free_port, use_test_runtime_dirs
 from tests.e2e.helpers import HEALTH_TIMEOUT_S, POLL_INTERVAL_S
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -169,7 +169,7 @@ def _server_env(home: Path, shim_dir: Path, d1_port: int) -> dict[str, str]:
     # corporate proxy out of that hop.
     env["no_proxy"] = "127.0.0.1,localhost"
     env["NO_PROXY"] = "127.0.0.1,localhost"
-    return env
+    return use_test_runtime_dirs(env)
 
 
 @pytest.mark.timeout(240)

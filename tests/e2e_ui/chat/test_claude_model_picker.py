@@ -26,6 +26,7 @@ from omnigent.harnesses.claude_native.main import (
     claude_native_model_options,
 )
 from tests._helpers.host import isolated_host
+from tests._helpers.live_server import follow_child_claude_bridges
 from tests._helpers.native_session import create_native_session
 from tests._helpers.polling import poll_until
 from tests.e2e.conftest import get_mock_message_requests
@@ -1018,8 +1019,10 @@ def native_claude_pinned_mock_session(
     mock_llm_server_url: str,
     tmp_path: Path,
     claude_managed_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[str, str]]:
     """Use the real native wrapper with exact generation and context pins."""
+    follow_child_claude_bridges(monkeypatch)
     validate_native_claude_mock_routing(mock_llm_server_url)
     workspace = tmp_path / "workspace"
     workspace.mkdir()

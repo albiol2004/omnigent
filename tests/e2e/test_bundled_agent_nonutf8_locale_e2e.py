@@ -44,6 +44,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
+from tests._helpers.live_server import use_test_runtime_dirs
 
 pexpect = pytest.importorskip("pexpect")
 
@@ -78,7 +79,7 @@ def _non_utf8_env(home: Path) -> dict[str, str]:
     env["PYTHONCOERCECLOCALE"] = "0"
     # Resolve `-m omnigent` to this worktree, not a shadowing install.
     env["PYTHONPATH"] = str(_REPO_ROOT)
-    return env
+    return use_test_runtime_dirs(env)
 
 
 def _preferred_encoding(env: dict[str, str]) -> str:

@@ -32,7 +32,11 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, token_bound_ru
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.compat import apply_server_env, compat_server_cwd, server_executable
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import (
+    find_free_port,
+    follow_child_claude_bridges,
+    use_test_runtime_dirs,
+)
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.server.integration.mock_llm_server import (
     anthropic_sse_text_response,
@@ -186,6 +190,7 @@ class _AccountsServer:
             OMNIGENT_DISABLE_CATALOG_LOOKUP="1",
         )
         apply_server_env(self.env, _REPO)
+        use_test_runtime_dirs(self.env)
 
     def start(self) -> None:
         self._starts += 1
@@ -260,7 +265,7 @@ def _read_prompts(client: httpx.Client, session_id: str) -> list[dict[str, Any]]
 
 
 def test_permission_prompt_returns_to_web_after_bearer_lapse(
-    tmp_path: Path, gateway: tuple[_Gateway, str]
+    tmp_path: Path, gateway: tuple[_Gateway, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     scripted, gateway_url = gateway
     # Claude reads the temp directory without asking, so the gated file must
@@ -318,6 +323,8 @@ def test_permission_prompt_returns_to_web_after_bearer_lapse(
         NO_PROXY="127.0.0.1,localhost",
         TERM="xterm-256color",
     )
+    use_test_runtime_dirs(runner_env)
+    follow_child_claude_bridges(monkeypatch)
     runner: subprocess.Popen[bytes] | None = None
     tmux: list[str] | None = None
     target = ""

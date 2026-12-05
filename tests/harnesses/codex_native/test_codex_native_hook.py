@@ -7,12 +7,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
 
+from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import hook as codex_native_hook
 from omnigent.harnesses.codex_native.app_server import _codex_policy_hook_command
 from omnigent.harnesses.codex_native.bridge import (
@@ -604,7 +607,7 @@ def test_answer_for_a_switched_session_opens_no_window(
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
-    read_state = codex_native_hook.read_bridge_state
+    read_state = codex_bridge.read_bridge_state
 
     def read_then_switch(path: Path) -> CodexNativeBridgeState | None:
         state = read_state(path)
@@ -619,7 +622,7 @@ def test_answer_for_a_switched_session_opens_no_window(
         )
         return state
 
-    monkeypatch.setattr(codex_native_hook, "read_bridge_state", read_then_switch)
+    monkeypatch.setattr(codex_bridge, "read_bridge_state", read_then_switch)
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}}
 
     assert _run_hook(bridge_dir, payload, monkeypatch) == 0
@@ -1508,3 +1511,97 @@ def test_the_turn_router_advertisement_is_the_switch_for_the_hook(tmp_path: Path
         encoding="utf-8",
     )
     assert _turn_router_advertised(tmp_path) is True
+
+
+def test_importing_hook_does_not_load_bridge() -> None:
+    """Importing the entrypoint must not load the expensive bridge."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import omnigent.harnesses.codex_native.hook; "
+            "assert 'omnigent.harnesses.codex_native.bridge' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("late_fields,terminated", [(True, True), (False, False)])
+def test_cli_evaluates_despite_lease(
+    bridge_dir: Path, late_fields: bool, terminated: bool
+) -> None:
+    """A delegated event must not suppress a deny because of a lease."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"result":"POLICY_ACTION_DENY","reason":"blocked"}')
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        write_policy_hook_config(
+            bridge_dir, ap_server_url=f"http://127.0.0.1:{server.server_port}", ap_auth_headers={}
+        )
+        (bridge_dir / "policy_allow_until").write_text(
+            "4102444800 generation 0" + ("\n" if terminated else "")
+        )
+        payload = {"metadata": "x" * 2200} if late_fields else {}
+        payload.update({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}})
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "omnigent.harnesses.codex_native.hook",
+                "evaluate-policy",
+                "--bridge-dir",
+                str(bridge_dir),
+            ],
+            input=json.dumps(payload).encode(),
+            capture_output=True,
+            check=False,
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0,
+            b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", '
+            b'"permissionDecision": "deny", "permissionDecisionReason": "blocked"}}',
+            b"",
+        )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_cli_inaccessible_bridge_is_fail_open(tmp_path: Path) -> None:
+    """An inaccessible bridge must not turn a hook invocation into an error."""
+    bridge_dir = tmp_path / "inaccessible"
+    bridge_dir.mkdir(mode=0o000)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-m",
+                "omnigent.harnesses.codex_native.hook",
+                "evaluate-policy",
+                "--bridge-dir",
+                str(bridge_dir),
+            ],
+            input=b'{"hook_event_name":"PreToolUse","tool_name":"Bash"}',
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0
+        assert result.stdout == b""
+    finally:
+        bridge_dir.chmod(0o700)

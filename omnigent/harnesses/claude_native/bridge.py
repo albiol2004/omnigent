@@ -8364,6 +8364,24 @@ def _handler_factory(
 # never cut mid-reason by the truncation.
 _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 
+
+def _policy_proxy_error_message(exc: Exception) -> str:
+    """Name why a policy-eval forward failed, leading with the cause.
+
+    The detail is truncated before the fixed prefix is added so the cause
+    survives intact instead of being cut mid-reason.
+
+    :param exc: The exception raised by the upstream policy POST.
+    :returns: The 502 body text, e.g. ``"omnigent policy-eval proxy could not
+        reach the Omnigent server: ConnectError: refused"``.
+    """
+    reason = str(exc).strip()
+    detail = f"{type(exc).__name__}: {reason}" if reason else type(exc).__name__
+    if len(detail) > _POLICY_PROXY_ERROR_DETAIL_MAX:
+        detail = detail[: _POLICY_PROXY_ERROR_DETAIL_MAX - 3] + "..."
+    return f"omnigent policy-eval proxy could not reach the Omnigent server: {detail}"
+
+
 # How long /hook/observe-tool waits for the file-change observer before
 # answering. Generous enough for a first-call registry resolution (one server
 # round trip); each request runs on its own ThreadingHTTPServer thread, so
@@ -8422,6 +8440,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/codex/evaluate-policy",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -8430,6 +8449,13 @@ def _tool_relay_handler_factory(
                 return
             if self.headers.get("Authorization") != f"Bearer {token}":
                 self.send_error(HTTPStatus.UNAUTHORIZED)
+                return
+            if self.path == "/hook/codex/evaluate-policy":
+                body = self._read_body()
+                if body is None:
+                    self.send_error(HTTPStatus.BAD_REQUEST)
+                    return
+                self._handle_codex_hook_evaluate(body)
                 return
             payload = self._read_json_body()
             if payload is None:
@@ -8517,6 +8543,59 @@ def _tool_relay_handler_factory(
             self.end_headers()
             if raw:
                 self.wfile.write(raw)
+
+        def _handle_codex_hook_evaluate(self, body: bytes) -> None:
+            """
+            Evaluate a Codex hook as the Python hook would, framed for the shell.
+
+            Anything the Python hook process should decide instead (input it
+            would reject, a session switch, a failed evaluation) answers a
+            non-200, and the shell hook command then runs that process on
+            the same bytes.
+            """
+            import httpx
+
+            from omnigent.harnesses.codex_native.hook import evaluate_policy_hook
+
+            if bridge_dir is None or policy_client is None or session_id is None:
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            try:
+                raw = body.decode("utf-8")
+            except UnicodeDecodeError:
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            url = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/policies/evaluate"
+
+            def send(request_body: dict[str, object]) -> httpx.Response:
+                # Failures look the way the proxy endpoint reports them, which
+                # is what the hook process sees through the relay.
+                future = asyncio.run_coroutine_threadsafe(
+                    policy_client.post(url, json=request_body), loop
+                )
+                try:
+                    return future.result(timeout=86400.0)
+                except Exception as exc:  # noqa: BLE001
+                    return httpx.Response(
+                        HTTPStatus.BAD_GATEWAY,
+                        content=_policy_proxy_error_message(exc).encode("utf-8", "replace"),
+                        request=httpx.Request("POST", url),
+                    )
+                finally:
+                    future.cancel()
+
+            result = evaluate_policy_hook(
+                raw, bridge_dir, relay_session_id=session_id, relay_send=send
+            )
+            if result is None:
+                self.send_error(HTTPStatus.CONFLICT)
+                return
+            frame = result.frame()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(frame)))
+            self.end_headers()
+            self.wfile.write(frame)
 
         def _handle_hook_evaluate(self, payload: _JsonObject) -> None:
             """Serve one Claude policy hook event end to end.
@@ -8705,14 +8784,7 @@ def _tool_relay_handler_factory(
             :param exc: The exception raised by the upstream policy POST.
             :returns: None.
             """
-            reason = str(exc).strip()
-            detail = f"{type(exc).__name__}: {reason}" if reason else type(exc).__name__
-            # Truncate the detail (not the composed message) so the leading
-            # cause always survives intact instead of being cut mid-reason once
-            # the fixed prefix is prepended.
-            if len(detail) > _POLICY_PROXY_ERROR_DETAIL_MAX:
-                detail = detail[: _POLICY_PROXY_ERROR_DETAIL_MAX - 3] + "..."
-            message = f"omnigent policy-eval proxy could not reach the Omnigent server: {detail}"
+            message = _policy_proxy_error_message(exc)
             body = message.encode("utf-8", "replace")
             try:
                 self.send_response(HTTPStatus.BAD_GATEWAY)
@@ -8722,7 +8794,7 @@ def _tool_relay_handler_factory(
                 self.wfile.write(body)
             finally:
                 # Slow traceback rendering must not delay the fail-closed response.
-                _logger.warning("policy-eval proxy forward failed: %s", detail, exc_info=exc)
+                _logger.warning("policy-eval proxy forward failed: %s", message, exc_info=exc)
 
         def _read_json_body(self) -> _JsonObject | None:
             """
@@ -8731,6 +8803,22 @@ def _tool_relay_handler_factory(
             :returns: Parsed JSON object, or ``None`` when the body
                 is malformed.
             """
+            body = self._read_body()
+            if body is None:
+                return None
+            try:
+                payload = json.loads(body or b"{}")
+            except json.JSONDecodeError:
+                return None
+            return payload if isinstance(payload, dict) else None
+
+        def _read_body(self) -> bytes | None:
+            """
+            Read the raw request body.
+
+            :returns: The body bytes, or ``None`` when ``Content-Length`` is
+                unusable.
+            """
             length_raw = self.headers.get("Content-Length", "0")
             try:
                 length = int(length_raw)
@@ -8738,11 +8826,7 @@ def _tool_relay_handler_factory(
                 return None
             if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
                 return None
-            try:
-                payload = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
-                return None
-            return payload if isinstance(payload, dict) else None
+            return self.rfile.read(length)
 
         def _send_json(self, payload: _JsonObject) -> None:
             """

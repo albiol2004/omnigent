@@ -3164,7 +3164,9 @@ class CodexNativeAppServer:
                 diagnostics.finish()
 
 
-def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) -> str:
+def _codex_policy_hook_command(
+    bridge_dir: Path, python_executable: str | None, *, max_time: int = 86400
+) -> str:
     """
     Build the shell command codex runs for the policy hook.
 
@@ -3198,7 +3200,44 @@ def _codex_policy_hook_command(bridge_dir: Path, python_executable: str | None) 
             str(bridge_dir),
         ]
     )
-    return policy_allow_cache.guarded_hook_command(bridge_dir, command)
+    from omnigent.native.tool_observer_hook import relay_curl
+
+    relay_env = shlex.quote(str(bridge_dir / "tool_relay.env"))
+    spool = shlex.quote(str(bridge_dir / ".policy-hook.XXXXXX"))
+    curl = relay_curl(
+        "/hook/codex/evaluate-policy",
+        max_time=max_time,
+        options="-s -o \"$r\" -w '%{http_code}'",
+    )
+    # The relay answers 200 with a first line ``omnigent-hook-v1 <exit> <stderr
+    # bytes>``, then stderr, then stdout. Any other answer, or no relay, runs
+    # the Python hook on the same input bytes, so a relay can never change the
+    # verdict, the diagnostics or the exit code.
+    relay_command = (
+        f"t=$(mktemp {spool} 2>/dev/null) || exec {command}\n"
+        'r=""\n'
+        'trap \'rm -f "$t" "$r"\' EXIT\n'
+        f'cat > "$t" || {{ {command} --input-incomplete < "$t"; exit $?; }}\n'
+        f"if [ -r {relay_env} ] && command -v curl >/dev/null 2>&1 "
+        f"&& r=$(mktemp {spool} 2>/dev/null); then\n"
+        f". {relay_env}\n"
+        f'code=$( ( {curl}) < "$t" ); status=$?\n'
+        'if [ "$status" -eq 0 ] && [ "$code" = 200 ] '
+        '&& IFS=" " read -r tag rc elen < "$r" && [ "$tag" = omnigent-hook-v1 ]; then\n'
+        "ok=1\n"
+        'case "$rc" in ""|*[!0-9]*) ok=0;; esac\n'
+        'case "$elen" in ""|*[!0-9]*) ok=0;; esac\n'
+        'if [ "$ok" = 1 ]; then\n'
+        'h=$(head -n 1 "$r" | wc -c)\n'
+        'tail -c +$((h + 1)) "$r" | head -c "$elen" >&2\n'
+        'tail -c +$((h + elen + 1)) "$r"\n'
+        'exit "$rc"\n'
+        "fi\n"
+        "fi\n"
+        "fi\n"
+        f'{command} < "$t"'
+    )
+    return policy_allow_cache.guarded_hook_command(bridge_dir, relay_command)
 
 
 def _turn_router_advertised(bridge_dir: Path) -> bool:

@@ -149,6 +149,7 @@ from omnigent.host.git_worktree import (
     create_worktree,
     list_worktrees,
     remove_worktree,
+    remove_worktree_if_safe,
     worktree_removal_risks,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
@@ -4516,24 +4517,12 @@ class HostProcess:
         """
 
         def guarded_remove() -> dict[str, int | str | None] | None:
-            if not frame.force:
-                risks = worktree_removal_risks(frame.worktree_path)
-                if risks["dirty"] or risks["unpushed"]:
-                    return risks
-            try:
-                remove_worktree(
-                    worktree_path=frame.worktree_path,
-                    branch=frame.branch,
-                    delete_branch=frame.delete_branch,
-                    force=frame.force,
-                )
-            except WorktreeError as exc:
-                if not frame.force and not isinstance(exc, WorktreeBranchDeletionError):
-                    risks = worktree_removal_risks(frame.worktree_path)
-                    if risks["dirty"] or risks["unpushed"]:
-                        return risks
-                raise
-            return None
+            remove = remove_worktree if frame.force else remove_worktree_if_safe
+            return remove(
+                worktree_path=frame.worktree_path,
+                branch=frame.branch,
+                delete_branch=frame.delete_branch,
+            )
 
         try:
             with self._host_subprocess_op():
@@ -4588,6 +4577,14 @@ class HostProcess:
                 request_id=frame.request_id,
                 status="failed",
                 error=exc.message,
+            )
+        except Exception as exc:
+            # Reply so an archive preflight treats the listing as unsafe at once.
+            _logger.warning("Worktree listing failed for %s", frame.repo_path, exc_info=True)
+            return HostListWorktreesResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=f"worktree listing crashed on the host ({type(exc).__name__})",
             )
         return HostListWorktreesResultFrame(
             request_id=frame.request_id,

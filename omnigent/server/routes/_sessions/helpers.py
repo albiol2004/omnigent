@@ -10324,6 +10324,7 @@ async def _remove_session_worktree_best_effort(
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
     guard_unsaved_work: bool = False,
+    is_still_wanted: Callable[[], bool] | None = None,
 ) -> tuple[bool, str | None]:
     """
     Best-effort removal of a session's git worktree.
@@ -10359,6 +10360,8 @@ async def _remove_session_worktree_best_effort(
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
         host cannot be reached to run git. Create-rollback leaves this
         ``False`` so a failed create still surfaces its original error.
+    :param is_still_wanted: Synchronous check, run just before the removal is
+        sent, that the request behind this cleanup has not been superseded.
     """
     from omnigent.server.routes._host_worktree import (
         WorktreeBranchRemovalError,
@@ -10379,6 +10382,7 @@ async def _remove_session_worktree_best_effort(
     # alone and let the last session out clean it up. Checked before host
     # reachability so an offline host does not 409 a delete that would not
     # have touched the directory anyway.
+    cleanup_root: str | None = None
     if conversation_store is not None and exclude_conversation_id is not None:
         cleanup_root = recorded_worktree_root(worktree_path, expected_root_fingerprint)
         if cleanup_root is None:
@@ -10470,6 +10474,22 @@ async def _remove_session_worktree_best_effort(
                         detail={"code": "HOST_OFFLINE", "reason": "host lacks guarded removal"},
                     )
                 return False, "unsafe_host"
+        # No await between these checks and the send: the awaits above let a
+        # session attach here or an Undo supersede the request.
+        if is_still_wanted is not None and not is_still_wanted():
+            return False, "superseded"
+        if (
+            conversation_store is not None
+            and exclude_conversation_id is not None
+            and cleanup_root is not None
+            and conversation_store.has_other_live_session_in_workspace(
+                host_id=host_id,
+                workspace=cleanup_root,
+                exclude_conversation_id=exclude_conversation_id,
+                include_subdirectories=True,
+            )
+        ):
+            return False, "shared_workspace"
         await remove_worktree_on_host(
             host_registry=host_registry,
             host_conn=host_conn,

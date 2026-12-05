@@ -1046,20 +1046,18 @@ async def _archive_stop(
     if delete_worktree and conv.git_branch and conv.workspace and conv.host_id:
         from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 
-        if archive_generation is not None:
-            try:
-                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            except Exception:  # noqa: BLE001
-                _logger.warning("Archive cleanup lookup failed for %s", session_id, exc_info=True)
-                return None
-            if (
-                current is None
-                or not current.archived
-                or current.labels.get("omnigent.archive.generation") != archive_generation
-            ):
-                return None
+        def is_current_archive() -> bool:
+            current = conversation_store.get_conversation(session_id)
+            return (
+                current is not None
+                and current.archived
+                and current.labels.get("omnigent.archive.generation") == archive_generation
+            )
+
         try:
-            return await _facade._remove_session_worktree_best_effort(
+            if archive_generation is not None and not await asyncio.to_thread(is_current_archive):
+                return None
+            removed, skip_reason = await _facade._remove_session_worktree_best_effort(
                 host_id=conv.host_id,
                 worktree_path=conv.workspace,
                 branch=conv.git_branch,
@@ -1070,7 +1068,12 @@ async def _archive_stop(
                 conversation_store=conversation_store,
                 exclude_conversation_id=session_id,
                 guard_unsaved_work=guard_unsaved_work,
+                is_still_wanted=is_current_archive if archive_generation is not None else None,
             )
+            # A superseded cleanup must not overwrite the newer request's labels.
+            if not removed and archive_generation is not None and not is_current_archive():
+                return None
+            return removed, skip_reason
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Archive worktree cleanup failed for %s",

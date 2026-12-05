@@ -293,6 +293,7 @@ from omnigent.server.schemas import (
     ElicitationRequestEvent,
     ElicitationRequestParams,
     ErrorDetail,
+    ErrorResponse,
     McpServerStartup,
     SessionEventInput,
     WorktreeConflictResponse,
@@ -3878,7 +3879,11 @@ def register_events_routes(
     @router.delete(
         "/sessions/{session_id}",
         response_model=None,
-        responses={200: {"model": ConversationDeleted}, 409: {"model": WorktreeConflictResponse}},
+        responses={
+            200: {"model": ConversationDeleted},
+            # An unreachable host answers with the standard error envelope.
+            409: {"model": WorktreeConflictResponse | ErrorResponse},
+        },
     )
     async def delete_session(
         request: Request,

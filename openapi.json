@@ -14893,7 +14893,15 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/WorktreeConflictResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  ],
+                  "title": "Response 409 Delete Session V1 Sessions  Session Id  Delete"
                 }
               }
             },

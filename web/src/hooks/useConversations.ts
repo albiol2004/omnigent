@@ -814,9 +814,8 @@ export async function archiveConversation(
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    // TODO(WT): confirm before force once the web archive prompt shows unsaved work.
     body: JSON.stringify(
-      archived && deleteWorktree ? { archived, delete_worktree: true, force: true } : { archived },
+      archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
     ),
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -831,8 +830,7 @@ export async function archiveConversation(
  * See designs/SESSION_GIT_WORKTREE.md.
  */
 export async function deleteConversation(id: string, deleteBranch = false): Promise<void> {
-  // TODO: Prompt for unsaved work before removing the worktree.
-  const query = deleteBranch ? "?delete_branch=true&force=true" : "";
+  const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
   });

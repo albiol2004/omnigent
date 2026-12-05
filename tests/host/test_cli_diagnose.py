@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 import respx
 from click.testing import CliRunner
 
@@ -31,8 +32,10 @@ def _patch_server(base_url: str | None) -> Any:
 
 
 @respx.mock
-def test_diagnose_json_with_server() -> None:
+def test_diagnose_json_with_server(monkeypatch: pytest.MonkeyPatch) -> None:
     """--json against a reachable server reports its version + derived auth mode."""
+    # An ambient Databricks config makes the SDK log to stdout ahead of the JSON.
+    monkeypatch.delenv("DATABRICKS_CONFIG_FILE", raising=False)
     respx.get(f"{_BASE}/v1/info").mock(return_value=httpx.Response(200, json=_INFO))
 
     with _patch_server(_BASE):

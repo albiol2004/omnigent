@@ -42,7 +42,7 @@ import httpx
 import psutil
 import yaml
 
-from tests._helpers.live_server import reserve_port
+from tests._helpers.live_server import reserve_port, use_test_runtime_dirs
 from tests.e2e.resilience.lab.events import EventLog
 from tests.e2e.resilience.lab.model import MockModel
 from tests.e2e.resilience.lab.processes import (
@@ -580,7 +580,10 @@ class Lab:
                 "DATABRICKS_CONFIG_FILE": str(self._empty_databricks_config()),
             }
         )
-        return env
+        # The lab also runs as a script, without the pytest suite's harness root.
+        return use_test_runtime_dirs(
+            env, os.environ.get("OMNIGENT_HARNESS_TMP_PARENT") or str(self.root / "harness")
+        )
 
     def _empty_databricks_config(self) -> Path:
         path = self.root / "databrickscfg"

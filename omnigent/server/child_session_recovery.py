@@ -10,7 +10,6 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.harness_plugins import native_agents
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
@@ -18,6 +17,7 @@ from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.server.runner_session_init import RunnerSessionInitializer, is_session_agent_removed
 from omnigent.stores.conversation_store import ConversationNotFoundError, ConversationStore
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 RECOVERY_STORE_CONCURRENCY = 8

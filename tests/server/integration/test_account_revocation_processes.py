@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests.server.helpers import build_agent_bundle
 
 
@@ -36,6 +37,7 @@ def test_delete_revokes_cookie_and_refresh_on_another_server(tmp_path: Path) -> 
             "XDG_DATA_HOME": str(tmp_path / "xdg-data"),
         }
     )
+    use_test_runtime_dirs(env)
     # Child-only home prevents the loopback CLI bootstrap touching the operator's tokens.
     env["HOME"] = str(tmp_path)
     with ExitStack() as stack:

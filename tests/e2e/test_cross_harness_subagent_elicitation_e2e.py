@@ -32,6 +32,7 @@ import pytest
 import yaml
 
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
@@ -199,6 +200,7 @@ def cross_harness_rig(
     }
     for key in ("NO_PROXY", "no_proxy"):
         env[key] = "127.0.0.1,localhost"
+    use_test_runtime_dirs(env)
     processes: list[subprocess.Popen[bytes]] = []
     with (
         (tmp_path / "server.log").open("w") as server_log,

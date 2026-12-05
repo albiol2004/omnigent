@@ -26,7 +26,7 @@ import pytest
 import tomlkit
 
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
-from tests._helpers.live_server import find_free_port, isolated_local_server
+from tests._helpers.live_server import find_free_port, isolated_local_server, use_test_runtime_dirs
 
 pytestmark = pytest.mark.posix_only
 
@@ -140,6 +140,11 @@ class CodexNativeChildVisibilityE2ETest(unittest.TestCase):
             OMNIGENT_CODEX_NATIVE_STATE_DIR=str(self.root / "codex-state"),
             NO_PROMPT="1",
             TERM="xterm-256color",
+        )
+        # unittest can run this without the pytest suite's harness root.
+        use_test_runtime_dirs(
+            self.env,
+            os.environ.get("OMNIGENT_HARNESS_TMP_PARENT") or str(self.root / "harness"),
         )
         self.server_url = self.server_context.enter_context(
             isolated_local_server(

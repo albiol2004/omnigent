@@ -6,23 +6,42 @@ from pathlib import Path
 
 import pytest
 
-from tests._helpers.live_server import isolated_local_server, isolated_process_env
+from tests._helpers.live_server import (
+    isolated_local_server,
+    isolated_process_env,
+    local_server_env,
+)
 
 
-def test_isolated_process_env_keeps_the_suite_harness_root(tmp_path: Path) -> None:
-    """Isolated runtimes must not fall back to sweeping the developer's live harness root."""
-    base = {
-        "PATH": os.defpath,
-        "OMNIGENT_HARNESS_TMP_PARENT": "/tmp/omni-h-suite",
-        "OMNIGENT_RUNNER_ID": "parent-runner",
-    }
+@pytest.mark.parametrize("inherit_live_roots", [False, True])
+@pytest.mark.parametrize("suite_root", [True, False])
+def test_isolated_process_env_owns_the_harness_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherit_live_roots: bool, suite_root: bool
+) -> None:
+    """A hand-built base_env must never send a spawned server to the live runtime roots."""
+    name = "OMNIGENT_HARNESS_TMP_PARENT"
+    if suite_root:
+        monkeypatch.setenv(name, str(tmp_path / "suite"))
+    else:
+        monkeypatch.delenv(name, raising=False)
+    base = {"PATH": os.defpath, "OMNIGENT_RUNNER_ID": "parent-runner"}
+    if inherit_live_roots:
+        base.update({name: f"/tmp/omnigent-{os.getuid()}", "TMPDIR": "/tmp"})
+    home = tmp_path / "home"
+    root = tmp_path / "suite" if suite_root else home / "harness"
 
-    env = isolated_process_env(tmp_path, {}, base)
-    assert env["OMNIGENT_HARNESS_TMP_PARENT"] == "/tmp/omni-h-suite"
-    assert "OMNIGENT_RUNNER_ID" not in env
+    envs = [isolated_process_env(home, {}, base)]
+    assert "OMNIGENT_RUNNER_ID" not in envs[0]
+    if suite_root:
+        # Direct callers hand this env to daemons without the isolated stack.
+        envs.append(local_server_env({}, base_env=base))
+    for env in envs:
+        assert env[name] == str(root)
+        tmpdir = Path(env["TMPDIR"])
+        assert tmpdir.is_relative_to(root) and tmpdir.is_dir()
 
-    removed = isolated_process_env(tmp_path, {"OMNIGENT_HARNESS_TMP_PARENT": None}, base)
-    assert "OMNIGENT_HARNESS_TMP_PARENT" not in removed
+    removed = isolated_process_env(home, {name: None}, base)
+    assert name not in removed
 
 
 def test_startup_exit_reports_log_and_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

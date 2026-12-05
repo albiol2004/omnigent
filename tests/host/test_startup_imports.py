@@ -59,7 +59,13 @@ def _run_without_database_imports(tmp_path: Path, code: str, *args: str) -> None
 
 @pytest.mark.parametrize(
     "module",
-    ["omnigent.cli", "omnigent.host.connect", "omnigent.runner.app", "omnigent.runtime"],
+    [
+        "omnigent.cli",
+        "omnigent.host.connect",
+        "omnigent.runner.app",
+        "omnigent.runtime",
+        "omnigent.runtime.workflow",
+    ],
 )
 def test_startup_modules_do_not_import_database(tmp_path: Path, module: str) -> None:
     """Host/runner imports must stay cheap regardless of which entry point runs first."""

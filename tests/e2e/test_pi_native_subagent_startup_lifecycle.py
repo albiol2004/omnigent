@@ -37,6 +37,7 @@ import pytest
 import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, token_bound_runner_id
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.e2e.conftest import (
     configure_mock_llm,
@@ -200,6 +201,7 @@ def pi_startup_rig(tmp_path: Path) -> Iterator[PiRig]:
             ),
         }
     )
+    use_test_runtime_dirs(env)
     # The test writes the provider before the child is launched.
     processes = []
     with (

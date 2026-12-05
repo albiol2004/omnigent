@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import uuid
-from collections.abc import Iterator
-from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy import (
@@ -35,6 +32,9 @@ from omnigent.db.compression import CompressedText
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
 from omnigent.util.uuid import uuid_to_bytes as uuid_to_bytes
+from omnigent.util.workspace_context import DEFAULT_WORKSPACE_ID as DEFAULT_WORKSPACE_ID
+from omnigent.util.workspace_context import current_workspace_id as current_workspace_id
+from omnigent.util.workspace_context import workspace_scope as workspace_scope
 
 # 32-byte sha256 digest column. LargeBinary → BYTEA (Postgres) / BLOB (SQLite),
 # but MySQL cannot index a BLOB without a key-prefix length, so use fixed-length
@@ -105,50 +105,6 @@ class ConversationBase(DeclarativeBase):
     is configured, hosted on a separate physical database from the
     Omnigent tables.
     """
-
-
-# Default workspace id stamped on every row and used as the leading
-# member of every composite primary key. 0 is the single-workspace /
-# unassigned sentinel: with no workspace bound to the request, all rows
-# live in workspace 0.
-DEFAULT_WORKSPACE_ID = 0
-
-# Ambient per-request workspace id. Stores are process-wide singletons, so
-# the active workspace can't ride on the store instance — it lives here.
-# OSS leaves this at the default (single-workspace 0); a multi-tenant
-# deployment (e.g. universe) sets it per request from the authenticated
-# context (via ``workspace_scope`` in middleware). Reads and inserts
-# resolve it through ``current_workspace_id()`` so the same store code
-# scopes to the caller's workspace without threading the id through every
-# signature — keeping this file byte-identical across deployments.
-_current_workspace_id: ContextVar[int] = ContextVar(
-    "omnigent_workspace_id", default=DEFAULT_WORKSPACE_ID
-)
-
-
-def current_workspace_id() -> int:
-    """Return the workspace id bound to the active request/context.
-
-    Defaults to :data:`DEFAULT_WORKSPACE_ID` (0) — the single-workspace OSS
-    deployment. Multi-tenant deployments set it per request so every
-    primary-key lookup, filter, and insert scopes to that workspace.
-    """
-    return _current_workspace_id.get()
-
-
-@contextlib.contextmanager
-def workspace_scope(workspace_id: int) -> Iterator[None]:
-    """Bind *workspace_id* for the duration of the ``with`` block.
-
-    Used by multi-tenant request middleware (and tests) to scope all
-    store access to one workspace; resets to the prior value on exit so
-    nested / concurrent contexts don't leak.
-    """
-    token = _current_workspace_id.set(workspace_id)
-    try:
-        yield
-    finally:
-        _current_workspace_id.reset(token)
 
 
 AGENT_KIND_SERVER = "server"

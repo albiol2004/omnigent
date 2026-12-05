@@ -36,7 +36,7 @@ from typing import Any
 import httpx
 import pytest
 
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import find_free_port, use_test_runtime_dirs
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="boots POSIX server/host daemons with fake CLIs"
@@ -243,6 +243,7 @@ class _CatalogRig:
                 ),
             }
         )
+        use_test_runtime_dirs(env)
         env.update(self.extra_env)
         return env
 

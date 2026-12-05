@@ -90,6 +90,28 @@ def reserve_port() -> Iterator[socket.socket]:
         yield sock
 
 
+def use_test_runtime_dirs(env: dict[str, str], harness_root: str | None = None) -> dict[str, str]:
+    """Point a child at test-owned harness and bridge roots, so it cannot sweep live ones.
+
+    Bridge roots follow TMPDIR, which must exist or Python falls back to /tmp.
+    ``harness_root`` defaults to the pytest suite's root.
+    """
+    root = harness_root or os.environ["OMNIGENT_HARNESS_TMP_PARENT"]
+    tmpdir = Path(root, "t")
+    tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env.update(OMNIGENT_HARNESS_TMP_PARENT=root, TMPDIR=str(tmpdir))
+    return env
+
+
+def follow_child_claude_bridges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make in-process bridge lookups match a child given the suite's runtime dirs."""
+    from omnigent.harnesses.claude_native import bridge
+
+    child_tmpdir = use_test_runtime_dirs({})["TMPDIR"]
+    relative = bridge._BRIDGE_ROOT.relative_to(bridge._TRUSTED_PARENT)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", Path(child_tmpdir) / relative)
+
+
 def local_server_env(
     extra: dict[str, str], *, base_env: Mapping[str, str] | None = None
 ) -> dict[str, str]:
@@ -111,6 +133,9 @@ def local_server_env(
     }
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         env.pop(name, None)
+    # Direct callers hand this env to daemons, whatever base_env says.
+    if os.environ.get("OMNIGENT_HARNESS_TMP_PARENT"):
+        use_test_runtime_dirs(env)
     for name in list(env):
         if (
             name.startswith(("DATABRICKS_", "OMNIGENT_OIDC_"))
@@ -134,15 +159,14 @@ def isolated_process_env(
     if {"HOME", "OMNIGENT_DATA_DIR"} & overrides.keys():
         raise ValueError("HOME and OMNIGENT_DATA_DIR are owned by the isolated stack")
     env = local_server_env({}, base_env=base_env)
-    # Keep the suite's private harness root so this runtime never sweeps a live one.
-    harness_tmp_parent = env.get("OMNIGENT_HARNESS_TMP_PARENT")
+    # Outside pytest there is no suite root, so give the stack its own.
+    harness_tmp_parent = os.environ.get("OMNIGENT_HARNESS_TMP_PARENT") or str(home / "harness")
     # A parent runner's identity, zygote FDs and logging paths cannot belong to
     # this fresh runtime. Tests opt into their required settings explicitly.
     for name in list(env):
         if name.startswith("OMNIGENT") or name == "RUNNER_SERVER_URL":
             env.pop(name)
-    if harness_tmp_parent is not None:
-        env["OMNIGENT_HARNESS_TMP_PARENT"] = harness_tmp_parent
+    use_test_runtime_dirs(env, harness_tmp_parent)
     env.update(
         HOME=str(home),
         OMNIGENT_DATA_DIR=str(home / ".omnigent"),

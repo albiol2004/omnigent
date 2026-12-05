@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import (
@@ -677,6 +677,19 @@ class CreateDirectoryRequest(BaseModel):
     """
 
     path: str
+
+
+class RepoConfigWriteBody(BaseModel):
+    """Body of ``PUT /v1/hosts/{host_id}/repo-config``.
+
+    :param content: New ``.suite/worktree.toml`` text. The character cap is a cheap
+        guard; the host enforces the 64 KiB byte limit.
+    :param if_match: sha256 of the content being replaced, or ``None`` when the
+        file must not exist yet.
+    """
+
+    content: str = Field(max_length=65536)
+    if_match: str | None = None
 
 
 class StoreHarnessCredentialRequest(BaseModel):
@@ -2434,5 +2447,124 @@ def create_hosts_router(
             raise HTTPException(status_code=400, detail=exc.message) from exc
 
         return {"object": "list", "data": worktrees}
+
+    async def _repo_request(
+        request: Request, host_id: str, op: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """
+        Run an owner-scoped host repo request, mapping failures to HTTP errors.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param op: Host repo operation name.
+        :param params: Operation arguments; ``path`` is validated here.
+        :returns: The host's result payload.
+        :raises HTTPException: 404/403 host lookup, 400 bad path or repo,
+            409 offline host or stale ``if_match`` (body carries ``current_sha256``),
+            422 invalid content.
+        """
+        from omnigent.server.routes._host_worktree import (
+            RepoRequestFailedError,
+            WorktreeHostUnavailableError,
+            WorktreeProxyError,
+            repo_request_on_host,
+        )
+
+        user_id = require_user(request, auth_provider)
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        if user_id is not None and host.user_id != user_id:
+            raise HTTPException(status_code=403, detail="not your host")
+
+        path = params["path"]
+        if not path.strip():
+            raise HTTPException(status_code=400, detail="path must not be empty")
+        if "\x00" in path:
+            raise HTTPException(status_code=400, detail="path must not contain NUL bytes")
+
+        conn = host_registry.get(host.host_id)
+        if conn is None:
+            raise _host_absent_error(host)
+        try:
+            return await repo_request_on_host(
+                host_registry=host_registry, host_conn=conn, op=op, params=params
+            )
+        except WorktreeHostUnavailableError as exc:
+            raise HTTPException(status_code=409, detail=exc.message) from exc
+        except RepoRequestFailedError as exc:
+            if exc.code == "conflict":
+                raise HTTPException(
+                    status_code=409,
+                    detail={"message": exc.message, "current_sha256": exc.current_sha256},
+                ) from exc
+            status = 422 if exc.code == "unprocessable" else 400
+            raise HTTPException(status_code=status, detail=exc.message) from exc
+        except WorktreeProxyError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
+    @router.get("/hosts/{host_id}/branches")
+    async def list_host_branches(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+        limit: int = Query(200, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        """
+        List a repository's local and remote branches for the base-branch picker.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param path: Any directory inside the repo on the host.
+        :param limit: Max branches (local + remote), newest tip first.
+        :returns: ``{repo_root, default_base, local, remote, truncated}``.
+        :raises HTTPException: 404/403 host lookup, 409 offline, 400 non-git path.
+        """
+        return await _repo_request(request, host_id, "branches", {"path": path, "limit": limit})
+
+    @router.get("/hosts/{host_id}/repo-config")
+    async def get_host_repo_config(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+    ) -> dict[str, Any]:
+        """
+        Read the repo's shared ``.suite/worktree.toml``.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param path: Any directory inside the repo on the host.
+        :returns: ``{repo_root, exists, content, sha256, size}``.
+        :raises HTTPException: 404/403 host lookup, 409 offline, 400 non-git path
+            or unsafe target.
+        """
+        return await _repo_request(request, host_id, "repo_config_read", {"path": path})
+
+    @router.put("/hosts/{host_id}/repo-config")
+    async def put_host_repo_config(
+        request: Request,
+        host_id: str,
+        body: RepoConfigWriteBody,
+        path: str = Query(...),
+    ) -> dict[str, Any]:
+        """
+        Write the repo's shared ``.suite/worktree.toml`` with optimistic concurrency.
+
+        The file path is fixed on the host; nothing is ever staged or committed.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param path: Any directory inside the repo on the host.
+        :param body: New content and the sha256 it replaces (``null`` = new file).
+        :returns: ``{repo_root, sha256, size}`` of the written file.
+        :raises HTTPException: 404/403 host lookup, 409 offline or stale ``if_match``,
+            422 invalid or oversized TOML, 400 non-git path or unsafe target.
+        """
+        return await _repo_request(
+            request,
+            host_id,
+            "repo_config_write",
+            {"path": path, "content": body.content, "if_match": body.if_match},
+        )
 
     return router

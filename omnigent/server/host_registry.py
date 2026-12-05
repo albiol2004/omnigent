@@ -197,6 +197,7 @@ def _fail_pending_worktrees(conn: HostConnection) -> None:
         conn.pending_create_worktrees,
         conn.pending_remove_worktrees,
         conn.pending_list_worktrees,
+        conn.pending_repo_requests,
     ):
         _fail_pending_inventory(pending, conn.host_id)
 
@@ -525,6 +526,9 @@ class HostConnection:
         default_factory=dict,
     )
     pending_list_worktrees: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_repo_requests: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
     pending_create_dirs: dict[str, asyncio.Future[dict[str, Any]]] = field(

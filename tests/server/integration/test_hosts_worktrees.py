@@ -19,10 +19,14 @@ from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_REPO_REQUESTS,
     HostHelloFrame,
     HostListWorktreesFrame,
     HostListWorktreesResultFrame,
+    HostRepoRequestFrame,
+    HostRepoResultFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -47,14 +51,21 @@ _HOST_ID = "7f6bda8f5e302e51cee65f7094f3d49e"
 _HOST_NAME = "wt-test-laptop"
 
 
-def _hello_text(name: str = _HOST_NAME) -> str:
+def _hello_text(name: str = _HOST_NAME, capabilities: list[str] | None = None) -> str:
     """Encode a hello frame for tests.
 
     :param name: Host name reported in the hello frame.
+    :param capabilities: Capability tokens the host advertises (repo routes need
+        ``CAP_REPO_REQUESTS``; the default models an older host).
     :returns: JSON-encoded hello frame.
     """
     return encode_host_frame(
-        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=name)
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name=name,
+            capabilities=capabilities or [],
+        )
     )
 
 
@@ -103,11 +114,14 @@ async def wt_setup(
     await comm.send_input({"type": "websocket.connect"})
     accepted = await comm.receive_output(timeout=1.0)
     assert accepted["type"] == "websocket.accept"
-    await comm.send_input({"type": "websocket.receive", "text": _hello_text()})
+    hello = _hello_text(capabilities=[CAP_REPO_REQUESTS])
+    await comm.send_input({"type": "websocket.receive", "text": hello})
     while registry.get(_HOST_ID) is None:
         await asyncio.sleep(0.01)
 
     replies: dict[str, dict[str, Any]] = {}
+    repo_frames: list[HostRepoRequestFrame] = []
+    app.state.repo_frames_for_test = repo_frames
 
     async def _drain() -> None:
         """Drain outbound WS frames and feed back the configured reply."""
@@ -119,6 +133,26 @@ async def wt_setup(
             if not isinstance(text, str):
                 continue
             frame = decode_host_frame(text)
+            if isinstance(frame, HostRepoRequestFrame):
+                # Repo replies are keyed "<op>:<path>"; the frame is recorded for assertions.
+                repo_frames.append(frame)
+                repo_reply = replies.get(f"{frame.op}:{frame.params['path']}", {})
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostRepoResultFrame(
+                                request_id=frame.request_id,
+                                status=repo_reply.get("status", "ok"),
+                                data=repo_reply.get("data"),
+                                error=repo_reply.get("error"),
+                                code=repo_reply.get("code"),
+                                current_sha256=repo_reply.get("current_sha256"),
+                            )
+                        ),
+                    }
+                )
+                continue
             if not isinstance(frame, HostListWorktreesFrame):
                 continue
             reply = replies.get(frame.repo_path)
@@ -276,3 +310,162 @@ async def test_list_worktrees_unknown_host_404(
         )
     # No host record exists for this id → 404, not 409 ("offline").
     assert resp.status_code == 404, resp.text
+
+
+async def test_branches_route_proxies_limit_and_returns_host_payload(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """GET /branches forwards path+limit and returns the host's payload verbatim."""
+    app, _reg, _comm, replies = wt_setup
+    payload = {
+        "repo_root": "/r",
+        "default_base": "origin/main",
+        "local": [{"name": "main", "updated_at": 5, "checked_out_at": "/r"}],
+        "remote": [],
+        "truncated": False,
+    }
+    replies["branches:/r/sub"] = {"data": payload}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(
+            f"/v1/hosts/{_HOST_ID}/branches", params={"path": "/r/sub", "limit": 7}
+        )
+        too_big = await client.get(
+            f"/v1/hosts/{_HOST_ID}/branches", params={"path": "/r/sub", "limit": 1001}
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    assert app.state.repo_frames_for_test[0].params == {"path": "/r/sub", "limit": 7}
+    assert too_big.status_code == 422
+
+
+async def test_repo_config_put_conflict_returns_409_with_current_sha(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """A stale if_match must surface as 409 carrying the sha so the client can re-read."""
+    app, _reg, _comm, replies = wt_setup
+    replies["repo_config_write:/r"] = {
+        "status": "failed",
+        "code": "conflict",
+        "error": "config changed since it was read",
+        "current_sha256": "abc",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.put(
+            f"/v1/hosts/{_HOST_ID}/repo-config",
+            params={"path": "/r"},
+            json={"content": "a = 1\n", "if_match": "old"},
+        )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["current_sha256"] == "abc"
+
+
+@pytest.mark.parametrize(("code", "status"), [("unprocessable", 422), ("invalid", 400)])
+async def test_repo_config_put_maps_host_failure_classes(
+    code: str,
+    status: int,
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Invalid TOML maps to 422 and unsafe targets/non-repos to 400, with the host message."""
+    app, _reg, _comm, replies = wt_setup
+    replies["repo_config_write:/r"] = {"status": "failed", "code": code, "error": "boom"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.put(
+            f"/v1/hosts/{_HOST_ID}/repo-config",
+            params={"path": "/r"},
+            json={"content": "x", "if_match": None},
+        )
+    assert resp.status_code == status
+    assert resp.json()["detail"] == "boom"
+
+
+async def test_repo_config_put_rejects_oversized_body_before_host(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """A body over the cap is 422 at the edge; the host is never contacted."""
+    app, _reg, _comm, _replies = wt_setup
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.put(
+            f"/v1/hosts/{_HOST_ID}/repo-config",
+            params={"path": "/r"},
+            json={"content": "#" * 65537, "if_match": None},
+        )
+    assert resp.status_code == 422
+    assert app.state.repo_frames_for_test == []
+
+
+async def test_repo_routes_409_for_offline_host(
+    wt_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """A known host with no live tunnel yields 409, not a hang or 500."""
+    app, _reg, host_store, _cs = wt_app
+    host_store.upsert_on_connect(host_id=_HOST_ID, name=_HOST_NAME, user_id="local")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for route in ("branches", "repo-config"):
+            # The bare test app has no global handler; the raised error maps to 409 there.
+            with pytest.raises(OmnigentError) as caught:
+                await client.get(f"/v1/hosts/{_HOST_ID}/{route}", params={"path": "/r"})
+            assert caught.value.code == ErrorCode.CONFLICT
+
+
+async def test_repo_routes_old_host_without_capability_409_without_waiting(
+    wt_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """A host that lacks CAP_REPO_REQUESTS gets a clear 409 at once (it would drop the frame)."""
+    app, registry, host_store, _cs = wt_app
+    host_store.upsert_on_connect(host_id=_HOST_ID, name=_HOST_NAME, user_id="local")
+    ws = type("WS", (), {"send_text": lambda self, d: None})()
+    conn = registry.register(
+        host_id=_HOST_ID,
+        ws=ws,  # type: ignore[arg-type]
+        hello=HostHelloFrame(version="0.21.0", frame_protocol_version=1, name=_HOST_NAME),
+        owner=None,
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/branches", params={"path": "/r"})
+    assert resp.status_code == 409, resp.text
+    assert "update omnigent on the host" in resp.json()["detail"]
+    assert conn.outbound_queue.empty()
+
+
+async def test_repo_routes_owner_only(
+    wt_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Another user's host is 403 on all three repo routes, before any frame is sent."""
+    from omnigent.server.auth import AuthProvider
+
+    _app, _reg, host_store, conv_store = wt_app
+
+    class _Stub(AuthProvider):
+        """Reads the caller from X-Test-User."""
+
+        def get_user_id(self, request: Any) -> str | None:
+            """Return the X-Test-User header.
+
+            :param request: FastAPI request.
+            :returns: Header value or ``None``.
+            """
+            return request.headers.get("X-Test-User")
+
+    registry = HostRegistry()
+    auth_app = FastAPI()
+    auth_app.include_router(
+        create_hosts_router(registry, host_store, conv_store, auth_provider=_Stub()),
+        prefix="/v1",
+    )
+    host_store.upsert_on_connect(host_id=_HOST_ID, name=_HOST_NAME, user_id="alice@example.com")
+    headers = {"X-Test-User": "bob@example.com"}
+    async with AsyncClient(
+        transport=ASGITransport(app=auth_app), base_url="http://test"
+    ) as client:
+        url = f"/v1/hosts/{_HOST_ID}"
+        responses = [
+            await client.get(f"{url}/branches", params={"path": "/r"}, headers=headers),
+            await client.get(f"{url}/repo-config", params={"path": "/r"}, headers=headers),
+            await client.put(
+                f"{url}/repo-config",
+                params={"path": "/r"},
+                json={"content": "", "if_match": None},
+                headers=headers,
+            ),
+        ]
+    assert [r.status_code for r in responses] == [403, 403, 403]

@@ -59,6 +59,8 @@ from omnigent.host.frames import (
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
     HostRemoveWorktreeResultFrame,
+    HostRepoRequestFrame,
+    HostRepoResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -2878,3 +2880,17 @@ def test_runner_exit_rejects_non_boolean_connection_evidence(invalid: object) ->
                 }
             )
         )
+
+
+def test_repo_request_and_result_frames_round_trip() -> None:
+    """A dropped field would silently break if_match/conflict handling for repo config."""
+    request = HostRepoRequestFrame(
+        request_id="r1",
+        op="repo_config_write",
+        params={"path": "/r", "content": "a = 1\n", "if_match": None},
+    )
+    result = HostRepoResultFrame(
+        request_id="r1", status="failed", error="stale", code="conflict", current_sha256="ab"
+    )
+    assert decode_host_frame(encode_host_frame(request)) == request
+    assert decode_host_frame(encode_host_frame(result)) == result

@@ -123,6 +123,8 @@ from omnigent.host.frames import (
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
     HostRemoveWorktreeResultFrame,
+    HostRepoRequestFrame,
+    HostRepoResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -150,6 +152,7 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
+from omnigent.host.repo_settings import run_repo_request
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -4614,6 +4617,24 @@ class HostProcess:
             ],
         )
 
+    async def _handle_repo_request(self, frame: HostRepoRequestFrame) -> HostRepoResultFrame:
+        """Handle a ``host.repo_request`` (branch list or shared repo config).
+
+        :param frame: The repo request frame.
+        :returns: Result frame carrying the payload or a classified failure.
+        """
+        with self._host_subprocess_op():
+            outcome = await asyncio.to_thread(run_repo_request, frame.op, frame.params)
+        if outcome.error is not None:
+            return HostRepoResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=outcome.error,
+                code=outcome.code,
+                current_sha256=outcome.current_sha256,
+            )
+        return HostRepoResultFrame(request_id=frame.request_id, status="ok", data=outcome.data)
+
     async def _probe_configured_harnesses(
         self,
         *,
@@ -5910,6 +5931,8 @@ class HostProcess:
             await self._send_text(ws, encode_host_frame(await self._handle_remove_worktree(frame)))
         elif isinstance(frame, HostListWorktreesFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_list_worktrees(frame)))
+        elif isinstance(frame, HostRepoRequestFrame):
+            await self._send_text(ws, encode_host_frame(await self._handle_repo_request(frame)))
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.

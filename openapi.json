@@ -5424,6 +5424,34 @@
         "title": "ReasoningTextDeltaEvent",
         "type": "object"
       },
+      "RepoConfigWriteBody": {
+        "description": "Body of `PUT /v1/hosts/{host_id}/repo-config`.",
+        "properties": {
+          "content": {
+            "description": "New `.suite/worktree.toml` text. The character cap is a cheap guard; the host enforces the 64 KiB byte limit.",
+            "maxLength": 65536,
+            "title": "Content",
+            "type": "string"
+          },
+          "if_match": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the content being replaced, or `None` when the file must not exist yet.",
+            "title": "If Match"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "title": "RepoConfigWriteBody",
+        "type": "object"
+      },
       "ResetSessionModelOverrideRequest": {
         "additionalProperties": false,
         "description": "Reset a launch-time model selection only while that selection is current.",
@@ -12165,6 +12193,75 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/branches": {
+      "get": {
+        "description": "List a repository's local and remote branches for the base-branch picker.\n\n**Returns:** `{repo_root, default_base, local, remote, truncated}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline, 400 non-git path.",
+        "operationId": "list_host_branches_v1_hosts__host_id__branches_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Max branches (local + remote), newest tip first.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Host Branches V1 Hosts  Host Id  Branches Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Host Branches",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/credentials/detected": {
       "get": {
         "description": "List adoptable credentials already present on a connected host.\n\nBacks the setup dialog's \"adopt an existing credential\" affordance: the\nhost reports which UI-auth-family credentials it already has as\nNON-secret descriptors (family + source label + env var name), so the UI\ncan offer a one-click \"Use it\". Owner-scoped and flag-gated like the\ncredential-write route (404 when disabled). Never returns a secret value.\n\n**Returns:** `{\"object\": \"detected_credentials\", \"credentials\": [...]}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 when disabled or host unknown, 403 when not the owner, 409 when offline or the host daemon is too old to detect credentials, 502/504 on host failure/timeout.",
@@ -13291,6 +13388,126 @@
           }
         },
         "summary": "Get Plugins",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-config": {
+      "get": {
+        "description": "Read the repo's shared `.suite/worktree.toml`.\n\n**Returns:** `{repo_root, exists, content, sha256, size}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline, 400 non-git path or unsafe target.",
+        "operationId": "get_host_repo_config_v1_hosts__host_id__repo_config_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Config V1 Hosts  Host Id  Repo Config Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Config",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "put": {
+        "description": "Write the repo's shared `.suite/worktree.toml` with optimistic concurrency.\n\nThe file path is fixed on the host; nothing is ever staged or committed.\n\n**Parameters**\n\n- `body` \u2014 New content and the sha256 it replaces (`null` = new file).\n\n**Returns:** `{repo_root, sha256, size}` of the written file.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or stale `if_match`, 422 invalid or oversized TOML, 400 non-git path or unsafe target.",
+        "operationId": "put_host_repo_config_v1_hosts__host_id__repo_config_put",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoConfigWriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Put Host Repo Config V1 Hosts  Host Id  Repo Config Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Host Repo Config",
         "tags": [
           "hosts"
         ]

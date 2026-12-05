@@ -29,7 +29,6 @@ from omnigent._wrapper_labels import (
     WRAPPER_LABEL_KEY,
 )
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
-from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
 )
@@ -64,6 +63,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
 )
+from omnigent.util.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 
 # Pinned to the historical module path so log records keep landing on the
 # ``omnigent.server.routes.sessions`` logger after the split into this package.

@@ -35,7 +35,6 @@ from omnigent.db.utils import (
     rollback_shared_reads,
     shared_read_scope,
 )
-from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
     Agent,
@@ -520,6 +519,7 @@ from omnigent.util.session_lifecycle import (
     title_without_closed_marker,
 )
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
+from omnigent.util.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow

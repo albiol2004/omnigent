@@ -47,8 +47,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from omnigent.db.db_models import current_workspace_id
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     audit_event_logger,
     debug_event,
@@ -60,6 +58,8 @@ from omnigent.errors import ErrorImpact, ErrorPhase
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runtime import disconnect_outcome, inflight_text, pending_elicitations
 from omnigent.server.schemas import StreamResumePolicy, stream_resume_policy
+from omnigent.util.workspace_cache import WorkspaceScopedCache
+from omnigent.util.workspace_context import current_workspace_id
 
 _logger = logging.getLogger(__name__)
 

@@ -47,7 +47,7 @@ from typing import Any, Literal
 
 from cachetools import LRUCache
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets

@@ -50,12 +50,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import pending_elicitations
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from omnigent.server.host_session_recovery import HostSessionRecoverer

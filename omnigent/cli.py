@@ -5539,7 +5539,7 @@ def server(
 
     from omnigent.server.graceful_shutdown import (
         SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
-        ShutdownSignalingServer,
+        serve,
     )
 
     _config = uvicorn.Config(
@@ -5572,20 +5572,14 @@ def server(
         if supervised_child:
             import asyncio
 
-            from omnigent.planes.listeners import serve
+            from omnigent.planes.listeners import serve as serve_plane
 
             assert child_transport is not None
-            asyncio.run(serve(app, _config, plane, listener, child_transport))
+            # uvicorn.run() swallows KeyboardInterrupt; match that behaviour.
+            with contextlib.suppress(KeyboardInterrupt):
+                asyncio.run(serve_plane(app, _config, plane, listener, child_transport))
             return
-        server_instance = ShutdownSignalingServer(_config)
-        if listener is not None:
-            server_instance.run(sockets=[listener])
-        else:
-            server_instance.run()
-    except KeyboardInterrupt:
-        # uvicorn.run() swallows KeyboardInterrupt; match that behaviour so
-        # a Ctrl-C exit doesn't print Click's "Aborted!" or exit non-zero.
-        pass
+        serve(_config, sockets=None if listener is None else [listener])
     finally:
         if _is_canonical_local_server:
             from omnigent.host.local_server import clear_local_server_record

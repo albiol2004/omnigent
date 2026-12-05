@@ -26,7 +26,6 @@ from typing import Any
 
 import cachetools
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
@@ -60,6 +59,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
 )
 from omnigent.stores.policy_store import PolicyStore
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 

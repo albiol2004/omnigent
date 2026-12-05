@@ -19,8 +19,8 @@ import httpx
 from cachetools import LRUCache
 
 from omnigent.db.utils import now_epoch
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 #: How long an account's read is reused: a glance, not a feed.
 CACHE_TTL_S = 60.0

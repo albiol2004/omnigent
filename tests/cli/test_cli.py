@@ -2338,6 +2338,7 @@ def test_server_command_reads_tunnel_token_and_does_not_spawn_runner(
         :param self: The uvicorn Server instance whose config holds all options.
         :returns: None.
         """
+        self.started = True
         captured["uvicorn_kwargs"] = {
             "ws_max_size": self.config.ws_max_size,
             "ws_ping_interval": self.config.ws_ping_interval,
@@ -2444,6 +2445,7 @@ def test_server_preserves_explicit_builtin_agent_through_startup(
     observed: dict[str, Any] = {}
 
     def run_app_lifespan(self: Any, **kwargs: Any) -> None:
+        self.started = True
         with TestClient(self.config.app):
             agent_store = self.config.app.state.agent_store
             agent = agent_store.get_by_name("polly")
@@ -2499,6 +2501,7 @@ def test_server_with_agent_flag_hides_trimmed_builtins(
     observed: dict[str, frozenset[str]] = {}
 
     def run_app_lifespan(self: Any, **kwargs: Any) -> None:
+        self.started = True
         with TestClient(self.config.app):
             observed["suppressed"] = self.config.app.state.suppressed_agent_names
 
@@ -2542,6 +2545,7 @@ def test_server_explicit_config_overrides_omnigent_config_env(
     captured: dict[str, str] = {}
 
     def _fake_server_run(self: object, **kwargs: Any) -> None:
+        self.started = True
         del self
         captured["config"] = os.environ["OMNIGENT_CONFIG"]
 
@@ -2605,6 +2609,7 @@ def test_server_without_config_flag_serves_resolved_server_config(
         return real_create_app(**kwargs)
 
     def run_app_lifespan(self: Any, **kwargs: Any) -> None:
+        self.started = True
         with TestClient(self.config.app) as client:
             observed["branding"] = client.get("/v1/info").json()["branding"]
 
@@ -2671,7 +2676,9 @@ def test_server_without_config_flag_prefers_server_title_instructions(
         return real_create_app(**kwargs)
 
     monkeypatch.setattr(app_module, "create_app", spy_create_app)
-    monkeypatch.setattr(uvicorn.server.Server, "run", lambda self, **kwargs: None)
+    monkeypatch.setattr(
+        uvicorn.server.Server, "run", lambda self, **kwargs: setattr(self, "started", True)
+    )
     result = CliRunner().invoke(
         cli,
         [
@@ -2748,6 +2755,7 @@ def test_server_with_explicit_db_does_not_reuse_canonical_server(
         :param self: The uvicorn Server instance.
         :returns: None.
         """
+        self.started = True
         captured["uvicorn_kwargs"] = {"port": self.config.port}
         captured["uvicorn_called"] = True
 
@@ -2830,6 +2838,7 @@ def test_server_with_explicit_port_does_not_check_canonical_server(
         :param self: The uvicorn Server instance.
         :returns: None.
         """
+        self.started = True
         captured["uvicorn_kwargs"] = {"port": self.config.port}
 
     def _must_not_check_existing() -> str | None:
@@ -2895,6 +2904,7 @@ def test_server_accounts_url_matches_bind_host(
     observed = {}
 
     def capture_server(self: Any, **kwargs: Any) -> None:
+        self.started = True
         observed["host"] = self.config.host
         observed["url"] = os.environ["OMNIGENT_ACCOUNTS_BASE_URL"]
 
@@ -2971,6 +2981,48 @@ def test_server_command_explicit_occupied_port_fails() -> None:
     assert "Starting omnigent server" not in result.output
 
 
+def test_server_command_exits_non_zero_when_lifespan_startup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed startup must not exit 0, or failure-only restarts leave it down."""
+    from uvicorn.main import STARTUP_FAILURE
+
+    from omnigent.server import app as app_module
+
+    real_create_app = app_module.create_app
+
+    @contextlib.asynccontextmanager
+    async def failing_lifespan(_app: Any) -> Any:
+        raise RuntimeError("test lifespan failure")
+        yield
+
+    def create_app_with_failing_lifespan(**kwargs: Any) -> Any:
+        app = real_create_app(**kwargs)
+        app.router.lifespan_context = failing_lifespan
+        return app
+
+    monkeypatch.setattr(app_module, "create_app", create_app_with_failing_lifespan)
+    monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "0")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "server",
+            "--port",
+            "0",
+            "--database-uri",
+            f"sqlite:///{tmp_path / 'chat.db'}",
+            "--artifact-location",
+            str(tmp_path / "artifacts"),
+            "--no-open",
+        ],
+    )
+
+    assert result.exit_code == STARTUP_FAILURE, result.output
+
+
 @pytest.mark.parametrize("fail_startup", [False, True])
 def test_server_command_keeps_explicit_port_bound_through_startup(
     monkeypatch: pytest.MonkeyPatch,
@@ -2986,6 +3038,7 @@ def test_server_command_keeps_explicit_port_bound_through_startup(
     captured: dict[str, Any] = {}
 
     def _fake_server_run(self: Any, sockets: list[socket.socket] | None = None) -> None:
+        self.started = True
         assert sockets is not None and len(sockets) == 1
         assert sockets[0].getsockname()[1] == port
         captured["uvicorn_kwargs"] = {"port": self.config.port}

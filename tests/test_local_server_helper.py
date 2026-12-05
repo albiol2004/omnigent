@@ -7,23 +7,40 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests._helpers.live_server import isolated_local_server, isolated_process_env
+from tests._helpers.live_server import (
+    isolated_local_server,
+    isolated_process_env,
+    local_server_env,
+)
 
 
-def test_isolated_process_env_keeps_the_suite_harness_root(tmp_path: Path) -> None:
-    """Isolated runtimes must not fall back to sweeping the developer's live harness root."""
-    base = {
-        "PATH": os.defpath,
-        "OMNIGENT_HARNESS_TMP_PARENT": "/tmp/omni-h-suite",
-        "OMNIGENT_RUNNER_ID": "parent-runner",
-    }
+@pytest.mark.parametrize("inherited", [None, "/tmp/omnigent-live"])
+@pytest.mark.parametrize("suite_root", [True, False])
+def test_isolated_process_env_owns_the_harness_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited: str | None, suite_root: bool
+) -> None:
+    """A hand-built base_env must never send a spawned server to the live harness root."""
+    name = "OMNIGENT_HARNESS_TMP_PARENT"
+    if suite_root:
+        monkeypatch.setenv(name, str(tmp_path / "suite"))
+    else:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmpdir"))
+    base = {"PATH": os.defpath, "OMNIGENT_RUNNER_ID": "parent-runner"}
+    if inherited is not None:
+        base[name] = inherited
+    home = tmp_path / "home"
 
-    env = isolated_process_env(tmp_path, {}, base)
-    assert env["OMNIGENT_HARNESS_TMP_PARENT"] == "/tmp/omni-h-suite"
+    env = isolated_process_env(home, {}, base)
+    assert env[name] == str(tmp_path / "suite" if suite_root else home / "harness")
+    assert env["TMPDIR"] == str(tmp_path / "tmpdir")
     assert "OMNIGENT_RUNNER_ID" not in env
+    if suite_root:
+        # Direct callers hand this env to daemons without the isolated stack.
+        assert local_server_env({}, base_env=base)[name] == str(tmp_path / "suite")
 
-    removed = isolated_process_env(tmp_path, {"OMNIGENT_HARNESS_TMP_PARENT": None}, base)
-    assert "OMNIGENT_HARNESS_TMP_PARENT" not in removed
+    removed = isolated_process_env(home, {name: None}, base)
+    assert name not in removed
 
 
 def test_startup_exit_reports_log_and_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -124,6 +141,26 @@ raise SystemExit(23)
     assert "stack-startup-marker" in str(error.value)
     assert len(children) == (1 if failing_process == "server" else 2)
     assert all(child.poll() is not None for child in children)
+
+
+@pytest.mark.parametrize("suite_root", [True, False])
+def test_hand_built_base_env_keeps_a_test_owned_harness_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suite_root: bool
+):
+    """Without the variable a spawned server sweeps the live /tmp/omnigent-<uid>."""
+    from tests._helpers.live_server import isolated_process_env
+
+    name = "OMNIGENT_HARNESS_TMP_PARENT"
+    if suite_root:
+        monkeypatch.setenv(name, str(tmp_path / "suite"))
+        expected = tmp_path / "suite"
+    else:
+        monkeypatch.delenv(name)
+        expected = tmp_path / "home" / "harness"
+
+    env = isolated_process_env(tmp_path / "home", {}, {"PATH": os.defpath})
+
+    assert env[name] == str(expected)
 
 
 @pytest.mark.parametrize("exit_early", [True, False])

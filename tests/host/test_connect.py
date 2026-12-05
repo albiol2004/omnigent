@@ -4191,6 +4191,37 @@ async def test_handle_create_worktree_reports_failed_setup_without_leaving_a_wor
     assert not (tmp_path / "repo-worktrees" / "feature-x").exists()
 
 
+async def test_create_worktree_whose_result_cannot_be_sent_is_removed(tmp_path: Path) -> None:
+    """A tunnel that drops while the host creates a worktree leaves nothing behind.
+
+    Catches a success reply lost on a closed socket, after the server already
+    failed the request: the worktree and branch would be stranded.
+    """
+    from websockets.exceptions import ConnectionClosed
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t"}
+    env |= {"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "i"]):
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+    host = _make_host_process()
+    tunnel = Mock()
+    tunnel.send = AsyncMock(side_effect=ConnectionClosedError(None, None))
+
+    with pytest.raises(ConnectionClosed):
+        await host._dispatch_host_frame(
+            tunnel,
+            HostCreateWorktreeFrame(request_id="r1", repo_path=str(repo), branch_name="gone"),
+        )
+
+    assert not (tmp_path / "repo-worktrees" / "gone").exists()
+    branches = subprocess.run(
+        ["git", "branch", "--list", "gone"], cwd=repo, check=True, capture_output=True
+    )
+    assert branches.stdout == b""
+
+
 @pytest.mark.parametrize(
     ("raised", "expected_detail"),
     [

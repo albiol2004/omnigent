@@ -22,6 +22,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_SESSION_ENV,
     CAP_WORKTREE_SETUP,
@@ -36,6 +37,7 @@ from omnigent.host.frames import (
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
+from omnigent.server.schemas import SessionCreateRequest
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests.server.helpers import create_test_agent
@@ -708,8 +710,9 @@ async def test_create_with_env_persists_hides_values_and_reaches_every_launch(
         {"OMNIGENT_RUNNER_ID": _SECRET},
         {"TOO_BIG": "x" * (8 * 1024 + 1)},
         {f"V{i}": "x" for i in range(101)},
+        {f"V{i}": "x" * 8000 for i in range(7)},
     ],
-    ids=["digit-first", "dash", "PATH", "omnigent-prefix", "value-too-big", "too-many"],
+    ids=["digit-first", "dash", "PATH", "omnigent-prefix", "value-too-big", "too-many", "total"],
 )
 async def test_create_rejects_invalid_or_reserved_env_without_echoing_values(
     register_worktree_host: RegisterHost,
@@ -728,6 +731,70 @@ async def test_create_rejects_invalid_or_reserved_env_without_echoing_values(
     assert resp.status_code == 422, resp.text
     assert _SECRET not in resp.text
     assert cap.create == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"host_id": None, "git": {"branch_name": "b"}},
+        {"sandbox_provider": "modal"},
+        {"agent_id": None},
+        {"env": {"API_KEY": [_SECRET]}},
+        {"env": f"API_KEY={_SECRET}"},
+    ],
+    ids=["git-without-host", "provider-on-external", "no-agent", "bad-value", "env-string"],
+)
+async def test_request_validation_errors_never_echo_env_values(
+    client: httpx.AsyncClient,
+    overrides: dict[str, Any],
+) -> None:
+    """A 422 from body validation masks env, which pydantic otherwise echoes in ``input``."""
+    body = {"agent_id": "ag_x", "host_id": _HOST_ID, "env": {"API_KEY": _SECRET}, **overrides}
+
+    resp = await client.post("/v1/sessions", json=body)
+
+    assert resp.status_code == 422, resp.text
+    assert _SECRET not in resp.text
+    assert resp.json()["detail"][0]["msg"]
+
+
+async def test_relaunch_on_a_host_without_session_env_support_fails_clearly(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A downgraded host is never sent a launch that would drop the session's env."""
+    register_worktree_host()
+    agent = await create_test_agent(client, name="downgraded-host-agent")
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "env": {"A": "1"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    cap = register_worktree_host(capabilities=_OLD_HOST_CAPABILITIES)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(resp.json()["id"])
+
+    with pytest.raises(OmnigentError, match="too old"):
+        await _launch_runner_on_host_impl(
+            conv, store, app.state.host_registry, app.state.host_registry.get(_HOST_ID)
+        )
+
+    assert cap.launches == []
+    assert store.get_conversation(conv.id).runner_id == conv.runner_id
+
+
+async def test_copy_survives_revalidating_a_dumped_create_body() -> None:
+    """The project-config merge re-validates a dump; ``copy`` must not vanish there."""
+    body = SessionCreateRequest.model_validate({"agent_id": "ag_x", "copy": [".env"]})
+
+    assert SessionCreateRequest.model_validate(body.model_dump()).copy_files == [".env"]
 
 
 async def test_create_with_copy_and_setup_threads_them_and_records_the_outcome(

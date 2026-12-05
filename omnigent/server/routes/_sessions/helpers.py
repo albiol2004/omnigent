@@ -81,7 +81,7 @@ from omnigent.harness_plugins import (
     NativeCodingAgent,
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
-from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.host.frames import CAP_SESSION_ENV, RUNNER_LOG_TAIL_HEADING
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -309,6 +309,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
+from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -6526,6 +6527,11 @@ async def _launch_runner_on_host_locked(
     from omnigent.host.frames import HostLaunchRunnerFrame, encode_host_frame
     from omnigent.runner.identity import token_bound_runner_id
 
+    session_env = await asyncio.to_thread(conversation_store.get_session_env, conv.id)
+    if session_env and CAP_SESSION_ENV not in host_conn.hello.capabilities:
+        # Launching anyway would silently run the session without its variables.
+        raise OmnigentError(UNSUPPORTED_HOST_MESSAGE, code=ErrorCode.CONFLICT)
+
     await host_registry.admit_launch(host_conn, conv.id)
     superseded_runner_id = conv.runner_id
     reap_superseded = await _owns_host_runner(conv, conversation_store)
@@ -6600,8 +6606,7 @@ async def _launch_runner_on_host_locked(
                 # Only the binding we just replaced: an unbound session's old
                 # runner may now serve its /clear or /switch successor.
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
-                session_env=await asyncio.to_thread(conversation_store.get_session_env, conv.id)
-                or None,
+                session_env=session_env or None,
             )
         )
         try:

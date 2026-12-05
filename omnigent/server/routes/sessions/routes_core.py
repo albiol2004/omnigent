@@ -223,6 +223,7 @@ from omnigent.server.schemas import (
     UpdateSessionRequest,
 )
 from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE, redact_env_in_errors
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -760,6 +761,7 @@ def register_core_routes(
         if host_registry is None or host_store_inst is None:
             return None
         from omnigent.host.frames import (
+            CAP_SESSION_ENV,
             HostLaunchRunnerFrame,
             encode_host_frame,
         )
@@ -831,6 +833,7 @@ def register_core_routes(
                 "schema constraint should have prevented this",
                 code=ErrorCode.INTERNAL_ERROR,
             )
+        session_env = await asyncio.to_thread(conversation_store.get_session_env, session_id)
         launch_frame = encode_host_frame(
             HostLaunchRunnerFrame(
                 request_id=request_id,
@@ -848,15 +851,17 @@ def register_core_routes(
                 ),
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
-                session_env=await asyncio.to_thread(conversation_store.get_session_env, session_id)
-                or None,
+                session_env=session_env or None,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
         launch_result: HostLaunchResult
         try:
-            host_registry.send_text(conn, launch_frame)
-            launch_result = await asyncio.wait_for(future, timeout=launch_timeout_s)
+            if session_env and CAP_SESSION_ENV not in conn.hello.capabilities:
+                launch_result = {"status": "failed", "error": UNSUPPORTED_HOST_MESSAGE}
+            else:
+                host_registry.send_text(conn, launch_frame)
+                launch_result = await asyncio.wait_for(future, timeout=launch_timeout_s)
         except ConnectionError as exc:
             launch_result = {"status": "failed", "error": str(exc)}
         except TimeoutError:
@@ -1003,7 +1008,10 @@ def register_core_routes(
             # JSONResponse cannot serialize — every model_validator 422
             # on this route 500'd as internal_error. The human-readable
             # message survives in each entry's `msg`.
-            raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+            raise HTTPException(
+                status_code=422,
+                detail=redact_env_in_errors(exc.errors(include_context=False)),
+            ) from exc
 
         orchestration_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         source = None

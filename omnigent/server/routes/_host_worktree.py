@@ -13,7 +13,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
@@ -143,6 +143,7 @@ async def _await_host_worktree_result(
     op: str,
     timeout: float,
     older_host_hint: bool = True,
+    on_late_result: Callable[[dict[str, object]], None] | None = None,
 ) -> dict[str, object]:
     """
     Send a worktree frame and await its matching result over the tunnel.
@@ -162,6 +163,8 @@ async def _await_host_worktree_result(
     :param timeout: Seconds to wait for the host's reply.
     :param older_host_hint: Suggest an outdated host on timeout. ``False``
         when the host already advertised support for this request.
+    :param on_late_result: Called with the host's reply if it arrives after
+        this wait was given up (timeout or cancellation).
     :returns: The host's result dict (``status`` plus op-specific
         fields).
     :raises WorktreeHostUnavailableError: On connection loss or no
@@ -169,6 +172,7 @@ async def _await_host_worktree_result(
     """
     future: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
     pending[request_id] = future
+    abandoned = False
     try:
         try:
             host_registry.send_text(host_conn, frame)
@@ -180,6 +184,7 @@ async def _await_host_worktree_result(
                 f"host '{host_conn.host_id}' connection lost during {op}"
             ) from exc
         except TimeoutError as exc:
+            abandoned = True
             hint = (
                 " (it may be running an older version that does not support worktrees)"
                 if older_host_hint
@@ -188,8 +193,61 @@ async def _await_host_worktree_result(
             raise WorktreeHostUnavailableError(
                 f"host '{host_conn.host_id}' did not respond to {op} within {timeout:.0f}s{hint}"
             ) from exc
+        except asyncio.CancelledError:
+            abandoned = True
+            raise
     finally:
         pending.pop(request_id, None)
+        if abandoned and on_late_result is not None:
+            _watch_for_late_result(pending, request_id, on_late_result)
+
+
+def _watch_for_late_result(
+    pending: dict[str, asyncio.Future[dict[str, object]]],
+    request_id: str,
+    on_late_result: Callable[[dict[str, object]], None],
+) -> None:
+    """Keep ``request_id`` pending so the tunnel still delivers a late reply."""
+
+    def deliver(late: asyncio.Future[dict[str, object]]) -> None:
+        # A dropped tunnel fails the future; there is then nothing to deliver.
+        if not late.cancelled() and late.exception() is None:
+            on_late_result(late.result())
+
+    late: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
+    late.add_done_callback(deliver)
+    pending[request_id] = late
+
+
+def _remove_abandoned_worktree(
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    result: dict[str, object],
+    *,
+    delete_branch: bool,
+) -> None:
+    """Ask the host to remove a worktree whose create nobody is waiting for any more."""
+    worktree_path = result.get("worktree_path")
+    branch = result.get("branch")
+    if result.get("status") != "ok" or not isinstance(worktree_path, str):
+        return
+    _logger.warning(
+        "Removing worktree %s: host %s created it after the request was given up",
+        worktree_path,
+        host_conn.host_id,
+    )
+    frame = encode_host_frame(
+        HostRemoveWorktreeFrame(
+            request_id=secrets.token_hex(8),
+            worktree_path=worktree_path,
+            branch=branch if isinstance(branch, str) else None,
+            delete_branch=delete_branch,
+        )
+    )
+    try:
+        host_registry.send_text(host_conn, frame)
+    except ConnectionError:
+        _logger.warning("Could not remove abandoned worktree %s", worktree_path, exc_info=True)
 
 
 async def create_worktree_on_host(
@@ -269,6 +327,9 @@ async def create_worktree_on_host(
         + (setup_timeout_s or 0)
         + (_WORKTREE_TIMEOUT_S if wants_setup else 0),
         older_host_hint=not budgeted_host,
+        on_late_result=lambda late: _remove_abandoned_worktree(
+            host_registry, host_conn, late, delete_branch=not existing_branch
+        ),
     )
     if result.get("status") != "ok":
         raise WorktreeProxyError(

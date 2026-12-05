@@ -8,7 +8,11 @@ writer, under an injected short timeout.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
+import signal
+import threading
 from pathlib import Path
 
 import psutil
@@ -17,10 +21,13 @@ import pytest
 from omnigent.host.frames import HostCreateWorktreeFrame
 from omnigent.host.git_worktree import CreatedWorktree, create_worktree
 from omnigent.host.worktree_setup import (
+    OUTPUT_TAIL_BYTES,
+    SetupResult,
     WorktreeSetupError,
     copy_into_worktree,
     copy_pattern_errors,
     prepare_new_worktree,
+    run_setup_script,
 )
 from tests.host.test_git_worktree import _git
 
@@ -204,6 +211,61 @@ def test_setup_timeout_kills_the_whole_process_group(git_repo: Path, tmp_path: P
         child_status = psutil.STATUS_DEAD
     assert child_status in (psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE)
     assert not worktree.exists()
+
+
+@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs setsid")
+def test_setup_returns_even_when_a_daemonised_child_keeps_stdout_open(tmp_path: Path) -> None:
+    """Children that left the process group cannot block the timeout report.
+
+    Catches output captured through a pipe and read to EOF: a ``setsid`` child
+    holds it open, so the call never returns and the worktree is never removed.
+    """
+    for name in ("hang", "ready"):
+        os.mkfifo(tmp_path / name)
+    # Each child records its pid, signals readiness, then blocks holding stdout.
+    child = "sh -c 'echo $$ > \"$0.pid\"; echo up > ready; read x < hang'"
+    script = (
+        f"echo started; setsid {child} attached & read r < ready; "
+        f"(setsid {child} daemon &); read r < ready; read y < hang"
+    )
+    results: list[SetupResult] = []
+    runner = threading.Thread(
+        target=lambda: results.append(
+            run_setup_script(script, cwd=tmp_path, env=os.environ, timeout_s=1)
+        ),
+        daemon=True,
+    )
+    try:
+        runner.start()
+        runner.join(10)
+        assert results, "run_setup_script did not return after its timeout"
+        assert results[0].timed_out and results[0].exit_code is None
+        assert "started" in results[0].output_tail
+        attached = int((tmp_path / "attached.pid").read_text())
+        with contextlib.suppress(psutil.NoSuchProcess):
+            assert psutil.Process(attached).status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+    finally:
+        # The daemonised child is beyond the script's reach; the test owns it.
+        for pid_file in tmp_path.glob("*.pid"):
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_setup_output_tail_masks_a_value_cut_by_the_tail_boundary(tmp_path: Path) -> None:
+    """A secret straddling the start of the kept tail leaves no fragment behind.
+
+    Catches masking applied after trimming, which no longer sees the whole value.
+    """
+    after = OUTPUT_TAIL_BYTES - 5
+    result = run_setup_script(
+        f'printf "%s" "$TOKEN"; head -c {after} /dev/zero | tr "\\0" .',
+        cwd=tmp_path,
+        env={**os.environ, "TOKEN": _SECRET},
+        timeout_s=30,
+        session_env={"TOKEN": _SECRET},
+    )
+
+    assert result.output_tail == "***" + "." * after
 
 
 def test_copy_failure_also_rolls_back(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

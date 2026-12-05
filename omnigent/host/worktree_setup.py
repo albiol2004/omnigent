@@ -6,19 +6,18 @@ when :func:`copy_into_worktree` or :func:`run_setup_script` raises.
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import glob
 import os
 import shutil
 import signal
 import subprocess
-import threading
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from omnigent.host.git_worktree import (
     CreatedWorktree,
@@ -26,7 +25,8 @@ from omnigent.host.git_worktree import (
     _main_work_tree,
     remove_worktree,
 )
-from omnigent.session_env import usable_session_env
+from omnigent.inner._proc import kill_tree
+from omnigent.session_env import MAX_ENV_VALUE_BYTES, usable_session_env
 
 if TYPE_CHECKING:
     from omnigent.host.frames import HostCreateWorktreeFrame
@@ -176,12 +176,36 @@ def copy_into_worktree(
     return result
 
 
-def _redact(text: str, env: Mapping[str, str]) -> str:
-    """Mask session env values in script output."""
-    for value in sorted(env.values(), key=len, reverse=True):
-        if len(value) >= _MIN_REDACTED_VALUE_CHARS:
-            text = text.replace(value, "***")
-    return text
+def _redacted_tail(output: IO[bytes], env: Mapping[str, str]) -> str:
+    """Last :data:`OUTPUT_TAIL_BYTES` of ``output`` with session env values masked.
+
+    Masks before trimming: the window reaches one maximum value length further
+    back, so a value cut by the tail boundary is still recognised.
+    """
+    size = output.seek(0, os.SEEK_END)
+    output.seek(max(0, size - OUTPUT_TAIL_BYTES - MAX_ENV_VALUE_BYTES))
+    window = output.read(OUTPUT_TAIL_BYTES + MAX_ENV_VALUE_BYTES)
+    spans: list[tuple[int, int]] = []
+    for value in env.values():
+        needle = value.encode()
+        if len(value) < _MIN_REDACTED_VALUE_CHARS:
+            continue
+        found = window.find(needle)
+        while found >= 0:
+            spans.append((found, found + len(needle)))
+            found = window.find(needle, found + 1)
+    position = max(0, len(window) - OUTPUT_TAIL_BYTES)
+    pieces: list[bytes] = []
+    for start, end in sorted(spans):
+        if end <= position:
+            continue
+        if start >= position:
+            pieces += [window[position:start], b"***"]
+        elif not pieces:
+            pieces.append(b"***")
+        position = end
+    pieces.append(window[position:])
+    return b"".join(pieces).decode("utf-8", errors="replace")
 
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -205,57 +229,43 @@ def run_setup_script(
 ) -> SetupResult:
     """Run ``script`` with ``/bin/sh -c`` in ``cwd`` and capture its output.
 
-    The script runs in its own process group; on timeout or after it exits the
-    whole group is killed, so a backgrounded child cannot outlive the create.
+    Output goes to an unlinked temp file, not a pipe, so a child that left the
+    process group and kept stdout open cannot block the return. The group is
+    killed after the script ends; on timeout, so are its live descendants.
 
     :param script: Shell script text.
     :param cwd: The new worktree.
     :param env: Complete environment for the script.
-    :param timeout_s: Seconds before the group is killed.
+    :param timeout_s: Seconds before the script is killed.
     :param session_env: Values to mask in the captured output.
     :returns: Exit code (``None`` on timeout), duration and output tail.
     """
-    tail: collections.deque[bytes] = collections.deque()
-    tail_bytes = 0
     started = time.monotonic()
-    process = subprocess.Popen(
-        ["/bin/sh", "-c", script],
-        cwd=cwd,
-        env=dict(env),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-
-    def read_output() -> None:
-        nonlocal tail_bytes
-        assert process.stdout is not None
-        while chunk := process.stdout.read(8192):
-            tail.append(chunk)
-            tail_bytes += len(chunk)
-            while tail_bytes - len(tail[0]) >= OUTPUT_TAIL_BYTES:
-                tail_bytes -= len(tail.popleft())
-
-    reader = threading.Thread(target=read_output, daemon=True, name="worktree-setup-output")
-    reader.start()
     timed_out = False
-    try:
-        process.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            ["/bin/sh", "-c", script],
+            cwd=cwd,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            # While the shell lives, this also reaches children that called setsid.
+            kill_tree(process)
         _kill_process_group(process)
         process.wait()
-    # A grandchild that kept the pipe open past the script is killed with the group.
-    if not timed_out:
-        _kill_process_group(process)
-    reader.join()
-    output = b"".join(tail)[-OUTPUT_TAIL_BYTES:].decode("utf-8", errors="replace")
+        output_tail = _redacted_tail(output, session_env or {})
     return SetupResult(
         exit_code=None if timed_out else process.returncode,
         timed_out=timed_out,
         duration_s=round(time.monotonic() - started, 3),
-        output_tail=_redact(output, session_env or {}),
+        output_tail=output_tail,
     )
 
 

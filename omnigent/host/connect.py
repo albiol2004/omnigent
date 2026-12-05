@@ -4517,6 +4517,24 @@ class HostProcess:
             setup_report=setup_report,
         )
 
+    async def _remove_unreported_worktree(
+        self,
+        frame: HostCreateWorktreeFrame,
+        result: HostCreateWorktreeResultFrame,
+    ) -> None:
+        """Remove a created worktree whose result could not reach the server."""
+        if result.status != "ok" or result.worktree_path is None:
+            return
+        _logger.warning("Removing unreported worktree %s", result.worktree_path)
+        await self._handle_remove_worktree(
+            HostRemoveWorktreeFrame(
+                request_id=frame.request_id,
+                worktree_path=result.worktree_path,
+                branch=result.branch,
+                delete_branch=not frame.existing_branch,
+            )
+        )
+
     async def _handle_remove_worktree(
         self,
         frame: HostRemoveWorktreeFrame,
@@ -5890,7 +5908,13 @@ class HostProcess:
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, encode_host_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
-            await self._send_text(ws, encode_host_frame(await self._handle_create_worktree(frame)))
+            created_result = await self._handle_create_worktree(frame)
+            try:
+                await self._send_text(ws, encode_host_frame(created_result))
+            except ConnectionClosed:
+                # The server failed the request when the tunnel dropped: nobody owns this.
+                await self._remove_unreported_worktree(frame, created_result)
+                raise
         elif isinstance(frame, HostRemoveWorktreeFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_remove_worktree(frame)))
         elif isinstance(frame, HostListWorktreesFrame):

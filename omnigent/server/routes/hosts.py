@@ -43,6 +43,7 @@ from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_REFRESH_HARNESSES,
+    CAP_SESSION_ENV,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCreateDirFrame,
@@ -94,6 +95,7 @@ from omnigent.server.routes._workspace_validation import (
     restore_host_filesystem_url_path,
 )
 from omnigent.server.schemas import SessionGitOptions
+from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -1213,6 +1215,11 @@ def create_hosts_router(
             else None
         )
 
+        session_env = await asyncio.to_thread(conversation_store.get_session_env, body.session_id)
+        if session_env and CAP_SESSION_ENV not in conn.hello.capabilities:
+            # Refused before any binding changes, so there is nothing to roll back.
+            raise HTTPException(status_code=409, detail=UNSUPPORTED_HOST_MESSAGE)
+
         async def _rollback_failed_launch() -> None:
             """Clear state created by a failed runner launch."""
             _logger.error(
@@ -1442,10 +1449,7 @@ def create_hosts_router(
                     if profile_binding is not None and profile_binding.runner_id is not None
                     else ()
                 ),
-                session_env=await asyncio.to_thread(
-                    conversation_store.get_session_env, body.session_id
-                )
-                or None,
+                session_env=session_env or None,
             )
         )
         try:

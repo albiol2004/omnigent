@@ -44,6 +44,7 @@ import pexpect
 import pytest
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests._helpers.session import post_session_bundle
 from tests.e2e._native_resume_helpers import (
     inject_user_message,
@@ -229,7 +230,7 @@ def _environment(tmp_path: Path, *, profile: str, api_key: str) -> dict[str, str
         TERM="xterm-256color",
         PROMPT_TOOLKIT_NO_CPR="1",
     )
-    return env
+    return use_test_runtime_dirs(env)
 
 
 def test_web_followup_preserves_real_repl_question(

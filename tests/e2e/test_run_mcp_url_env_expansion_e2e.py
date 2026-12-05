@@ -31,7 +31,7 @@ import pytest
 import yaml
 
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import find_free_port, use_test_runtime_dirs
 from tests.e2e.conftest import configure_mock_llm, get_mock_requests, reset_mock_llm
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -168,7 +168,7 @@ def _run_env(home: Path, mock_llm_server_url: str, *, mcp_base_url: str | None) 
     )
     if mcp_base_url is not None:
         env[_URL_VAR] = mcp_base_url
-    return env
+    return use_test_runtime_dirs(env)
 
 
 @contextlib.contextmanager

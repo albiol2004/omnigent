@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests._helpers.live_server import find_free_port
+from tests._helpers.live_server import find_free_port, use_test_runtime_dirs
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,15 +44,14 @@ def _server_env(tmp_parent: Path, home: Path) -> dict[str, str]:
     :param home: Scratch home for server state.
     :returns: Child environment with ambient runtime bindings removed."""
     env = {
-        key: os.environ[key]
-        for key in ("PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
-        if key in os.environ
+        key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE") if key in os.environ
     }
     env["HOME"] = str(home)
     env["PYTHONPATH"] = str(_REPO_ROOT)
     # Startup constructs an LLM client; a stub satisfies the env check.
     env["OPENAI_API_KEY"] = "stub-not-used"
     env["OPENAI_BASE_URL"] = "http://127.0.0.1:9/v1"
+    use_test_runtime_dirs(env)
     env["OMNIGENT_HARNESS_TMP_PARENT"] = str(tmp_parent)
     return env
 

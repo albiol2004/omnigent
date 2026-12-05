@@ -24,6 +24,7 @@ import yaml
 
 from omnigent.harnesses.antigravity_native.bridge import bridge_dir_for_bridge_id, read_tmux_info
 from tests._helpers.https_server import enable_https
+from tests._helpers.live_server import use_test_runtime_dirs
 from tests._helpers.native_session import create_native_session
 
 pytestmark = [
@@ -203,6 +204,7 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             "NO_PROXY": "127.0.0.1,localhost",
         }
     )
+    use_test_runtime_dirs(env)
     command = [sys.executable, "-m", "omnigent"]
     session_id: str | None = None
     client: httpx.Client | None = None
@@ -481,6 +483,7 @@ def test_saved_credential_error_visible_through_fresh_daemon(tmp_path, page, bui
             "DATABRICKS_CONFIG_FILE": str(profile_file),
         }
     )
+    use_test_runtime_dirs(env)
     entry = {
         "kind": "gateway",
         "default": ["gemini"],

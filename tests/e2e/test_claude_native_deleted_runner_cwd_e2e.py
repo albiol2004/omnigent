@@ -28,6 +28,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, token_bound_runner_id
 from omnigent.terminals.program_status import ProgramStatusReader
+from tests._helpers.live_server import follow_child_claude_bridges, use_test_runtime_dirs
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.test_host_claude_native_e2e import _poll_for_assistant_marker
 from tests.e2e.test_host_claude_native_fork_e2e import _send_user_message
@@ -151,6 +152,7 @@ def test_claude_web_turn_survives_deleted_runner_cwd(
     resume_test_server: str,
     gateway: tuple[_Gateway, str],
     warmed_web_cache: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scripted, gateway_url = gateway
     workspace = tmp_path / "workspace"
@@ -206,6 +208,8 @@ def test_claude_web_turn_survives_deleted_runner_cwd(
         NO_PROXY="127.0.0.1,localhost",
         TERM="xterm-256color",
     )
+    use_test_runtime_dirs(env)
+    follow_child_claude_bridges(monkeypatch)
     log_path = tmp_path / "runner.log"
     print(f"Native cwd regression logs: {tmp_path}", flush=True)
     with (

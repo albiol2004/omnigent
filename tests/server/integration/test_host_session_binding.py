@@ -198,6 +198,39 @@ async def test_launch_runner_writes_host_id_and_runner_id(
     assert updated.host_id == _HOST_ID, "host_id should be written to session row"
 
 
+async def test_launch_runner_refuses_session_env_on_a_host_that_would_drop_it(
+    binding_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old host gets a 409 and no launch frame, and the session stays unbound.
+
+    Catches a runner started without the session's variables. The mock hello
+    advertises no capabilities, like a host that predates session env.
+    """
+    app, registry, _hs, conv_store = binding_app
+    comm = await _connect_host(app, registry)
+    conv = conv_store.create_conversation(agent_id=None, session_env={"TOKEN": "s3cr3t-value"})
+    send = Mock(wraps=registry.send_text)
+    monkeypatch.setattr(registry, "send_text", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                f"/v1/hosts/{_HOST_ID}/runners",
+                json={"session_id": conv.id, "workspace": "/tmp"},
+            )
+
+        assert resp.status_code == 409, resp.text
+        assert "too old" in resp.json()["detail"]
+        assert "s3cr3t-value" not in resp.text
+        send.assert_not_called()
+        saved = conv_store.get_conversation(conv.id)
+        assert saved is not None
+        assert saved.runner_id is None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=1.0)
+
+
 async def test_sandbox_fork_cannot_launch_on_ordinary_host(
     binding_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
     monkeypatch: pytest.MonkeyPatch,

@@ -7,12 +7,20 @@ nothing here logs or echoes them.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 MAX_ENV_VARS = 100
 MAX_ENV_VALUE_BYTES = 8 * 1024
-MAX_ENV_TOTAL_BYTES = 64 * 1024
+# Of the JSON-encoded map: stays under the 65,535-byte MySQL BLOB even if incompressible.
+MAX_ENV_TOTAL_BYTES = 48 * 1024
+
+UNSUPPORTED_HOST_MESSAGE = (
+    "This session has environment variables and its host is too old to apply them. "
+    "Update omnigent on the host and reconnect it."
+)
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -55,9 +63,7 @@ def session_env_errors(env: Mapping[str, str]) -> list[tuple[str | None, str]]:
     errors: list[tuple[str | None, str]] = []
     if len(env) > MAX_ENV_VARS:
         errors.append((None, f"env may hold at most {MAX_ENV_VARS} variables"))
-    total = 0
     for name, value in env.items():
-        total += len(name.encode()) + len(value.encode())
         if not ENV_NAME_RE.match(name):
             errors.append((name, "invalid environment variable name"))
         elif is_reserved_env_name(name):
@@ -66,9 +72,35 @@ def session_env_errors(env: Mapping[str, str]) -> list[tuple[str | None, str]]:
             errors.append((name, f"value exceeds {MAX_ENV_VALUE_BYTES} bytes"))
         if "\x00" in value:
             errors.append((name, "value may not contain NUL"))
-    if total > MAX_ENV_TOTAL_BYTES:
-        errors.append((None, f"env exceeds {MAX_ENV_TOTAL_BYTES} bytes in total"))
+    if len(json.dumps(dict(env))) > MAX_ENV_TOTAL_BYTES:
+        errors.append((None, f"env exceeds {MAX_ENV_TOTAL_BYTES} bytes when JSON-encoded"))
     return errors
+
+
+def redact_env_in_errors(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Mask env values that validation errors echo back in ``input``.
+
+    :param errors: ``ValidationError.errors()`` of a session-create body.
+    :returns: The errors, with the same keys.
+    """
+    redacted: list[dict[str, Any]] = []
+    for error in errors:
+        entry = dict(error)
+        if "input" in entry:
+            entry["input"] = (
+                "***" if "env" in entry.get("loc", ()) else _mask_env_keys(entry["input"])
+            )
+        redacted.append(entry)
+    return redacted
+
+
+def _mask_env_keys(value: Any) -> Any:
+    """Copy ``value`` with everything under an ``env`` key replaced."""
+    if isinstance(value, dict):
+        return {k: "***" if k == "env" else _mask_env_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_env_keys(item) for item in value]
+    return value
 
 
 def usable_session_env(env: Mapping[str, str] | None) -> dict[str, str]:

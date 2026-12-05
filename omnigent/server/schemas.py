@@ -1881,7 +1881,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         (and so its harness), applied on every (re)start of the runner,
         e.g. ``{"API_BASE": "http://localhost:8080"}``. Names must match
         ``[A-Za-z_][A-Za-z0-9_]*``; at most 100 variables, 8 KiB per value,
-        64 KiB in total; names Omnigent sets for the runner (``PATH``,
+        48 KiB JSON-encoded in total; names Omnigent sets for the runner (``PATH``,
         ``HOME``, ``OMNIGENT_*``, ``RUNNER_*`` ...) are refused. Values are
         stored but never returned or logged; reads expose only the names.
         Also exported to ``setup``.
@@ -1899,6 +1899,9 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         the exit code and the output tail. Max 64 KiB.
     :param setup_timeout_s: Seconds ``setup`` may run, 1 to 1800; default 300.
     """
+
+    # The project-config merge re-validates a dump, which is keyed by field name (``copy_files``).
+    model_config = ConfigDict(populate_by_name=True)
 
     inference_configuration_revision: str | None = None
 

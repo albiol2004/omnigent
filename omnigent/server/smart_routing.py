@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.models.model_fallbacks import (
     SMART_ROUTING_CLAUDE_LADDER,
     SMART_ROUTING_CODEX_NATIVE_EXCLUDED,
@@ -33,6 +32,7 @@ from omnigent.models.model_fallbacks import (
     SMART_ROUTING_TASK_V1_CODEX_ARMS,
 )
 from omnigent.models.model_metadata import ModelCostTier, ModelIntent, ModelWireAPI
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence

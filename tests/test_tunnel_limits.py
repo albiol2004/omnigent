@@ -149,7 +149,7 @@ def test_docker_entrypoint_hands_the_tunnel_budget_and_graceful_shutdown_to_uvic
 
     # Intercept the server launch without binding a port: ShutdownSignalingServer
     # subclasses uvicorn.server.Server and does not override run().
-    def _capture_run(self: uvicorn.server.Server) -> None:
+    def _capture_run(self: uvicorn.server.Server, sockets: object = None) -> None:
         captured["config"] = self.config
         captured["server_class"] = type(self).__name__
         self.started = True  # a real startup sets this; serve() exits 3 without it

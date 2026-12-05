@@ -27,7 +27,6 @@ from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     add_audit_attrs,
     debug_event,
@@ -337,6 +336,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_VALUE,
     is_session_closed,
 )
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (

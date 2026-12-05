@@ -44,7 +44,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.util.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from omnigent.stores import ConversationStore

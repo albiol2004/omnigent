@@ -1079,7 +1079,10 @@ def test_fork_refused_after_source_change_with_stale_build_info(
         build=(1000.0, "stale-sha"),
         sources=_source_file_stamps([source]),
     )
+    before = source.stat()
     source.write_text("new = True\n")
+    # A same-size rewrite can land within the filesystem's coarse mtime tick.
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
 
     daemon, daemon_peer = socket.socketpair()
     conn, peer = socket.socketpair()

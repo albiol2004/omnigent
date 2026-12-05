@@ -62,13 +62,13 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         await super().shutdown(sockets)
 
 
-def serve(config: uvicorn.Config) -> None:
+def serve(config: uvicorn.Config, sockets: list[socket.socket] | None = None) -> None:
     """Run ``config`` through :class:`ShutdownSignalingServer` with ``uvicorn.run()``'s
     exit contract: Ctrl-C exits quietly, and a failed ASGI lifespan startup exits
     ``STARTUP_FAILURE`` (3) so failure-only restart policies bring the server back.
     """
     server = ShutdownSignalingServer(config)
     with contextlib.suppress(KeyboardInterrupt):
-        server.run()
+        server.run(sockets=sockets)
     if not server.started:
         sys.exit(STARTUP_FAILURE)

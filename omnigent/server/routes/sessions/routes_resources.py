@@ -120,6 +120,8 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
 
+_LIVE_COMMAND_TIMEOUT_SECONDS = 5.0
+
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
 
@@ -556,6 +558,7 @@ def register_resources_routes(
         params: dict[str, str] | None = None,
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
+        threaded_lookup: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -572,10 +575,16 @@ def register_resources_routes(
             ``session_agent_missing`` (410) re-derived from the runner body.
         :raises HTTPException: 502 on any other runner failure.
         """
-        runner_client = await _get_runner_client_for_resource_access(
-            session_id,
-            conversation=conversation,
-        )
+        if threaded_lookup:
+            runner_client = await asyncio.to_thread(
+                lambda: asyncio.run(
+                    _get_runner_client_for_resource_access(session_id, conversation=conversation)
+                )
+            )
+        else:
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conversation
+            )
         if runner_client is None:
             raise HTTPException(
                 status_code=502,
@@ -1405,6 +1414,57 @@ def register_resources_routes(
             "type": "environment",
             "metadata": metadata,
         }
+
+    @router.get("/sessions/{session_id}/terminal-command/live", response_model=None)
+    async def get_live_terminal_command(
+        request: Request,
+        session_id: str,
+        offset: int = Query(default=0, ge=0),
+        max_bytes: int = Query(default=65536, ge=1, le=262144),
+        command_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read live terminal command output from the session's runner."""
+        for name in ("offset", "max_bytes"):
+            value = request.query_params.get(name)
+            if value is not None and (not value.isascii() or not value.isdecimal()):
+                raise HTTPException(status_code=422, detail=f"{name} must be an integer")
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        if conv.runner_id is None:
+            return {
+                "supported": False,
+                "running": False,
+                "command_id": None,
+                "offset": offset,
+                "text": "",
+                "truncated": False,
+                "reset": False,
+            }
+        try:
+            return await asyncio.wait_for(
+                _proxy_get_to_runner(
+                    session_id,
+                    f"/v1/sessions/{session_id}/terminal-command/live",
+                    conv,
+                    params={
+                        "offset": str(offset),
+                        "max_bytes": str(max_bytes),
+                        **({"command_id": command_id} if command_id is not None else {}),
+                    },
+                    unsupported_endpoint_message="Runner does not support live terminal output",
+                    threaded_lookup=True,
+                ),
+                timeout=_LIVE_COMMAND_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(status_code=503, detail="runner unavailable") from exc
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.WRONG_REPLICA:
+                raise HTTPException(status_code=503, detail="runner unavailable") from exc
+            raise
+        except HTTPException as exc:
+            if exc.status_code == 502:
+                raise HTTPException(status_code=503, detail="runner unavailable") from exc
+            raise
 
     @router.get(
         "/sessions/{session_id}/resources/terminals",

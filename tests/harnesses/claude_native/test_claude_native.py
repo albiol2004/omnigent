@@ -6500,6 +6500,10 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     ``_resolve_cold_resume_args`` in isolation cannot catch this.
     """
     captured_terminal_args: dict[str, Any] = {}
+    from omnigent.harnesses.claude_native import bridge
+
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path.parent)
 
     async def _fake_find_running(_client: object, _session_id: str) -> str | None:
         """
@@ -6629,6 +6633,10 @@ async def test_prepare_claude_terminal_cold_resume_injects_external_session_id(
     # fails, the wrapper minted a new session id on cold resume —
     # exactly what the user told us NOT to do.
     assert prepared.session_id == "conv_abc"
+    assert bridge.read_claude_resume_copy(prepared.bridge_dir) == (
+        "conv_abc",
+        "claude-sid-abc",
+    )
     assert captured_terminal_args["session_id"] == "conv_abc"
     # Cold-resume args land at the FRONT of claude's argv, with the
     # user's passthrough args after. A regression that appended

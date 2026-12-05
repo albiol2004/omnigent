@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import os
+import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from pathlib import Path
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
 _logger = logging.getLogger("omnigent.runner.app")
+_live_identity_clock = time.monotonic
 
 
 class _EnsureCommentRelayStartedFn(Protocol):
@@ -146,6 +148,7 @@ def register_resource_routes(
     _resp_to_conv: dict[str, str],
     _search_registry_for_root: Callable[[Path], FilesystemRegistry],
     _session_comment_relays: dict[str, _CommentRelayBinding],
+    _session_harness_name: Callable[[str], str | None],
     auth_token_factory: Callable[[], str | None] | None,
     filesystem_registry: FilesystemRegistry | None,
     resource_registry: SessionResourceRegistry,
@@ -820,6 +823,168 @@ def register_resource_routes(
             status_code=200,
             content=session_resource_view_to_dict(resource),
         )
+
+    live_identity: dict[str, tuple[int, int, str, float]] = {}
+    live_session_ids: dict[str, tuple[int, int, str, str, float, str]] = {}
+    live_inflight: dict[tuple[str, int, int, str | None], asyncio.Task[dict[str, Any]]] = {}
+    live_last_served: dict[str, str] = {}
+
+    @app.get("/v1/sessions/{session_id}/terminal-command/live")
+    async def get_live_terminal_command(
+        session_id: str,
+        request: Request,
+        offset: int = Query(default=0, ge=0),
+        max_bytes: int = Query(default=65536, ge=1, le=262144),
+        command_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a bounded chunk from the live Claude terminal command."""
+        for name in ("offset", "max_bytes"):
+            value = request.query_params.get(name)
+            if value is not None and (not value.isascii() or not value.isdecimal()):
+                raise HTTPException(status_code=422, detail=f"{name} must be an integer")
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            read_active_session_id,
+            read_claude_resume_copy,
+            read_claude_session_id,
+        )
+        from omnigent.runner.live_terminal_command import _start_time, read_live_command
+
+        empty: dict[str, Any] = {
+            "supported": False,
+            "running": False,
+            "command_id": None,
+            "offset": offset,
+            "text": "",
+            "truncated": False,
+            "reset": False,
+        }
+        registry = resource_registry.terminal_registry
+        if registry is None:
+            return empty
+        instance = registry.get(session_id, "claude", "main")
+        if instance is None or not instance.running:
+            return empty
+        await _resolve_session_agent_spec_or_none(session_id)
+        if _session_harness_name(session_id) != "claude-native":
+            return empty
+        key = (session_id, offset, max_bytes, command_id)
+
+        async def read() -> dict[str, Any]:
+            cached = live_identity.get(session_id)
+
+            def probe() -> tuple[int | None, int | None]:
+                pane_pid = instance.pane_pid_sync(timeout=1.0)
+                try:
+                    pane_start = _start_time(pane_pid) if pane_pid is not None else None
+                except (OSError, ValueError, IndexError):
+                    pane_start = None
+                return pane_pid, pane_start
+
+            pane_pid, pane_start = await asyncio.to_thread(probe)
+            if pane_pid is None or pane_start is None:
+                live_identity.pop(session_id, None)
+                live_session_ids.pop(session_id, None)
+                live_last_served.pop(session_id, None)
+                return empty
+            bridge_id = (
+                cached[2]
+                if cached
+                and cached[:2] == (pane_pid, pane_start)
+                and _live_identity_clock() < cached[3]
+                else None
+            )
+            labels_response = None
+            if bridge_id is None:
+                live_identity.pop(session_id, None)
+
+                class CapturingClient:
+                    async def get(self, *args: Any, **kwargs: Any) -> Any:
+                        nonlocal labels_response
+                        labels_response = await server_client.get(*args, **kwargs)
+                        return labels_response
+
+                bridge_id = await _claude_native_bridge_id_for_session(
+                    server_client=CapturingClient(),  # type: ignore[arg-type]
+                    session_id=session_id,
+                )
+                live_identity[session_id] = (
+                    pane_pid,
+                    pane_start,
+                    bridge_id,
+                    _live_identity_clock() + 10.0,
+                )
+            bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+            claude_id = await asyncio.to_thread(read_claude_session_id, bridge_dir)
+            if not claude_id:
+                live_session_ids.pop(session_id, None)
+                return empty
+            identity = (pane_pid, pane_start, bridge_id, claude_id)
+            session_cache = live_session_ids.get(session_id)
+            now = _live_identity_clock()
+            if (
+                session_cache is not None
+                and session_cache[:4] == identity
+                and now < session_cache[4]
+            ):
+                session_uuid = session_cache[5]
+            else:
+                live_session_ids.pop(session_id, None)
+                try:
+                    response = labels_response or await server_client.get(
+                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
+                        timeout=5.0,
+                    )
+                    session_uuid = (
+                        response.headers.get("x-omnigent-external-session-id")
+                        if response.status_code == 200
+                        else None
+                    )
+                except httpx.HTTPError:
+                    return empty
+                if not session_uuid:
+                    return empty
+                session_uuid = urllib.parse.unquote(session_uuid)
+                live_session_ids[session_id] = (*identity, now + 10.0, session_uuid)
+
+            if claude_id != session_uuid:
+                resume = await asyncio.to_thread(read_claude_resume_copy, bridge_dir)
+                active = await asyncio.to_thread(read_active_session_id, bridge_dir)
+                if resume != (session_id, claude_id) or active != session_id:
+                    return empty
+            args = (pane_pid, claude_id, offset, max_bytes, pane_start)
+            extra: dict[str, Any] = {}
+            if command_id is not None:
+                extra["command_id"] = command_id
+            elif session_id in live_last_served:
+                extra["last_served"] = live_last_served[session_id]
+            result = await asyncio.to_thread(read_live_command, *args, **extra)
+            current_uuid = await asyncio.to_thread(read_claude_session_id, bridge_dir)
+            if (
+                registry.get(session_id, "claude", "main") is not instance
+                or current_uuid != claude_id
+                or (
+                    claude_id != session_uuid
+                    and await asyncio.to_thread(read_active_session_id, bridge_dir) != session_id
+                )
+            ):
+                live_identity.pop(session_id, None)
+                live_session_ids.pop(session_id, None)
+                live_last_served.pop(session_id, None)
+                return empty
+            if result.get("running") and result.get("command_id"):
+                live_last_served.pop(session_id, None)
+                live_last_served[session_id] = result["command_id"]
+                while len(live_last_served) > 256:
+                    live_last_served.pop(next(iter(live_last_served)))
+            return result
+
+        task = live_inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(read())
+            live_inflight[key] = task
+            task.add_done_callback(lambda _done: live_inflight.pop(key, None))
+        return await asyncio.shield(task)
 
     @app.get("/v1/sessions/{session_id}/sign-in-link")
     async def get_session_sign_in_link(session_id: str) -> JSONResponse:

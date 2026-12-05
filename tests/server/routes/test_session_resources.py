@@ -82,6 +82,7 @@ class _ConversationStore:
                 updated_at=1,
                 root_conversation_id="64a784c3aa907d1774f44313546947c6",
                 agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+                external_session_id="claude-test-id",
                 labels={
                     "omnigent.ui": "terminal",
                     "omnigent.wrapper": "claude-code-native-ui",
@@ -614,6 +615,7 @@ async def test_get_session_labels_uses_labels_only_path(
 
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["x-omnigent-external-session-id"] == "claude-test-id"
     assert resp.json() == {
         "id": "64a784c3aa907d1774f44313546947c6",
         "labels": {
@@ -11190,3 +11192,190 @@ async def test_host_write_timeout_preserves_comment_uncertainty(
         )
     else:
         assert response.json()["error"]["code"] == "runner_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_unknown_session_is_not_found(
+    client: httpx.AsyncClient,
+) -> None:
+    """Live output must not turn an unknown session into a successful response."""
+    response = await client.get("/v1/sessions/does-not-exist/terminal-command/live")
+    assert response.status_code == 404
+    known = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert known.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_runner_unreachable_returns_503(
+    runner_globals_reset: None,
+) -> None:
+    """An offline host must not turn a live-output request into a gateway error."""
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(exc=httpx.ConnectError("offline"))))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_wrong_replica_returns_503(
+    runner_globals_reset: None,
+) -> None:
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+
+    class WrongReplicaClient(_FakeRunnerClient):
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise OmnigentError("another replica", code=ErrorCode.WRONG_REPLICA)
+
+    set_runner_router(_FakeRunnerRouter(WrongReplicaClient()))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_has_items_read_access(runner_globals_reset: None) -> None:
+    """An unauthorized caller must not get live output when items are forbidden."""
+    del runner_globals_reset
+    store = _ConversationStore()
+    permissions = _StubPermissionStore()
+    app = _sessions_app(
+        store,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    headers = {"X-Forwarded-Email": "alice@example.com"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        items = await client.get(f"/v1/sessions/{_PR_SESSION}/items", headers=headers)
+        live = await client.get(
+            f"/v1/sessions/{_PR_SESSION}/terminal-command/live", headers=headers
+        )
+    assert items.status_code in (403, 404)
+    assert live.status_code == items.status_code
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as authorized_client:
+        authorized = await authorized_client.get(
+            f"/v1/sessions/{_PR_SESSION}/terminal-command/live"
+        )
+    assert authorized.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_rejects_fractional_offset(client: httpx.AsyncClient) -> None:
+    """A fractional byte offset must not be silently rounded to an integer."""
+    response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live?offset=1.0")
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_host_without_runner_is_unsupported(
+    runner_globals_reset: None,
+) -> None:
+    """A host-bound session without a runner cannot provide live output."""
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 200
+    assert response.json()["supported"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_hung_runner_times_out(
+    runner_globals_reset: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connected runner that never sends headers must not hang the route."""
+    from types import SimpleNamespace
+
+    from omnigent.server.routes.sessions import routes_resources
+
+    reached_runner = asyncio.Event()
+    blocked_runner = asyncio.Event()
+
+    class HungRunner(_FakeRunnerClient):
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            reached_runner.set()
+            await blocked_runner.wait()
+
+    async def expire_after_runner(awaitable: Any, timeout: float) -> Any:
+        assert timeout == 123.0
+        task = asyncio.create_task(awaitable)
+        reached_task = asyncio.create_task(reached_runner.wait())
+        await asyncio.wait({task, reached_task}, return_when=asyncio.FIRST_COMPLETED)
+        if not reached_runner.is_set():
+            reached_task.cancel()
+            await task
+            pytest.fail("runner request was not reached")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        raise TimeoutError
+
+    monkeypatch.setattr(routes_resources, "_LIVE_COMMAND_TIMEOUT_SECONDS", 123.0)
+    monkeypatch.setattr(
+        routes_resources,
+        "asyncio",
+        SimpleNamespace(
+            wait_for=expire_after_runner, to_thread=asyncio.to_thread, run=asyncio.run
+        ),
+    )
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+    set_runner_router(_FakeRunnerRouter(HungRunner()))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{_PR_SESSION}/terminal-command/live")
+    assert response.status_code == 503
+    assert reached_runner.is_set()
+
+
+@pytest.mark.asyncio
+async def test_live_terminal_command_forwards_command_id(runner_globals_reset: None) -> None:
+    """The server must preserve the identity selected by the client."""
+    del runner_globals_reset
+    store = _ConversationStore()
+    conversation = store.get_conversation(_PR_SESSION)
+    assert conversation is not None
+    conversation.host_id = "host-test"
+    conversation.runner_id = "runner-test"
+    runner = _FakeRunnerClient(payload={"running": True})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        response = await client.get(
+            f"/v1/sessions/{_PR_SESSION}/terminal-command/live?offset=3&command_id=foreground"
+        )
+    assert response.status_code == 200
+    assert runner.get_params[-1] == {
+        "offset": "3",
+        "max_bytes": "65536",
+        "command_id": "foreground",
+    }

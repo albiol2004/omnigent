@@ -222,6 +222,7 @@ from omnigent.server.schemas import (
     SessionPullRequestSummary,
     SessionResponse,
     UpdateSessionRequest,
+    WorktreeConflictResponse,
 )
 from omnigent.server.session_orchestration import require_orchestration_source
 from omnigent.stores import AgentStore, ConversationStore
@@ -2748,7 +2749,7 @@ def register_core_routes(
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
-        responses={200: {"model": SessionResponse}},
+        responses={200: {"model": SessionResponse}, 409: {"model": WorktreeConflictResponse}},
     )
     async def update_session(
         request: Request,
@@ -2802,6 +2803,11 @@ def register_core_routes(
                 "delete_worktree is only valid with archived=true",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if {"force", "delete_branch"} & body.model_fields_set and not body.delete_worktree:
+            raise OmnigentError(
+                "force and delete_branch require delete_worktree=true",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # This PATCH gates at the least level the request actually needs, in
         # three tiers matching the if/elif/else below:
         #
@@ -2850,6 +2856,92 @@ def register_core_routes(
         await _require_access(
             user_id, session_id, required_level, permission_store, conversation_store
         )
+        if body.delete_worktree and not body.force:
+            from omnigent.server.routes._host_worktree import (
+                WORKTREE_ROOT_LABEL_KEY,
+                WorktreeHostUnavailableError,
+                WorktreeProxyError,
+                list_worktrees_on_host,
+                recorded_worktree_root,
+                worktree_removal_risks_on_host,
+                worktree_root_fingerprint,
+            )
+            from omnigent.server.routes._workspace_validation import _is_subpath_of
+
+            worktree_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            if (
+                worktree_conv
+                and worktree_conv.git_branch
+                and worktree_conv.workspace
+                and not worktree_conv.host_id
+            ):
+                raise HTTPException(status_code=409, detail={"code": "HOST_OFFLINE"})
+            if (
+                worktree_conv
+                and worktree_conv.git_branch
+                and worktree_conv.workspace
+                and worktree_conv.host_id
+            ):
+                root = recorded_worktree_root(
+                    worktree_conv.workspace, worktree_conv.labels.get(WORKTREE_ROOT_LABEL_KEY)
+                )
+                shared = root is not None and await asyncio.to_thread(
+                    conversation_store.has_other_live_session_in_workspace,
+                    host_id=worktree_conv.host_id,
+                    workspace=root,
+                    exclude_conversation_id=session_id,
+                    include_subdirectories=True,
+                )
+                if root is not None and not shared:
+                    registry = getattr(request.app.state, "host_registry", None)
+                    conn = registry.get(worktree_conv.host_id) if registry else None
+                    if registry is None or conn is None:
+                        raise HTTPException(status_code=409, detail={"code": "HOST_OFFLINE"})
+                    try:
+                        worktrees = await list_worktrees_on_host(
+                            host_registry=registry,
+                            host_conn=conn,
+                            repo_path=worktree_conv.workspace,
+                            for_cleanup=True,
+                        )
+                        expected = worktree_conv.labels.get(WORKTREE_ROOT_LABEL_KEY) or (
+                            worktree_root_fingerprint(worktree_conv.workspace)
+                        )
+                        roots = [
+                            path
+                            for tree in worktrees
+                            if isinstance(path := tree.get("path"), str)
+                            and _is_subpath_of(worktree_conv.workspace, path)
+                            and worktree_root_fingerprint(path) == expected
+                            and tree.get("branch") == worktree_conv.git_branch
+                            and not tree.get("is_main", True)
+                        ]
+                        risks = (
+                            await worktree_removal_risks_on_host(
+                                host_registry=registry,
+                                host_conn=conn,
+                                worktree_path=max(roots, key=len),
+                            )
+                            if roots
+                            else None
+                        )
+                    except (WorktreeHostUnavailableError, WorktreeProxyError) as exc:
+                        raise HTTPException(
+                            status_code=409, detail={"code": "HOST_OFFLINE", "reason": str(exc)}
+                        ) from exc
+                    if risks and (risks["dirty"] or risks["unpushed"]):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "WORKTREE_HAS_UNSAVED_WORK",
+                                "dirty": risks["dirty"],
+                                "unpushed": risks["unpushed"],
+                                "branch": risks.get("branch"),
+                                "path": root,
+                            },
+                        )
         if body.runner_id is not None and permission_store is not None:
             if not check_session_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
@@ -3379,6 +3471,12 @@ def register_core_routes(
                 request, conv, conversation_store, runner_router
             )
 
+        archive_generation = secrets.token_hex(16) if body.archived is True else ""
+        archive_labels = (
+            {"omnigent.archive.generation": archive_generation}
+            if body.archived is not None
+            else {}
+        )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -3398,11 +3496,15 @@ def register_core_routes(
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
             archived=body.archived,
-            label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
-            ),
+            label_updates={
+                **archive_labels,
+                **(
+                    {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
+                    if defer_side_settings and (clear_effort or effort is not None)
+                    else {}
+                ),
+            }
+            or None,
         )
         if update_result is None:
             raise _session_not_found()
@@ -3424,20 +3526,15 @@ def register_core_routes(
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if body.archived is True:
             _prune_session_read_state(session_id)
-            # Defer the stop now that the flag is committed, so a request
-            # rejected after this point can't leave a live runner on a session
-            # that ends up archived. Detached, not awaited: the response must
-            # not wait out the stop's per-runner timeouts (seconds against a
-            # wedged or asleep runner). The teardown sleeps past the Undo
-            # window, then re-reads the archived flag and skips if undone, so
-            # undoing keeps the runner alive. Archive has no client-side stop,
-            # so this also carries the host-runner teardown.
             _spawn_archive_stop(
                 session_id,
                 conversation_store,
                 runner_router,
                 getattr(request.app.state, "host_registry", None),
                 delete_worktree=body.delete_worktree,
+                delete_branch=body.delete_branch,
+                guard_unsaved_work=not body.force,
+                archive_generation=archive_generation,
             )
         elif body.archived is False:
             # Unarchive (including Undo, which re-PATCHes archived=false within

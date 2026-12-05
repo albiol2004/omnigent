@@ -138,6 +138,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWorktreeRemovalRisksFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
@@ -145,10 +146,13 @@ from omnigent.host.frames import (
     workspace_missing_message,
 )
 from omnigent.host.git_worktree import (
+    WorktreeBranchDeletionError,
     WorktreeError,
     create_worktree,
     list_worktrees,
     remove_worktree,
+    remove_worktree_if_safe,
+    worktree_removal_risks,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
@@ -4547,21 +4551,29 @@ class HostProcess:
         :returns: Result frame with ``status: "ok"`` on success, or
             ``status: "failed"`` with an error message.
         """
+
+        def guarded_remove() -> dict[str, int | str | None] | None:
+            remove = remove_worktree if frame.force else remove_worktree_if_safe
+            return remove(
+                worktree_path=frame.worktree_path,
+                branch=frame.branch,
+                delete_branch=frame.delete_branch,
+            )
+
         try:
-            # Pause the orphan reaper while remove_worktree runs git — see
-            # _handle_create_worktree above and _reap_orphans_once (#1782).
             with self._host_subprocess_op():
-                await asyncio.to_thread(
-                    remove_worktree,
-                    worktree_path=frame.worktree_path,
-                    branch=frame.branch,
-                    delete_branch=frame.delete_branch,
+                risks = await asyncio.to_thread(guarded_remove)
+            if risks is not None:
+                return HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id, status="skipped", error=json.dumps(risks)
                 )
-        except WorktreeError as exc:
+        except Exception as exc:
+            _logger.warning("Worktree removal failed", exc_info=True)
             return HostRemoveWorktreeResultFrame(
                 request_id=frame.request_id,
                 status="failed",
-                error=exc.message,
+                error=str(exc),
+                worktree_removed=isinstance(exc, WorktreeBranchDeletionError),
             )
         _logger.info(
             "Removed worktree %s (delete_branch=%s, branch=%s)",
@@ -4602,6 +4614,14 @@ class HostProcess:
                 request_id=frame.request_id,
                 status="failed",
                 error=exc.message,
+            )
+        except Exception as exc:
+            # Reply so an archive preflight treats the listing as unsafe at once.
+            _logger.warning("Worktree listing failed for %s", frame.repo_path, exc_info=True)
+            return HostListWorktreesResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=f"worktree listing crashed on the host ({type(exc).__name__})",
             )
         return HostListWorktreesResultFrame(
             request_id=frame.request_id,
@@ -5940,6 +5960,21 @@ class HostProcess:
             await self._send_text(ws, encode_host_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_create_worktree(frame)))
+        elif isinstance(frame, HostWorktreeRemovalRisksFrame):
+            try:
+                with self._host_subprocess_op():
+                    risks = await asyncio.to_thread(worktree_removal_risks, frame.worktree_path)
+                result = HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    error=json.dumps({**risks, "guarded_remove": True}),
+                )
+            except Exception as exc:
+                _logger.warning("Worktree safety check failed", exc_info=True)
+                result = HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id, status="failed", error=str(exc)
+                )
+            await self._send_text(ws, encode_host_frame(result))
         elif isinstance(frame, HostRemoveWorktreeFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_remove_worktree(frame)))
         elif isinstance(frame, HostListWorktreesFrame):

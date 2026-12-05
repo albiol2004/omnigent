@@ -1071,6 +1071,23 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class WorktreeConflictDetail(BaseModel):
+    """Reason a worktree operation could not safely proceed."""
+
+    code: str
+    dirty: int | None = None
+    unpushed: int | None = None
+    path: str | None = None
+    branch: str | None = None
+    reason: str | None = None
+
+
+class WorktreeConflictResponse(BaseModel):
+    """Worktree conflict in FastAPI's error envelope."""
+
+    detail: WorktreeConflictDetail
+
+
 class IncompleteDetails(BaseModel):
     """
     Details explaining why a response is incomplete.
@@ -2612,10 +2629,13 @@ class UpdateSessionRequest(BaseModel):
         ``None`` leaves unchanged. Owner-only (unlike ``title``, which
         needs only edit access).
     :param delete_worktree: With ``archived=True``, also remove the
-        session's server-created git worktree directory once the archive
-        teardown runs (after the Undo grace). The branch is kept. Ignored
+        session's server-created git worktree after the Undo grace. Ignored
         for sessions with no worktree; rejected (400) without
         ``archived=True``.
+    :param force: Permit removal when safety cannot be verified or work is unsaved.
+        Requires ``delete_worktree=True``.
+    :param delete_branch: Delete the worktree branch after removing the directory.
+        Requires ``delete_worktree=True``.
     :param project_id: File this session into a first-class project (see
         ``designs/PROJECTS_PRD.md``). A non-empty id moves the session into
         that project; the empty string ``""`` unfiles it. **Omitting** the
@@ -2641,6 +2661,8 @@ class UpdateSessionRequest(BaseModel):
     terminal_launch_args: list[str] | None = None
     archived: bool | None = None
     delete_worktree: bool = False
+    force: bool = False
+    delete_branch: bool = False
     project_id: str | None = None
     silent: bool = False
 

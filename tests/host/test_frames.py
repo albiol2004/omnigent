@@ -74,6 +74,7 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWorktreeRemovalRisksFrame,
     ImportLocalSessionChunkAssembler,
     ImportSessionChunkingUnsupportedError,
     classify_launch_refusal,
@@ -2032,6 +2033,12 @@ def test_create_worktree_result_frame_failure_round_trip() -> None:
     assert decoded.error == "branch 'x' already exists"
 
 
+def test_worktree_risk_request_round_trip() -> None:
+    """The read-only risk request must never decode as a removal request."""
+    frame = HostWorktreeRemovalRisksFrame(request_id="risk", worktree_path="/repo/tree")
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
 def test_remove_worktree_frame_round_trip() -> None:
     """Verify HostRemoveWorktreeFrame survives encode → decode.
 
@@ -2044,10 +2051,20 @@ def test_remove_worktree_frame_round_trip() -> None:
         worktree_path="/Users/alice/myrepo-worktrees/feature-login",
         branch="feature/login",
         delete_branch=True,
+        force=True,
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostRemoveWorktreeFrame)
     assert decoded == original
+
+
+def test_old_remove_frame_defaults_to_guarded() -> None:
+    """An old request without force must not acquire force implicitly."""
+    frame = decode_host_frame(
+        '{"kind": "host.remove_worktree", "request_id": "r", "worktree_path": "/x"}'
+    )
+    assert isinstance(frame, HostRemoveWorktreeFrame)
+    assert frame.force is False
 
 
 def test_remove_worktree_frame_non_bool_delete_branch_raises() -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from omnigent.host.frames import (
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
     HostRepoRequestFrame,
+    HostWorktreeRemovalRisksFrame,
     encode_host_frame,
 )
 from omnigent.host.git_worktree import WORKTREE_CREATE_BUDGET_S
@@ -100,6 +102,14 @@ class WorktreeProxyError(Exception):
         self.message = message
 
 
+class WorktreeUnsavedError(WorktreeProxyError):
+    """The host refused removal because work is at risk."""
+
+    def __init__(self, risks: dict[str, object]) -> None:
+        super().__init__("unsaved work")
+        self.risks = risks
+
+
 class WorktreeHostUnavailableError(WorktreeProxyError):
     """
     Raised when the host can't be reached for a worktree operation.
@@ -109,6 +119,10 @@ class WorktreeHostUnavailableError(WorktreeProxyError):
     ``CONFLICT`` (409). Subclasses :class:`WorktreeProxyError` so
     best-effort callers that catch the base type still catch it.
     """
+
+
+class WorktreeBranchRemovalError(WorktreeProxyError):
+    """The worktree was removed but its branch could not be deleted."""
 
 
 @dataclass
@@ -259,6 +273,33 @@ async def create_worktree_on_host(
     )
 
 
+async def worktree_removal_risks_on_host(
+    *, host_registry: HostRegistry, host_conn: HostConnection, worktree_path: str
+) -> dict[str, object]:
+    """Ask the host to inspect work without sending a destructive request."""
+    request_id = secrets.token_hex(8)
+    result = await _await_host_worktree_result(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        pending=host_conn.pending_remove_worktrees,
+        request_id=request_id,
+        frame=encode_host_frame(HostWorktreeRemovalRisksFrame(request_id, worktree_path)),
+        op="worktree safety check",
+        timeout=_WORKTREE_TIMEOUT_S,
+    )
+    if result.get("status") != "ok":
+        raise WorktreeProxyError(f"worktree safety check failed: {result.get('error')}")
+    try:
+        risks = json.loads(str(result.get("error")))
+        if not isinstance(risks, dict) or not all(
+            type(risks.get(key)) is int and risks[key] >= 0 for key in ("dirty", "unpushed")
+        ):
+            raise ValueError("invalid risk counts")
+        return risks
+    except (ValueError, TypeError) as exc:
+        raise WorktreeProxyError("invalid worktree safety response") from exc
+
+
 async def remove_worktree_on_host(
     *,
     host_registry: HostRegistry,
@@ -266,6 +307,7 @@ async def remove_worktree_on_host(
     worktree_path: str,
     branch: str | None,
     delete_branch: bool,
+    force: bool = True,
 ) -> None:
     """
     Send a ``host.remove_worktree`` frame and await the result.
@@ -291,6 +333,7 @@ async def remove_worktree_on_host(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=force,
         )
     )
     result = await _await_host_worktree_result(
@@ -302,8 +345,23 @@ async def remove_worktree_on_host(
         op="worktree removal",
         timeout=_WORKTREE_TIMEOUT_S,
     )
+    if result.get("status") == "skipped":
+        try:
+            risks = json.loads(str(result.get("error")))
+            if not isinstance(risks, dict) or not all(
+                type(risks.get(key)) is int and risks[key] >= 0 for key in ("dirty", "unpushed")
+            ):
+                raise ValueError("invalid risks")
+        except (ValueError, TypeError) as exc:
+            raise WorktreeProxyError("invalid skipped removal response") from exc
+        raise WorktreeUnsavedError(risks)
     if result.get("status") != "ok":
-        raise WorktreeProxyError(
+        error_type = (
+            WorktreeBranchRemovalError
+            if result.get("worktree_removed") is True
+            else WorktreeProxyError
+        )
+        raise error_type(
             f"worktree removal failed: {result.get('error') or 'host reported no detail'}"
         )
 

@@ -19,14 +19,17 @@ from unittest.mock import patch
 import pytest
 
 import omnigent.host.git_worktree as git_worktree_module
+from omnigent.host.frames import HostRemoveWorktreeFrame
 from omnigent.host.git_worktree import (
     CreatedWorktree,
     WorktreeError,
     create_worktree,
     list_worktrees,
     remove_worktree,
+    remove_worktree_if_safe,
     validate_branch_name,
 )
+from tests.host.test_connect import _make_host_process
 
 # Deterministic identity + config so the tests don't depend on the
 # developer's global git config (user.name / init.defaultBranch).
@@ -411,6 +414,151 @@ def test_remove_worktree_deletes_dir_and_branch(git_repo: Path) -> None:
     assert not _branch_exists(git_repo, "feature/login")
 
 
+def test_worktree_removal_risks_detects_untracked_dirty_and_unpushed(git_repo: Path) -> None:
+    """Detect work that forced removal would otherwise silently destroy."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/risks")
+    path = Path(created.worktree_path)
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    risks = git_worktree_module.worktree_removal_risks(str(path))
+    assert risks == {"dirty": 0, "unpushed": 0, "branch": "feature/risks"}
+    (path / "new.txt").write_text("new")
+    assert git_worktree_module.worktree_removal_risks(str(path))["dirty"] == 1
+    _git(path, "add", "new.txt")
+    _git(path, "commit", "-m", "new work")
+    assert git_worktree_module.worktree_removal_risks(str(path))["unpushed"] == 1
+    (path / "new.txt").write_text("changed")
+    assert git_worktree_module.worktree_removal_risks(str(path))["dirty"] == 1
+    _git(git_repo, "update-ref", "refs/remotes/origin/feature", "feature/risks")
+    assert git_worktree_module.worktree_removal_risks(str(path))["unpushed"] == 0
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_removal_risks_detects_hidden_index_files(git_repo: Path, flag: str) -> None:
+    """Hidden index flags must not let removal destroy tracked edits."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/hidden")
+    path = Path(created.worktree_path)
+    tracked = path / "README.md"
+    _git(path, "update-index", flag, tracked.name)
+    tracked.write_text("hidden edit")
+    dirty = git_worktree_module.worktree_removal_risks(str(path))["dirty"]
+    assert isinstance(dirty, int) and dirty > 0
+
+
+def test_removal_risks_handles_non_utf8_branch_name(git_repo: Path) -> None:
+    """Git branch names with raw bytes must not crash the safety check."""
+    subprocess.run([b"git", b"branch", b"bad-\xff"], cwd=git_repo, check=True)
+    subprocess.run(
+        [b"git", b"checkout", b"bad-\xff"], cwd=git_repo, check=True, capture_output=True
+    )
+    risks = git_worktree_module.worktree_removal_risks(str(git_repo))
+    assert risks["branch"] == "bad-\ufffd"
+
+
+def test_unforced_remove_keeps_dirty_worktree_at_its_path(git_repo: Path) -> None:
+    """A refused removal must put the quarantined worktree back."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/race")
+    path = Path(created.worktree_path)
+    (path / "new.txt").write_text("unsaved")
+    risks = remove_worktree_if_safe(worktree_path=str(path))
+    assert risks is not None and risks["dirty"] == 1
+    assert (path / "new.txt").read_text() == "unsaved"
+    assert str(path) in {tree.path for tree in list_worktrees(repo_path=str(git_repo))}
+
+
+@pytest.mark.parametrize("late_work", ["untracked_file", "detached_commit"])
+async def test_guarded_remove_keeps_work_made_after_the_risk_check(
+    monkeypatch: pytest.MonkeyPatch, git_repo: Path, late_work: str
+) -> None:
+    """Work made between the risk check and ``git worktree remove`` must not be lost."""
+    _git(git_repo, "config", "status.showUntrackedFiles", "no")
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/late")
+    path = Path(created.worktree_path)
+    made: list[str] = []
+    run_git = git_worktree_module._exec_git
+
+    def write_late_work() -> None:
+        try:
+            if late_work == "untracked_file":
+                (path / "late.txt").write_text("late")
+            else:
+                _git(path, "checkout", "-q", "--detach")
+                _git(path, "commit", "-q", "--allow-empty", "-m", "late")
+            made.append(late_work)
+        except OSError:
+            pass  # The writer was told its path is gone, so nothing is lost.
+
+    def barrier(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        if "remove" in args:
+            write_late_work()
+        return run_git(args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(git_worktree_module, "_exec_git", barrier)
+    await _make_host_process()._handle_remove_worktree(HostRemoveWorktreeFrame("r", str(path)))
+
+    assert not made or path.is_dir(), f"{late_work} succeeded and was then destroyed"
+
+
+def test_unforced_remove_keeps_commit_only_the_reflog_reaches(git_repo: Path) -> None:
+    """A detached commit left behind exists only in the worktree's HEAD reflog."""
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/detached")
+    path = Path(created.worktree_path)
+    _git(path, "checkout", "-q", "--detach")
+    _git(path, "commit", "-q", "--allow-empty", "-m", "only in the reflog")
+    _git(path, "checkout", "-q", "feature/detached")
+
+    risks = remove_worktree_if_safe(worktree_path=str(path))
+
+    assert risks is not None and risks["unpushed"] == 1
+    assert path.is_dir()
+
+
+def test_removal_risks_ignores_unchanged_flagged_files(git_repo: Path) -> None:
+    """Index flags alone are not unsaved work; they must not block cleanup."""
+    (git_repo / "link").symlink_to("README.md")
+    (git_repo / "sparse.txt").write_text("sparse")
+    _git(git_repo, "add", "link", "sparse.txt")
+    _git(git_repo, "commit", "-q", "-m", "flagged files")
+    _git(git_repo, "update-index", "--assume-unchanged", "README.md", "link")
+    _git(git_repo, "update-index", "--skip-worktree", "sparse.txt")
+    (git_repo / "sparse.txt").unlink()
+    assert git_worktree_module.worktree_removal_risks(str(git_repo))["dirty"] == 0
+
+
+@pytest.mark.parametrize("on_remote", [True, False])
+def test_unforced_remove_decides_branch_deletion_before_removing(
+    git_repo: Path, on_remote: bool
+) -> None:
+    """``git branch -d`` refusing after removal would leave a half-done cleanup."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/unmerged")
+    path = Path(created.worktree_path)
+    _git(path, "commit", "-q", "--allow-empty", "-m", "not merged into main")
+    if on_remote:
+        _git(git_repo, "update-ref", "refs/remotes/origin/other", "feature/unmerged")
+
+    risks = remove_worktree_if_safe(
+        worktree_path=str(path), branch="feature/unmerged", delete_branch=True
+    )
+
+    assert (risks is None) is on_remote
+    assert path.exists() is not on_remote
+    assert _branch_exists(git_repo, "feature/unmerged") is not on_remote
+
+
+def test_cleanup_listing_tolerates_non_utf8_branch_name(git_repo: Path) -> None:
+    """One raw-byte branch name elsewhere must not fail the archive preflight."""
+    other = git_repo.parent / "other-tree"
+    subprocess.run(
+        [b"git", b"worktree", b"add", b"-b", b"bad-\xff", bytes(other)],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    trees = list_worktrees(repo_path=str(git_repo), for_cleanup=True)
+    assert "bad-\ufffd" in {tree.branch for tree in trees}
+
+
 def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     """``delete_branch=False`` removes the directory but keeps the branch."""
     created = create_worktree(repo_path=str(git_repo), branch_name="feature/keep")
@@ -420,6 +568,14 @@ def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     assert not Path(created.worktree_path).exists()
     # Branch survives — only the checkout directory was removed.
     assert _branch_exists(git_repo, "feature/keep")
+
+
+def test_remove_worktree_reports_branch_failure_after_removal(git_repo: Path) -> None:
+    """Branch deletion failures must report that the worktree is already gone."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/removed")
+    with pytest.raises(git_worktree_module.WorktreeBranchDeletionError):
+        remove_worktree(worktree_path=created.worktree_path, branch="missing", delete_branch=True)
+    assert not Path(created.worktree_path).exists()
 
 
 def test_remove_worktree_missing_path_fails(git_repo: Path) -> None:

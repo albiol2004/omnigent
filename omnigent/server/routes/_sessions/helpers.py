@@ -10323,7 +10323,9 @@ async def _remove_session_worktree_best_effort(
     exclude_conversation_id: str | None = None,
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
-) -> None:
+    guard_unsaved_work: bool = False,
+    is_still_wanted: Callable[[], bool] | None = None,
+) -> tuple[bool, str | None]:
     """
     Best-effort removal of a session's git worktree.
 
@@ -10358,13 +10360,18 @@ async def _remove_session_worktree_best_effort(
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
         host cannot be reached to run git. Create-rollback leaves this
         ``False`` so a failed create still surfaces its original error.
+    :param is_still_wanted: Synchronous check, run just before the removal is
+        sent, that the request behind this cleanup has not been superseded.
     """
     from omnigent.server.routes._host_worktree import (
+        WorktreeBranchRemovalError,
         WorktreeHostUnavailableError,
         WorktreeProxyError,
+        WorktreeUnsavedError,
         list_worktrees_on_host,
         recorded_worktree_root,
         remove_worktree_on_host,
+        worktree_removal_risks_on_host,
         worktree_root_fingerprint,
     )
     from omnigent.server.routes._workspace_validation import _is_subpath_of
@@ -10375,13 +10382,14 @@ async def _remove_session_worktree_best_effort(
     # alone and let the last session out clean it up. Checked before host
     # reachability so an offline host does not 409 a delete that would not
     # have touched the directory anyway.
+    cleanup_root: str | None = None
     if conversation_store is not None and exclude_conversation_id is not None:
         cleanup_root = recorded_worktree_root(worktree_path, expected_root_fingerprint)
         if cleanup_root is None:
             _logger.warning(
                 "Workspace %s no longer matches its recorded cleanup root", worktree_path
             )
-            return
+            return False, "root_mismatch"
         shared = await asyncio.to_thread(
             conversation_store.has_other_live_session_in_workspace,
             host_id=host_id,
@@ -10395,7 +10403,7 @@ async def _remove_session_worktree_best_effort(
                 worktree_path,
                 reason,
             )
-            return
+            return False, "shared_workspace"
 
     if host_registry is None:
         if fail_if_unavailable:
@@ -10403,7 +10411,7 @@ async def _remove_session_worktree_best_effort(
                 "host registry is not configured; cannot delete a worktree",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        return
+        return False, "host_offline"
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         if fail_if_unavailable:
@@ -10417,7 +10425,7 @@ async def _remove_session_worktree_best_effort(
             worktree_path,
             host_id,
         )
-        return
+        return False, "host_offline"
     try:
         if conversation_store is not None and exclude_conversation_id is not None:
             worktrees = await list_worktrees_on_host(
@@ -10442,15 +10450,62 @@ async def _remove_session_worktree_best_effort(
                 _logger.warning(
                     "No matching linked worktree for %s; skipping cleanup", worktree_path
                 )
-                return
+                return False, "root_mismatch"
             worktree_path = max(roots, key=len)
+        if guard_unsaved_work:
+            risks = await worktree_removal_risks_on_host(
+                host_registry=host_registry, host_conn=host_conn, worktree_path=worktree_path
+            )
+            if risks["dirty"] or risks["unpushed"]:
+                if fail_if_unavailable:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "WORKTREE_HAS_UNSAVED_WORK",
+                            **risks,
+                            "path": worktree_path,
+                        },
+                    )
+                return False, "unsaved_work"
+            if risks.get("guarded_remove") is not True:
+                if fail_if_unavailable:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "HOST_OFFLINE", "reason": "host lacks guarded removal"},
+                    )
+                return False, "unsafe_host"
+        # No await between these checks and the send: the awaits above let a
+        # session attach here or an Undo supersede the request.
+        if is_still_wanted is not None and not is_still_wanted():
+            return False, "superseded"
+        if (
+            conversation_store is not None
+            and exclude_conversation_id is not None
+            and cleanup_root is not None
+            and conversation_store.has_other_live_session_in_workspace(
+                host_id=host_id,
+                workspace=cleanup_root,
+                exclude_conversation_id=exclude_conversation_id,
+                include_subdirectories=True,
+            )
+        ):
+            return False, "shared_workspace"
         await remove_worktree_on_host(
             host_registry=host_registry,
             host_conn=host_conn,
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            force=not guard_unsaved_work,
         )
+        return True, None
+    except WorktreeUnsavedError as exc:
+        if fail_if_unavailable:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "WORKTREE_HAS_UNSAVED_WORK", **exc.risks, "path": worktree_path},
+            ) from exc
+        return False, "unsaved_work"
     except WorktreeHostUnavailableError as exc:
         if fail_if_unavailable:
             raise OmnigentError(
@@ -10463,13 +10518,21 @@ async def _remove_session_worktree_best_effort(
             worktree_path,
             host_id,
         )
-    except WorktreeProxyError:
+        return False, "host_offline"
+    except WorktreeBranchRemovalError as exc:
+        return True, str(exc)
+    except WorktreeProxyError as exc:
+        if fail_if_unavailable and guard_unsaved_work:
+            raise HTTPException(
+                status_code=409, detail={"code": "HOST_OFFLINE", "reason": str(exc)}
+            ) from exc
         _logger.warning(
             "Best-effort worktree removal (%s) failed for %s",
             reason,
             worktree_path,
             exc_info=True,
         )
+        return False, str(exc)
 
 
 def _resolve_agent_spec(

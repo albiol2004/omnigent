@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import weakref
 from typing import Any, NamedTuple
 
 from fastapi import (
@@ -184,6 +185,32 @@ def _create_route_decision_id(
     return None
 
 
+class _EvaluationTurn:
+    """A session's place in policy-evaluation order; ``release`` is idempotent."""
+
+    def __init__(
+        self, locks: weakref.WeakValueDictionary[str, asyncio.Lock], session_id: str
+    ) -> None:
+        self._locks = locks
+        self._session_id = session_id
+        self._lock: asyncio.Lock | None = None
+
+    async def acquire(self) -> None:
+        if not self._session_id:
+            return
+        lock = self._locks.get(self._session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[self._session_id] = lock
+        await lock.acquire()
+        self._lock = lock
+
+    def release(self) -> None:
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.release()
+
+
 def register_hooks_routes(
     router: APIRouter,
     *,
@@ -195,6 +222,10 @@ def register_hooks_routes(
     agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the hooks routes on router."""
+
+    policy_evaluation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+        weakref.WeakValueDictionary()
+    )
 
     @router.post(
         "/sessions/{session_id}/hooks/permission-request",
@@ -705,6 +736,17 @@ def register_hooks_routes(
         request: Request,
         session_id: str,
     ) -> Response:
+        turn = _EvaluationTurn(policy_evaluation_locks, session_id)
+        try:
+            return await _evaluate_policy(request, session_id, turn)
+        finally:
+            turn.release()
+
+    async def _evaluate_policy(
+        request: Request,
+        session_id: str,
+        turn: _EvaluationTurn,
+    ) -> Response:
         """
         Generic policy evaluation endpoint (proto-compatible).
 
@@ -765,6 +807,9 @@ def register_hooks_routes(
                 "Policy evaluate body must be a JSON object.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # Order same-session evaluations from here (body parsed) to the label
+        # write; released before any approval hold.
+        await turn.acquire()
         event = payload.get("event")
         if not isinstance(event, dict):
             raise OmnigentError(
@@ -905,17 +950,24 @@ def register_hooks_routes(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
             )
-        agent = agent_store.get(conv.agent_id) if conv.agent_id else None
-        if agent is None:
+
+        def _load_agent():
+            agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+            if agent is None:
+                return None
+            loaded = _sf.get_agent_cache().load(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            )
+            return agent, loaded
+
+        agent_and_bundle = await asyncio.to_thread(_load_agent)
+        if agent_and_bundle is None:
             # No agent — no policies. Return unspecified (pass-through).
             return Response(
                 content=json.dumps({"result": "POLICY_ACTION_UNSPECIFIED"}),
                 media_type="application/json",
             )
-
-        loaded = _sf.get_agent_cache().load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
+        agent, loaded = agent_and_bundle
 
         _caps = _sf.get_caps()
 
@@ -1032,6 +1084,7 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                turn.release()
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     engine = _build_engine()
                     result = await engine.evaluate(ctx, read_only=is_read_only)

@@ -966,3 +966,204 @@ async def test_create_app_websocket_metrics_count_accepted_connections(
 
     after = app.state.server_metrics.snapshot()
     assert after.active_websockets == before.active_websockets
+
+
+def test_baseline_metrics_bounded_histogram_and_disable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The baseline retains bounded samples and the switch suppresses recording."""
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    metrics = PerformanceMetrics(enabled=True, reservoir_size=3)
+    for value in (1.0, 2.0, 3.0, 4.0):
+        metrics.record("request", "GET /health", value)
+    stats = metrics.snapshot()["request"]["GET /health"]
+    assert stats == {"count": 4, "sum": 10.0, "max": 4.0, "p50": 3.0, "p95": 4.0}
+    monkeypatch.setenv("OMNIGENT_PERF_METRICS", "0")
+    disabled = PerformanceMetrics()
+    disabled.record("request", "GET /health", 1.0)
+    assert disabled.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_baseline_loop_lag_sampler_uses_injected_clock() -> None:
+    """A delayed wake contributes only its lateness to the lag distribution."""
+    from omnigent.perf_metrics import PerformanceMetrics, sample_event_loop_lag
+
+    metrics = PerformanceMetrics(enabled=True)
+    times = iter((1.0, 1.15, 2.0))
+
+    async def sleep(_interval: float) -> None:
+        if metrics.snapshot():
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await sample_event_loop_lag(metrics, interval=0.1, clock=lambda: next(times), sleep=sleep)
+    assert metrics.snapshot()["loop_lag"]["event_loop"]["max"] == pytest.approx(0.05)
+
+
+@pytest.mark.asyncio
+async def test_baseline_summary_logs_only_recorded_aggregates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Summary logs do not include request body fields."""
+    from omnigent.perf_metrics import PerformanceMetrics, log_performance_summary
+
+    metrics = PerformanceMetrics(enabled=True)
+    metrics.record("request", "POST /v1/events", 0.1)
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        await log_performance_summary(metrics, sleep=sleep)
+    assert "POST /v1/events" in caplog.text
+    assert "payload" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_recorder_failure_preserves_http_response_and_handler_error(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    calls: list[tuple[object, ...]] = []
+
+    def fail(*args: object) -> None:
+        calls.append(args)
+        raise ValueError("recorder failure")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+
+    @app.get("/metrics-test-error")
+    async def broken() -> None:
+        raise RuntimeError("handler failure")
+
+    assert (await client.get("/health")).status_code == 200
+    with pytest.raises(RuntimeError, match="handler failure"):
+        await client.get("/metrics-test-error")
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_recorder_failure_does_not_log_request_context(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent import perf_metrics
+
+    calls: list[tuple[object, ...]] = []
+
+    def fail(*args: object) -> None:
+        calls.append(args)
+        raise ValueError("secret-message")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics.metrics, "record", fail)
+    with caplog.at_level(logging.DEBUG, logger="omnigent.perf_metrics"):
+        await client.get("/v1/sessions/conv_synthetic_secret/events")
+    assert calls
+    assert not [record for record in caplog.records if record.name == "omnigent.perf_metrics"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_recorder_is_not_called(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", False)
+
+    calls: list[tuple[object, ...]] = []
+
+    def spy(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(perf_metrics.metrics, "record", spy)
+    assert (await client.get("/health")).status_code == 200
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_summary_includes_busiest_checkout_route(caplog: pytest.LogCaptureFixture) -> None:
+    from omnigent.perf_metrics import PerformanceMetrics, log_performance_summary
+
+    tracker = PerformanceMetrics(enabled=True)
+    for number in range(10):
+        tracker.record("db_checkout", f"route-{number}", 0.0)
+    for _ in range(100):
+        tracker.record("db_checkout", "busy-route", 0.0)
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
+        await log_performance_summary(tracker, sleep=sleep)
+    assert "busy-route" in caplog.text
+
+
+def test_metric_key_cardinality_is_bounded() -> None:
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    tracker = PerformanceMetrics(enabled=True)
+    for number in range(2500):
+        tracker.record("db_commit", f"operation-{number}", 1.0)
+    keys = tracker.snapshot()["db_commit"]
+    assert len(keys) <= 257
+    assert keys["<other>"]["count"] > 0
+    assert "operation-2499" not in keys
+
+
+def test_empty_reservoir_is_rejected() -> None:
+    from omnigent.perf_metrics import PerformanceMetrics
+
+    with pytest.raises(ValueError):
+        PerformanceMetrics(reservoir_size=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["set", "reset", "reset_lookup"])
+async def test_route_context_failure_does_not_change_health_response(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A broken metrics context cannot turn a healthy response into an error."""
+    from omnigent import perf_metrics
+
+    reset_calls: list[object] = []
+
+    class BrokenRouteContext:
+        def set(self, value: str) -> object:
+            if failure == "set":
+                raise RuntimeError("set failed")
+            return object()
+
+        @property
+        def reset(self):
+            if failure == "reset_lookup":
+                raise RuntimeError("secret reset lookup")
+
+            def reset(token: object) -> None:
+                reset_calls.append(token)
+                if failure == "reset":
+                    raise RuntimeError("reset failed")
+
+            return reset
+
+        def get(self) -> None:
+            return None
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics, "request_route", BrokenRouteContext())
+    response = await client.get("/health")
+    assert response.status_code == 200
+    assert len(reset_calls) == (1 if failure == "reset" else 0)
+    assert "secret reset lookup" not in caplog.text

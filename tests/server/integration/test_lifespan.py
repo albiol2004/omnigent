@@ -174,3 +174,106 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
         assert len(watchdogs) == 1
     watchdogs[0].join(timeout=budget(3))
     assert not watchdogs[0].is_alive()
+
+
+async def test_perf_tasks_do_not_start_when_startup_fails(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.server.app import session_pull_requests
+
+    started: list[str] = []
+
+    async def sampler(*args: object) -> None:
+        started.append("sampler")
+
+    async def summary(*args: object) -> None:
+        started.append("summary")
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("startup failure")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics, "sample_event_loop_lag", sampler)
+    monkeypatch.setattr(perf_metrics, "log_performance_summary", summary)
+    monkeypatch.setattr(session_pull_requests, "install_refresher", fail)
+    with pytest.raises(RuntimeError, match="startup failure"):
+        async with app.router.lifespan_context(app):
+            pass
+    assert started == []
+    assert not any(
+        getattr(task.get_coro(), "__name__", None) in {"sampler", "summary"} and not task.done()
+        for task in asyncio.all_tasks()
+    )
+
+
+async def test_perf_sampler_failure_does_not_break_shutdown(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    started = asyncio.Event()
+
+    async def fail(*args: object) -> None:
+        started.set()
+        raise RuntimeError("sampler failure")
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(perf_metrics, "sample_event_loop_lag", fail)
+    async with app.router.lifespan_context(app):
+        await started.wait()
+
+
+async def test_perf_tasks_stop_when_refresher_close_fails(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+
+    async def fail_close(self: PullRequestRefresher) -> None:
+        raise RuntimeError("refresher shutdown failure")
+
+    monkeypatch.setattr(PullRequestRefresher, "aclose", fail_close)
+    tasks: list[asyncio.Task[object]] = []
+    with pytest.raises(RuntimeError, match="refresher shutdown failure"):
+        async with app.router.lifespan_context(app):
+            tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if task.get_coro().__name__ in {"sample_event_loop_lag", "log_performance_summary"}
+            ]
+            assert len(tasks) == 2
+    try:
+        assert all(task.done() for task in tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_lifespan_cancels_metrics_task_when_second_task_creation_fails(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+
+    original_create_task = asyncio.create_task
+    created: list[asyncio.Task] = []
+
+    def create_task(coro, *args, **kwargs):
+        if coro.cr_code is perf_metrics.log_performance_summary.__code__:
+            coro.close()
+            raise RuntimeError("task creation failed")
+        task = original_create_task(coro, *args, **kwargs)
+        if coro.cr_code is perf_metrics.sample_event_loop_lag.__code__:
+            created.append(task)
+        return task
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(asyncio, "create_task", create_task)
+    with pytest.raises(RuntimeError, match="task creation failed"):
+        async with app.router.lifespan_context(app):
+            pass
+    assert len(created) == 1
+    assert created[0].done()

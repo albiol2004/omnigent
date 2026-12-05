@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from alembic.config import Config
 from sqlalchemy.orm import Session, sessionmaker
 
+from omnigent import perf_metrics
 from omnigent.db.cockroachdb import (
     _crdb_server_version,
     _initialize_or_verify_crdb_schema,
@@ -342,6 +343,7 @@ def _create_engine(db_uri: str) -> Engine:
             finally:
                 cur.close()
 
+        perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
         return engine
     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
     # re-minted per connection; everything else uses the static URI as-is. The
@@ -407,6 +409,7 @@ def _create_engine(db_uri: str) -> Engine:
         raise
     if token_provider:
         _install_lakebase_token_refresh(engine, token_provider)
+    perf_metrics.safely_record(perf_metrics.install_engine_listeners, engine)
     return engine
 
 
@@ -941,6 +944,7 @@ def make_managed_session_maker(
     # is short-lived and single-writer, so there is no cross-session stale
     # data concern.
     factory = sessionmaker(bind=engine, expire_on_commit=False)
+    perf_metrics.safely_record(perf_metrics.install_session_listeners, factory)
     is_sqlite = engine.dialect.name == "sqlite"
 
     @contextmanager
@@ -975,14 +979,10 @@ def make_managed_session_maker(
         with factory() as session:
             try:
                 if is_sqlite:
-                    # PRAGMAs must run before BEGIN IMMEDIATE: foreign_keys is
-                    # a no-op inside a transaction, and busy_timeout must be
-                    # set before lock acquisition or it doesn't apply.
+                    # PRAGMAs must run before BEGIN IMMEDIATE.
                     session.execute(text("PRAGMA foreign_keys = ON"))
-                    session.execute(text("PRAGMA busy_timeout = 20000"))  # 20s
+                    session.execute(text("PRAGMA busy_timeout = 20000"))
                     if immediate:
-                        # Acquire write lock before any read to prevent
-                        # concurrent check-then-insert races on SQLite.
                         session.execute(text("BEGIN IMMEDIATE"))
                 yield session
                 session.commit()

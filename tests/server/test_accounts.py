@@ -2174,3 +2174,23 @@ def test_cli_login_with_issue_refresh_issues_grant(accounts_app: TestClient) -> 
     assert "access_token" in refresh_body
     # Login grants don't rotate — same token is returned.
     assert refresh_body["refresh_token"] == refresh_token
+
+
+def test_auth_database_work_uses_request_route_metrics(
+    accounts_app: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+
+    observed: list[str | None] = []
+    original = AccountAuthenticationMiddleware._authenticate
+
+    def authenticate(self, connection):
+        observed.append(perf_metrics.request_route.get())
+        return original(self, connection)
+
+    _login(accounts_app, "admin", "admin-pw-12345")
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    monkeypatch.setattr(AccountAuthenticationMiddleware, "_authenticate", authenticate)
+    accounts_app.get("/v1/sessions/conv_test")
+    assert observed == ["GET /v1/sessions/{session_id}"]

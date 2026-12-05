@@ -686,3 +686,307 @@ class TestTimestampHelpers:
     def test_utc_day_format(self) -> None:
         result = utc_day(now_epoch())
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", result)
+
+
+def test_transaction_metrics_use_route_not_operation_name(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = _create_engine(db_uri)
+    route = "POST /sessions/{session_id}/events"
+    token = perf_metrics.request_route.set(route)
+    try:
+        managed = make_named_managed_session_maker(engine, query_name_prefix="secret-token")
+        with managed("write") as session:
+            session.execute(text("SELECT 1"))
+    finally:
+        perf_metrics.request_route.reset(token)
+        engine.dispose()
+    snapshot = tracker.snapshot()
+    assert snapshot["db_checkout"][route]["count"] >= 1
+    assert snapshot["db_statement"][route]["count"] >= 1
+    assert snapshot["db_commit"][route]["count"] >= 1
+    assert "secret-token" not in repr(snapshot) + caplog.text
+
+
+@pytest.mark.parametrize("failure", ["clock", "record_database"])
+def test_metrics_failure_does_not_change_write_or_begin_error(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    engine = _create_engine(db_uri)
+    if engine.dialect.name != "sqlite":
+        pytest.skip("BEGIN IMMEDIATE is SQLite-only")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE perf_test (value INTEGER)"))
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+
+    categories: set[object] = set()
+
+    def fail(*args: object) -> None:
+        if args:
+            categories.add(args[0])
+        raise ValueError("sensitive-recorder-token")
+
+    monkeypatch.setattr(perf_metrics, failure, fail)
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test", immediate=True)
+    with managed("write") as session:
+        session.execute(text("INSERT INTO perf_test VALUES (1)"))
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM perf_test")).scalar_one() == 1
+
+    def disable_busy_timeout(_conn: object, cursor: Any, statement: str, *args: object) -> None:
+        if statement.startswith("PRAGMA busy_timeout"):
+            cursor.execute("PRAGMA busy_timeout = 0")
+
+    with engine.connect() as holder:
+        holder.execute(text("BEGIN IMMEDIATE"))
+        event.listen(engine, "after_cursor_execute", disable_busy_timeout)
+        try:
+            with pytest.raises(OperationalError, match="locked"), managed("write"):
+                pass
+        finally:
+            event.remove(engine, "after_cursor_execute", disable_busy_timeout)
+            holder.rollback()
+    engine.dispose()
+    if failure == "record_database":
+        assert {"db_checkout", "db_statement", "db_lock_wait", "db_commit"} <= categories
+
+
+def test_metric_listeners_preserve_transaction_event_order(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.orm import Session
+
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    orders: list[list[str]] = []
+    for enabled in (False, True):
+        monkeypatch.setattr(perf_metrics.metrics, "enabled", enabled)
+        engine = _create_engine(db_uri)
+        if engine.dialect.name != "sqlite":
+            pytest.skip("SQLite session PRAGMAs trigger the callback ordering regression")
+        order: list[str] = []
+
+        def before_execute(_state: Any, observed: list[str] = order) -> None:
+            observed.append("execute")
+
+        def after_begin(
+            _session: Any, _transaction: Any, _connection: Any, observed: list[str] = order
+        ) -> None:
+            observed.append("begin")
+
+        event.listen(Session, "do_orm_execute", before_execute)
+        event.listen(Session, "after_begin", after_begin)
+        try:
+            managed = make_named_managed_session_maker(
+                engine, query_name_prefix="test", immediate=True
+            )
+            with managed("write") as session:
+                session.execute(text("SELECT 1"))
+        finally:
+            event.remove(Session, "do_orm_execute", before_execute)
+            event.remove(Session, "after_begin", after_begin)
+            engine.dispose()
+        orders.append(order)
+    assert orders[0] == orders[1]
+
+
+def test_disabled_metrics_do_not_install_engine_listeners(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", True)
+    enabled_engine = _create_engine(db_uri)
+    try:
+        assert enabled_engine.dispatch.before_cursor_execute
+    finally:
+        enabled_engine.dispose()
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", False)
+    engine = _create_engine(db_uri)
+    try:
+        assert not engine.dispatch.before_cursor_execute
+        assert not engine.dispatch.after_cursor_execute
+        assert not engine.pool.dispatch.checkout
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recorder_error_summary_counts_type_without_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent import perf_metrics
+
+    def fail() -> None:
+        raise ValueError("secret-exception-token")
+
+    import asyncio
+
+    monkeypatch.setattr(perf_metrics, "_recorder_errors", {})
+    calls = 0
+
+    async def sleep(_interval: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise asyncio.CancelledError
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(asyncio.CancelledError):
+        perf_metrics.safely_record(fail)
+        await perf_metrics.log_performance_summary(perf_metrics.PerformanceMetrics(), sleep=sleep)
+    assert "ValueError" in caplog.text
+    assert "recorder_errors=1" in caplog.text
+    assert "secret-exception-token" not in caplog.text
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_commit_preserves_caller_session_info(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from sqlalchemy import Column, Integer, MetaData, Table
+    from sqlalchemy.orm import Session, registry
+
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    monkeypatch.setattr(perf_metrics.metrics, "enabled", enabled)
+    engine = _create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE perf_info_test (value INTEGER)"))
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test")
+    caller_value = object()
+
+    def check_info(session: Session, *_args: object) -> None:
+        assert session.info == {"_perf_commit_started": caller_value}
+
+    event.listen(Session, "before_flush", check_info)
+    try:
+        with managed("write") as session:
+            session.info["_perf_commit_started"] = caller_value
+            table = Table("perf_info_test", MetaData(), Column("value", Integer, primary_key=True))
+
+            class Row:
+                value: int
+
+            registry().map_imperatively(Row, table)
+            row = Row()
+            row.value = 1
+            session.add(row)
+        assert session.info == {"_perf_commit_started": caller_value}
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT count(*) FROM perf_info_test")).scalar_one() == 1
+            )
+    finally:
+        event.remove(Session, "before_flush", check_info)
+        engine.dispose()
+
+
+def test_shared_read_commit_is_attributed_to_request(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine, shared_read_scope
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = _create_engine(db_uri)
+    token = perf_metrics.request_route.set("GET /events/{event_id}")
+    try:
+        with shared_read_scope(), make_managed_session_maker(engine)() as session:
+            session.execute(text("SELECT 1"))
+        assert tracker.snapshot()["db_commit"]["GET /events/{event_id}"]["count"] == 1
+    finally:
+        perf_metrics.request_route.reset(token)
+        engine.dispose()
+
+
+def test_each_metric_clock_failure_preserves_committed_write(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = _create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE perf_clock_test (value INTEGER)"))
+    managed = make_named_managed_session_maker(engine, query_name_prefix="test", immediate=True)
+    token = perf_metrics.request_route.set("POST /test/{id}")
+    count = 0
+    fail_at = -1
+
+    def clock() -> float:
+        nonlocal count
+        count += 1
+        if count == fail_at:
+            raise ValueError("clock failure")
+        return float(count)
+
+    monkeypatch.setattr(perf_metrics, "clock", clock)
+    try:
+        with managed("write") as session:
+            session.execute(text("INSERT INTO perf_clock_test VALUES (1)"))
+        clock_calls = count
+        assert clock_calls >= 4
+        for index in range(1, clock_calls + 1):
+            count = 0
+            fail_at = index
+            with managed("write") as session:
+                session.execute(text("INSERT INTO perf_clock_test VALUES (1)"))
+        fail_at = -1
+        with engine.connect() as connection:
+            rows = connection.execute(text("SELECT count(*) FROM perf_clock_test")).scalar_one()
+            assert rows == clock_calls + 1
+    finally:
+        perf_metrics.request_route.reset(token)
+        engine.dispose()
+
+
+def test_named_transaction_without_request_records_background_metrics(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Background transactions must not disappear from database observations."""
+    from omnigent import perf_metrics
+    from omnigent.db.utils import _create_engine
+
+    tracker = perf_metrics.PerformanceMetrics(enabled=True)
+    monkeypatch.setattr(perf_metrics, "metrics", tracker)
+    engine = _create_engine(db_uri)
+    try:
+        with make_named_managed_session_maker(engine, query_name_prefix="test")("read") as session:
+            session.execute(text("SELECT 1"))
+        snapshot = tracker.snapshot()
+        assert snapshot["db_statement"]["<background>"]["count"] >= 1
+        assert snapshot["db_commit"]["<background>"]["count"] == 1
+    finally:
+        engine.dispose()
+
+
+def test_recorder_error_types_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many exception types must not grow recorder error storage without bound."""
+    from omnigent import perf_metrics
+
+    errors: dict[str, int] = {}
+    monkeypatch.setattr(perf_metrics, "_recorder_errors", errors)
+    for index in range(1024):
+        error_type = type(f"SyntheticError{index}", (Exception,), {})
+
+        def fail(error_type: type[Exception] = error_type) -> None:
+            raise error_type()
+
+        perf_metrics.safely_record(fail)
+    assert len(errors) <= 17
+    assert errors["<other>"] == 1008
+    assert sum(errors.values()) == 1024

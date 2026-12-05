@@ -31,6 +31,7 @@ from starlette.responses import Response
 from starlette.routing import Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from omnigent import perf_metrics
 from omnigent._platform import resolve_repo_symlink
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.debug_logging import (
@@ -2205,9 +2206,28 @@ def create_app(
             if durable_native_inputs is not None
             else None
         )
+        perf_tasks: list[asyncio.Task] = []
         try:
-            with monitor_event_loop():
-                yield
+            try:
+                if perf_metrics.metrics.enabled:
+                    perf_tasks.append(
+                        asyncio.create_task(
+                            perf_metrics.sample_event_loop_lag(perf_metrics.metrics)
+                        )
+                    )
+                    perf_tasks.append(
+                        asyncio.create_task(
+                            perf_metrics.log_performance_summary(perf_metrics.metrics)
+                        )
+                    )
+                with monitor_event_loop():
+                    yield
+            finally:
+                for task in perf_tasks:
+                    task.cancel()
+                for task in perf_tasks:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
         finally:
             if durable_inputs_sweeper is not None:
                 durable_inputs_sweeper.cancel()
@@ -2674,6 +2694,11 @@ def create_app(
         failed = False
         status_code: int | None = None
         started_at = server_metrics.request_started()
+        method = (
+            request.method
+            if request.method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+            else "<other>"
+        )
         try:
             response = await call_next(request)
             status_code = response.status_code
@@ -2711,6 +2736,10 @@ def create_app(
             )
             set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
+            if perf_metrics.metrics.enabled:
+                perf_metrics.safely_record(
+                    perf_metrics.metrics.record, "request", f"{method} {route}", duration_seconds
+                )
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
             # routes with no {session_id} path param) puts it in the bag; the
@@ -5315,6 +5344,33 @@ def create_app(
 
     app.add_middleware(AccountAuthorityMiddleware, auth_provider=auth_provider)
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
+
+    @app.middleware("http")
+    async def _bind_metrics_route(request: Request, call_next: _FastAPICallNext) -> Response:
+        route_token = None
+
+        def set_metrics_route() -> None:
+            nonlocal route_token
+            _, route, _ = _resolve_audit_route(request)
+            method = (
+                request.method
+                if request.method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+                else "<other>"
+            )
+            route_token = perf_metrics.request_route.set(f"{method} {route}")
+
+        if perf_metrics.metrics.enabled:
+            perf_metrics.safely_record(set_metrics_route)
+        try:
+            return await call_next(request)
+        finally:
+            if route_token is not None:
+
+                def reset_metrics_route() -> None:
+                    perf_metrics.request_route.reset(route_token)
+
+                perf_metrics.safely_record(reset_metrics_route)
+
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.

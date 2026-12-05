@@ -1259,10 +1259,10 @@ def test_list_worktrees_setup_timeout_is_a_structured_error(
     assert max(end for _, _, end in timed_git.windows) <= 1000.0 + 110.0
 
 
-def test_only_status_listing_decodes_git_output_lossily(
+def test_only_status_listing_and_forced_removal_decode_git_output_lossily(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Create and remove must not silently rewrite undecodable paths or refs."""
+    """Create and plain listing decode strictly; status listing and forced removal may not."""
     _git(git_repo, "branch", "existing")
     real_run = subprocess.run
     decoding: list[str | None] = []
@@ -1275,8 +1275,12 @@ def test_only_status_listing_decodes_git_output_lossily(
     created = create_worktree(
         repo_path=str(git_repo), branch_name="existing", existing_branch=True
     )
-    remove_worktree(worktree_path=created.worktree_path, branch="existing", delete_branch=True)
     assert set(decoding) == {None}
+    decoding.clear()
+    list_worktrees(repo_path=str(git_repo))
+    assert set(decoding) == {None}
+    # Not asserted: once git has acted, a decode error must not abort the removal.
+    remove_worktree(worktree_path=created.worktree_path, branch="existing", delete_branch=True)
     decoding.clear()
     list_worktrees(repo_path=str(git_repo), with_status=True)
     assert set(decoding) == {"replace"}

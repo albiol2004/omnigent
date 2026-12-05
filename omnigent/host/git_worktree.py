@@ -1215,8 +1215,7 @@ def remove_worktree(
     if delete_branch and branch is not None:
         validate_branch_name(branch)
 
-    # A forced removal decodes strictly: it must not silently rewrite paths or refs.
-    token = _GIT_DECODE_ERRORS.set(None)
+    token = _GIT_DECODE_ERRORS.set("replace")
     try:
         main_repo, root = _resolve_removable_worktree(worktree_path, deadline=deadline)
         remove_result = _run_git(

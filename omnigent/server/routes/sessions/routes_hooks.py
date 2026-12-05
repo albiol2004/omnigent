@@ -736,17 +736,6 @@ def register_hooks_routes(
         request: Request,
         session_id: str,
     ) -> Response:
-        turn = _EvaluationTurn(policy_evaluation_locks, session_id)
-        try:
-            return await _evaluate_policy(request, session_id, turn)
-        finally:
-            turn.release()
-
-    async def _evaluate_policy(
-        request: Request,
-        session_id: str,
-        turn: _EvaluationTurn,
-    ) -> Response:
         """
         Generic policy evaluation endpoint (proto-compatible).
 
@@ -771,6 +760,17 @@ def register_hooks_routes(
         :raises OmnigentError: 404 if the session doesn't exist,
             400 if the body is malformed.
         """
+        turn = _EvaluationTurn(policy_evaluation_locks, session_id)
+        try:
+            return await _evaluate_policy(request, session_id, turn)
+        finally:
+            turn.release()
+
+    async def _evaluate_policy(
+        request: Request,
+        session_id: str,
+        turn: _EvaluationTurn,
+    ) -> Response:
         from omnigent.server.routes import sessions as _sf
 
         user_id = _sf._get_user_id(request, auth_provider)

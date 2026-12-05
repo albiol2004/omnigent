@@ -14,7 +14,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -226,6 +226,7 @@ def run_setup_script(
     env: Mapping[str, str],
     timeout_s: float,
     session_env: Mapping[str, str] | None = None,
+    wait_for_exit: Callable[[subprocess.Popen[bytes], float], object] = subprocess.Popen.wait,
 ) -> SetupResult:
     """Run ``script`` with ``/bin/sh -c`` in ``cwd`` and capture its output.
 
@@ -238,6 +239,8 @@ def run_setup_script(
     :param env: Complete environment for the script.
     :param timeout_s: Seconds before the script is killed.
     :param session_env: Values to mask in the captured output.
+    :param wait_for_exit: Waits up to ``timeout_s`` and raises
+        :class:`subprocess.TimeoutExpired`; tests choose when the timeout fires.
     :returns: Exit code (``None`` on timeout), duration and output tail.
     """
     started = time.monotonic()
@@ -253,7 +256,7 @@ def run_setup_script(
             start_new_session=True,
         )
         try:
-            process.wait(timeout=timeout_s)
+            wait_for_exit(process, timeout_s)
         except subprocess.TimeoutExpired:
             timed_out = True
             # While the shell lives, this also reaches children that called setsid.

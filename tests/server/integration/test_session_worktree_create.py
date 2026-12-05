@@ -1098,12 +1098,47 @@ async def test_old_host_refuses_env(
             "agent_id": agent["id"],
             "host_id": _HOST_ID,
             "workspace": _SOURCE_REPO,
-            "env": {"A": "1"},
+            "env": {"TOKEN": _SECRET},
         },
     )
 
     assert resp.status_code == 409, resp.text
     assert _SECRET not in resp.text
+
+
+async def test_create_launch_never_sends_env_to_a_host_that_would_drop_it(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The create-time launch refuses an old host even when the early check let it through.
+
+    Catches a launch frame sent to a host that ignores ``session_env``, which
+    would start the runner without the session's variables.
+    """
+    cap = register_worktree_host(capabilities=_OLD_HOST_CAPABILITIES)
+    app.state.host_store = HostStore(db_uri)
+    # The early check fails open for a host it cannot see yet.
+    monkeypatch.setattr(app.state.host_registry, "host_may_support", lambda *_: True)
+    agent = await create_test_agent(client, name="old-host-create-launch-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "env": {"TOKEN": _SECRET},
+        },
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert cap.launches == []
+    assert "too old to apply them" in caplog.text
+    assert _SECRET not in resp.text + caplog.text
 
 
 @pytest.mark.parametrize(

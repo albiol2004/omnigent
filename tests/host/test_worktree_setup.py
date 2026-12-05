@@ -3,21 +3,25 @@
 Drives ``prepare_new_worktree`` the way the host's ``host.create_worktree``
 handler does: a real ``git worktree add`` first, then the frame's ``copy`` and
 ``setup``. No test sleeps: the timeout cases block on a FIFO that never gets a
-writer, under an injected short timeout.
+writer, and the test expires the timeout once the script signals it is ready.
 """
 
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
+import select
 import shutil
 import signal
+import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
-import psutil
 import pytest
 
+from omnigent.host import worktree_setup
 from omnigent.host.frames import HostCreateWorktreeFrame
 from omnigent.host.git_worktree import CreatedWorktree, create_worktree
 from omnigent.host.worktree_setup import (
@@ -187,7 +191,32 @@ def test_failed_setup_removes_the_worktree_and_reports_exit_code_and_output(
     assert "feature/setup" not in _branches(git_repo)
 
 
-def test_setup_timeout_kills_the_whole_process_group(git_repo: Path, tmp_path: Path) -> None:
+def _time_out_once_armed(armed: Path) -> Callable[[subprocess.Popen[bytes], float], object]:
+    """A ``wait_for_exit`` that expires when the script writes to ``armed``, not by the clock."""
+
+    def wait_for_exit(process: subprocess.Popen[bytes], timeout_s: float) -> None:
+        armed.read_text()
+        raise subprocess.TimeoutExpired(process.args, timeout_s)
+
+    return wait_for_exit
+
+
+def _assert_exits(pid: int) -> None:
+    """SIGKILL lands asynchronously, so wait for the exit instead of sampling the status."""
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        assert select.select([pidfd], [], [], 60)[0], f"process {pid} was left running"
+    finally:
+        os.close(pidfd)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="needs pidfd")
+def test_setup_timeout_kills_the_whole_process_group(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A hung script is killed with the children it started, and the worktree is rolled back.
 
     Catches a timeout that kills only the shell and leaves a backgrounded
@@ -196,54 +225,69 @@ def test_setup_timeout_kills_the_whole_process_group(git_repo: Path, tmp_path: P
     frame, worktree = _new_worktree(git_repo)
     fifo = tmp_path / "never-written"
     pid_file = tmp_path / "child.pid"
+    armed = tmp_path / "armed"
     os.mkfifo(fifo)
-    frame.setup = f'(read x < "{fifo}") & echo $! > "{pid_file}"; read y < "{fifo}"'
+    os.mkfifo(armed)
+    frame.setup = (
+        f'(read x < "{fifo}") & echo $! > "{pid_file}"; echo go > "{armed}"; read y < "{fifo}"'
+    )
+    monkeypatch.setattr(
+        worktree_setup,
+        "run_setup_script",
+        functools.partial(run_setup_script, wait_for_exit=_time_out_once_armed(armed)),
+    )
     frame.setup_timeout_s = 0.5
     created = CreatedWorktree(str(worktree), "feature/setup", str(worktree))
 
-    with pytest.raises(WorktreeSetupError, match=r"timed out after 0\.5s"):
-        prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
-
-    child_pid = int(pid_file.read_text())
     try:
-        child_status = psutil.Process(child_pid).status()
-    except psutil.NoSuchProcess:
-        child_status = psutil.STATUS_DEAD
-    assert child_status in (psutil.STATUS_DEAD, psutil.STATUS_ZOMBIE)
+        with pytest.raises(WorktreeSetupError, match=r"timed out after 0\.5s"):
+            prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
+        _assert_exits(int(pid_file.read_text()))
+    finally:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
     assert not worktree.exists()
 
 
-@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs setsid")
+@pytest.mark.skipif(
+    shutil.which("setsid") is None or not hasattr(os, "pidfd_open"),
+    reason="needs setsid and pidfd",
+)
 def test_setup_returns_even_when_a_daemonised_child_keeps_stdout_open(tmp_path: Path) -> None:
     """Children that left the process group cannot block the timeout report.
 
     Catches output captured through a pipe and read to EOF: a ``setsid`` child
     holds it open, so the call never returns and the worktree is never removed.
     """
-    for name in ("hang", "ready"):
+    for name in ("hang", "ready", "armed"):
         os.mkfifo(tmp_path / name)
     # Each child records its pid, signals readiness, then blocks holding stdout.
     child = "sh -c 'echo $$ > \"$0.pid\"; echo up > ready; read x < hang'"
     script = (
         f"echo started; setsid {child} attached & read r < ready; "
-        f"(setsid {child} daemon &); read r < ready; read y < hang"
+        f"(setsid {child} daemon &); read r < ready; echo go > armed; read y < hang"
     )
     results: list[SetupResult] = []
     runner = threading.Thread(
         target=lambda: results.append(
-            run_setup_script(script, cwd=tmp_path, env=os.environ, timeout_s=1)
+            run_setup_script(
+                script,
+                cwd=tmp_path,
+                env=os.environ,
+                timeout_s=1,
+                wait_for_exit=_time_out_once_armed(tmp_path / "armed"),
+            )
         ),
         daemon=True,
     )
     try:
         runner.start()
-        runner.join(10)
+        runner.join(60)  # safety net only: a regression hangs forever
         assert results, "run_setup_script did not return after its timeout"
         assert results[0].timed_out and results[0].exit_code is None
         assert "started" in results[0].output_tail
-        attached = int((tmp_path / "attached.pid").read_text())
-        with contextlib.suppress(psutil.NoSuchProcess):
-            assert psutil.Process(attached).status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+        _assert_exits(int((tmp_path / "attached.pid").read_text()))
     finally:
         # The daemonised child is beyond the script's reach; the test owns it.
         for pid_file in tmp_path.glob("*.pid"):

@@ -156,6 +156,8 @@ async def wt_setup(
             if not isinstance(frame, HostListWorktreesFrame):
                 continue
             reply = replies.get(frame.repo_path)
+            if reply is not None:
+                reply["requested_status"] = frame.with_status
             if reply is None:
                 reply_frame = HostListWorktreesResultFrame(
                     request_id=frame.request_id,
@@ -266,10 +268,41 @@ async def test_list_worktrees_passes_through_legacy_entries_without_metadata(
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(
             f"/v1/hosts/{_HOST_ID}/worktrees",
-            params={"path": "/Users/corey/legacy"},
+            params={"path": "/Users/corey/legacy", "status": "1"},
         )
     assert resp.status_code == 200, resp.text
     assert resp.json()["data"] == replies["/Users/corey/legacy"]["worktrees"]
+    assert replies["/Users/corey/legacy"]["requested_status"] is True
+
+
+async def test_list_worktrees_status_flag_reaches_host_and_preserves_fields(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """The opt-in flag and host status must survive the REST and frame boundary."""
+    app, _reg, _comm, replies = wt_setup
+    entry = {"path": "/repo", "branch": "main", "is_main": True, "detached": False}
+    status = {
+        "ahead": 2,
+        "behind": 1,
+        "upstream": "origin/main",
+        "upstream_kind": "tracking",
+        "dirty": 2,
+        "last_commit_subject": "feature",
+    }
+    replies["/repo"] = {"worktrees": [entry]}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(
+            f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/repo", "status": "0"}
+        )
+        assert response.json()["data"] == [entry]
+        assert replies["/repo"]["requested_status"] is False
+        replies["/repo"]["worktrees"] = [{**entry, **status}]
+        response = await client.get(
+            f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/repo", "status": "1"}
+        )
+    assert response.status_code == 200
+    assert replies["/repo"]["requested_status"] is True
+    assert response.json()["data"] == [{**entry, **status}]
 
 
 async def test_list_worktrees_non_git_path_400(

@@ -13593,6 +13593,17 @@
               "title": "Path",
               "type": "string"
             }
+          },
+          {
+            "description": "Include per-worktree git status when supported by the host.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Status",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

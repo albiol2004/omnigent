@@ -13,8 +13,9 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 _logger = logging.getLogger(__name__)
@@ -23,6 +24,12 @@ _logger = logging.getLogger(__name__)
 # (and the orphan-reaper pause) forever. Metadata commands finish well
 # within this on any repository.
 _GIT_TIMEOUT_S: float = 120.0
+
+# One listing's git calls share this deadline, kept well under the server's 150 s
+# wait. Status collection gets what the setup calls leave, up to its own cap.
+_LIST_BUDGET_S: float = 110.0
+_STATUS_BUDGET_S: float = 60.0
+_STATUS_CALL_TIMEOUT_S: float = 15.0
 
 # Total time one create may spend. Fetching and populating a worktree scale
 # with repository size, so a large monorepo can legitimately take many minutes.
@@ -112,12 +119,15 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
-def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+def _exec_git(
+    args: list[str], *, cwd: str, timeout: float, lossy_utf8: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Spawn one git command, killing it after ``timeout`` seconds.
 
     :param args: Git argv *after* ``git``, e.g. ``["rev-parse", "--show-toplevel"]``.
     :param cwd: Working directory to run git in.
     :param timeout: Seconds to allow before killing git.
+    :param lossy_utf8: Decode as UTF-8 with replacement instead of the strict locale default.
     :returns: The completed process with captured text stdout/stderr.
     :raises FileNotFoundError: If git is not installed.
     :raises subprocess.TimeoutExpired: If the command exceeds ``timeout``.
@@ -131,6 +141,8 @@ def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.Comple
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8" if lossy_utf8 else None,
+        errors="replace" if lossy_utf8 else None,
         timeout=timeout,
         check=False,
     )
@@ -141,6 +153,7 @@ def _run_git(
     *,
     cwd: str,
     timeout: float | None = None,
+    lossy_utf8: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the completed process.
 
@@ -154,6 +167,7 @@ def _run_git(
         ``"/Users/alice/myrepo"``.
     :param timeout: Seconds to allow before killing git. Defaults to
         :data:`_GIT_TIMEOUT_S`.
+    :param lossy_utf8: Passed to :func:`_exec_git`.
     :returns: The completed process with captured text stdout/stderr.
     :raises WorktreeError: If git is not installed, the command
         exceeds ``timeout``, or the create's deadline passes.
@@ -166,7 +180,7 @@ def _run_git(
         if remaining < bound:
             bound, cut_by_deadline = remaining, True
     try:
-        return _exec_git(args, cwd=cwd, timeout=bound)
+        return _exec_git(args, cwd=cwd, timeout=bound, lossy_utf8=lossy_utf8)
     except FileNotFoundError as exc:
         raise WorktreeError("git is not installed on the host") from exc
     except subprocess.TimeoutExpired as exc:
@@ -242,7 +256,23 @@ def _git_error(label: str, result: subprocess.CompletedProcess[str]) -> Worktree
     return WorktreeError(f"{label} (exit {result.returncode}){suffix}")
 
 
-def _main_work_tree(repo_path: str) -> str:
+def _list_timeout(deadline: float, cap: float) -> float:
+    """Bound one listing command by its cap and the listing's remaining time.
+
+    :param deadline: :func:`time.monotonic` value by which the listing must reply.
+    :param cap: The command's own bound.
+    :returns: Seconds the command may run.
+    :raises WorktreeError: If no time is left for the command.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorktreeError("worktree listing ran out of time")
+    return min(cap, remaining)
+
+
+def _main_work_tree(
+    repo_path: str, *, deadline: float | None = None, lossy_utf8: bool = False
+) -> str:
     """Resolve the MAIN work tree for any path inside a git repo.
 
     ``git worktree list --porcelain`` enumerates every work tree of the
@@ -258,6 +288,8 @@ def _main_work_tree(repo_path: str) -> str:
     :param repo_path: Absolute path inside a git repository — the
         directory the user picked, e.g.
         ``"/Users/alice/myrepo-worktrees/feature"``.
+    :param deadline: Listing deadline bounding the git call, if any.
+    :param lossy_utf8: Passed to :func:`_exec_git`.
     :returns: Absolute path of the main work tree, e.g.
         ``"/Users/alice/myrepo"``.
     :raises WorktreeError: If ``repo_path`` is not a directory or not
@@ -265,7 +297,12 @@ def _main_work_tree(repo_path: str) -> str:
     """
     if not Path(repo_path).is_dir():
         raise WorktreeError(f"path is not a directory: {repo_path}")
-    result = _run_git(["worktree", "list", "--porcelain"], cwd=repo_path)
+    result = _run_git(
+        ["worktree", "list", "--porcelain"],
+        cwd=repo_path,
+        timeout=None if deadline is None else _list_timeout(deadline, _GIT_TIMEOUT_S),
+        lossy_utf8=lossy_utf8,
+    )
     if result.returncode != 0:
         if any(
             line.startswith("fatal: not a git repository") for line in result.stderr.splitlines()
@@ -303,14 +340,114 @@ class WorktreeInfo:
     is_main: bool
     detached: bool
     updated_at: int | None = None
+    ahead: int | None = None
+    behind: int | None = None
+    upstream: str | None = None
+    upstream_kind: str | None = None
+    dirty: int | None = None
+    last_commit_subject: str | None = None
 
 
-def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, int]:
+def _is_registered_checkout(tree: WorktreeInfo, rev_parse_output: str, common_dir: str) -> bool:
+    """Check that ``tree.path`` still holds the checkout this repository registered.
+
+    :param rev_parse_output: ``--show-toplevel --git-common-dir --git-dir`` lines.
+    :param common_dir: Real path of the listed repository's common git directory.
+    """
+    lines = rev_parse_output.splitlines()
+    if len(lines) != 3:
+        return False
+    # git prints the common and git directories relative to its cwd.
+    top, common, git_dir = (os.path.realpath(os.path.join(tree.path, line)) for line in lines)
+    if top != os.path.realpath(tree.path) or common != common_dir:
+        return False
+    if tree.is_main:
+        return git_dir == common_dir
+    if os.path.dirname(git_dir) != os.path.join(common_dir, "worktrees"):
+        return False
+    # The entry's ``gitdir`` file names the ``.git`` of the checkout it belongs to.
+    registered = Path(git_dir, "gitdir").read_text(errors="surrogateescape").rstrip("\n")
+    return os.path.dirname(os.path.realpath(os.path.join(git_dir, registered))) == top
+
+
+def _populate_worktree_status(
+    tree: WorktreeInfo, deadline: float, common_dir: str
+) -> WorktreeInfo:
+    """Collect status in a private copy, bounded by the listing deadline."""
+    result_tree = replace(tree)
+
+    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorktreeError("worktree status budget exhausted")
+        return _run_git(
+            ["-c", "i18n.logOutputEncoding=UTF-8", *args],
+            cwd=tree.path,
+            timeout=min(_STATUS_CALL_TIMEOUT_S, remaining),
+            lossy_utf8=True,
+        )
+
+    try:
+        identity = run(["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"])
+        if identity.returncode != 0 or not _is_registered_checkout(
+            tree, identity.stdout, common_dir
+        ):
+            return tree
+        result = run(["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
+        if result.returncode != 0:
+            return tree
+        lines = result.stdout.splitlines()
+        result_tree.dirty = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in lines)
+        for line in lines:
+            if line.startswith("# branch.upstream "):
+                result_tree.upstream = line[len("# branch.upstream ") :]
+                result_tree.upstream_kind = "tracking"
+            elif line.startswith("# branch.ab "):
+                match = re.fullmatch(r"# branch\.ab \+(\d+) -(\d+)", line)
+                if match:
+                    result_tree.ahead, result_tree.behind = map(int, match.groups())
+        if result_tree.upstream is None:
+            for base, ref in (
+                ("origin/HEAD", "refs/remotes/origin/HEAD"),
+                ("origin/main", "refs/remotes/origin/main"),
+                ("main", "refs/heads/main"),
+            ):
+                probe = run(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+                if probe.returncode == 0:
+                    result_tree.upstream, result_tree.upstream_kind = base, "base"
+                    counts = run(["rev-list", "--left-right", "--count", f"{ref}...HEAD"])
+                    if counts.returncode == 0:
+                        parts = counts.stdout.split()
+                        if len(parts) == 2 and all(part.isdigit() for part in parts):
+                            result_tree.behind, result_tree.ahead = map(int, parts)
+                    break
+        subject = run(["log", "-1", "--format=%s"])
+        if subject.returncode == 0:
+            result_tree.last_commit_subject = subject.stdout.rstrip("\n")
+        return result_tree
+    except Exception:
+        _logger.debug("Could not collect worktree status for %s", tree.path, exc_info=True)
+        return tree
+
+
+def _commit_updated_ats(
+    repo_root: str, heads: list[str | None], *, deadline: float, lossy_utf8: bool
+) -> dict[str, int]:
     """Return checked-out commit timestamps with one bounded local git call."""
     unique_heads = list(dict.fromkeys(head for head in heads if head is not None))
     if not unique_heads:
         return {}
-    result = _run_git(["show", "-s", "--format=%H%x00%ct", *unique_heads], cwd=repo_root)
+    try:
+        result = _run_git(
+            ["show", "-s", "--format=%H%x00%ct", *unique_heads],
+            cwd=repo_root,
+            timeout=_list_timeout(deadline, _GIT_TIMEOUT_S),
+            lossy_utf8=lossy_utf8,
+        )
+    except WorktreeError:
+        # Timestamps are optional: running out of time must not lose the list.
+        _logger.debug("Could not read worktree commit times in %s", repo_root, exc_info=True)
+        return {}
     if result.returncode != 0:
         return {}
     timestamps: dict[str, int] = {}
@@ -325,8 +462,12 @@ def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, in
     return timestamps
 
 
-def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[WorktreeInfo]:
+def list_worktrees(
+    *, repo_path: str, for_cleanup: bool = False, with_status: bool = False
+) -> list[WorktreeInfo]:
     """List the git worktrees of the repository containing ``repo_path``.
+
+    All git calls share one :data:`_LIST_BUDGET_S` deadline.
 
     Resolves the main work tree first (so a linked worktree resolves the
     same list as the main checkout), then parses
@@ -338,10 +479,12 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
         If removed or replaced by a file, resolve from a surviving parent.
     :param for_cleanup: Recover a stored canonical workspace without following
         replacement symlinks. The caller must verify the recorded cleanup root.
+    :param with_status: Include per-worktree divergence, changes, and commit subject.
     :returns: One :class:`WorktreeInfo` per worktree, main first.
     :raises WorktreeError: If ``repo_path`` is not a directory or not
-        inside a git work tree, or if ``git worktree list`` fails.
+        inside a git work tree, or if ``git worktree list`` fails or times out.
     """
+    deadline = time.monotonic() + _LIST_BUDGET_S
     search_path = Path(repo_path)
     # Picker paths may use symlinks; stored cleanup paths were already canonicalized.
     if for_cleanup:
@@ -351,8 +494,14 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
                 break
     while not search_path.is_dir() and search_path.parent != search_path:
         search_path = search_path.parent
-    repo_root = _main_work_tree(str(search_path))
-    result = _run_git(["worktree", "list", "--porcelain"], cwd=repo_root)
+    # Only a status listing decodes lossily; create's lookup stays strict.
+    repo_root = _main_work_tree(str(search_path), deadline=deadline, lossy_utf8=with_status)
+    result = _run_git(
+        ["worktree", "list", "--porcelain"],
+        cwd=repo_root,
+        timeout=_list_timeout(deadline, _GIT_TIMEOUT_S),
+        lossy_utf8=with_status,
+    )
     if result.returncode != 0:
         raise _git_error("git worktree list failed", result)
 
@@ -381,8 +530,13 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
     # The porcelain output may omit a trailing blank line for the last record.
     if path is not None:
         records.append((path, branch, detached, head))
-    updated_ats = _commit_updated_ats(repo_root, [record[3] for record in records])
-    return [
+    updated_ats = _commit_updated_ats(
+        repo_root,
+        [record[3] for record in records],
+        deadline=deadline,
+        lossy_utf8=with_status,
+    )
+    trees = [
         WorktreeInfo(
             path=worktree_path,
             branch=worktree_branch,
@@ -394,6 +548,47 @@ def list_worktrees(*, repo_path: str, for_cleanup: bool = False) -> list[Worktre
             records
         )
     ]
+    if with_status:
+        _add_worktree_statuses(trees, repo_root=repo_root, deadline=deadline)
+    return trees
+
+
+def _add_worktree_statuses(trees: list[WorktreeInfo], *, repo_root: str, deadline: float) -> None:
+    """Fill in status for the trees that finish before the budget runs out.
+
+    :param trees: Listed worktrees, updated in place.
+    :param repo_root: Main work tree of the listed repository.
+    :param deadline: The listing's overall deadline.
+    """
+    try:
+        common = _run_git(
+            ["rev-parse", "--git-common-dir"],
+            cwd=repo_root,
+            timeout=_list_timeout(deadline, _STATUS_CALL_TIMEOUT_S),
+            lossy_utf8=True,
+        )
+    except WorktreeError:
+        _logger.debug("Could not resolve the git directory of %s", repo_root, exc_info=True)
+        return
+    budget = min(_STATUS_BUDGET_S, deadline - time.monotonic())
+    if common.returncode != 0 or budget <= 0:
+        return
+    common_dir = os.path.realpath(os.path.join(repo_root, common.stdout.rstrip("\n")))
+    status_deadline = time.monotonic() + budget
+    executor = ThreadPoolExecutor(max_workers=4)
+    try:
+        futures = {
+            executor.submit(_populate_worktree_status, tree, status_deadline, common_dir): index
+            for index, tree in enumerate(trees)
+        }
+        done, _ = wait(futures, timeout=budget)
+        for future in done:
+            try:
+                trees[futures[future]] = future.result()
+            except Exception:
+                _logger.debug("Could not collect worktree status", exc_info=True)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _local_branch_exists(repo_root: str, branch_name: str) -> bool:

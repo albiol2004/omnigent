@@ -478,6 +478,202 @@ def test_list_worktrees_includes_linked(git_repo: Path) -> None:
     assert isinstance(linked.updated_at, int)
 
 
+def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """Status must not lose divergence or let one missing checkout break the list."""
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-q", str(origin))
+    _git(git_repo, "remote", "add", "origin", str(origin))
+    _git(git_repo, "push", "-u", "origin", "main")
+    _git(git_repo, "remote", "set-head", "origin", "main")
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/status")
+    linked = Path(created.worktree_path)
+    _git(linked, "branch", "--set-upstream-to=origin/main")
+    for index in range(2):
+        (linked / f"commit-{index}").write_text("content")
+        _git(linked, "add", ".")
+        _git(linked, "commit", "-q", "-m", f"feature {index}")
+    (git_repo / "upstream").write_text("upstream")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "upstream")
+    _git(git_repo, "push", "origin", "main")
+    (linked / "README.md").write_text("modified")
+    (linked / "untracked").write_text("new")
+    missing = create_worktree(repo_path=str(git_repo), branch_name="feature/missing")
+    Path(missing.worktree_path).rename(tmp_path / "moved")
+
+    trees = {tree.path: tree for tree in list_worktrees(repo_path=str(git_repo), with_status=True)}
+    status = trees[str(linked)]
+    assert (status.ahead, status.behind, status.upstream, status.upstream_kind) == (
+        2,
+        1,
+        "origin/main",
+        "tracking",
+    )
+    assert (status.dirty, status.last_commit_subject) == (2, "feature 1")
+    failed = trees[missing.worktree_path]
+    assert (failed.ahead, failed.behind, failed.dirty, failed.last_commit_subject) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    _git(linked, "branch", "--unset-upstream")
+    status = next(
+        t
+        for t in list_worktrees(repo_path=str(git_repo), with_status=True)
+        if t.path == str(linked)
+    )
+    assert (status.ahead, status.behind, status.upstream, status.upstream_kind) == (
+        2,
+        1,
+        "origin/HEAD",
+        "base",
+    )
+
+
+def test_list_status_counts_each_untracked_file_despite_config(git_repo: Path) -> None:
+    """Hidden untracked files and directory collapsing must not undercount changes."""
+    _git(git_repo, "config", "status.showUntrackedFiles", "no")
+    directory = git_repo / "new-dir"
+    directory.mkdir()
+    (directory / "one").write_text("1")
+    (directory / "two").write_text("2")
+    assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 2
+
+
+@pytest.mark.parametrize("replacement", ["empty-dir", "unrelated-repo", "sibling-entry"])
+def test_list_status_rejects_recreated_nested_checkout(
+    git_repo: Path, tmp_path: Path, replacement: str
+) -> None:
+    """A replaced worktree must not report a parent, unrelated, or sibling checkout."""
+    sibling = tmp_path / "sibling"
+    _git(git_repo, "worktree", "add", "-b", "sibling", str(sibling))
+    nested = git_repo / "nested"
+    _git(git_repo, "worktree", "add", "-b", "nested", str(nested))
+    nested.rename(tmp_path / "moved-nested")
+    nested.mkdir()
+    if replacement == "unrelated-repo":
+        _git(nested, "init", "-q", "-b", "main")
+        _git(nested, "commit", "--allow-empty", "-q", "-m", "unrelated")
+    elif replacement == "sibling-entry":
+        (nested / ".git").write_text((sibling / ".git").read_text())
+    result = list_worktrees(repo_path=str(git_repo), with_status=True)
+    trees = {tree.path: tree for tree in result}
+    replaced = trees[str(nested)]
+    assert (replaced.dirty, replaced.ahead, replaced.last_commit_subject) == (None, None, None)
+    assert trees[str(sibling)].dirty == 0
+
+
+def test_list_status_uses_remote_ref_when_tag_shadows_origin_head(git_repo: Path) -> None:
+    """A similarly named tag must not override the remote default base."""
+    _git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(git_repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    (git_repo / "new").write_text("new")
+    _git(git_repo, "add", "new")
+    _git(git_repo, "commit", "-q", "-m", "new")
+    _git(git_repo, "tag", "origin/HEAD")
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert (tree.upstream, tree.ahead, tree.behind) == ("origin/HEAD", 1, 0)
+
+
+def test_list_status_isolates_git_decoding_error(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A decoding error in one checkout must not abort the listing."""
+    created = create_worktree(repo_path=str(git_repo), branch_name="encoding")
+    original = git_worktree_module._run_git
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cwd == created.worktree_path:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
+        return original(args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    trees = list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert trees[0].dirty == 0
+    assert trees[1].dirty is None
+
+
+def test_list_status_decodes_non_utf8_git_output(git_repo: Path) -> None:
+    """A configured non-UTF-8 log encoding must not abort the list."""
+    _git(git_repo, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+    _git(git_repo, "commit", "--allow-empty", "-q", "-m", "café")
+    assert (
+        list_worktrees(repo_path=str(git_repo), with_status=True)[0].last_commit_subject == "café"
+    )
+
+
+def test_list_status_bounds_each_git_call(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slow git commands must receive a short timeout within the overall budget."""
+    original = git_worktree_module._run_git
+    bounds: list[float] = []
+
+    def run(
+        args: list[str], *, cwd: str, timeout: float | None = None, **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["-c", "i18n.logOutputEncoding=UTF-8"]:
+            assert timeout is not None
+            bounds.append(timeout)
+        return original(args, cwd=cwd, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 0
+    assert bounds and all(0 < bound <= 15 for bound in bounds)
+
+
+def test_list_status_stops_slow_git_at_budget(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow git runner must not start more status commands after the budget."""
+    original = git_worktree_module._run_git
+    clock = [0.0]
+    commands: list[str] = []
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = original(args, cwd=cwd, **kwargs)
+        if args[:2] == ["-c", "i18n.logOutputEncoding=UTF-8"]:
+            commands.append(args[2])
+            clock[0] += 61.0
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.dirty is None
+    assert commands == ["rev-parse"]
+
+
+def test_list_status_budget_returns_unfinished_worktrees(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled status worker must not block or mutate the returned listing."""
+    from concurrent.futures import Future
+
+    calls: list[object] = []
+
+    class Executor:
+        def __init__(self, *, max_workers: int) -> None:
+            calls.append(max_workers)
+
+        def submit(self, *args: object) -> Future[Any]:
+            return Future()
+
+        def shutdown(self, *, wait: bool, cancel_futures: bool) -> None:
+            calls.append((wait, cancel_futures))
+
+    def wait(futures: object, *, timeout: float) -> tuple[set[Any], set[Any]]:
+        calls.append(timeout)
+        return set(), set(futures)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(git_worktree_module, "ThreadPoolExecutor", Executor, raising=False)
+    monkeypatch.setattr(git_worktree_module, "wait", wait, raising=False)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.dirty is None
+    assert calls == [4, 60.0, (False, True)]
+
+
 def test_list_worktrees_fetches_all_timestamps_with_one_git_command(
     git_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -810,7 +1006,9 @@ def timed_git(monkeypatch: pytest.MonkeyPatch) -> _TimedGit:
     real_exec = git_worktree_module._exec_git
     monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
-    def run(argv: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    def run(
+        argv: list[str], *, cwd: str, timeout: float, lossy_utf8: bool = False
+    ) -> subprocess.CompletedProcess[str]:
         command = f"worktree {argv[1]}" if argv[0] == "worktree" else argv[0]
         hangs = command in timed.time_out or timed.hang_after in {c for c, _ in timed.bounds}
         timed.bounds.append((command, timeout))
@@ -821,10 +1019,56 @@ def timed_git(monkeypatch: pytest.MonkeyPatch) -> _TimedGit:
         clock[0] += timed.elapsed_s.get(command, 0.0)
         if command in timed.fail:
             return subprocess.CompletedProcess(argv, 1, "", f"{command} failed")
-        return real_exec(argv, cwd=cwd, timeout=timeout)
+        return real_exec(argv, cwd=cwd, timeout=timeout, lossy_utf8=lossy_utf8)
 
     monkeypatch.setattr(git_worktree_module, "_exec_git", run)
     return timed
+
+
+@pytest.mark.parametrize("hung_command", ["show", "-c"])
+def test_list_status_setup_and_status_share_one_deadline(
+    git_repo: Path, timed_git: _TimedGit, hung_command: str
+) -> None:
+    """Slow setup calls must not push the reply past the server's proxy deadline."""
+    timed_git.elapsed_s["worktree list"] = 50.0
+    timed_git.time_out.add(hung_command)
+    trees = list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert [(tree.path, tree.dirty) for tree in trees] == [(str(git_repo), None)]
+    assert hung_command in {command for command, _, _ in timed_git.windows}
+    assert max(end for _, _, end in timed_git.windows) <= 1000.0 + 110.0
+
+
+def test_list_worktrees_setup_timeout_is_a_structured_error(
+    git_repo: Path, timed_git: _TimedGit
+) -> None:
+    """A hung ``git worktree list`` must fail before the server stops waiting."""
+    timed_git.time_out.add("worktree list")
+    with pytest.raises(WorktreeError, match="timed out"):
+        list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert max(end for _, _, end in timed_git.windows) <= 1000.0 + 110.0
+
+
+def test_only_status_listing_decodes_git_output_lossily(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Create and remove must not silently rewrite undecodable paths or refs."""
+    _git(git_repo, "branch", "existing")
+    real_run = subprocess.run
+    decoding: list[str | None] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        decoding.append(kwargs.get("errors"))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    created = create_worktree(
+        repo_path=str(git_repo), branch_name="existing", existing_branch=True
+    )
+    remove_worktree(worktree_path=created.worktree_path, branch="existing", delete_branch=True)
+    assert set(decoding) == {None}
+    decoding.clear()
+    list_worktrees(repo_path=str(git_repo), with_status=True)
+    assert set(decoding) == {"replace"}
 
 
 def _subdirectory_repo_with_unfetched_base(repo: Path) -> Path:

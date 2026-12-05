@@ -736,11 +736,13 @@ class HostListWorktreesFrame:
     :param repo_path: Absolute path inside the repo (the picked dir or
         a subdir), e.g. ``"/Users/alice/myrepo"``.
     :param for_cleanup: Avoid replacement symlinks in a stored canonical workspace.
+    :param with_status: Request optional per-worktree git status.
     """
 
     request_id: str
     repo_path: str
     for_cleanup: bool = False
+    with_status: bool = False
 
 
 @dataclass
@@ -1800,6 +1802,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "repo_path": frame.repo_path,
                 "for_cleanup": frame.for_cleanup,
+                "with_status": frame.with_status,
             }
         )
     if isinstance(frame, HostListWorktreesResultFrame):
@@ -3014,6 +3017,7 @@ def _decode_list_worktrees(msg: _JsonObject) -> HostListWorktreesFrame:
         request_id=_required_str(msg, "request_id"),
         repo_path=_required_str(msg, "repo_path"),
         for_cleanup=msg.get("for_cleanup") is True,
+        with_status=msg.get("with_status") is True,
     )
 
 

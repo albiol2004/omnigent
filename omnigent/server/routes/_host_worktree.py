@@ -314,6 +314,7 @@ async def list_worktrees_on_host(
     host_conn: HostConnection,
     repo_path: str,
     for_cleanup: bool = False,
+    with_status: bool = False,
 ) -> list[dict[str, object]]:
     """
     Send a ``host.list_worktrees`` frame and await the result.
@@ -325,6 +326,7 @@ async def list_worktrees_on_host(
         host — the canonical picked directory, e.g.
         ``"/Users/alice/myrepo"``.
     :param for_cleanup: Recover a canonical workspace without following replacement symlinks.
+    :param with_status: Request optional per-worktree git status.
     :returns: One dict per worktree with keys ``path``, ``branch``,
         ``is_main``, ``detached``, and optional ``updated_at``
         (main first).
@@ -338,6 +340,7 @@ async def list_worktrees_on_host(
             request_id=request_id,
             repo_path=repo_path,
             for_cleanup=for_cleanup,
+            with_status=with_status,
         )
     )
     result = await _await_host_worktree_result(

@@ -18,6 +18,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -50,7 +51,7 @@ def git_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _frame(repo: Path, **fields: object) -> HostCreateWorktreeFrame:
+def _frame(repo: Path, **fields: Any) -> HostCreateWorktreeFrame:
     return HostCreateWorktreeFrame(
         request_id="r1", repo_path=str(repo), branch_name="feature/setup", **fields
     )
@@ -191,11 +192,29 @@ def test_failed_setup_removes_the_worktree_and_reports_exit_code_and_output(
     assert "feature/setup" not in _branches(git_repo)
 
 
+def _await_handshake(armed: Path, process: subprocess.Popen[bytes]) -> None:
+    """Read the script's handshake; fail, not block, if the shell exits or stalls first."""
+    fifo = os.open(armed, os.O_RDONLY | os.O_NONBLOCK)
+    shell = os.pidfd_open(process.pid)
+    try:
+        ready = select.select([fifo, shell], [], [], 30)[0]
+        if fifo in ready and os.read(fifo, 64):
+            return
+        reason = "the shell exited" if shell in ready else "30s passed"
+        # run_setup_script only cleans up after TimeoutExpired.
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise AssertionError(f"setup script never signalled {armed.name!r}: {reason}")
+    finally:
+        os.close(shell)
+        os.close(fifo)
+
+
 def _time_out_once_armed(armed: Path) -> Callable[[subprocess.Popen[bytes], float], object]:
     """A ``wait_for_exit`` that expires when the script writes to ``armed``, not by the clock."""
 
     def wait_for_exit(process: subprocess.Popen[bytes], timeout_s: float) -> None:
-        armed.read_text()
+        _await_handshake(armed, process)
         raise subprocess.TimeoutExpired(process.args, timeout_s)
 
     return wait_for_exit
@@ -269,21 +288,28 @@ def test_setup_returns_even_when_a_daemonised_child_keeps_stdout_open(tmp_path: 
         f"(setsid {child} daemon &); read r < ready; echo go > armed; read y < hang"
     )
     results: list[SetupResult] = []
-    runner = threading.Thread(
-        target=lambda: results.append(
-            run_setup_script(
-                script,
-                cwd=tmp_path,
-                env=os.environ,
-                timeout_s=1,
-                wait_for_exit=_time_out_once_armed(tmp_path / "armed"),
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            results.append(
+                run_setup_script(
+                    script,
+                    cwd=tmp_path,
+                    env=os.environ,
+                    timeout_s=1,
+                    wait_for_exit=_time_out_once_armed(tmp_path / "armed"),
+                )
             )
-        ),
-        daemon=True,
-    )
+        except BaseException as exc:  # re-raised on the test thread
+            errors.append(exc)
+
+    runner = threading.Thread(target=run, daemon=True)
     try:
         runner.start()
         runner.join(60)  # safety net only: a regression hangs forever
+        if errors:
+            raise errors[0]
         assert results, "run_setup_script did not return after its timeout"
         assert results[0].timed_out and results[0].exit_code is None
         assert "started" in results[0].output_tail

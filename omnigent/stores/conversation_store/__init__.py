@@ -226,6 +226,18 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 
+# Outcome of the deferred worktree teardown after an archive. The store clears
+# all three when a session is archived; the teardown writes them back with the
+# generation of the archive that produced the outcome.
+WORKTREE_CLEANUP_LABEL_KEY = "omnigent.worktree.cleanup"
+WORKTREE_CLEANUP_REASON_LABEL_KEY = "omnigent.worktree.cleanup_reason"
+WORKTREE_CLEANUP_GENERATION_LABEL_KEY = "omnigent.worktree.cleanup_generation"
+WORKTREE_CLEANUP_LABEL_KEYS = (
+    WORKTREE_CLEANUP_LABEL_KEY,
+    WORKTREE_CLEANUP_REASON_LABEL_KEY,
+    WORKTREE_CLEANUP_GENERATION_LABEL_KEY,
+)
+
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
 SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_source_sha256"

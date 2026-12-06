@@ -145,6 +145,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    WORKTREE_CLEANUP_LABEL_KEYS,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -5526,6 +5527,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
                 if archived:
+                    # A new archive supersedes any earlier cleanup outcome.
+                    ap_sess.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key.in_(WORKTREE_CLEANUP_LABEL_KEYS),
+                        )
+                    )
                     recovery = _read_session_recovery(ap_sess, conversation_id)
                     if recovery is not None:
                         _write_session_recovery(
@@ -5695,6 +5704,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     row.archived, row.updated_at = True, now
                     _upsert_labels(
                         session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
+                    )
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key.in_(WORKTREE_CLEANUP_LABEL_KEYS),
+                        )
                     )
                     if expected_identity is not None:
                         if stopped_by is not None:

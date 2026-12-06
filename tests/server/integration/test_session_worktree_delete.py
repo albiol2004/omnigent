@@ -277,6 +277,39 @@ async def test_archive_force_reports_offline_cleanup_skip(
     assert _cleanup_labels(db_uri, conv_id)["omnigent.worktree.cleanup_reason"] == "host_offline"
 
 
+async def test_rearchive_clears_earlier_cleanup_outcome_and_stamps_generation(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A client polling labels after a re-archive must never read the earlier
+    archive's outcome as this one's; the new outcome names its generation."""
+    captured = await _register_fake_host(app, db_uri)
+    seed = await create_test_session(client, name="rearchive-labels-seed")
+    conv_id = _make_worktree_conversation(db_uri, agent_id=seed["agent_id"])
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        conv_id,
+        {
+            "omnigent.worktree.cleanup": "skipped",
+            "omnigent.worktree.cleanup_reason": "shared_workspace",
+        },
+    )
+    assert (await client.patch(f"/v1/sessions/{conv_id}", json={"archived": False})).is_success
+
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={"archived": True, "delete_worktree": True, "force": True},
+    )
+    assert response.status_code == 200, response.text
+    generation = response.json()["labels"]["omnigent.archive.generation"]
+    stale = {key for key in response.json()["labels"] if key.startswith("omnigent.worktree.")}
+    assert stale == set(), "the PATCH answer carries the earlier archive's outcome"
+    await _finish_archive(conv_id)
+    labels = _cleanup_labels(db_uri, conv_id)
+    assert len(captured) == 1
+    assert labels["omnigent.worktree.cleanup"] == "removed"
+    assert "omnigent.worktree.cleanup_reason" in labels
+    assert labels["omnigent.worktree.cleanup_generation"] == generation
+
+
 async def test_archive_does_not_send_unforced_removal_to_old_host(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> None:

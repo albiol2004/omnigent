@@ -200,7 +200,10 @@ def _await_handshake(armed: Path, process: subprocess.Popen[bytes]) -> None:
         ready = select.select([fifo, shell], [], [], 30)[0]
         if fifo in ready and os.read(fifo, 64):
             return
-        reason = "the shell exited" if shell in ready else "30s passed"
+        if shell in ready:
+            reason = "the shell exited"
+        else:
+            reason = "the pipe hit EOF" if fifo in ready else "30s passed"
         # run_setup_script only cleans up after TimeoutExpired.
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()

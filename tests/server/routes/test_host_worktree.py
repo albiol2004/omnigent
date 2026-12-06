@@ -361,7 +361,9 @@ async def test_create_worktree_finished_after_the_wait_was_given_up_is_removed(
             base_branch=None,
             existing_branch=existing_branch,
         )
-    sent = decode_host_frame(conn.outbound_queue.get_nowait().data)
+    request = conn.outbound_queue.get_nowait()
+    assert request is not None
+    sent = decode_host_frame(request.data)
     assert isinstance(sent, HostCreateWorktreeFrame)
 
     # What the tunnel receive loop does with the late result frame.
@@ -370,6 +372,7 @@ async def test_create_worktree_finished_after_the_wait_was_given_up_is_removed(
     )
     cleanup = await asyncio.wait_for(conn.outbound_queue.get(), timeout=5.0)
 
+    assert cleanup is not None
     removal = decode_host_frame(cleanup.data)
     assert isinstance(removal, HostRemoveWorktreeFrame)
     assert (removal.worktree_path, removal.branch) == ("/repo-worktrees/late", "late")

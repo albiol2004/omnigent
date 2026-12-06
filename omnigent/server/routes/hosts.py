@@ -91,6 +91,8 @@ from omnigent.server.routes._host_launch import (
     resolve_launch_timeout_s,
 )
 from omnigent.server.routes._workspace_validation import (
+    WorkspaceValidationError,
+    _ask_host_stat,
     _is_windows_absolute_path,
     restore_host_filesystem_url_path,
 )
@@ -2547,13 +2549,29 @@ def create_hosts_router(
                 detail={"code": "WORKTREE_IS_MAIN_CHECKOUT", "path": path, "branch": branch},
             )
 
+        # Session workspaces are stored as host realpaths; git may list another spelling.
+        try:
+            stat_result = await _ask_host_stat(
+                host_registry=host_registry, host_conn=conn, path=path
+            )
+        except WorkspaceValidationError as exc:
+            raise host_offline(exc.message) from exc
+        canonical_path = stat_result.get("canonical_path")
+        if not isinstance(canonical_path, str) or not canonical_path:
+            raise host_offline("host could not resolve the worktree path")
+        spellings = list(dict.fromkeys([path, canonical_path]))
+        host_id_value = host.host_id
+
         def in_use() -> bool:
             # The nil id matches no conversation, so every live session in the tree blocks.
-            return conversation_store.has_other_live_session_in_workspace(
-                host_id=host.host_id,
-                workspace=path,
-                exclude_conversation_id="0" * 32,
-                include_subdirectories=True,
+            return any(
+                conversation_store.has_other_live_session_in_workspace(
+                    host_id=host_id_value,
+                    workspace=spelling,
+                    exclude_conversation_id="0" * 32,
+                    include_subdirectories=True,
+                )
+                for spelling in spellings
             )
 
         def in_use_error() -> HTTPException:

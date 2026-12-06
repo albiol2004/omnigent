@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
@@ -29,6 +30,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
+    HostStatFrame,
     HostWorktreeRemovalRisksFrame,
     decode_host_frame,
 )
@@ -45,6 +47,7 @@ from omnigent.server.routes._host_worktree import (
     worktree_root_fingerprint,
 )
 from omnigent.server.routes._sessions import orchestration as _sessions_orchestration
+from omnigent.server.routes._workspace_validation import WorkspaceValidationError
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -147,6 +150,18 @@ async def _register_fake_host(
                             "status": "failed" if branch_delete_error else "ok",
                             "error": "branch deletion failed" if branch_delete_error else None,
                             "worktree_removed": branch_delete_error,
+                        }
+                    )
+            elif isinstance(frame, HostStatFrame):
+                fut = conn.pending_stats.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(
+                        {
+                            "status": "ok",
+                            "exists": True,
+                            "type": "directory",
+                            "canonical_path": os.path.realpath(frame.path),
+                            "error": None,
                         }
                     )
             elif isinstance(frame, HostListWorktreesFrame):
@@ -1490,3 +1505,77 @@ async def test_host_worktree_delete_refuses_offline_host(
     response = await _delete_host_worktree(hosts_client, _WORKTREE_PATH, force=force)
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "HOST_OFFLINE"
+
+
+async def test_host_worktree_delete_sees_session_under_canonical_spelling(
+    app: FastAPI,
+    hosts_client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session stored at the realpath blocks removal of a worktree git lists via a symlink.
+
+    Catches matching only the listed spelling: a forced delete would remove a live cwd.
+    """
+    await _register_fake_host(app, db_uri)
+    _repo, worktree = real_host_repo
+    link = tmp_path / "link"
+    link.symlink_to(worktree.parent)
+    listed = link / worktree.name
+
+    async def list_symlinked(**_kwargs: object) -> list[dict[str, object]]:
+        return [{"path": str(listed), "branch": "feature/login", "is_main": False}]
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_worktree.list_worktrees_on_host", list_symlinked
+    )
+    _make_worktree_conversation(db_uri, str(worktree), None)
+    response = await _delete_host_worktree(hosts_client, listed, force=True)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORKTREE_IN_USE"
+    assert worktree.exists()
+
+
+async def test_host_worktree_delete_refuses_when_path_cannot_be_resolved(
+    app: FastAPI, hosts_client: httpx.AsyncClient, db_uri: str, real_host_repo: tuple[Path, Path]
+) -> None:
+    """A failed canonical-path lookup refuses (409 HOST_OFFLINE) instead of skipping the check."""
+    await _register_fake_host(app, db_uri)
+    _repo, worktree = real_host_repo
+    with patch(
+        "omnigent.server.routes.hosts._ask_host_stat",
+        AsyncMock(side_effect=WorkspaceValidationError("stat failed")),
+    ):
+        response = await _delete_host_worktree(hosts_client, worktree, force=True)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "HOST_OFFLINE"
+    assert worktree.exists()
+
+
+async def test_host_worktree_delete_force_on_host_without_guarded_removal(
+    app: FastAPI,
+    hosts_client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without guarded removal, unforced is refused as offline and force removes like archive."""
+    await _register_fake_host(app, db_uri)
+    _repo, worktree = real_host_repo
+
+    async def legacy_risks(**_kwargs: object) -> dict[str, object]:
+        return {"dirty": 0, "unpushed": 0, "branch": "feature/login"}
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_worktree.worktree_removal_risks_on_host", legacy_risks
+    )
+    unforced = await _delete_host_worktree(hosts_client, worktree)
+    assert unforced.status_code == 409, unforced.text
+    assert unforced.json()["detail"]["code"] == "HOST_OFFLINE"
+    assert worktree.exists()
+
+    forced = await _delete_host_worktree(hosts_client, worktree, force=True)
+    assert forced.status_code == 200, forced.text
+    assert not worktree.exists()

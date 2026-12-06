@@ -258,6 +258,8 @@ def _remove_abandoned_worktree(
             worktree_path=worktree_path,
             branch=branch if isinstance(branch, str) else None,
             delete_branch=delete_branch,
+            # Just created by this request, so no user work; the guard would keep it as unpushed.
+            force=True,
         )
     )
     try:

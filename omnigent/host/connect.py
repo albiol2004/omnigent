@@ -5268,6 +5268,8 @@ class HostProcess:
                 worktree_path=result.worktree_path,
                 branch=result.branch,
                 delete_branch=not frame.existing_branch,
+                # Just created here, so no user work; the guard would keep an unpushed branch.
+                force=True,
             )
         )
 

@@ -374,6 +374,8 @@ async def test_create_worktree_finished_after_the_wait_was_given_up_is_removed(
     assert isinstance(removal, HostRemoveWorktreeFrame)
     assert (removal.worktree_path, removal.branch) == ("/repo-worktrees/late", "late")
     assert removal.delete_branch is not existing_branch
+    # A new branch has no upstream, so a guarded removal would keep the worktree.
+    assert removal.force is True
     assert conn.pending_create_worktrees == {}
 
 

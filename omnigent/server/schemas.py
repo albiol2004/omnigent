@@ -1088,6 +1088,20 @@ class WorktreeConflictResponse(BaseModel):
     detail: WorktreeConflictDetail
 
 
+class HostWorktreeRemovalResponse(BaseModel):
+    """
+    Outcome of removing a host worktree that has no session.
+
+    :param removed: ``True`` once the worktree directory is gone.
+    :param branch_deleted: ``True`` when ``delete_branch`` was set and the branch was deleted.
+    :param reason: Why the branch was kept after the worktree was removed, when it was.
+    """
+
+    removed: bool
+    branch_deleted: bool
+    reason: str | None = None
+
+
 class IncompleteDetails(BaseModel):
     """
     Details explaining why a response is incomplete.

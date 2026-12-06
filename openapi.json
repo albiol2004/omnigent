@@ -3332,6 +3332,39 @@
         "title": "HostModelOptionsResponse",
         "type": "object"
       },
+      "HostWorktreeRemovalResponse": {
+        "description": "Outcome of removing a host worktree that has no session.",
+        "properties": {
+          "branch_deleted": {
+            "description": "`True` when `delete_branch` was set and the branch was deleted.",
+            "title": "Branch Deleted",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the branch was kept after the worktree was removed, when it was.",
+            "title": "Reason"
+          },
+          "removed": {
+            "description": "`True` once the worktree directory is gone.",
+            "title": "Removed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed",
+          "branch_deleted"
+        ],
+        "title": "HostWorktreeRemovalResponse",
+        "type": "object"
+      },
       "ImportFailureRef": {
         "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
         "properties": {
@@ -13736,6 +13769,90 @@
       }
     },
     "/v1/hosts/{host_id}/worktrees": {
+      "delete": {
+        "description": "Remove a linked git worktree on a host that no live session uses.\n\nUses the same guarded removal as session archive/delete: unsaved\nwork (changed files, commits on no remote ref) is refused unless\n`force`. Owner-scoped like the worktree listing route.\n\n**Returns:** `{removed, branch_deleted, reason?}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 host or worktree not found, 403 not owned, 400 bad path; 409 with `code` `HOST_OFFLINE`, `WORKTREE_HAS_UNSAVED_WORK`, `WORKTREE_IS_MAIN_CHECKOUT`, `WORKTREE_IN_USE` or `WORKTREE_REMOVE_FAILED`.",
+        "operationId": "delete_host_worktree_v1_hosts__host_id__worktrees_delete",
+        "parameters": [
+          {
+            "description": "Host identifier, e.g. `\"host_a1b2c3d4...\"`.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Absolute worktree directory, e.g. `\"/Users/alice/myrepo-worktrees/feature-login\"`.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Remove even with unsaved work.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Also delete the worktree's branch.",
+            "in": "query",
+            "name": "delete_branch",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Delete Branch",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostWorktreeRemovalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Host Worktree",
+        "tags": [
+          "hosts"
+        ]
+      },
       "get": {
         "description": "List the git worktrees of a repository on a host.\n\nUsed by the Web UI's new-session worktree picker to show the\nworktrees a session can start in directly. Owner-scoped exactly\nlike the filesystem browse endpoints; NOT scoped to a session.\nA path that is not a git repository is reported as 400 so the\npicker can quietly fall back to \"no worktrees\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [{path, branch, is_main, detached, updated_at?}, ...]}` (main first).\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller, 409 if host is offline/unresponsive, 400 on path validation or a non-git path.",
         "operationId": "list_host_worktrees_v1_hosts__host_id__worktrees_get",

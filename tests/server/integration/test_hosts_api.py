@@ -1632,3 +1632,20 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_delete_host_worktree_403_wrong_owner(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """A user must not remove worktrees on another user's host."""
+    _app, _reg, host_store, _cs = multi_user_app
+    host_store.upsert_on_connect(
+        "294391bc835cde1130ef2a02dcd2b7b3", "alice-laptop", "alice@test.com"
+    )
+    async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
+        resp = await client.delete(
+            "/v1/hosts/294391bc835cde1130ef2a02dcd2b7b3/worktrees",
+            params={"path": "/w/feature", "force": "true"},
+            headers={"x-test-user": "bob@test.com"},
+        )
+    assert resp.status_code == 403, resp.text

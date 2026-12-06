@@ -1088,6 +1088,23 @@ class WorktreeConflictResponse(BaseModel):
     detail: WorktreeConflictDetail
 
 
+class WorktreeNotFoundDetail(BaseModel):
+    """Identifies the worktree path a host has no linked worktree for."""
+
+    code: str
+    path: str
+
+
+class WorktreeNotFoundResponse(BaseModel):
+    """
+    404 for a worktree route in FastAPI's error envelope.
+
+    :param detail: ``WORKTREE_NOT_FOUND`` detail, or ``"host not found"`` for an unknown host.
+    """
+
+    detail: WorktreeNotFoundDetail | str
+
+
 class HostWorktreeRemovalResponse(BaseModel):
     """
     Outcome of removing a host worktree that has no session.

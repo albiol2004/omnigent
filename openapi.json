@@ -11354,6 +11354,47 @@
         "title": "WorktreeConflictResponse",
         "type": "object"
       },
+      "WorktreeNotFoundDetail": {
+        "description": "Identifies the worktree path a host has no linked worktree for.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "path"
+        ],
+        "title": "WorktreeNotFoundDetail",
+        "type": "object"
+      },
+      "WorktreeNotFoundResponse": {
+        "description": "404 for a worktree route in FastAPI's error envelope.",
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorktreeNotFoundDetail"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "`WORKTREE_NOT_FOUND` detail, or `\"host not found\"` for an unknown host.",
+            "title": "Detail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "WorktreeNotFoundResponse",
+        "type": "object"
+      },
       "WorktreeSetupReport": {
         "description": "Outcome of the `copy` / `setup` steps of a worktree create.",
         "properties": {
@@ -13826,6 +13867,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeNotFoundResponse"
+                }
+              }
+            },
+            "description": "Host not found, or WORKTREE_NOT_FOUND for the path."
           },
           "409": {
             "content": {

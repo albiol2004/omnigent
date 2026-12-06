@@ -100,6 +100,7 @@ from omnigent.server.schemas import (
     HostWorktreeRemovalResponse,
     SessionGitOptions,
     WorktreeConflictResponse,
+    WorktreeNotFoundResponse,
 )
 from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
 from omnigent.stores import AgentStore, ConversationStore
@@ -2469,6 +2470,10 @@ def create_hosts_router(
         "/hosts/{host_id}/worktrees",
         responses={
             200: {"model": HostWorktreeRemovalResponse},
+            404: {
+                "model": WorktreeNotFoundResponse,
+                "description": "Host not found, or WORKTREE_NOT_FOUND for the path.",
+            },
             409: {"model": WorktreeConflictResponse},
         },
     )

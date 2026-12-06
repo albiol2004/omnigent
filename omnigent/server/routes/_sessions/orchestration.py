@@ -417,6 +417,9 @@ from omnigent.stores.conversation_store import (
     RUNNER_LIVENESS_TTL_S,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    WORKTREE_CLEANUP_GENERATION_LABEL_KEY,
+    WORKTREE_CLEANUP_LABEL_KEY,
+    WORKTREE_CLEANUP_REASON_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     pinned_label_key,
@@ -1162,8 +1165,9 @@ def _spawn_archive_stop(
                 conversation_store.set_labels,
                 session_id,
                 {
-                    "omnigent.worktree.cleanup": "removed" if removed else "skipped",
-                    "omnigent.worktree.cleanup_reason": reason or "",
+                    WORKTREE_CLEANUP_LABEL_KEY: "removed" if removed else "skipped",
+                    WORKTREE_CLEANUP_REASON_LABEL_KEY: reason or "",
+                    WORKTREE_CLEANUP_GENERATION_LABEL_KEY: archive_generation or "",
                 },
             )
 

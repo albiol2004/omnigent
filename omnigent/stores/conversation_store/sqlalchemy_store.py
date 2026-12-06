@@ -106,6 +106,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    WORKTREE_CLEANUP_LABEL_KEYS,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -3760,6 +3761,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.workspace_id == current_workspace_id(),
                             SqlConversationLabel.conversation_id == conversation_id,
                             SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+                        )
+                    )
+                if archived:
+                    # A new archive supersedes any earlier cleanup outcome.
+                    ap_sess.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key.in_(WORKTREE_CLEANUP_LABEL_KEYS),
                         )
                     )
                 row.archived = archived

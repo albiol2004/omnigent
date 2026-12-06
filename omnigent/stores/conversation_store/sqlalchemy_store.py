@@ -1051,6 +1051,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         cost_control_mode_override: str | None = None,
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
+        session_env: dict[str, str] | None = None,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1124,6 +1125,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_inference_snapshot = (
             json.dumps(inference_snapshot) if inference_snapshot is not None else None
         )
+        encoded_session_env = json.dumps(session_env) if session_env else None
         encoded_overrides = _encode_session_overrides(
             {
                 "reasoning_effort": reasoning_effort,
@@ -1217,6 +1219,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     git_branch=git_branch,
                     terminal_launch_args=encoded_terminal_launch_args,
                     inference_snapshot=encoded_inference_snapshot,
+                    session_env=encoded_session_env,
                     project_id=project_id,
                 )
                 meta_sess.add(meta)
@@ -1255,6 +1258,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     f"conversation id {conversation_id!r} already exists"
                 ) from exc
             raise
+
+    def get_session_env(self, conversation_id: str) -> dict[str, str]:
+        """
+        Read a session's extra runner environment variables.
+
+        Kept off :class:`Conversation` so the values never reach a response.
+
+        :param conversation_id: Session id.
+        :returns: The stored variables, empty when none were set.
+        """
+        with self._session("get_session_env") as session:
+            raw = session.execute(
+                select(SqlConversationMetadata.session_env).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            ).scalar_one_or_none()
+        return json.loads(raw) if raw else {}
 
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         """

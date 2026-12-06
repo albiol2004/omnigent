@@ -1714,7 +1714,31 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         real message after the create returns. ``None`` everywhere else,
         including the bundle-agent auto path, which routes on the first
         message event instead.
+    :param env: Extra environment variables for this session's runner
+        (and so its harness), applied on every (re)start of the runner,
+        e.g. ``{"API_BASE": "http://localhost:8080"}``. Names must match
+        ``[A-Za-z_][A-Za-z0-9_]*``; at most 100 variables, 8 KiB per value,
+        48 KiB JSON-encoded in total; names Omnigent sets for the runner (``PATH``,
+        ``HOME``, ``OMNIGENT_*``, ``RUNNER_*`` ...) are refused. Values are
+        stored but never returned or logged; reads expose only the names.
+        Also exported to ``setup``.
+    :param copy_files: Wire name ``copy``. Only with a new worktree (``git.branch_name`` without
+        ``existing_worktree`` / ``existing_branch``): glob patterns relative
+        to the repository root, e.g. ``[".env*", "config/local.toml"]``. The
+        host copies the matching files from the main checkout into the same
+        relative paths of the new worktree. Symlinks and anything resolving
+        outside the repository are skipped; capped at 1000 files / 50 MiB.
+    :param setup: Only with a new worktree: a shell script the host runs in
+        the new worktree (after ``copy``) with ``env`` plus
+        ``OMNIGENT_ROOT_PATH``, ``OMNIGENT_WORKTREE_PATH``,
+        ``OMNIGENT_BRANCH`` and ``OMNIGENT_BASE_BRANCH``. A non-zero exit or a
+        timeout fails the create (400), removes the new worktree, and returns
+        the exit code and the output tail. Max 64 KiB.
+    :param setup_timeout_s: Seconds ``setup`` may run, 1 to 1800; default 300.
     """
+
+    # The project-config merge re-validates a dump, which is keyed by field name (``copy_files``).
+    model_config = ConfigDict(populate_by_name=True)
 
     inference_configuration_revision: str | None = None
 
@@ -1745,6 +1769,11 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     subagent_routing_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    # ``copy`` on the wire; ``copy_files`` here because ``copy`` shadows a BaseModel method.
+    copy_files: list[str] = Field(default_factory=list, validation_alias="copy")
+    setup: str | None = None
+    setup_timeout_s: int | None = None
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2193,6 +2222,22 @@ class BackgroundTaskInfo(BaseModel):
     command: str | None = None
 
 
+class WorktreeSetupReport(BaseModel):
+    """
+    Outcome of the ``copy`` / ``setup`` steps of a worktree create.
+
+    :param copied: Repository-relative paths copied into the worktree.
+    :param setup_ran: Whether a ``setup`` script ran (and exited 0).
+    :param setup_duration_s: Wall time of the script, in seconds.
+    :param setup_output_tail: The last 64 KiB of the script's combined output.
+    """
+
+    copied: list[str] = Field(default_factory=list)
+    setup_ran: bool = False
+    setup_duration_s: float | None = None
+    setup_output_tail: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2524,6 +2569,10 @@ class SessionResponse(BaseModel):
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     event_cursor: str | None = None
+    # Names (never values) of the session's extra runner env vars; set on create.
+    env_keys: list[str] | None = None
+    # What the host copied and ran for a new worktree; set on create only.
+    worktree_setup: WorktreeSetupReport | None = None
 
 
 class UpdateSessionRequest(BaseModel):

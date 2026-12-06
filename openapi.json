@@ -8737,6 +8737,20 @@
             "title": "Created At",
             "type": "integer"
           },
+          "env_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env Keys"
+          },
           "event_cursor": {
             "anyOf": [
               {
@@ -9211,6 +9225,16 @@
             ],
             "description": "Absolute path on disk where the runner cd's, e.g. `\"/Users/corey/universe/src/foo\"`. Set when the session was bound to a host workspace at create-time, or when the CLI captured `os.getcwd()` at session-create. Always `None` when not yet validated against a host. When a git worktree was created for the session, this is the worktree directory path.",
             "title": "Workspace"
+          },
+          "worktree_setup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorktreeSetupReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -11295,6 +11319,52 @@
           "detail"
         ],
         "title": "WorktreeConflictResponse",
+        "type": "object"
+      },
+      "WorktreeSetupReport": {
+        "description": "Outcome of the `copy` / `setup` steps of a worktree create.",
+        "properties": {
+          "copied": {
+            "description": "Repository-relative paths copied into the worktree.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Copied",
+            "type": "array"
+          },
+          "setup_duration_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Wall time of the script, in seconds.",
+            "title": "Setup Duration S"
+          },
+          "setup_output_tail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last 64 KiB of the script's combined output.",
+            "title": "Setup Output Tail"
+          },
+          "setup_ran": {
+            "default": false,
+            "description": "Whether a `setup` script ran (and exited 0).",
+            "title": "Setup Ran",
+            "type": "boolean"
+          }
+        },
+        "title": "WorktreeSetupReport",
         "type": "object"
       }
     },

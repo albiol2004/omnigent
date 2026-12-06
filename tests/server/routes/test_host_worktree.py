@@ -331,6 +331,55 @@ async def test_create_worktree_timeout_raises_unavailable(
     assert ("older version" in exc.value.message) is expects_older_host_hint
 
 
+@pytest.mark.parametrize("existing_branch", [False, True], ids=["new-branch", "existing"])
+async def test_create_worktree_finished_after_the_wait_was_given_up_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+    existing_branch: bool,
+) -> None:
+    """A host that succeeds after the server timed out is told to remove the worktree.
+
+    Catches a late success being dropped, which strands the worktree and branch;
+    a pre-existing branch must survive the cleanup.
+    """
+    import omnigent.server.routes._host_worktree as hw_mod
+
+    monkeypatch.setattr(hw_mod, "_WORKTREE_TIMEOUT_S", 0.01)
+    registry = HostRegistry()
+    conn = registry.register(
+        host_id="host_late",
+        ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
+        hello=_hello_frame(),
+        owner=None,
+    )
+
+    with pytest.raises(WorktreeHostUnavailableError):
+        await create_worktree_on_host(
+            host_registry=registry,
+            host_conn=conn,
+            repo_path="/repo",
+            branch_name="late",
+            base_branch=None,
+            existing_branch=existing_branch,
+        )
+    request = conn.outbound_queue.get_nowait()
+    assert request is not None
+    sent = decode_host_frame(request.data)
+    assert isinstance(sent, HostCreateWorktreeFrame)
+
+    # What the tunnel receive loop does with the late result frame.
+    conn.pending_create_worktrees.pop(sent.request_id).set_result(
+        {"status": "ok", "worktree_path": "/repo-worktrees/late", "branch": "late"}
+    )
+    cleanup = await asyncio.wait_for(conn.outbound_queue.get(), timeout=5.0)
+
+    assert cleanup is not None
+    removal = decode_host_frame(cleanup.data)
+    assert isinstance(removal, HostRemoveWorktreeFrame)
+    assert (removal.worktree_path, removal.branch) == ("/repo-worktrees/late", "late")
+    assert removal.delete_branch is not existing_branch
+    assert conn.pending_create_worktrees == {}
+
+
 async def test_create_worktree_outwaits_a_checkout_longer_than_the_short_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

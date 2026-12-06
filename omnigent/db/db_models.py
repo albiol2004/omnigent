@@ -635,6 +635,10 @@ class SqlConversationMetadata(OmnigentBase):
     # kept under 16,384 stored bytes by SessionPullRequestStore; NULL = none
     # reported. Deferred so whole-row reads (e.g. the session list) skip it.
     pull_requests: Mapped[str | None] = mapped_column(CompressedText, nullable=True, deferred=True)
+    # JSON object of the session's extra runner environment variables (secrets).
+    # Deferred so session reads and listings never load it; only the runner
+    # launch and the single-session read's key list do. NULL = none.
+    session_env: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True, deferred=True)
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_conversation_metadata_kind"),

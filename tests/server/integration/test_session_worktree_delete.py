@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import jsonschema
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -1322,3 +1323,205 @@ async def test_managed_worktree_lives_until_sandbox_teardown(
     assert captured == []
     tombstone = hosts.get_host(_HOST_ID, include_deleted=True)
     assert tombstone is not None and tombstone.deleted_at is not None
+
+
+# --- DELETE /v1/hosts/{host_id}/worktrees: removal with no session -----------
+
+
+@pytest_asyncio.fixture
+async def hosts_client(app: FastAPI, db_uri: str) -> AsyncIterator[httpx.AsyncClient]:
+    """Client for the hosts router on its own app (the shared test app has no host store)."""
+    from omnigent.server.routes.hosts import create_hosts_router
+
+    hosts_app = FastAPI()
+    hosts_app.include_router(
+        create_hosts_router(
+            app.state.host_registry, HostStore(db_uri), SqlAlchemyConversationStore(db_uri)
+        ),
+        prefix="/v1",
+    )
+    transport = httpx.ASGITransport(app=hosts_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as hosts_client:
+        yield hosts_client
+
+
+@pytest.fixture
+def real_host_repo(
+    app: FastAPI, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """A registered host whose worktree frames run real git on a temp repo.
+
+    The repo has an ``origin`` that already has ``main``, so a fresh worktree has no unpushed
+    commits. Returns ``(repo, worktree_root)`` for branch ``feature/login``.
+    """
+    from omnigent.host.git_worktree import remove_worktree_if_safe, worktree_removal_risks
+    from omnigent.server.routes._host_worktree import (
+        WorktreeBranchRemovalError,
+        WorktreeProxyError,
+        WorktreeUnsavedError,
+    )
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    (repo / "README.md").write_text("tracked")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-q", "origin", "main")
+    created = create_worktree(repo_path=str(repo), branch_name="feature/login")
+
+    async def list_on_host(*, repo_path: str, **_kwargs: object) -> list[dict[str, object]]:
+        try:
+            return [
+                dict[str, object](asdict(tree)) for tree in list_worktrees(repo_path=repo_path)
+            ]
+        except WorktreeError as exc:
+            raise WorktreeProxyError(str(exc)) from exc
+
+    async def risks_on_host(*, worktree_path: str, **_kwargs: object) -> dict[str, object]:
+        return {**worktree_removal_risks(worktree_path), "guarded_remove": True}
+
+    async def remove_on_host(
+        *, worktree_path: str, branch: str, delete_branch: bool, force: bool = True, **_kw: object
+    ) -> None:
+        try:
+            if force:
+                remove_worktree(
+                    worktree_path=worktree_path, branch=branch, delete_branch=delete_branch
+                )
+            elif risks := remove_worktree_if_safe(
+                worktree_path=worktree_path, branch=branch, delete_branch=delete_branch
+            ):
+                raise WorktreeUnsavedError(dict(risks))
+        except WorktreeError as exc:
+            raise WorktreeBranchRemovalError(str(exc)) from exc
+
+    module = "omnigent.server.routes._host_worktree"
+    monkeypatch.setattr(f"{module}.list_worktrees_on_host", list_on_host)
+    monkeypatch.setattr(f"{module}.worktree_removal_risks_on_host", risks_on_host)
+    monkeypatch.setattr(f"{module}.remove_worktree_on_host", remove_on_host)
+    return repo, Path(created.worktree_path)
+
+
+async def _delete_host_worktree(
+    client: httpx.AsyncClient, path: Path | str, **params: object
+) -> httpx.Response:
+    query = {"path": str(path), **{key: str(value).lower() for key, value in params.items()}}
+    return await client.delete(f"/v1/hosts/{_HOST_ID}/worktrees", params=query)
+
+
+async def test_host_worktree_delete_removes_clean_worktree_and_branch(
+    app: FastAPI, hosts_client: httpx.AsyncClient, db_uri: str, real_host_repo: tuple[Path, Path]
+) -> None:
+    """A session-less clean worktree can be removed, with its branch on request."""
+    await _register_fake_host(app, db_uri)
+    repo, worktree = real_host_repo
+    response = await _delete_host_worktree(hosts_client, worktree, delete_branch=True)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"removed": True, "branch_deleted": True, "reason": None}
+    assert not worktree.exists()
+    assert not _branch_exists(repo, "feature/login")
+
+
+@pytest.mark.parametrize("risk", ["dirty", "unpushed"])
+@pytest.mark.parametrize("delete_branch", [False, True])
+async def test_host_worktree_delete_refuses_unsaved_work_until_forced(
+    app: FastAPI,
+    hosts_client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    risk: str,
+    delete_branch: bool,
+) -> None:
+    """Unsaved work (or an unpushed branch on delete_branch) survives unless force is sent."""
+    await _register_fake_host(app, db_uri)
+    repo, worktree = real_host_repo
+    (worktree / "notes.txt").write_text("unsaved")
+    if risk == "unpushed":
+        _git(worktree, "add", ".")
+        _git(worktree, "commit", "-qm", "local only")
+    response = await _delete_host_worktree(hosts_client, worktree, delete_branch=delete_branch)
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "WORKTREE_HAS_UNSAVED_WORK"
+    assert detail[risk] >= 1
+    assert detail["branch"] == "feature/login"
+    assert detail["path"] == str(worktree)
+    assert (worktree / "notes.txt").exists()
+    assert _branch_exists(repo, "feature/login")
+
+    forced = await _delete_host_worktree(
+        hosts_client, worktree, force=True, delete_branch=delete_branch
+    )
+    assert forced.status_code == 200, forced.text
+    assert forced.json()["branch_deleted"] is delete_branch
+    assert not worktree.exists()
+    assert _branch_exists(repo, "feature/login") is not delete_branch
+
+
+async def test_host_worktree_delete_refuses_main_checkout_and_unknown_paths(
+    app: FastAPI,
+    hosts_client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    """The main checkout and non-worktree paths are never removed."""
+    await _register_fake_host(app, db_uri)
+    repo, worktree = real_host_repo
+    main = await _delete_host_worktree(hosts_client, repo, force=True)
+    assert main.status_code == 409
+    assert main.json()["detail"]["code"] == "WORKTREE_IS_MAIN_CHECKOUT"
+    assert (repo / ".git").exists()
+
+    inside = await _delete_host_worktree(hosts_client, worktree / "nested-dir", force=True)
+    outside = await _delete_host_worktree(hosts_client, tmp_path, force=True)
+    for response in (inside, outside):
+        assert response.status_code == 404
+        assert response.json()["detail"]["code"] == "WORKTREE_NOT_FOUND"
+    assert worktree.exists()
+
+
+@pytest.mark.parametrize("session_dir", ["", "packages/app"])
+async def test_host_worktree_delete_refuses_worktree_used_by_live_session(
+    app: FastAPI,
+    hosts_client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    session_dir: str,
+) -> None:
+    """A live session in the worktree, or a subdirectory, blocks even a forced removal."""
+    await _register_fake_host(app, db_uri)
+    _repo, worktree = real_host_repo
+    _make_worktree_conversation(db_uri, str(worktree / session_dir), None)
+    response = await _delete_host_worktree(hosts_client, worktree, force=True)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WORKTREE_IN_USE"
+    assert worktree.exists()
+
+
+async def test_host_worktree_delete_ignores_archived_sessions(
+    app: FastAPI, hosts_client: httpx.AsyncClient, db_uri: str, real_host_repo: tuple[Path, Path]
+) -> None:
+    """Archived sessions run nothing, so they must not keep a worktree from being removed."""
+    await _register_fake_host(app, db_uri)
+    _repo, worktree = real_host_repo
+    archived = _make_worktree_conversation(db_uri, str(worktree), None)
+    SqlAlchemyConversationStore(db_uri).update_conversation(archived, archived=True)
+    response = await _delete_host_worktree(hosts_client, worktree)
+    assert response.status_code == 200, response.text
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+async def test_host_worktree_delete_refuses_offline_host(
+    app: FastAPI, hosts_client: httpx.AsyncClient, db_uri: str, force: bool
+) -> None:
+    """Nothing can run on an offline host, forced or not."""
+    _upsert_host_row(db_uri)
+    response = await _delete_host_worktree(hosts_client, _WORKTREE_PATH, force=force)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "HOST_OFFLINE"

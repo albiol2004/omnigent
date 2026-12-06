@@ -1858,3 +1858,20 @@ async def test_disk_warning_clears_after_host_reports_recovery(
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=5)
+
+
+async def test_delete_host_worktree_403_wrong_owner(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """A user must not remove worktrees on another user's host."""
+    _app, _reg, host_store, _cs = multi_user_app
+    host_store.upsert_on_connect(
+        "294391bc835cde1130ef2a02dcd2b7b3", "alice-laptop", "alice@test.com"
+    )
+    async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
+        resp = await client.delete(
+            "/v1/hosts/294391bc835cde1130ef2a02dcd2b7b3/worktrees",
+            params={"path": "/w/feature", "force": "true"},
+            headers={"x-test-user": "bob@test.com"},
+        )
+    assert resp.status_code == 403, resp.text

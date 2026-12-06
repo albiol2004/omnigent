@@ -101,7 +101,12 @@ from omnigent.server.routes._workspace_validation import (
     _is_windows_absolute_path,
     restore_host_filesystem_url_path,
 )
-from omnigent.server.schemas import HostWorktreeListResponse, SessionGitOptions
+from omnigent.server.schemas import (
+    HostWorktreeListResponse,
+    HostWorktreeRemovalResponse,
+    SessionGitOptions,
+    WorktreeConflictResponse,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -2738,5 +2743,140 @@ def create_hosts_router(
             raise HTTPException(status_code=400, detail=exc.message) from exc
 
         return {"object": "list", "data": worktrees}
+
+    @router.delete(
+        "/hosts/{host_id}/worktrees",
+        responses={
+            200: {"model": HostWorktreeRemovalResponse},
+            409: {"model": WorktreeConflictResponse},
+        },
+    )
+    async def delete_host_worktree(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+        force: bool = Query(False),
+        delete_branch: bool = Query(False),
+    ) -> HostWorktreeRemovalResponse:
+        """
+        Remove a linked git worktree on a host that no live session uses.
+
+        Uses the same guarded removal as session archive/delete: unsaved
+        work (changed files, commits on no remote ref) is refused unless
+        ``force``. Owner-scoped like the worktree listing route.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param path: Absolute worktree directory, e.g.
+            ``"/Users/alice/myrepo-worktrees/feature-login"``.
+        :param force: Remove even with unsaved work.
+        :param delete_branch: Also delete the worktree's branch.
+        :returns: ``{removed, branch_deleted, reason?}``.
+        :raises HTTPException: 404 host or worktree not found, 403 not
+            owned, 400 bad path; 409 with ``code`` ``HOST_OFFLINE``,
+            ``WORKTREE_HAS_UNSAVED_WORK``, ``WORKTREE_IS_MAIN_CHECKOUT``,
+            ``WORKTREE_IN_USE`` or ``WORKTREE_REMOVE_FAILED``.
+        """
+        from omnigent.server.routes._host_worktree import (
+            WorktreeHostUnavailableError,
+            WorktreeProxyError,
+            list_worktrees_on_host,
+        )
+        from omnigent.server.routes._sessions.helpers import (
+            _remove_session_worktree_best_effort,
+        )
+
+        user_id = require_user(request, auth_provider)
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        if user_id is not None and host.user_id != user_id:
+            raise HTTPException(status_code=403, detail="not your host")
+        if not path.strip():
+            raise HTTPException(status_code=400, detail="path must not be empty")
+        if "\x00" in path:
+            raise HTTPException(status_code=400, detail="path must not contain NUL bytes")
+
+        def host_offline(reason: str) -> HTTPException:
+            return HTTPException(
+                status_code=409, detail={"code": "HOST_OFFLINE", "reason": reason}
+            )
+
+        conn = host_registry.get(host.host_id)
+        if conn is None:
+            raise host_offline("host offline")
+        try:
+            worktrees = await list_worktrees_on_host(
+                host_registry=host_registry, host_conn=conn, repo_path=path
+            )
+        except WorktreeHostUnavailableError as exc:
+            raise host_offline(exc.message) from exc
+        except WorktreeProxyError as exc:
+            raise HTTPException(
+                status_code=404, detail={"code": "WORKTREE_NOT_FOUND", "path": path}
+            ) from exc
+        target = next((tree for tree in worktrees if tree.get("path") == path), None)
+        if target is None:
+            raise HTTPException(
+                status_code=404, detail={"code": "WORKTREE_NOT_FOUND", "path": path}
+            )
+        branch = target.get("branch")
+        branch = branch if isinstance(branch, str) else None
+        if target.get("is_main", True):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "WORKTREE_IS_MAIN_CHECKOUT", "path": path, "branch": branch},
+            )
+
+        def in_use() -> bool:
+            # The nil id matches no conversation, so every live session in the tree blocks.
+            return conversation_store.has_other_live_session_in_workspace(
+                host_id=host.host_id,
+                workspace=path,
+                exclude_conversation_id="0" * 32,
+                include_subdirectories=True,
+            )
+
+        def in_use_error() -> HTTPException:
+            return HTTPException(
+                status_code=409,
+                detail={"code": "WORKTREE_IN_USE", "path": path, "branch": branch},
+            )
+
+        if await asyncio.to_thread(in_use):
+            raise in_use_error()
+        try:
+            removed, outcome = await _remove_session_worktree_best_effort(
+                host_id=host.host_id,
+                worktree_path=path,
+                branch=branch or "",
+                delete_branch=delete_branch and branch is not None,
+                host_registry=host_registry,
+                reason="host-worktree-delete",
+                fail_if_unavailable=True,
+                guard_unsaved_work=not force,
+                is_still_wanted=lambda: not in_use(),
+            )
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.CONFLICT:
+                raise host_offline(str(exc)) from exc
+            raise
+        if not removed:
+            if outcome == "superseded":
+                raise in_use_error()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WORKTREE_REMOVE_FAILED",
+                    "path": path,
+                    "branch": branch,
+                    "reason": outcome,
+                },
+            )
+        return HostWorktreeRemovalResponse(
+            removed=True,
+            branch_deleted=delete_branch and branch is not None and outcome is None,
+            reason=outcome,
+        )
 
     return router

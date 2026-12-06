@@ -868,6 +868,7 @@ async def test_create_with_env_persists_hides_values_and_reaches_every_launch(
     host_conn = app.state.host_registry.get(_HOST_ID)
     for _ in range(2):
         conv = store.get_conversation(session_id)
+        assert conv is not None
         await _launch_runner_on_host_impl(conv, store, app.state.host_registry, host_conn)
     assert len(cap.launches) == 2
     assert all(
@@ -962,6 +963,7 @@ async def test_relaunch_on_a_host_without_session_env_support_fails_clearly(
     cap = register_worktree_host(capabilities=_OLD_HOST_CAPABILITIES)
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.get_conversation(resp.json()["id"])
+    assert conv is not None
 
     with pytest.raises(OmnigentError, match="too old"):
         await _launch_runner_on_host_impl(
@@ -969,7 +971,9 @@ async def test_relaunch_on_a_host_without_session_env_support_fails_clearly(
         )
 
     assert cap.launches == []
-    assert store.get_conversation(conv.id).runner_id == conv.runner_id
+    stored = store.get_conversation(conv.id)
+    assert stored is not None
+    assert stored.runner_id == conv.runner_id
 
 
 async def test_copy_survives_revalidating_a_dumped_create_body() -> None:

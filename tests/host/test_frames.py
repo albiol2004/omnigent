@@ -2951,6 +2951,27 @@ def test_launch_runner_frame_session_env_round_trip_and_default_absent() -> None
         decode_host_frame(json.dumps({**bare, "session_env": {"A": 1}}))
 
 
+def test_launch_runner_frame_session_hooks_round_trip_and_default_absent() -> None:
+    """session_hooks ride the launch frame; without them the key is absent (old hosts unaffected).
+
+    Catches hooks dropped between server and host, or a new key on every launch.
+    """
+    hooks = [
+        {"harness": "claude", "event": "Stop", "matcher": None, "command": "x", "timeout_s": 5}
+    ]
+    frame = HostLaunchRunnerFrame(
+        request_id="r", binding_token="t", workspace="/w", session_hooks=hooks
+    )
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    assert "command" not in repr(frame)
+    bare = json.loads(
+        encode_host_frame(HostLaunchRunnerFrame(request_id="r", binding_token="t", workspace="/w"))
+    )
+    assert "session_hooks" not in bare
+    with pytest.raises(ValueError, match="session_hooks"):
+        decode_host_frame(json.dumps({**bare, "session_hooks": ["x"]}))
+
+
 def test_create_worktree_result_setup_report_round_trip() -> None:
     """The setup report reaches the server; a result without one decodes to None."""
     report = {"copied": [".env"], "setup_ran": True, "setup_duration_s": 1.5}

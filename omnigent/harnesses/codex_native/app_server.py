@@ -19,7 +19,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import tomlkit
 import websockets
@@ -115,6 +115,7 @@ from omnigent.process_logging import (
     log_once,
     redact_log_text,
 )
+from omnigent.session_hooks import runner_session_hooks
 from omnigent.util.reasoning_effort import (
     CODEX_NATIVE_EFFORTS,
     EFFORT_ORDER,
@@ -2637,6 +2638,8 @@ class CodexNativeAppServer:
                 # is the switch for the first-message routing hook. Same
                 # rendezvous-as-switch shape as the subagent router above.
                 turn_routing=_turn_router_advertised(self.bridge_dir),
+                # From the runner environment: the codex env (self.env) is scrubbed.
+                session_hooks=runner_session_hooks("codex"),
             )
             if self.ap_server_url:
                 write_policy_hook_config(
@@ -3348,6 +3351,7 @@ def _write_codex_policy_hooks_file(
     router_session_id: str | None = None,
     user_hooks_source: Path | None = None,
     turn_routing: bool = False,
+    session_hooks: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """
     Write ``hooks.json`` into the private CODEX_HOME (atomically).
@@ -3370,8 +3374,14 @@ def _write_codex_policy_hooks_file(
     :param turn_routing: ``True`` when the session launched with Smart Routing
         on, which registers the ``UserPromptSubmit`` first-message routing
         hook.
+    :param session_hooks: The session owner's Codex hooks (see
+        :func:`omnigent.session_hooks.runner_session_hooks`), one more payload
+        after Omnigent's. They are trusted by the same trust-all pass as the
+        rest of the merged file. Never written to the repository's ``.codex/``.
     :returns: None.
     """
+    from omnigent.session_hooks import claude_style_hook_entries
+
     payloads: list[Mapping[str, object]] = [
         _codex_policy_hooks_settings(bridge_dir, python_executable, turn_routing=turn_routing)
     ]
@@ -3384,6 +3394,8 @@ def _write_codex_policy_hooks_file(
                 python_executable=python_executable,
             )
         )
+    if session_hooks:
+        payloads.append({"hooks": claude_style_hook_entries(session_hooks)})
     _ = write_codex_hooks_file(codex_home, payloads, user_hooks_source=user_hooks_source)
 
 

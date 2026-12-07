@@ -4847,6 +4847,46 @@ def test_build_runner_env_applies_session_env_but_never_overrides_runner_wiring(
     assert "bad name" not in env
 
 
+def test_build_runner_env_hands_valid_session_hooks_to_the_runner_only_from_the_frame() -> None:
+    """The runner env carries the frame's valid hooks; a session env or host env cannot set them.
+
+    Catches hooks that never reach the harness launchers, or ones a session's
+    own env (or the host's environment) could forge.
+    """
+    hooks = [
+        {
+            "harness": "claude",
+            "event": "Stop",
+            "matcher": None,
+            "command": "./a",
+            "timeout_s": None,
+        },
+        {"harness": "claude", "event": "NoSuchEvent", "command": "./b"},
+    ]
+    env = _build_runner_env(
+        {"PATH": "/usr/bin", "OMNIGENT_SESSION_HOOKS": "[]"},
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/w",
+        parent_pid=1,
+        session_env={"OMNIGENT_SESSION_HOOKS": "forged"},
+        session_hooks=hooks,
+    )
+    assert json.loads(env["OMNIGENT_SESSION_HOOKS"]) == [hooks[0]]
+
+    plain = _build_runner_env(
+        {"PATH": "/usr/bin"},
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/w",
+        parent_pid=1,
+        session_env={"OMNIGENT_SESSION_HOOKS": "forged"},
+    )
+    assert "OMNIGENT_SESSION_HOOKS" not in plain
+
+
 def test_build_runner_env_passthrough_extends_forwarded_set() -> None:
     """
     OMNIGENT_RUNNER_ENV_PASSTHROUGH names EXTRA vars to forward (for

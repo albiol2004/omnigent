@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_SESSION_ENV,
+    CAP_SESSION_HOOKS,
     CAP_WORKTREE_SETUP,
     HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
@@ -1009,4 +1010,260 @@ async def test_create_without_new_fields_is_unchanged(
     assert (frame.copy, frame.setup, frame.setup_env) == ((), None, None)
     body = resp.json()
     assert body.get("env_keys") is None and body.get("worktree_setup") is None
+    assert body.get("hook_count") is None
     assert not any(key.startswith("omnigent.worktree.setup") for key in body["labels"])
+
+
+_HOOK_SECRET = "./guard.sh --token hunter3-hook-secret"
+_HOOKS = [
+    {"harness": "claude", "event": "PreToolUse", "matcher": "Bash", "command": _HOOK_SECRET},
+    {"harness": "codex", "event": "Stop", "command": _HOOK_SECRET, "timeout_s": 30},
+    {"harness": "cursor", "event": "beforeShellExecution", "command": _HOOK_SECRET},
+]
+
+
+async def test_create_with_hooks_persists_hides_commands_and_reaches_every_launch(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Hooks for every harness are stored, only counted in replies, and sent on every launch.
+
+    Catches hooks dropped before the launch frame (the harness never gets them),
+    hooks for another harness rejected instead of ignored, or a command echoed
+    in a create/GET/list response or a log line.
+    """
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="hooks-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "hooks": _HOOKS,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    assert resp.json()["hook_count"] == 3
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_conn = app.state.host_registry.get(_HOST_ID)
+    for _ in range(2):
+        conv = store.get_conversation(session_id)
+        assert conv is not None
+        await _launch_runner_on_host_impl(conv, store, app.state.host_registry, host_conn)
+    assert len(cap.launches) == 2
+    for launch in cap.launches:
+        assert launch.session_hooks is not None
+        assert [(hook["harness"], hook["event"]) for hook in launch.session_hooks] == [
+            ("claude", "PreToolUse"),
+            ("codex", "Stop"),
+            ("cursor", "beforeShellExecution"),
+        ]
+        assert launch.session_hooks[0]["matcher"] == "Bash"
+        assert launch.session_hooks[1]["timeout_s"] == 30
+
+    for text in (
+        resp.text,
+        (await client.get(f"/v1/sessions/{session_id}")).text,
+        (await client.get("/v1/sessions")).text,
+        caplog.text,
+    ):
+        assert "hunter3-hook-secret" not in text
+
+
+@pytest.mark.parametrize(
+    ("hooks", "message"),
+    [
+        (
+            [{"harness": "claude", "event": "preToolUse", "command": "x"}],
+            "unknown claude hook event",
+        ),
+        (
+            [{"harness": "cursor", "event": "PreToolUse", "command": "x"}],
+            "unknown cursor hook event",
+        ),
+        (
+            [{"harness": "codex", "event": "Notification", "command": "x"}],
+            "unknown codex hook event",
+        ),
+        ([{"harness": "claude", "event": "Stop", "command": "x"}] * 101, "at most 100"),
+        ([{"harness": "claude", "event": "Stop", "command": "x" * (8 * 1024 + 1)}], "8192 bytes"),
+        ([{"harness": "claude", "event": "Stop", "command": "x" * 8000}] * 9, "JSON-encoded"),
+        ([{"harness": "claude", "event": "Stop", "command": "x", "timeout_s": 0}], "1-600"),
+        ([{"harness": "claude", "event": "Stop", "command": "x", "timeout_s": 601}], "1-600"),
+        ([{"harness": "claude", "event": "Stop", "command": "  "}], "non-empty"),
+    ],
+    ids=[
+        "claude-camelcase",
+        "cursor-pascalcase",
+        "codex-unknown",
+        "too-many",
+        "command-too-big",
+        "total",
+        "timeout-zero",
+        "timeout-over",
+        "blank-command",
+    ],
+)
+async def test_create_rejects_invalid_hooks_with_400_before_any_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    hooks: list[dict[str, Any]],
+    message: str,
+) -> None:
+    """An invalid hook is a 400 naming the problem, before a worktree or session exists."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="hooks-bad-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "hooks-bad"},
+            "hooks": hooks,
+        },
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert message in resp.json()["error"]["message"]
+    assert cap.create == []
+
+
+async def test_hooks_require_a_host(client: httpx.AsyncClient) -> None:
+    """Hooks reach the harness only through a host launch, so a host-less create is a 400."""
+    agent = await create_test_agent(client, name="hooks-nohost-agent")
+
+    resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], "hooks": _HOOKS})
+
+    assert resp.status_code == 400, resp.text
+    assert "hooks require host_id" in resp.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "extra"),
+    [
+        ({"X-Omnigent-Runner-Tunnel-Token": "tok"}, {}),
+        ({}, {"parent_session_id": "conv_parent"}),
+    ],
+    ids=["runner-token", "child-session"],
+)
+async def test_agents_and_runners_cannot_set_hooks(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    extra: dict[str, Any],
+) -> None:
+    """Hooks from a runner or an agent-created child are a 403, before anything is created.
+
+    Catches an agent (sys_session_create / sys_session_send run through the
+    runner) planting a hook command that runs with the user's privileges.
+    """
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="hooks-agent-caller")
+
+    resp = await client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "hooks-403"},
+            "hooks": _HOOKS,
+            **extra,
+        },
+    )
+
+    assert resp.status_code == 403, resp.text
+    assert "hunter3-hook-secret" not in resp.text
+    assert cap.create == []
+
+
+async def test_orchestration_source_cannot_set_hooks(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent-created independent session (orchestration header) cannot carry hooks."""
+    from types import SimpleNamespace
+
+    from omnigent.server.routes.sessions import routes_core
+
+    cap = register_worktree_host()
+    monkeypatch.setattr(
+        routes_core, "require_orchestration_source", lambda *_: SimpleNamespace(id="conv_src")
+    )
+    monkeypatch.setattr(
+        routes_core,
+        "routing_host_session",
+        lambda *_: SimpleNamespace(host_id=_HOST_ID, workspace=_SOURCE_REPO),
+    )
+    agent = await create_test_agent(client, name="hooks-orch-agent")
+
+    resp = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Orchestration-Source": "conv_src"},
+        json={"agent_id": agent["id"], "hooks": _HOOKS},
+    )
+
+    assert resp.status_code == 403, resp.text
+    assert cap.create == []
+
+
+async def test_request_validation_errors_never_echo_hook_commands(
+    client: httpx.AsyncClient,
+) -> None:
+    """A 422 from body validation masks hooks, which pydantic otherwise echoes in ``input``."""
+    body = {
+        "agent_id": "ag_x",
+        "host_id": _HOST_ID,
+        "hooks": [{"harness": "vim", "event": "Stop", "command": _HOOK_SECRET}],
+    }
+
+    resp = await client.post("/v1/sessions", json=body)
+
+    assert resp.status_code == 422, resp.text
+    assert "hunter3-hook-secret" not in resp.text
+
+
+async def test_old_host_refuses_hooks(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """Hooks on a host that would drop them fail 409 at create and at relaunch."""
+    old = [cap for cap in HOST_CAPABILITIES if cap != CAP_SESSION_HOOKS]
+    register_worktree_host(capabilities=old)
+    agent = await create_test_agent(client, name="old-host-hooks-agent")
+    body = {
+        "agent_id": agent["id"],
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "hooks": _HOOKS,
+    }
+
+    resp = await client.post("/v1/sessions", json=body)
+    assert resp.status_code == 409, resp.text
+    assert "hunter3-hook-secret" not in resp.text
+
+    register_worktree_host()
+    resp = await client.post("/v1/sessions", json=body)
+    assert resp.status_code == 201, resp.text
+    cap = register_worktree_host(capabilities=old)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(resp.json()["id"])
+    assert conv is not None
+    with pytest.raises(OmnigentError, match="too old"):
+        await _launch_runner_on_host_impl(
+            conv, store, app.state.host_registry, app.state.host_registry.get(_HOST_ID)
+        )
+    assert cap.launches == []

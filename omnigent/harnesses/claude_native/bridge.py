@@ -2464,6 +2464,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    session_hooks: Sequence[Mapping[str, Any]] = (),
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2520,6 +2521,10 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param session_hooks: The session owner's Claude hooks (see
+        :func:`omnigent.session_hooks.runner_session_hooks`), appended per event
+        after Omnigent's entries. Claude runs every matching hook and a deny from
+        any one wins, so they can add gates but never remove Omnigent's.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -2776,6 +2781,10 @@ def build_hook_settings(
         hooks.setdefault("PreToolUse", []).append(
             {"matcher": CLAUDE_SUBAGENT_TOOL_MATCHER, "hooks": [router_hook]}
         )
+    from omnigent.session_hooks import claude_style_hook_entries
+
+    for event, entries in claude_style_hook_entries(session_hooks).items():
+        hooks.setdefault(event, []).extend(entries)
     settings: _JsonObject = {"hooks": hooks}
     if launch_model:
         settings["model"] = launch_model
@@ -2938,6 +2947,7 @@ def augment_claude_args(
     allowed_tools: tuple[str, ...] = (),
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    session_hooks: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """
     Return Claude CLI args with Omnigent MCP/hook/skill injection.
@@ -2992,8 +3002,12 @@ def augment_claude_args(
         Routing on, threaded to :func:`build_hook_settings` so the
         ``UserPromptSubmit`` first-message routing hook is registered.
         ``False`` keeps every prompt off the routing round trip.
+    :param session_hooks: The session owner's Claude hooks; ``None`` reads them
+        from the runner environment the host launched this runner with.
     :returns: Augmented argument list for the terminal resource.
     """
+    from omnigent.session_hooks import runner_session_hooks
+
     hook_settings = build_hook_settings(
         bridge_dir,
         python_executable=python_executable,
@@ -3007,6 +3021,7 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        session_hooks=runner_session_hooks("claude") if session_hooks is None else session_hooks,
     )
     args = _merge_disallowed_tools(list(claude_args), _OMNIGENT_DISALLOWED_TOOLS)
     args = _merge_allowed_tools(args, allowed_tools)

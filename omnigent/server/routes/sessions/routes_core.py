@@ -226,6 +226,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_orchestration import require_orchestration_source
 from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE, redact_env_in_errors
+from omnigent.session_hooks import UNSUPPORTED_HOST_MESSAGE as HOOKS_UNSUPPORTED_HOST_MESSAGE
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -796,6 +797,7 @@ def register_core_routes(
             return None
         from omnigent.host.frames import (
             CAP_SESSION_ENV,
+            CAP_SESSION_HOOKS,
             HostLaunchRunnerFrame,
             encode_host_frame,
         )
@@ -868,6 +870,7 @@ def register_core_routes(
                 code=ErrorCode.INTERNAL_ERROR,
             )
         session_env = await asyncio.to_thread(conversation_store.get_session_env, session_id)
+        session_hooks = await asyncio.to_thread(conversation_store.get_session_hooks, session_id)
         launch_frame = encode_host_frame(
             HostLaunchRunnerFrame(
                 request_id=request_id,
@@ -886,6 +889,7 @@ def register_core_routes(
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
                 session_env=session_env or None,
+                session_hooks=session_hooks or None,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
@@ -893,6 +897,8 @@ def register_core_routes(
         try:
             if session_env and CAP_SESSION_ENV not in conn.hello.capabilities:
                 launch_result = {"status": "failed", "error": UNSUPPORTED_HOST_MESSAGE}
+            elif session_hooks and CAP_SESSION_HOOKS not in conn.hello.capabilities:
+                launch_result = {"status": "failed", "error": HOOKS_UNSUPPORTED_HOST_MESSAGE}
             else:
                 host_registry.send_text(conn, launch_frame)
                 launch_result = await asyncio.wait_for(future, timeout=launch_timeout_s)

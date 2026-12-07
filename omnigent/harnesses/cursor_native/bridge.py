@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -50,7 +51,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -63,6 +64,8 @@ if TYPE_CHECKING:
     from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.inner.terminal import TerminalInstance
 
+
+_logger = logging.getLogger(__name__)
 
 #: Env var carrying the bridge dir into the harness executor process.
 BRIDGE_DIR_ENV_VAR = "HARNESS_CURSOR_NATIVE_BRIDGE_DIR"
@@ -626,6 +629,14 @@ def write_hooks_config(
     """
     if shared_hooks_scope_reason(workspace, home=home) is not None:
         return None
+    from omnigent.session_hooks import runner_session_hooks
+
+    if runner_session_hooks("cursor"):
+        # Per-session hooks never go in the shared, possibly committed project file.
+        _logger.warning(
+            "Cursor: this session's agent hooks apply only on the per-session plugin "
+            "route (OMNIGENT_CURSOR_PLUGIN_DIR=1 or cursor_native.plugin_dir); not applied"
+        )
     cursor_dir = workspace / ".cursor"
     cursor_dir.mkdir(parents=True, exist_ok=True)
     path = cursor_dir / _HOOKS_CONFIG_FILE
@@ -852,12 +863,51 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         raise
 
 
+def _with_session_hooks(
+    payload: _JsonObject,
+    hooks_dir: Path,
+    session_hooks: Sequence[Mapping[str, Any]] | None,
+) -> _JsonObject:
+    """Append the session owner's hooks to a per-session ``hooks.json`` payload.
+
+    Each command goes in an owner-only ``/bin/sh`` wrapper in *hooks_dir*, so it
+    runs the same whether cursor-agent execs the entry directly or via a shell.
+    Omnigent's entries stay; earlier wrappers are replaced.
+
+    :param payload: ``{"version": 1, "hooks": {...}}`` from :func:`build_hooks_config`.
+    :param hooks_dir: The plugin's ``hooks/`` dir.
+    :param session_hooks: Cursor hooks; ``None`` reads the runner environment.
+    :returns: *payload*, extended.
+    """
+    from omnigent.session_hooks import hook_wrapper_script, runner_session_hooks
+
+    for stale in hooks_dir.glob("session-hook-*.sh"):
+        stale.unlink(missing_ok=True)
+    hooks = payload["hooks"]
+    if not isinstance(hooks, dict):  # pragma: no cover - build_hooks_config invariant
+        raise ValueError("Omnigent hooks config is missing its hooks mapping")
+    selected = runner_session_hooks("cursor") if session_hooks is None else session_hooks
+    for index, hook in enumerate(selected):
+        wrapper = hooks_dir / f"session-hook-{index}.sh"
+        _write_bytes_atomic(wrapper, hook_wrapper_script(str(hook["command"])).encode())
+        wrapper.chmod(0o700)
+        entry: _JsonObject = {"command": str(wrapper)}
+        if hook.get("matcher") is not None:
+            entry["matcher"] = hook["matcher"]
+        if hook.get("timeout_s") is not None:
+            entry["timeout"] = hook["timeout_s"]
+        existing = hooks.get(str(hook["event"]))
+        hooks[str(hook["event"])] = [*(existing if isinstance(existing, list) else []), entry]
+    return payload
+
+
 def write_cursor_plugin(
     bridge_dir: Path,
     *,
     workspace: Path | None = None,
     python_executable: str | None = None,
     name: str = _PLUGIN_DIR_NAME,
+    session_hooks: Sequence[Mapping[str, Any]] | None = None,
 ) -> Path:
     """Write this session's Cursor plugin (MCP server + usage stop hook).
 
@@ -875,6 +925,8 @@ def write_cursor_plugin(
         in the workspace's disabled list.
     :param name: Plugin dir basename (:func:`plugin_dir_name_for_launch`); it
         sets the server id (:func:`plugin_mcp_server_id`).
+    :param session_hooks: The session owner's Cursor hooks, appended per event
+        after Omnigent's; ``None`` reads them from the runner environment.
     :returns: The plugin dir.
     """
     write_mcp_bridge_config(bridge_dir)
@@ -895,7 +947,11 @@ def write_cursor_plugin(
     )
     _write_json_atomic(
         plugin_dir / "hooks" / _HOOKS_CONFIG_FILE,
-        build_hooks_config(bridge_dir, python_executable=python_executable),
+        _with_session_hooks(
+            build_hooks_config(bridge_dir, python_executable=python_executable),
+            plugin_dir / "hooks",
+            session_hooks,
+        ),
     )
     if workspace is not None:
         enable_mcp_for_workspace(workspace, server_id)

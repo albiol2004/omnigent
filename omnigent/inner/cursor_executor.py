@@ -49,7 +49,15 @@ import logging
 import os
 import re
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TypeAlias, TypedDict
@@ -509,6 +517,8 @@ _HOOK_WRAPPER_NAME = "omnigent-hook.sh"
 _HOOKS_BASELINE_NAME = "hooks-baseline.json"
 #: Per-workspace lock files serialising the hooks.json read-modify-write.
 _HOOKS_LOCKS_SUBDIR = "locks"
+#: The session owner's own hooks: one ``/bin/sh`` wrapper each, next to the policy wrapper.
+_SESSION_HOOK_NAME_RE = re.compile(r"session-hook-[0-9]{1,3}\.sh")
 #: Wrapper dirs are ``uuid4().hex``; anything else under the root is not one.
 _WRAPPER_DIR_NAME_RE = re.compile(r"[0-9a-f]{32}")
 #: Upper bound on waiting for another process's hooks.json lock.
@@ -657,6 +667,29 @@ def _is_sdk_policy_hook(entry: object) -> bool:
     )
 
 
+def _is_sdk_session_entry(entry: object) -> bool:
+    """Whether a hooks.json entry is any SDK session's wrapper: policy or session-owner hook.
+
+    Same normalised ``<sdk-hooks root>/<uuid hex>/<file>`` rule as
+    :func:`_is_sdk_policy_hook`; a repo entry never qualifies.
+    """
+    if _is_sdk_policy_hook(entry):
+        return True
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get("command")
+    if not isinstance(command, str) or not os.path.isabs(command):
+        return False
+    if os.path.normpath(command) != command:
+        return False
+    path = Path(command)
+    return (
+        _SESSION_HOOK_NAME_RE.fullmatch(path.name) is not None
+        and _WRAPPER_DIR_NAME_RE.fullmatch(path.parent.name) is not None
+        and path.parent.parent == _sdk_hooks_root()
+    )
+
+
 def _sdk_hook_sidecar(entry: _JsonObject) -> object:
     from omnigent.harnesses.cursor_native.bridge import _load_json_config
 
@@ -665,39 +698,48 @@ def _sdk_hook_sidecar(entry: _JsonObject) -> object:
 
 def _is_stale_sdk_hook(entry: object) -> bool:
     """An SDK entry whose wrapper is gone or whose owning process has exited."""
-    if not isinstance(entry, dict) or not _is_sdk_policy_hook(entry):
+    if not isinstance(entry, dict) or not _is_sdk_session_entry(entry):
         return False
     if not Path(str(entry["command"])).exists():
         return True
     return not _sidecar_owner_alive(_sdk_hook_sidecar(entry))
 
 
-def _drop_hook_entries(config: _JsonObject, drop: Callable[[object], bool]) -> None:
-    """Remove matching ``preToolUse`` entries and stale SDK entries.
+def _drop_hook_entries(config: _JsonObject, drop: Callable[[object], bool]) -> set[str]:
+    """Remove matching entries and stale SDK entries from every event.
 
     A stale entry's private wrapper dir is deleted too, but only a session dir
     directly under the sdk-hooks root.
+
+    :returns: Events whose non-empty list this emptied.
     """
     import shutil
 
     hooks = config.get("hooks")
-    if not isinstance(hooks, dict) or not isinstance(hooks.get("preToolUse"), list):
-        return
-    kept: list[object] = []
-    for entry in hooks["preToolUse"]:
-        if drop(entry):
+    if not isinstance(hooks, dict):
+        return set()
+    emptied: set[str] = set()
+    for event, entries in list(hooks.items()):
+        if not isinstance(entries, list):
             continue
-        if isinstance(entry, dict) and _is_stale_sdk_hook(entry):
-            stale_dir = Path(str(entry["command"])).parent
-            logger.warning("Cursor SDK: dropping stale preToolUse hook entry %s", stale_dir)
-            if (
-                not stale_dir.is_symlink()
-                and stale_dir.resolve().parent == _sdk_hooks_root().resolve()
-            ):
-                shutil.rmtree(stale_dir, ignore_errors=True)
-            continue
-        kept.append(entry)
-    hooks["preToolUse"] = kept
+        kept: list[object] = []
+        for entry in entries:
+            if drop(entry):
+                continue
+            if isinstance(entry, dict) and _is_stale_sdk_hook(entry):
+                stale_dir = Path(str(entry["command"])).parent
+                logger.warning("Cursor SDK: dropping stale %s hook entry %s", event, stale_dir)
+                if (
+                    not stale_dir.is_symlink()
+                    and stale_dir.resolve().parent == _sdk_hooks_root().resolve()
+                ):
+                    shutil.rmtree(stale_dir, ignore_errors=True)
+                continue
+            kept.append(entry)
+        if entries and not kept:
+            emptied.add(event)
+        hooks[event] = kept
+    return emptied
 
 
 def _comparable_hooks_config(config: object) -> object:
@@ -732,6 +774,9 @@ def _write_cursor_hooks(
     :param hook_script_path: Absolute path to ``cursor_policy_hook.py``.
     :param server_url: Omnigent server URL, e.g. ``"http://127.0.0.1:6767"``.
     :param session_id: Conversation / session ID for policy evaluation.
+    The session owner's Cursor hooks (from the runner environment) are merged
+    after the policy entry, each as a wrapper in the same private dir, and
+    leave with it.
     :returns: The install record for :func:`_remove_cursor_hooks`, or ``None``
         when the project hooks file is the user's ``~/.cursor/hooks.json``
         (a session hook there would gate every Cursor session on the machine).
@@ -744,6 +789,7 @@ def _write_cursor_hooks(
         shared_hooks_scope_reason,
     )
     from omnigent.native.native_policy_hook import policy_hook_wrapper_script
+    from omnigent.session_hooks import hook_wrapper_script, runner_session_hooks
 
     workspace = Path(cwd)
     reason = shared_hooks_scope_reason(workspace)
@@ -760,9 +806,20 @@ def _write_cursor_hooks(
     wrapper = private_dir / _HOOK_WRAPPER_NAME
     wrapper.write_text(policy_hook_wrapper_script(server_url, session_id, hook_script_path))
     wrapper.chmod(0o700)
+    session_entries: list[tuple[str, _JsonObject]] = []
+    for index, hook in enumerate(runner_session_hooks("cursor")):
+        hook_wrapper = private_dir / f"session-hook-{index}.sh"
+        hook_wrapper.write_text(hook_wrapper_script(hook["command"]))
+        hook_wrapper.chmod(0o700)
+        entry: _JsonObject = {"command": str(hook_wrapper)}
+        if hook["matcher"] is not None:
+            entry["matcher"] = hook["matcher"]
+        if hook["timeout_s"] is not None:
+            entry["timeout"] = hook["timeout_s"]
+        session_entries.append((hook["event"], entry))
 
     try:
-        return _merge_session_hook(workspace / ".cursor", wrapper)
+        return _merge_session_hook(workspace / ".cursor", wrapper, session_entries)
     except TimeoutError:
         shutil.rmtree(private_dir, ignore_errors=True)
         logger.warning(
@@ -775,8 +832,16 @@ def _write_cursor_hooks(
         raise
 
 
-def _merge_session_hook(cursor_dir: Path, wrapper: Path) -> _CursorHooksInstall:
-    """Merge *wrapper*'s ``preToolUse`` entry into ``<cursor_dir>/hooks.json`` atomically."""
+def _merge_session_hook(
+    cursor_dir: Path,
+    wrapper: Path,
+    session_entries: Sequence[tuple[str, _JsonObject]] = (),
+) -> _CursorHooksInstall:
+    """Merge *wrapper*'s ``preToolUse`` entry into ``<cursor_dir>/hooks.json`` atomically.
+
+    *session_entries* (``(event, entry)`` pairs, wrappers in *wrapper*'s dir) are
+    appended after it; the repo's and other sessions' entries are kept.
+    """
     import base64
 
     from omnigent.harnesses.cursor_native.bridge import _load_json_config, _write_json_atomic
@@ -824,6 +889,12 @@ def _merge_session_hook(cursor_dir: Path, wrapper: Path) -> _CursorHooksInstall:
             *current,
             {"command": str(wrapper), "timeout": _HOOK_APPROVAL_TIMEOUT_S},
         ]
+        for event, entry in session_entries:
+            existing_entries = hooks.get(event)
+            hooks[event] = [
+                *(existing_entries if isinstance(existing_entries, list) else []),
+                entry,
+            ]
         _write_json_atomic(hooks_file, config)
     return _CursorHooksInstall(hooks_file, wrapper, baseline, created_cursor_dir)
 
@@ -859,13 +930,17 @@ def _remove_session_hook(install: _CursorHooksInstall) -> None:
         _write_json_atomic,
     )
 
-    command = str(install.wrapper)
+    session_dir = install.wrapper.parent
+
+    def _own_entry(entry: object) -> bool:
+        return _is_sdk_session_entry(entry) and (
+            isinstance(entry, dict) and Path(str(entry["command"])).parent == session_dir
+        )
+
     with _workspace_hooks_lock(install.hooks_file.parent.parent):
         loaded = _load_json_config(install.hooks_file)
         if isinstance(loaded, dict):
-            _drop_hook_entries(
-                loaded, lambda entry: isinstance(entry, dict) and entry.get("command") == command
-            )
+            emptied = _drop_hook_entries(loaded, _own_entry)
             baseline_config: object = {}
             if install.baseline is not None:
                 with contextlib.suppress(ValueError):
@@ -880,8 +955,10 @@ def _remove_session_hook(install: _CursorHooksInstall) -> None:
                             install.hooks_file.parent.rmdir()
             else:
                 hooks = loaded.get("hooks")
-                if isinstance(hooks, dict) and hooks.get("preToolUse") == []:
-                    del hooks["preToolUse"]
+                if isinstance(hooks, dict):
+                    for event in emptied:
+                        if hooks.get(event) == []:
+                            del hooks[event]
                     if not hooks:
                         del loaded["hooks"]
                 _write_json_atomic(install.hooks_file, loaded)

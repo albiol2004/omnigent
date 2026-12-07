@@ -1953,6 +1953,70 @@ async def test_hooks_json_merges_with_committed_repo_hooks(
     assert hooks_file.read_bytes() == original
 
 
+async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """The session owner's Cursor hooks join the workspace file after the policy entry.
+
+    Catches session hooks that replace the repo's own entries or Omnigent's
+    gate, wrappers written into the worktree, entries left behind after close,
+    or a repo entry that merely looks like a session wrapper being reaped.
+    """
+    from omnigent.inner.cursor_executor import _sdk_hooks_root
+
+    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    lookalike = f"{_sdk_hooks_root()}/../{'a' * 32}/session-hook-0.sh"
+    original = json.dumps(
+        {
+            "version": 1,
+            "hooks": {
+                "preToolUse": [{"command": "./guard.sh"}],
+                "stop": [{"command": lookalike}],
+            },
+        }
+    ).encode()
+    hooks_file.write_bytes(original)
+    monkeypatch.setenv(
+        "OMNIGENT_SESSION_HOOKS",
+        json.dumps(
+            [
+                {
+                    "harness": "cursor",
+                    "event": "beforeShellExecution",
+                    "matcher": "rm",
+                    "command": "./deny-rm.sh",
+                    "timeout_s": 9,
+                },
+                {"harness": "cursor", "event": "stop", "command": "echo done"},
+                {"harness": "claude", "event": "Stop", "command": "./claude-only.sh"},
+            ]
+        ),
+    )
+
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_user_hooks")
+    config = json.loads(hooks_file.read_text())
+    pre = _pre_tool_use_commands(tmp_path)
+    assert pre[0] == "./guard.sh" and pre[1].endswith("omnigent-hook.sh")
+    [shell] = config["hooks"]["beforeShellExecution"]
+    assert (shell["matcher"], shell["timeout"]) == ("rm", 9)
+    assert config["hooks"]["stop"][0] == {"command": lookalike}
+    stop_wrapper = Path(config["hooks"]["stop"][1]["command"])
+    for wrapper in (Path(shell["command"]), stop_wrapper):
+        assert wrapper.parent == Path(pre[1]).parent
+        assert not wrapper.is_relative_to(tmp_path)
+    assert Path(shell["command"]).read_text() == "#!/bin/sh\n./deny-rm.sh\n"
+    assert "claude-only" not in hooks_file.read_text()
+    assert sorted(p.name for p in (tmp_path / ".cursor").iterdir()) == ["hooks.json"]
+
+    await executor.close()
+    assert hooks_file.read_bytes() == original
+    assert not stop_wrapper.exists()
+
+
 async def test_hooks_json_cleaned_up_on_close(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

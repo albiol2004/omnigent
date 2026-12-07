@@ -12563,7 +12563,9 @@ async def _create_session_from_existing_agent(
         )
         try:
             validated_launch_args = (
-                _derive_terminal_launch_args_from_spec(sub_spec) if sub_spec is not None else None
+                _derive_terminal_launch_args_from_spec(sub_spec, harness_override=harness_override)
+                if sub_spec is not None
+                else None
             )
         except ValueError as exc:
             raise OmnigentError(
@@ -12609,7 +12611,7 @@ async def _create_session_from_existing_agent(
     if needs_launch_args_from_spec and own_spec is not None:
         try:
             validated_launch_args = _derive_terminal_launch_args_from_spec(
-                own_spec, headless_defaults=False
+                own_spec, headless_defaults=False, harness_override=harness_override
             )
         except ValueError as exc:
             raise OmnigentError(

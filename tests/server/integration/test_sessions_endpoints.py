@@ -4134,6 +4134,40 @@ async def test_create_session_undeclared_codex_spec_keeps_launch_args_null(
     assert session["terminal_launch_args"] is None
 
 
+@pytest.mark.parametrize(
+    ("config", "harness_override", "expected_args"),
+    [
+        (
+            {"harness": "claude-native", "permission_mode": "auto"},
+            None,
+            ["--permission-mode", "auto"],
+        ),
+        ({"harness": "claude-native", "permission_mode": "auto"}, "codex-native", None),
+        ({"harness": "codex-native", "yolo": True}, "claude-native", None),
+    ],
+)
+async def test_create_session_spec_launch_args_follow_harness_override(
+    client: httpx.AsyncClient,
+    config: dict[str, Any],
+    harness_override: str | None,
+    expected_args: list[str] | None,
+) -> None:
+    """
+    Spec-derived launch args are translated for the overridden harness.
+
+    Without this, a claude-native spec's ``permission_mode: auto`` reaches a
+    codex-native override as ``--permission-mode auto`` and codex exits on
+    the unknown argument before the thread starts.
+    """
+    agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": harness_override},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["terminal_launch_args"] == expected_args
+
+
 async def test_create_session_body_launch_args_override_spec_yolo(
     client: httpx.AsyncClient,
 ) -> None:

@@ -3620,3 +3620,35 @@ async def test_read_join_wrapped_asks_tmux_to_join_wrapped_rows(tmp_path: Path) 
     assert calls[1] == ("capture-pane", "-t", instance.tmux_target, "-p", "-J")
     assert plain["screen"] == joined["screen"]
     assert "https://signin.example.com/device?user_code=ABCDEFGH" in joined["screen"]
+
+
+def test_session_hook_commands_never_reach_the_pane_but_relaunches_still_apply_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's hook commands stay out of the agent's pane, even on relaunch.
+
+    Catches ``echo $OMNIGENT_SESSION_HOOKS`` in the agent's shell printing every
+    hook command (the runner env was copied into the pane), and a relaunch in
+    the same runner losing the hooks once they left the environment.
+    """
+    import omnigent.session_hooks as session_hooks
+
+    raw = json.dumps([{"harness": "claude", "event": "Stop", "command": "./notify.sh $TOKEN"}])
+    monkeypatch.setattr(session_hooks, "_captured_hooks_json", None)
+    monkeypatch.setenv(session_hooks.SESSION_HOOKS_ENV_VAR, raw)
+
+    session_hooks.capture_session_hooks()  # runner start
+    pane_env = terminal_mod.terminal_pane_environment(inherit_env=True, env={}, env_unset=())
+    # A later copy of the runner env (or a spec override) is stripped too.
+    monkeypatch.setenv(session_hooks.SESSION_HOOKS_ENV_VAR, raw)
+    override_env = terminal_mod.terminal_pane_environment(
+        inherit_env=True, env={session_hooks.SESSION_HOOKS_ENV_VAR: raw}, env_unset=()
+    )
+
+    for env in (pane_env, override_env):
+        assert session_hooks.SESSION_HOOKS_ENV_VAR not in env
+        assert all("notify.sh" not in value for value in env.values())
+    for _launch in range(2):
+        assert [hook["command"] for hook in session_hooks.runner_session_hooks("claude")] == [
+            "./notify.sh $TOKEN"
+        ]

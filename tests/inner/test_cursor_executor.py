@@ -72,6 +72,7 @@ def _install_fake_sdk(
         "custom_tool_results": [],
         "launch_kwargs": [],
         "launch_cwds": [],
+        "launch_session_hooks_env": [],
         "sent": [],
         "closed": 0,
         "client_closed": 0,
@@ -134,6 +135,7 @@ def _install_fake_sdk(
             # inherits it (the SDK spawns without a cwd=), so the executor must
             # have chdir'd to the workspace by now.
             state["launch_cwds"].append(os.getcwd())
+            state["launch_session_hooks_env"].append(os.environ.get("OMNIGENT_SESSION_HOOKS"))
             return cls()
 
         # The real AsyncClient exposes ONLY aclose() (no close()); it owns the
@@ -1962,11 +1964,14 @@ async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_c
 
     Catches session hooks that replace the repo's own entries or Omnigent's
     gate, wrappers written into the worktree, entries left behind after close,
-    or a repo entry that merely looks like a session wrapper being reaped.
+    a repo entry that merely looks like a session wrapper being reaped, or the
+    commands left in the env the Cursor bridge (and its tools) inherits.
     """
+    import omnigent.session_hooks as session_hooks
     from omnigent.inner.cursor_executor import _sdk_hooks_root
 
-    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    monkeypatch.setattr(session_hooks, "_captured_hooks_json", None)
+    sdk_state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
     hooks_file = tmp_path / ".cursor" / "hooks.json"
     hooks_file.parent.mkdir()
     lookalike = f"{_sdk_hooks_root()}/../{'a' * 32}/session-hook-0.sh"
@@ -2011,6 +2016,7 @@ async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_c
     assert Path(shell["command"]).read_text() == "#!/bin/sh\n./deny-rm.sh\n"
     assert "claude-only" not in hooks_file.read_text()
     assert sorted(p.name for p in (tmp_path / ".cursor").iterdir()) == ["hooks.json"]
+    assert sdk_state["launch_session_hooks_env"] == [None]
 
     await executor.close()
     assert hooks_file.read_bytes() == original

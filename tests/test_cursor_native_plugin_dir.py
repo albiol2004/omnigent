@@ -79,6 +79,18 @@ def test_plugin_dir_mode_env_overrides_config() -> None:
     assert cb.plugin_dir_mode_enabled({cb.PLUGIN_DIR_ENV_VAR: "1"}, config={}) is True
 
 
+def test_plugin_dir_mode_is_forced_on_for_a_session_with_cursor_hooks() -> None:
+    """A session's Cursor hooks apply only on the plugin route, so it is never off for them.
+
+    Catches a guard hook accepted at create but silently skipped because the
+    host kept the default project-file route (OMNIGENT_CURSOR_PLUGIN_DIR off).
+    """
+    off = {cb.PLUGIN_DIR_ENV_VAR: "0"}
+    cursor_hook = [{"harness": "cursor", "event": "preToolUse", "command": "./deny.sh"}]
+    assert cb.plugin_dir_mode_enabled(off, config={}, session_hooks=cursor_hook) is True
+    assert cb.plugin_dir_mode_enabled(off, config={}, session_hooks=[]) is False
+
+
 def test_plugin_dir_mode_reads_user_config_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -119,16 +131,28 @@ class TestWriteCursorPlugin:
 
         Catches session hooks written to the shared project ``.cursor/hooks.json``,
         a user ``stop`` hook replacing Omnigent's usage recorder, another
-        harness's hook leaking in, or a stale wrapper surviving a relaunch.
+        harness's hook leaking in, a stale wrapper surviving a relaunch, or a
+        wrapper that is ever readable by others (renamed into place before 0o700).
         """
+        import omnigent.session_hooks as session_hooks
+
         del home
+        modes_at_rename: dict[str, int] = {}
+        real_replace = os.replace
+
+        def _replace(src: str, dst: str | Path) -> None:
+            modes_at_rename[Path(dst).name] = os.stat(src).st_mode & 0o777
+            real_replace(src, dst)
+
+        monkeypatch.setattr(cb.os, "replace", _replace)
         ws = tmp_path / "ws"
         (ws / ".cursor").mkdir(parents=True)
         project = b'{"hooks": {"preToolUse": [{"command": "./guard.sh"}]}}'
         (ws / ".cursor" / "hooks.json").write_bytes(project)
         bridge = tmp_path / "cb" / "bridge"
-        monkeypatch.setenv(
-            "OMNIGENT_SESSION_HOOKS",
+        monkeypatch.setattr(
+            session_hooks,
+            "_captured_hooks_json",
             json.dumps(
                 [
                     {"harness": "cursor", "event": "stop", "command": "./a.sh"},
@@ -158,8 +182,11 @@ class TestWriteCursorPlugin:
         assert "codex-only" not in json.dumps(hooks)
         assert (ws / ".cursor" / "hooks.json").read_bytes() == project
         assert [p.name for p in (ws / ".cursor").iterdir()] == ["hooks.json"]
+        for wrapper in ("session-hook-0.sh", "session-hook-1.sh"):
+            assert modes_at_rename[wrapper] == 0o700
+            assert (plugin_dir / "hooks" / wrapper).stat().st_mode & 0o777 == 0o700
 
-        monkeypatch.delenv("OMNIGENT_SESSION_HOOKS")
+        monkeypatch.setattr(session_hooks, "_captured_hooks_json", None)
         cb.write_cursor_plugin(bridge, workspace=ws)
         assert json.loads((plugin_dir / "hooks" / "hooks.json").read_text()) == (
             cb.build_hooks_config(bridge)

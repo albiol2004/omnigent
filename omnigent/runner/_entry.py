@@ -2252,7 +2252,10 @@ def main() -> None:
     :returns: None.
     """
     from omnigent.process_logging import configure_process_logging
+    from omnigent.session_hooks import capture_session_hooks
 
+    # Before any child starts: the hook commands then live only in this process.
+    capture_session_hooks()
     configure_process_logging("runner", force=True)
     _install_crash_logging()
     _maybe_prewarm_ambient_detection()

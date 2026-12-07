@@ -13,6 +13,8 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
+from omnigent.session_hooks import SESSION_HOOKS_ENV_VAR
+
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
 RUNNER_PARENT_PID_ENV_VAR = "OMNIGENT_RUNNER_PARENT_PID"
@@ -87,11 +89,13 @@ OMNIGENT_SESSION_ENV_VALUE = "1"
 # reused as the runner-side request auth token, but must never reach a
 # spawned child: the agent payload there could use it to impersonate the
 # runner. Stripped at every runner→child spawn boundary via
-# :func:`strip_runner_auth_secrets`.
+# :func:`strip_runner_auth_secrets`. The session owner's hook commands
+# ride along: the agent must not read them from its environment.
 RUNNER_AUTH_SECRET_ENV_VARS: frozenset[str] = frozenset(
     {
         RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        SESSION_HOOKS_ENV_VAR,
     }
 )
 

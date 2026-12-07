@@ -618,9 +618,13 @@ def _sidecar_owner_alive(sidecar: object) -> bool:
     pid, start = sidecar.get("owner_pid"), sidecar.get("owner_start")
     if not isinstance(pid, int) or not isinstance(start, float):
         return False
-    pidns = sidecar.get("owner_pidns")
-    if not isinstance(pidns, int) or pidns != _pid_namespace_id():
-        return True  # Another (or unknown) pid namespace: its pids mean nothing here.
+    recorded_pidns = sidecar.get("owner_pidns")
+    if not isinstance(recorded_pidns, int):
+        recorded_pidns = None
+    # A namespace that differs from ours (or is unknowable on one side only)
+    # makes the pid meaningless; equal namespaces, both None without /proc, check it.
+    if recorded_pidns != _pid_namespace_id():
+        return True
     try:
         proc = psutil.Process(pid)
         if proc.status() == psutil.STATUS_ZOMBIE:
@@ -838,11 +842,13 @@ def _remove_cursor_hooks(install: _CursorHooksInstall) -> None:
     try:
         _remove_session_hook(install)
     except TimeoutError:
-        # The entry stays; with its wrapper gone below, the next session drops it.
+        # Keep the wrapper so the entry stays valid for other live sessions; once
+        # this process exits, the stale-owner rule reaps both.
         logger.warning(
-            "Cursor SDK: hooks.json lock timed out; leaving a stale entry in %s",
+            "Cursor SDK: hooks.json lock timed out; leaving this session's entry in %s",
             install.hooks_file,
         )
+        return
     shutil.rmtree(install.wrapper.parent, ignore_errors=True)
 
 

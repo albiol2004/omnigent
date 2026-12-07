@@ -2043,6 +2043,69 @@ async def test_hooks_json_drops_crashed_session_entry(
         await crashed.close()
 
 
+async def test_hooks_json_drops_crashed_entry_without_proc(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """Without /proc (macOS) both pid namespaces are None; a crashed entry is still dropped."""
+    import subprocess
+
+    from omnigent.inner import cursor_executor
+
+    monkeypatch.setattr(cursor_executor, "_pid_namespace_id", lambda: None)
+    _install_fake_sdk(
+        monkeypatch,
+        [
+            {"messages": [_assistant("ok")], "result": "ok"},
+            {"messages": [_assistant("ok")], "result": "ok"},
+        ],
+    )
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    original = b'{"hooks": {"preToolUse": [{"command": "./guard.sh"}]}}'
+    hooks_file.write_bytes(original)
+
+    crashed = await _start_hooked_session(monkeypatch, tmp_path, "conv_crashed_mac")
+    crashed_wrapper = Path(_pre_tool_use_commands(tmp_path)[-1])
+    exited = subprocess.Popen([sys.executable, "-c", ""])
+    exited.wait()
+    sidecar_path = crashed_wrapper.with_name("hooks-baseline.json")
+    sidecar = json.loads(sidecar_path.read_text())
+    assert sidecar["owner_pidns"] is None
+    sidecar.update(owner_pid=exited.pid, owner_start=0.0)
+    sidecar_path.write_text(json.dumps(sidecar))
+
+    try:
+        second = await _start_hooked_session(monkeypatch, tmp_path, "conv_after_crash_mac")
+        assert crashed_wrapper.parent.exists() is False
+        assert str(crashed_wrapper) not in _pre_tool_use_commands(tmp_path)
+        await second.close()
+        assert hooks_file.read_bytes() == original
+    finally:
+        await crashed.close()
+
+
+async def test_hooks_json_lock_timeout_on_close_keeps_entry_and_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """A close that cannot take the lock keeps its wrapper, so its entry never dangles."""
+    from omnigent.inner import cursor_executor
+
+    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_lock_held")
+    wrapper = Path(_pre_tool_use_commands(tmp_path)[-1])
+
+    monkeypatch.setattr(cursor_executor, "_HOOKS_LOCK_TIMEOUT_S", 0.0)
+    with cursor_executor._workspace_hooks_lock(tmp_path, timeout=0):
+        await executor.close()
+
+    assert _pre_tool_use_commands(tmp_path) == [str(wrapper)]
+    assert wrapper.is_file()
+
+
 async def test_hooks_json_crafted_parent_path_is_a_repo_entry(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

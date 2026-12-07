@@ -13848,7 +13848,7 @@
     },
     "/v1/hosts/{host_id}/repo-remote": {
       "get": {
-        "description": "Read the repo's `remote.origin.url` with credentials and userinfo removed.\n\n**Returns:** `{repo_root, remote_url}`; `remote_url` is `null` without an origin.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
+        "description": "Read the repo's `remote.origin.url` with credentials and userinfo removed.\n\n**Returns:** `{repo_root, remote_url, remote_key}`; `remote_url` is `null` without an origin, `remote_key` is the canonical `host/path` or `null`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
         "operationId": "get_host_repo_remote_v1_hosts__host_id__repo_remote_get",
         "parameters": [
           {

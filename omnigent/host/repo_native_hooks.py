@@ -191,16 +191,19 @@ def _is_omnigent_cursor_hook(hook: dict[str, Any]) -> bool:
     """Whether a ``.cursor/hooks.json`` entry is one Omnigent writes for its sessions.
 
     Covers the Cursor SDK session wrappers, the cursor-native usage stop hook and
-    the plugin stop armer; the predicates are the writers' own.
+    the plugin stop armer. Each match is exact to the writer's output, so a repo
+    hook that merely mentions an Omnigent module is not marked managed.
     """
     from omnigent.harnesses.cursor_native.bridge import (
-        _is_omnigent_usage_hook,
+        is_owned_usage_hook_command,
         is_plugin_stop_armer,
     )
     from omnigent.inner.cursor_executor import _is_sdk_session_entry
 
     return (
-        _is_sdk_session_entry(hook) or _is_omnigent_usage_hook(hook) or is_plugin_stop_armer(hook)
+        _is_sdk_session_entry(hook)
+        or is_owned_usage_hook_command(hook.get("command"))
+        or is_plugin_stop_armer(hook)
     )
 
 
@@ -210,19 +213,24 @@ def _parse_hook_file(
     """Parse one file's hooks.
 
     :returns: ``(rows, skipped)``, or ``None`` for a ``config.toml`` with no hooks.
-    :raises ValueError: For undecodable text, bad JSON/TOML or a wrong shape.
+    :raises ValueError: For undecodable text, bad JSON/TOML, too-deep nesting or a
+        wrong shape.
     """
     text = data.decode("utf-8")
-    if name == "config.toml":
-        try:
-            config: object = tomllib.loads(text)
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"invalid TOML: {exc}") from exc
-    else:
-        try:
-            config = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON: {exc}") from exc
+    try:
+        if name == "config.toml":
+            try:
+                config: object = tomllib.loads(text)
+            except tomllib.TOMLDecodeError as exc:
+                raise ValueError(f"invalid TOML: {exc}") from exc
+        else:
+            try:
+                config = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON: {exc}") from exc
+    except (RecursionError, MemoryError) as exc:
+        # Both parsers recurse per nesting level; a committed file must not crash the read.
+        raise ValueError("nesting too deep") from exc
     if not isinstance(config, dict):
         raise ValueError("top level must be an object")
     if "hooks" not in config:

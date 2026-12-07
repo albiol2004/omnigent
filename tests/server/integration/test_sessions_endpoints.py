@@ -4168,6 +4168,51 @@ async def test_create_session_spec_launch_args_follow_harness_override(
     assert resp.json()["terminal_launch_args"] == expected_args
 
 
+@pytest.mark.parametrize(
+    ("permission_mode", "harness_override", "expected_args"),
+    [
+        ("default", "codex-native", None),
+        ("plan", "cursor-native", None),
+        ("auto", "cursor-native", ["--auto-review"]),
+    ],
+)
+async def test_create_sub_agent_cross_family_override_adds_no_bypass(
+    client: httpx.AsyncClient,
+    permission_mode: str,
+    harness_override: str,
+    expected_args: list[str] | None,
+) -> None:
+    """
+    A cross-family override translates only the worker spec's explicit opt-ins.
+
+    Without this, a restrictive claude-native worker overridden to codex-native
+    or cursor-native inherits that harness's headless full-bypass default.
+    """
+    agent = await create_test_agent(
+        client,
+        sub_agents=[
+            {
+                "name": "worker",
+                "executor": {
+                    "config": {"harness": "claude-native", "permission_mode": permission_mode}
+                },
+            }
+        ],
+    )
+    parent = await _create_session(client, agent["id"])
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "sub_agent_name": "worker",
+            "harness_override": harness_override,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["terminal_launch_args"] == expected_args
+
+
 async def test_create_session_body_launch_args_override_spec_yolo(
     client: httpx.AsyncClient,
 ) -> None:

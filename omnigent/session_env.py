@@ -78,7 +78,7 @@ def session_env_errors(env: Mapping[str, str]) -> list[tuple[str | None, str]]:
 
 
 def redact_env_in_errors(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Mask env values that validation errors echo back in ``input``.
+    """Mask env values and hook commands that validation errors echo back in ``input``.
 
     :param errors: ``ValidationError.errors()`` of a session-create body.
     :returns: The errors, with the same keys.
@@ -88,16 +88,22 @@ def redact_env_in_errors(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, 
         entry = dict(error)
         if "input" in entry:
             entry["input"] = (
-                "***" if "env" in entry.get("loc", ()) else _mask_env_keys(entry["input"])
+                "***"
+                if _SECRET_KEYS.intersection(entry.get("loc", ()))
+                else _mask_env_keys(entry["input"])
             )
         redacted.append(entry)
     return redacted
 
 
+# Create-body fields whose values are secrets: env values and hook commands.
+_SECRET_KEYS = frozenset({"env", "hooks"})
+
+
 def _mask_env_keys(value: Any) -> Any:
-    """Copy ``value`` with everything under an ``env`` key replaced."""
+    """Copy ``value`` with everything under an ``env`` or ``hooks`` key replaced."""
     if isinstance(value, dict):
-        return {k: "***" if k == "env" else _mask_env_keys(v) for k, v in value.items()}
+        return {k: "***" if k in _SECRET_KEYS else _mask_env_keys(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_mask_env_keys(item) for item in value]
     return value

@@ -825,6 +825,7 @@ class ConversationStore(ABC):
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
         session_env: dict[str, str] | None = None,
+        session_hooks: list[dict[str, object]] | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -839,6 +840,8 @@ class ConversationStore(ABC):
 
         :param session_env: Extra runner environment variables to persist (secrets;
             never returned by reads). ``None`` stores none.
+        :param session_hooks: Agent hooks to persist, as dicts (commands are
+            secrets; never returned by reads). ``None`` stores none.
         :param kind: Conversation type. ``"default"`` for
             user-initiated, ``"sub_agent"`` for sub-agent
             execution conversations.
@@ -904,6 +907,16 @@ class ConversationStore(ABC):
             ``conversation_id`` is already in use.
         """
         ...
+
+    def get_session_hooks(self, conversation_id: str) -> list[dict[str, object]]:
+        """
+        Read a session's agent hooks (secrets).
+
+        :param conversation_id: Session id.
+        :returns: The stored hooks; empty for stores that keep none.
+        """
+        del conversation_id
+        return []
 
     def get_session_env(self, conversation_id: str) -> dict[str, str]:
         """

@@ -27,11 +27,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, SupportsIndex, SupportsInt, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, SupportsInt, TypeVar, cast
 
 import click
 import httpx
@@ -280,6 +280,7 @@ from omnigent.runtime.websocket_metrics import (
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.session_env import usable_session_env
+from omnigent.session_hooks import SESSION_HOOKS_ENV_VAR, usable_session_hooks
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -1099,6 +1100,7 @@ def _build_runner_env(
     inference_config: dict[str, object] | None = None,
     session_env: Mapping[str, str] | None = None,
     launch_env: Mapping[str, str] | None = None,
+    session_hooks: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -1136,6 +1138,8 @@ def _build_runner_env(
         session only. They bypass the allowlist but not the runner wiring.
     :param launch_env: The session's stored extra variables, layered on first so
         the runner wiring always wins (reserved names are dropped as well).
+    :param session_hooks: The session's agent hooks, handed to the runner's
+        harness launchers as JSON in :data:`SESSION_HOOKS_ENV_VAR`.
     :returns: The runner subprocess environment.
     """
     extra_names = {
@@ -1178,6 +1182,10 @@ def _build_runner_env(
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    env.pop(SESSION_HOOKS_ENV_VAR, None)
+    hooks = usable_session_hooks(list(session_hooks or ()))
+    if hooks:
+        env[SESSION_HOOKS_ENV_VAR] = json.dumps(hooks)
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -2391,6 +2399,7 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
             launch_env=frame.session_env,
+            session_hooks=frame.session_hooks,
         )
         if self._chrome_profile_setup_json is not None:
             env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json

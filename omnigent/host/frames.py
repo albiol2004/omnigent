@@ -119,6 +119,8 @@ CAP_REPO_REQUESTS = "repo_requests"
 CAP_WORKTREE_SETUP = "worktree_setup"
 # The host applies ``HostLaunchRunnerFrame.session_env`` to the runner it spawns:
 CAP_SESSION_ENV = "session_env"
+# The host hands ``HostLaunchRunnerFrame.session_hooks`` to the runner it spawns:
+CAP_SESSION_HOOKS = "session_hooks"
 # The host answers ``host.run_archive_script`` (a session's archive script):
 CAP_ARCHIVE_SCRIPT = "archive_script"
 
@@ -143,6 +145,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_REPO_REQUESTS,
     CAP_WORKTREE_SETUP,
     CAP_SESSION_ENV,
+    CAP_SESSION_HOOKS,
     CAP_ARCHIVE_SCRIPT,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
@@ -510,6 +513,10 @@ class HostLaunchRunnerFrame:
     :param session_env: Extra environment variables for the runner, e.g.
         ``{"API_BASE": "http://localhost"}`` (secrets; never logged). The host
         drops names Omnigent reserves. ``None`` or empty adds none.
+    :param session_hooks: The session's agent hooks, e.g. ``[{"harness": "claude",
+        "event": "Stop", "matcher": None, "command": "./notify.sh", "timeout_s": 30}]``
+        (secrets; never logged). The runner's harness launcher appends those for
+        its harness after Omnigent's own. ``None`` or empty adds none.
     """
 
     request_id: str
@@ -524,6 +531,7 @@ class HostLaunchRunnerFrame:
     session_env_handoff_id: str | None = None
     recovery: bool = False
     session_env: dict[str, str] | None = field(default=None, repr=False)
+    session_hooks: list[dict[str, Any]] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -2226,6 +2234,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         if frame.session_env:
             payload["session_env"] = frame.session_env
+        if frame.session_hooks:
+            payload["session_hooks"] = frame.session_hooks
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -3702,6 +3712,11 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         and all(isinstance(k, str) and isinstance(v, str) for k, v in session_env.items())
     ):
         raise ValueError("session_env must be an object of strings or null")
+    session_hooks = msg.get("session_hooks")
+    if session_hooks is not None and not (
+        isinstance(session_hooks, list) and all(isinstance(hook, dict) for hook in session_hooks)
+    ):
+        raise ValueError("session_hooks must be a list of objects or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
@@ -3724,6 +3739,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         ),
         session_env_handoff_id=_optional_nullable_str(msg, "session_env_handoff_id"),
         session_env=session_env,
+        session_hooks=session_hooks,
     )
 
 

@@ -83,7 +83,7 @@ from omnigent.harness_plugins import (
     NativeCodingAgent,
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
-from omnigent.host.frames import CAP_SESSION_ENV, RUNNER_LOG_TAIL_HEADING
+from omnigent.host.frames import CAP_SESSION_ENV, CAP_SESSION_HOOKS, RUNNER_LOG_TAIL_HEADING
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.models.model_metadata import concrete_reported_model
@@ -348,6 +348,7 @@ from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
+from omnigent.session_hooks import UNSUPPORTED_HOST_MESSAGE as HOOKS_UNSUPPORTED_HOST_MESSAGE
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -7350,6 +7351,10 @@ async def _launch_runner_on_host_locked(
     if session_env and CAP_SESSION_ENV not in host_conn.hello.capabilities:
         # Launching anyway would silently run the session without its variables.
         raise OmnigentError(UNSUPPORTED_HOST_MESSAGE, code=ErrorCode.CONFLICT)
+    session_hooks = await asyncio.to_thread(conversation_store.get_session_hooks, conv.id)
+    if session_hooks and CAP_SESSION_HOOKS not in host_conn.hello.capabilities:
+        # Same: the harness would run without the session's hooks.
+        raise OmnigentError(HOOKS_UNSUPPORTED_HOST_MESSAGE, code=ErrorCode.CONFLICT)
 
     await host_registry.admit_launch(host_conn, conv.id)
     if recovery is not None and (
@@ -7472,6 +7477,7 @@ async def _launch_runner_on_host_locked(
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                 recovery=recovery is not None,
                 session_env=session_env or None,
+                session_hooks=session_hooks or None,
             )
         )
         if recovery is not None and (

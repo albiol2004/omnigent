@@ -112,6 +112,60 @@ class TestWriteCursorPlugin:
         assert cb.is_owned_usage_hook_command(hooks["hooks"]["stop"][0]["command"])
         assert (bridge / "bridge.json").is_file()  # relay token for serve-mcp
 
+    def test_session_hooks_join_the_plugin_hooks_after_omnigent_not_the_project_file(
+        self, tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The session owner's Cursor hooks go in this session's plugin, after the usage hook.
+
+        Catches session hooks written to the shared project ``.cursor/hooks.json``,
+        a user ``stop`` hook replacing Omnigent's usage recorder, another
+        harness's hook leaking in, or a stale wrapper surviving a relaunch.
+        """
+        del home
+        ws = tmp_path / "ws"
+        (ws / ".cursor").mkdir(parents=True)
+        project = b'{"hooks": {"preToolUse": [{"command": "./guard.sh"}]}}'
+        (ws / ".cursor" / "hooks.json").write_bytes(project)
+        bridge = tmp_path / "cb" / "bridge"
+        monkeypatch.setenv(
+            "OMNIGENT_SESSION_HOOKS",
+            json.dumps(
+                [
+                    {"harness": "cursor", "event": "stop", "command": "./a.sh"},
+                    {
+                        "harness": "cursor",
+                        "event": "preToolUse",
+                        "matcher": "Shell",
+                        "command": "./b.sh",
+                        "timeout_s": 5,
+                    },
+                    {"harness": "codex", "event": "Stop", "command": "./codex-only.sh"},
+                ]
+            ),
+        )
+
+        plugin_dir = cb.write_cursor_plugin(bridge, workspace=ws)
+
+        hooks = json.loads((plugin_dir / "hooks" / "hooks.json").read_text())["hooks"]
+        usage, user_stop = hooks["stop"]
+        omnigent_hooks = cb.build_hooks_config(bridge)["hooks"]
+        assert isinstance(omnigent_hooks, dict)
+        assert usage == omnigent_hooks["stop"][0]
+        assert Path(user_stop["command"]).read_text() == "#!/bin/sh\n./a.sh\n"
+        [pre] = hooks["preToolUse"]
+        assert (pre["matcher"], pre["timeout"]) == ("Shell", 5)
+        assert Path(pre["command"]).parent == plugin_dir / "hooks"
+        assert "codex-only" not in json.dumps(hooks)
+        assert (ws / ".cursor" / "hooks.json").read_bytes() == project
+        assert [p.name for p in (ws / ".cursor").iterdir()] == ["hooks.json"]
+
+        monkeypatch.delenv("OMNIGENT_SESSION_HOOKS")
+        cb.write_cursor_plugin(bridge, workspace=ws)
+        assert json.loads((plugin_dir / "hooks" / "hooks.json").read_text()) == (
+            cb.build_hooks_config(bridge)
+        )
+        assert sorted(p.name for p in (plugin_dir / "hooks").iterdir()) == ["hooks.json"]
+
     def test_does_not_touch_the_workspace(self, tmp_path: Path, home: Path) -> None:
         del home
         ws = tmp_path / "ws"

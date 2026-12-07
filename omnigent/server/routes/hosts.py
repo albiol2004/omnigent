@@ -49,6 +49,7 @@ from omnigent.host.frames import (
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
     CAP_SESSION_ENV,
+    CAP_SESSION_HOOKS,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
@@ -112,6 +113,7 @@ from omnigent.server.schemas import (
     WorktreeNotFoundResponse,
 )
 from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
+from omnigent.session_hooks import UNSUPPORTED_HOST_MESSAGE as HOOKS_UNSUPPORTED_HOST_MESSAGE
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -1428,6 +1430,11 @@ def create_hosts_router(
         if session_env and CAP_SESSION_ENV not in conn.hello.capabilities:
             # Refused before any binding changes, so there is nothing to roll back.
             raise HTTPException(status_code=409, detail=UNSUPPORTED_HOST_MESSAGE)
+        session_hooks = await asyncio.to_thread(
+            conversation_store.get_session_hooks, body.session_id
+        )
+        if session_hooks and CAP_SESSION_HOOKS not in conn.hello.capabilities:
+            raise HTTPException(status_code=409, detail=HOOKS_UNSUPPORTED_HOST_MESSAGE)
 
         async def _rollback_failed_launch() -> None:
             """Clear state created by a failed runner launch."""
@@ -1713,6 +1720,7 @@ def create_hosts_router(
                 ),
                 session_env_handoff_id=body.session_env_handoff_id,
                 session_env=session_env or None,
+                session_hooks=session_hooks or None,
             )
         )
         try:

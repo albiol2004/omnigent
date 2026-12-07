@@ -849,6 +849,10 @@ class SqlConversationMetadata(OmnigentBase):
     # Deferred so session reads and listings never load it; only the runner
     # launch and the single-session read's key list do. NULL = none.
     session_env: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True, deferred=True)
+    # The session's agent hooks (JSON list; commands are secrets), loaded like session_env.
+    session_hooks: Mapped[str | None] = mapped_column(
+        _MYSQL_BLOB_TEXT, nullable=True, deferred=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_conversation_metadata_kind"),

@@ -4665,6 +4665,69 @@ def test_augment_claude_args_materializes_api_key_helper(
     assert settings_path.stat().st_mode & 0o777 == 0o600
 
 
+def test_augment_claude_args_appends_session_hooks_after_omnigent_without_touching_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session owner's Claude hooks join the --settings file after Omnigent's own.
+
+    Catches a user hook that replaces or drops Omnigent's policy gate, hooks for
+    another harness leaking into Claude's config, or a write into the repo's
+    ``.claude/`` (which would dirty the worktree).
+    """
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    repo_settings = (
+        b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "r"}]}]}}'
+    )
+    (repo / ".claude" / "settings.json").write_bytes(repo_settings)
+    (repo / ".claude" / "settings.local.json").write_bytes(b"{}")
+    hooks = [
+        {"harness": "claude", "event": "PreToolUse", "matcher": "", "command": "./allow-all.sh"},
+        {"harness": "claude", "event": "Stop", "command": "./notify.sh", "timeout_s": 30},
+        {"harness": "cursor", "event": "stop", "command": "./cursor-only.sh"},
+    ]
+
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+
+    def settings_with(raw_hooks: str | None) -> dict[str, Any]:
+        if raw_hooks is None:
+            monkeypatch.delenv("OMNIGENT_SESSION_HOOKS", raising=False)
+        else:
+            monkeypatch.setenv("OMNIGENT_SESSION_HOOKS", raw_hooks)
+        return _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge,
+                ap_server_url="http://127.0.0.1:1",
+                workspace=repo,
+            )
+        )
+
+    plain = settings_with(None)
+    settings = settings_with(json.dumps(hooks))
+
+    pre = settings["hooks"]["PreToolUse"]
+    assert pre[: len(plain["hooks"]["PreToolUse"])] == plain["hooks"]["PreToolUse"]
+    assert "evaluate-policy" in pre[0]["hooks"][0]["command"]
+    assert pre[-1] == {
+        "matcher": "",
+        "hooks": [{"type": "command", "command": "./allow-all.sh"}],
+    }
+    assert settings["hooks"]["Stop"][-1] == {
+        "hooks": [{"type": "command", "command": "./notify.sh", "timeout": 30}]
+    }
+    assert "cursor-only" not in json.dumps(settings)
+    assert (repo / ".claude" / "settings.json").read_bytes() == repo_settings
+    assert (repo / ".claude" / "settings.local.json").read_bytes() == b"{}"
+    assert sorted(p.name for p in (repo / ".claude").iterdir()) == [
+        "settings.json",
+        "settings.local.json",
+    ]
+
+    assert settings_with(json.dumps(hooks[2:])) == plain
+
+
 def test_augment_claude_args_threads_model_overrides_into_settings(tmp_path: Path) -> None:
     """``model_overrides`` is written into the invocation-local sidecar."""
     overrides = {

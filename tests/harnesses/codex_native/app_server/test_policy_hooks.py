@@ -161,6 +161,60 @@ def test_write_codex_policy_hooks_file_merges_router_hooks(tmp_path: Path) -> No
     assert hooks["Stop"][0]["hooks"][0]["command"] == "echo bye"
 
 
+def test_write_codex_policy_hooks_file_appends_session_hooks_in_the_private_home(
+    tmp_path: Path,
+) -> None:
+    """The session owner's Codex hooks are one more payload after Omnigent's, never in the repo.
+
+    Catches a user hook that displaces the policy gate, a Claude/Cursor hook
+    leaking into Codex's file, or a write into the repo's ``.codex/``.
+    """
+    from omnigent.harnesses.codex_native.app_server import _write_codex_policy_hooks_file
+    from omnigent.session_hooks import runner_session_hooks
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    repo_codex = tmp_path / "repo" / ".codex"
+    repo_codex.mkdir(parents=True)
+    repo_hooks = b'{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "r"}]}]}}'
+    (repo_codex / "hooks.json").write_bytes(repo_hooks)
+    env = {
+        "OMNIGENT_SESSION_HOOKS": json.dumps(
+            [
+                {
+                    "harness": "codex",
+                    "event": "PreToolUse",
+                    "matcher": "^Bash$",
+                    "command": "./guard.sh",
+                    "timeout_s": 20,
+                },
+                {"harness": "claude", "event": "Stop", "command": "./claude-only.sh"},
+            ]
+        )
+    }
+
+    _write_codex_policy_hooks_file(codex_home, bridge_dir, sys.executable)
+    plain = json.loads((codex_home / "hooks.json").read_text())["hooks"]
+    _write_codex_policy_hooks_file(
+        codex_home, bridge_dir, sys.executable, session_hooks=runner_session_hooks("codex", env)
+    )
+    hooks = json.loads((codex_home / "hooks.json").read_text())["hooks"]
+
+    assert hooks["PreToolUse"][:-1] == plain["PreToolUse"]
+    assert hooks["PreToolUse"][-1] == {
+        "matcher": "^Bash$",
+        "hooks": [{"type": "command", "command": "./guard.sh", "timeout": 20}],
+    }
+    assert {k: v for k, v in hooks.items() if k != "PreToolUse"} == {
+        k: v for k, v in plain.items() if k != "PreToolUse"
+    }
+    assert "claude-only" not in json.dumps(hooks)
+    assert (repo_codex / "hooks.json").read_bytes() == repo_hooks
+    assert [p.name for p in repo_codex.iterdir()] == ["hooks.json"]
+
+
 def test_user_prompt_submit_carries_the_route_turn_hook(tmp_path: Path) -> None:
     """First-message routing rides the UserPromptSubmit entry codex trusts.
 

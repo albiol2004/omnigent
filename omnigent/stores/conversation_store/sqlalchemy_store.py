@@ -1406,6 +1406,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
         session_env: dict[str, str] | None = None,
+        session_hooks: list[dict[str, object]] | None = None,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1480,6 +1481,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             json.dumps(inference_snapshot) if inference_snapshot is not None else None
         )
         encoded_session_env = json.dumps(session_env) if session_env else None
+        encoded_session_hooks = json.dumps(session_hooks) if session_hooks else None
         encoded_overrides = _encode_session_overrides(
             {
                 "reasoning_effort": reasoning_effort,
@@ -1619,6 +1621,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     terminal_launch_args=encoded_terminal_launch_args,
                     inference_snapshot=encoded_inference_snapshot,
                     session_env=encoded_session_env,
+                    session_hooks=encoded_session_hooks,
                     project_id=project_id,
                     side_chat_parent_id=side_chat_parent_id,
                 )
@@ -1662,6 +1665,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     f"conversation id {conversation_id!r} already exists"
                 ) from exc
             raise
+
+    def get_session_hooks(self, conversation_id: str) -> list[dict[str, object]]:
+        """
+        Read a session's agent hooks.
+
+        Kept off :class:`Conversation` so the commands never reach a response.
+
+        :param conversation_id: Session id.
+        :returns: The stored hooks, empty when none were set.
+        """
+        with self._session("get_session_hooks") as session:
+            raw = session.execute(
+                select(SqlConversationMetadata.session_hooks).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            ).scalar_one_or_none()
+        return json.loads(raw) if raw else []
 
     def get_session_env(self, conversation_id: str) -> dict[str, str]:
         """

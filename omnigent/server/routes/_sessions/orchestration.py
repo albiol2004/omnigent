@@ -13876,6 +13876,44 @@ def _reject_invalid_session_setup_options(body: SessionCreateInput) -> None:
         )
 
 
+def _reject_session_hooks_request(body: SessionCreateInput, request: Request) -> None:
+    """
+    Validate ``hooks`` and refuse them from anyone but the session owner directly.
+
+    Agents create sessions through the runner (child sessions, or independent ones
+    with the orchestration-source header) and the runner's client carries its
+    tunnel token; none of them may attach hook commands to a session.
+
+    :param body: Validated create request.
+    :param request: The create request, for its headers.
+    :raises OmnigentError: ``FORBIDDEN`` (403) for an agent or runner caller;
+        ``INVALID_INPUT`` (400) naming the first invalid hook.
+    """
+    if not body.hooks:
+        return
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.session_hooks import session_hook_errors
+
+    if (
+        body.parent_session_id is not None
+        or ORCHESTRATION_SOURCE_HEADER in request.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+    ):
+        raise OmnigentError(
+            "Only the session owner can set agent hooks; agents and runners cannot.",
+            code=ErrorCode.FORBIDDEN,
+        )
+    problems: list[str] = []
+    if body.host_id is None:
+        problems.append("hooks require host_id")
+    problems.extend(
+        f"hooks[{index}]: {message}" if index is not None else message
+        for index, message in session_hook_errors([hook.model_dump() for hook in body.hooks])
+    )
+    if problems:
+        raise OmnigentError("; ".join(problems), code=ErrorCode.INVALID_INPUT)
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -14099,6 +14137,7 @@ async def _create_session_from_existing_agent(
     )
     assert body.agent_id is not None
     _reject_invalid_session_setup_options(body)
+    _reject_session_hooks_request(body, request)
 
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
@@ -14528,6 +14567,19 @@ async def _create_session_from_existing_agent(
             raise OmnigentError(
                 "This host is too old to apply session environment variables. Update "
                 "omnigent on the host and reconnect it, or create the session without env.",
+                code=ErrorCode.CONFLICT,
+            )
+
+    if body.hooks and body.host_id is not None:
+        from omnigent.host.frames import CAP_SESSION_HOOKS
+
+        _hooks_registry: HostRegistry | None = getattr(request.app.state, "host_registry", None)
+        if _hooks_registry is not None and not _hooks_registry.host_may_support(
+            body.host_id, CAP_SESSION_HOOKS
+        ):
+            raise OmnigentError(
+                "This host is too old to apply agent hooks. Update omnigent on the host "
+                "and reconnect it, or create the session without hooks.",
                 code=ErrorCode.CONFLICT,
             )
 
@@ -15031,6 +15083,7 @@ async def _create_session_from_existing_agent(
                 subagent_routing_override=subagent_routing_override,
                 harness_override=harness_override,
                 session_env=body.env or None,
+                session_hooks=[hook.model_dump() for hook in body.hooks] if body.hooks else None,
                 **snapshot_kwargs,
             )
             persisted = conv
@@ -15350,6 +15403,8 @@ async def _create_session_from_existing_agent(
     )
     if body.env:
         response.env_keys = sorted(body.env)
+    if body.hooks:
+        response.hook_count = len(body.hooks)
     if worktree_setup_report is not None:
         response.worktree_setup = WorktreeSetupReport.model_validate(worktree_setup_report)
     return response, conv, body

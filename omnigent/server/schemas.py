@@ -1628,6 +1628,38 @@ class SessionStartupInput(SessionEventInput):
         return self
 
 
+class SessionHook(BaseModel):
+    """
+    One agent hook a session's owner adds for the session's harness.
+
+    Appended after Omnigent's own hooks in the session's private hook config
+    (Claude Code ``--settings`` file, Codex private ``CODEX_HOME/hooks.json``,
+    Cursor per-session plugin or SDK hooks entry); it never replaces them and
+    the repository's own hook files are never written. Hooks for a harness
+    other than the session's are accepted and ignored.
+
+    :param harness: Harness the hook is for: ``"claude"``, ``"codex"`` or
+        ``"cursor"``.
+    :param event: The CLI's hook event name: PascalCase for Claude Code and
+        Codex (e.g. ``"PreToolUse"``, ``"Stop"``), camelCase for Cursor (e.g.
+        ``"preToolUse"``, ``"beforeShellExecution"``). Unknown names are
+        refused with 400.
+    :param matcher: Optional tool matcher (a regex), e.g. ``"Bash|Edit"``.
+        ``None`` matches every tool.
+    :param command: Shell command the CLI runs with the hook payload on stdin,
+        e.g. ``"./scripts/guard.sh"``; it runs in the session's environment.
+        At most 8 KiB.
+    :param timeout_s: Seconds the CLI lets the command run, 1 to 600;
+        ``None`` keeps the CLI default.
+    """
+
+    harness: Literal["claude", "codex", "cursor"]
+    event: str
+    matcher: str | None = None
+    command: str
+    timeout_s: int | None = None
+
+
 class SessionGitOptions(BaseModel):
     """
     Git worktree options for ``POST /v1/sessions``.
@@ -1898,6 +1930,13 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         timeout fails the create (400), removes the new worktree, and returns
         the exit code and the output tail. Max 64 KiB.
     :param setup_timeout_s: Seconds ``setup`` may run, 1 to 1800; default 300.
+    :param hooks: Agent hooks for this session's harness (see
+        :class:`SessionHook`), applied on every (re)start of the runner after
+        Omnigent's own hooks. At most 100 hooks, 8 KiB per command, 63 KiB
+        JSON-encoded in total; an unknown event for a harness is refused with
+        400. Only the session owner may set them, directly: a request from an
+        agent tool, a runner or a child-session create is refused with 403.
+        Stored but never returned or logged; reads expose only the count.
     """
 
     # The project-config merge re-validates a dump, which is keyed by field name (``copy_files``).
@@ -1944,6 +1983,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     copy_files: list[str] = Field(default_factory=list, validation_alias="copy")
     setup: str | None = None
     setup_timeout_s: int | None = None
+    hooks: list[SessionHook] | None = None
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2849,6 +2889,8 @@ class SessionResponse(BaseModel):
     event_cursor: str | None = None
     # Names (never values) of the session's extra runner env vars; set on create.
     env_keys: list[str] | None = None
+    # How many agent hooks the session was created with (never their commands); create only.
+    hook_count: int | None = None
     # What the host copied and ran for a new worktree; set on create only.
     worktree_setup: WorktreeSetupReport | None = None
 

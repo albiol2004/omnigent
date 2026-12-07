@@ -56,7 +56,6 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
-    Sequence,
 )
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -517,7 +516,9 @@ _HOOK_WRAPPER_NAME = "omnigent-hook.sh"
 _HOOKS_BASELINE_NAME = "hooks-baseline.json"
 #: Per-workspace lock files serialising the hooks.json read-modify-write.
 _HOOKS_LOCKS_SUBDIR = "locks"
-#: The session owner's own hooks: one ``/bin/sh`` wrapper each, next to the policy wrapper.
+#: Owner-hook wrappers older runners wrote beside the policy wrapper. Only
+#: recognised so a crashed old session's entries are still reaped; owner hooks
+#: are never merged into the shared hooks.json (the server refuses them).
 _SESSION_HOOK_NAME_RE = re.compile(r"session-hook-[0-9]{1,3}\.sh")
 #: Wrapper dirs are ``uuid4().hex``; anything else under the root is not one.
 _WRAPPER_DIR_NAME_RE = re.compile(r"[0-9a-f]{32}")
@@ -668,7 +669,7 @@ def _is_sdk_policy_hook(entry: object) -> bool:
 
 
 def _is_sdk_session_entry(entry: object) -> bool:
-    """Whether a hooks.json entry is any SDK session's wrapper: policy or session-owner hook.
+    """Whether a hooks.json entry is any SDK session's wrapper: policy or a legacy owner hook.
 
     Same normalised ``<sdk-hooks root>/<uuid hex>/<file>`` rule as
     :func:`_is_sdk_policy_hook`; a repo entry never qualifies.
@@ -770,13 +771,15 @@ def _write_cursor_hooks(
     root, never in the worktree. The repo's own hooks and other sessions'
     entries are kept.
 
+    Only Omnigent's policy entry is merged. The workspace hooks.json is shared
+    by every Cursor process there (other sessions, the user's own Cursor), and
+    the SDK has no per-process hooks route, so the session owner's own Cursor
+    hooks are never written here: the server refuses them for this harness.
+
     :param cwd: Workspace root directory.
     :param hook_script_path: Absolute path to ``cursor_policy_hook.py``.
     :param server_url: Omnigent server URL, e.g. ``"http://127.0.0.1:6767"``.
     :param session_id: Conversation / session ID for policy evaluation.
-    The session owner's Cursor hooks (from the runner environment) are merged
-    after the policy entry, each as a wrapper in the same private dir, and
-    leave with it.
     :returns: The install record for :func:`_remove_cursor_hooks`, or ``None``
         when the project hooks file is the user's ``~/.cursor/hooks.json``
         (a session hook there would gate every Cursor session on the machine).
@@ -789,7 +792,6 @@ def _write_cursor_hooks(
         shared_hooks_scope_reason,
     )
     from omnigent.native.native_policy_hook import policy_hook_wrapper_script
-    from omnigent.session_hooks import hook_wrapper_script, runner_session_hooks
 
     workspace = Path(cwd)
     reason = shared_hooks_scope_reason(workspace)
@@ -806,20 +808,9 @@ def _write_cursor_hooks(
     wrapper = private_dir / _HOOK_WRAPPER_NAME
     wrapper.write_text(policy_hook_wrapper_script(server_url, session_id, hook_script_path))
     wrapper.chmod(0o700)
-    session_entries: list[tuple[str, _JsonObject]] = []
-    for index, hook in enumerate(runner_session_hooks("cursor")):
-        hook_wrapper = private_dir / f"session-hook-{index}.sh"
-        hook_wrapper.write_text(hook_wrapper_script(hook["command"]))
-        hook_wrapper.chmod(0o700)
-        entry: _JsonObject = {"command": str(hook_wrapper)}
-        if hook["matcher"] is not None:
-            entry["matcher"] = hook["matcher"]
-        if hook["timeout_s"] is not None:
-            entry["timeout"] = hook["timeout_s"]
-        session_entries.append((hook["event"], entry))
 
     try:
-        return _merge_session_hook(workspace / ".cursor", wrapper, session_entries)
+        return _merge_session_hook(workspace / ".cursor", wrapper)
     except TimeoutError:
         shutil.rmtree(private_dir, ignore_errors=True)
         logger.warning(
@@ -832,15 +823,10 @@ def _write_cursor_hooks(
         raise
 
 
-def _merge_session_hook(
-    cursor_dir: Path,
-    wrapper: Path,
-    session_entries: Sequence[tuple[str, _JsonObject]] = (),
-) -> _CursorHooksInstall:
-    """Merge *wrapper*'s ``preToolUse`` entry into ``<cursor_dir>/hooks.json`` atomically.
+def _merge_session_hook(cursor_dir: Path, wrapper: Path) -> _CursorHooksInstall:
+    """Merge *wrapper*'s ``preToolUse`` policy entry into ``<cursor_dir>/hooks.json`` atomically.
 
-    *session_entries* (``(event, entry)`` pairs, wrappers in *wrapper*'s dir) are
-    appended after it; the repo's and other sessions' entries are kept.
+    The repo's and other sessions' entries are kept; nothing else is added.
     """
     import base64
 
@@ -889,12 +875,6 @@ def _merge_session_hook(
             *current,
             {"command": str(wrapper), "timeout": _HOOK_APPROVAL_TIMEOUT_S},
         ]
-        for event, entry in session_entries:
-            existing_entries = hooks.get(event)
-            hooks[event] = [
-                *(existing_entries if isinstance(existing_entries, list) else []),
-                entry,
-            ]
         _write_json_atomic(hooks_file, config)
     return _CursorHooksInstall(hooks_file, wrapper, baseline, created_cursor_dir)
 
@@ -1256,7 +1236,8 @@ class CursorExecutor(Executor):
         loop = asyncio.get_running_loop()
         cwd = os.path.abspath(self._cwd or os.getcwd())
         # Before the bridge spawns: it, Cursor's tools and every hook inherit
-        # this process's env, which must not carry the session's hook commands.
+        # this process's env, which must not carry the session's hook commands
+        # (an older runner may still forward them; they are never applied here).
         from omnigent.session_hooks import capture_session_hooks
 
         capture_session_hooks()

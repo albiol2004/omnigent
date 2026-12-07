@@ -1278,31 +1278,38 @@ async def test_old_host_refuses_hooks(
     assert cap.launches == []
 
 
+@pytest.mark.parametrize("sdk_harness", ["codex", "cursor"])
 async def test_hooks_for_the_agents_own_family_on_a_harness_that_skips_them_are_a_400(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,
+    sdk_harness: str,
 ) -> None:
-    """Codex hooks on the Codex SDK are refused; other families' hooks are still ignored.
+    """Own-family hooks on the Codex or Cursor SDK are refused; other families' are ignored.
 
-    Catches a guard hook answered 2xx but never run (fail-open), and the
-    opposite: a per-repo hook list refused because it also names other CLIs.
+    Catches a guard hook answered 2xx but never run (fail-open), Cursor SDK
+    hooks accepted and then merged into the workspace's shared hooks.json
+    (every Cursor process there would run them), the limits route advertising
+    such a harness as applying hooks (Smart Routing would count them applied),
+    and the opposite: a per-repo hook list refused because it names other CLIs.
     """
     cap = register_worktree_host()
     agent = await create_test_agent(
         client,
-        name="hooks-codex-sdk-agent",
-        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        name=f"hooks-{sdk_harness}-sdk-agent",
+        executor={"type": "omnigent", "config": {"harness": sdk_harness}},
     )
     body = {"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _SOURCE_REPO}
 
     refused = await client.post("/v1/sessions", json={**body, "hooks": _HOOKS})
-    other_families = [hook for hook in _HOOKS if hook["harness"] != "codex"]
+    other_families = [hook for hook in _HOOKS if hook["harness"] != sdk_harness]
     accepted = await client.post("/v1/sessions", json={**body, "hooks": other_families})
+    limits = (await client.get("/v1/session-hooks/limits")).json()
 
     assert refused.status_code == 400, refused.text
     assert refused.json()["error"]["message"] == (
-        "hooks are not supported for this agent's harness (codex)"
+        f"hooks are not supported for this agent's harness ({sdk_harness})"
     )
+    assert sdk_harness not in limits["applying_harnesses"]
     assert "hunter3-hook-secret" not in refused.text
     assert accepted.status_code == 201, accepted.text
     assert accepted.json()["hook_count"] == 2

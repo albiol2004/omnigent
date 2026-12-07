@@ -36,14 +36,16 @@ HOOK_APPLYING_HARNESSES: Mapping[str, SessionHookHarness] = {
     "claude-native": "claude",
     "codex-native": "codex",
     "cursor-native": "cursor",
-    "cursor": "cursor",
 }
-#: Hook family of every harness that could run a family's hooks.
+#: Hook family of every harness that could run a family's hooks. The Cursor
+#: SDK has no per-process hooks route, only the workspace's shared hooks.json,
+#: which every Cursor process there reads, so it skips them like the other SDKs.
 _HOOK_FAMILY_BY_HARNESS: Mapping[str, SessionHookHarness] = {
     **HOOK_APPLYING_HARNESSES,
     "claude": "claude",
     "claude-sdk": "claude",
     "codex": "codex",
+    "cursor": "cursor",
 }
 
 # The hooks JSON this process took out of its environment (see capture_session_hooks).
@@ -257,8 +259,7 @@ def unapplied_hooks_harness(hooks: Sequence[Mapping[str, Any]], harness: str | N
 def capture_session_hooks(environ: MutableMapping[str, str] | None = None) -> None:
     """Move the hooks out of the process environment into this process's memory.
 
-    Called at runner start (and by the Cursor SDK harness before it spawns
-    anything), so nothing the process starts later inherits the commands. A
+    Called at runner start, so nothing the process starts later inherits the commands. A
     relaunch in the same process still applies them from memory.
 
     :param environ: Environment to take them from; ``None`` uses :data:`os.environ`.
@@ -267,19 +268,6 @@ def capture_session_hooks(environ: MutableMapping[str, str] | None = None) -> No
     raw = (os.environ if environ is None else environ).pop(SESSION_HOOKS_ENV_VAR, None)
     if raw is not None:
         _captured_hooks_json = raw
-
-
-def session_hooks_spawn_env(harness: str) -> dict[str, str]:
-    """The hooks to hand a harness subprocess explicitly (runner env secrets are stripped).
-
-    :param harness: The subprocess's canonical harness, e.g. ``"cursor"``.
-    :returns: ``{SESSION_HOOKS_ENV_VAR: <json>}`` with that harness family's
-        hooks when it applies them in-process (Cursor SDK), else ``{}``.
-    """
-    if harness != "cursor":
-        return {}
-    hooks = runner_session_hooks("cursor")
-    return {SESSION_HOOKS_ENV_VAR: json.dumps(hooks)} if hooks else {}
 
 
 def runner_session_hooks(

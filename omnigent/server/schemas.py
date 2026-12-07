@@ -1635,11 +1635,13 @@ class SessionHook(BaseModel):
     Appended after Omnigent's own hooks in the session's private hook config
     (Claude Code ``--settings`` file, Codex private ``CODEX_HOME/hooks.json``,
     Cursor per-session ``--plugin-dir`` plugin, which a Cursor native session
-    with hooks always uses, or the Cursor SDK hooks entry); it never replaces
-    them and the repository's own hook files are never written. Hooks for a
-    harness other than the session's are accepted and ignored; hooks for the
-    session's own family on a harness that cannot apply them (Claude SDK,
-    Codex SDK) are refused with 400.
+    with hooks always uses); it never replaces them and the repository's own
+    hook files are never written. Hooks for a harness other than the session's
+    are accepted and ignored; hooks for the session's own family on a harness
+    that cannot apply them (Claude SDK, Codex SDK, Cursor SDK) are refused
+    with 400. The Cursor SDK only reads the workspace's shared
+    ``.cursor/hooks.json``, which every Cursor process there runs, so it has
+    no private place for them.
 
     Limits:
 
@@ -1656,7 +1658,7 @@ class SessionHook(BaseModel):
       hooks too.
     - With harness ``auto`` (Smart Routing), hooks apply only when a turn lands
       on a harness that applies them (Claude native, Codex native, Cursor
-      native, Cursor SDK); otherwise they are skipped.
+      native); otherwise they are skipped.
 
     :param harness: Harness the hook is for: ``"claude"``, ``"codex"`` or
         ``"cursor"``.

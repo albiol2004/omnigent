@@ -1233,7 +1233,8 @@ class CursorExecutor(Executor):
         loop = asyncio.get_running_loop()
         cwd = os.path.abspath(self._cwd or os.getcwd())
         # Before the bridge spawns: it, Cursor's tools and every hook inherit
-        # this process's env, which must not carry the session's hook commands.
+        # this process's env, which must not carry the session's hook commands
+        # (an older runner may still forward them; they are never applied here).
         from omnigent.session_hooks import capture_session_hooks
 
         capture_session_hooks()

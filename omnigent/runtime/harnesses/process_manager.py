@@ -56,7 +56,6 @@ from omnigent.runtime.harnesses.paths import (
     HARNESS_TMP_PARENT_ENV_VAR,
     harness_tmp_parent,
 )
-from omnigent.session_hooks import session_hooks_spawn_env
 from omnigent.util.json_serialization import json_dumps_transport_safe
 
 _logger = logging.getLogger(__name__)
@@ -1374,9 +1373,6 @@ class HarnessProcessManager:
         # payload running in the harness can't impersonate the runner.
         # See ``_build_harness_spawn_env``.
         effective_env: dict[str, str] = _build_harness_spawn_env(env)
-        # The Cursor SDK applies the session's hooks in its own process; the
-        # strip above removed them like every runner secret.
-        effective_env.update(session_hooks_spawn_env(harness))
         # S1 (security): on Windows the harness IPC is a loopback-TCP listener
         # reachable by any local process, so mint a fresh per-spawn bearer token
         # as the access boundary the uid-isolated UDS provides on POSIX. This is

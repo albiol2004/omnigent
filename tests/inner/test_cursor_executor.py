@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1852,36 +1853,51 @@ async def test_run_turn_native_tool_auto_mode_skips_elicitation(
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def cursor_hooks_root(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: Any) -> Any:
+    """Point the cursor-native bridge root (home of the hook wrappers) outside the workspace."""
+    from omnigent.harnesses.cursor_native import bridge as cursor_native_bridge
+
+    root = tmp_path_factory.mktemp("rt") / "omnigent-test" / "cursor-native"
+    monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", root)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
+    return root
+
+
+async def _start_hooked_session(
+    monkeypatch: pytest.MonkeyPatch, workspace: Any, conversation_id: str
+) -> CursorExecutor:
+    monkeypatch.setattr("sys.argv", ["runner", "--conversation-id", conversation_id])
+    executor = CursorExecutor(api_key="crsr_x", cwd=str(workspace))
+    events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
+    assert events  # _ensure_session ran
+    return executor
+
+
+def _pre_tool_use_commands(workspace: Any) -> list[str]:
+    config = json.loads((workspace / ".cursor" / "hooks.json").read_text())
+    return [entry["command"] for entry in config["hooks"]["preToolUse"]]
+
+
 async def test_ensure_session_writes_hooks_json(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
+    cursor_hooks_root: Any,
 ) -> None:
-    """After _ensure_session, .cursor/hooks.json exists in the workspace with the
-    correct preToolUse config pointing at the hook script."""
-    sdk_state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
-    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
-    monkeypatch.setattr("sys.argv", ["runner", "--conversation-id", "conv_test123"])
-    cwd = str(tmp_path)
-    executor = CursorExecutor(api_key="crsr_x", cwd=cwd)
-    events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    assert events  # ensure _ensure_session ran
+    """The preToolUse hook's token-bearing wrapper lives outside the workspace.
 
-    # Assert BEFORE close (close cleans up the file).
-    hooks_file = tmp_path / ".cursor" / "hooks.json"
-    assert hooks_file.exists()
-    config = json.loads(hooks_file.read_text())
-    assert "hooks" in config
-    assert "preToolUse" in config["hooks"]
+    A wrapper inside the worktree could be committed by ``git add -A``.
+    """
+    sdk_state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_test123")
+
+    config = json.loads((tmp_path / ".cursor" / "hooks.json").read_text())
     hooks = config["hooks"]["preToolUse"]
     assert len(hooks) == 1
     assert hooks[0]["timeout"] == 86400
-    cmd = hooks[0]["command"]
-    # The command points to the wrapper shell script, not the Python hook directly.
-    assert "omnigent-hook.sh" in cmd
-
-    # Verify the wrapper script exists and contains the env vars + exec.
-    wrapper = tmp_path / ".cursor" / "omnigent-hook.sh"
-    assert wrapper.exists()
+    wrapper = Path(hooks[0]["command"])
+    assert wrapper.is_absolute()
+    assert not wrapper.is_relative_to(tmp_path)
     wrapper_text = wrapper.read_text()
     # Values are shlex-quoted (shell-safe URLs/ids need no quotes).
     assert "_OMNIGENT_SERVER_URL=http://127.0.0.1:6767" in wrapper_text
@@ -1889,8 +1905,13 @@ async def test_ensure_session_writes_hooks_json(
     assert "cursor_policy_hook.py" in wrapper_text
     # The wrapper bakes a one-shot auth + workspace-routing header...
     assert "_OMNIGENT_AUTH_HEADERS=" in wrapper_text
-    # ...so it must be owner-only (the baked token is never world-readable).
+    # ...so it must be owner-only, and no workspace file may carry it.
     assert wrapper.stat().st_mode & 0o777 == 0o700
+    assert not [
+        path
+        for path in tmp_path.rglob("*")
+        if path.is_file() and "_OMNIGENT_AUTH_HEADERS" in path.read_text(errors="replace")
+    ]
 
     # auto_review=True must be passed so cursor's own TUI approval prompts
     # are bypassed in favour of the executor's native elicitation card.
@@ -1899,9 +1920,81 @@ async def test_ensure_session_writes_hooks_json(
     assert local_opts[0].auto_review is True
 
     await executor.close()
-    # Both files are cleaned up on close.
-    assert not hooks_file.exists()
     assert not wrapper.exists()
+
+
+async def test_hooks_json_merges_with_committed_repo_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """A committed hooks.json keeps its hooks during the session and is restored byte-for-byte.
+
+    Replacing it would disable the repo's own hooks; leaving a rewritten copy
+    shows a diff on a tracked file.
+    """
+    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    original = (
+        b'{"version": 1,\n "hooks": {"preToolUse": [{"command": "./guard.sh"}]},\n "x": 7}\n'
+    )
+    hooks_file.write_bytes(original)
+
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_merge")
+    config = json.loads(hooks_file.read_text())
+    assert config["x"] == 7
+    commands = _pre_tool_use_commands(tmp_path)
+    assert commands[0] == "./guard.sh"
+    assert len(commands) == 2
+    assert commands[1].endswith("omnigent-hook.sh")
+
+    await executor.close()
+    assert hooks_file.read_bytes() == original
+
+
+async def test_hooks_json_cleaned_up_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """Without a prior hooks file, close leaves neither hooks.json nor .cursor/ behind."""
+    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_cleanup")
+    assert (tmp_path / ".cursor" / "hooks.json").exists()
+
+    await executor.close()
+    assert not (tmp_path / ".cursor").exists()
+
+
+async def test_hooks_json_close_keeps_other_session_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """Two sessions share a workspace: closing one keeps the other's hook; the last restores."""
+    _install_fake_sdk(
+        monkeypatch,
+        [
+            {"messages": [_assistant("ok")], "result": "ok"},
+            {"messages": [_assistant("ok")], "result": "ok"},
+        ],
+    )
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    original = b'{"hooks": {"stop": [{"command": "./on-stop.sh"}]}}'
+    hooks_file.write_bytes(original)
+
+    first = await _start_hooked_session(monkeypatch, tmp_path, "conv_first")
+    second = await _start_hooked_session(monkeypatch, tmp_path, "conv_second")
+    second_command = _pre_tool_use_commands(tmp_path)[-1]
+
+    await first.close()
+    assert _pre_tool_use_commands(tmp_path) == [second_command]
+    assert Path(second_command).exists()
+
+    await second.close()
+    assert hooks_file.read_bytes() == original
 
 
 async def test_bridge_spawns_in_workspace_cwd(
@@ -1955,31 +2048,6 @@ async def test_hooks_json_not_written_without_server_url(
 
     hooks_file = tmp_path / ".cursor" / "hooks.json"
     assert not hooks_file.exists()
-
-
-async def test_hooks_json_cleaned_up_on_close(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
-    """hooks.json is removed when the session is closed."""
-    _install_fake_sdk(
-        monkeypatch,
-        [{"messages": [_assistant("ok")], "result": "ok"}],
-    )
-    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
-    monkeypatch.setattr("sys.argv", ["runner", "--conversation-id", "conv_cleanup"])
-    cwd = str(tmp_path)
-    executor = CursorExecutor(api_key="crsr_x", cwd=cwd)
-    _ = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-
-    hooks_file = tmp_path / ".cursor" / "hooks.json"
-    wrapper = tmp_path / ".cursor" / "omnigent-hook.sh"
-    assert hooks_file.exists()
-    assert wrapper.exists()
-
-    await executor.close()
-    assert not hooks_file.exists()
-    assert not wrapper.exists()
 
 
 # ---------------------------------------------------------------------------

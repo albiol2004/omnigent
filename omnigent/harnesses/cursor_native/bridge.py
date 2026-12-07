@@ -41,7 +41,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import logging
 import os
 import re
 import secrets
@@ -64,8 +63,6 @@ if TYPE_CHECKING:
     from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.inner.terminal import TerminalInstance
 
-
-_logger = logging.getLogger(__name__)
 
 #: Env var carrying the bridge dir into the harness executor process.
 BRIDGE_DIR_ENV_VAR = "HARNESS_CURSOR_NATIVE_BRIDGE_DIR"
@@ -632,14 +629,6 @@ def write_hooks_config(
     """
     if shared_hooks_scope_reason(workspace, home=home) is not None:
         return None
-    from omnigent.session_hooks import runner_session_hooks
-
-    if runner_session_hooks("cursor"):
-        # Per-session hooks never go in the shared, possibly committed project file.
-        _logger.warning(
-            "Cursor: this session's agent hooks apply only on the per-session plugin "
-            "route (OMNIGENT_CURSOR_PLUGIN_DIR=1 or cursor_native.plugin_dir); not applied"
-        )
     cursor_dir = workspace / ".cursor"
     cursor_dir.mkdir(parents=True, exist_ok=True)
     path = cursor_dir / _HOOKS_CONFIG_FILE
@@ -674,10 +663,13 @@ def write_hooks_config(
 def plugin_dir_mode_enabled(
     env: Mapping[str, str] | None = None,
     config: Mapping[str, object] | None = None,
+    session_hooks: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
     """Whether launches use the per-launch ``--plugin-dir`` config route.
 
     Off by default, which keeps the project ``.cursor/{hooks,mcp}.json`` route.
+    Always on for a session with Cursor agent hooks: they apply only there (the
+    shared project file never gets them), so a guard hook is never skipped.
     Read in the runner at every cursor launch. A non-empty
     ``OMNIGENT_CURSOR_PLUGIN_DIR`` decides (``1``/``true``/``yes``/``on`` enable,
     anything else, e.g. ``0``, disables); unset or empty falls back to the user
@@ -692,7 +684,13 @@ def plugin_dir_mode_enabled(
     :param env: Environment to read (default ``os.environ``).
     :param config: User config mapping (default: loaded from disk; a missing
         or unreadable file counts as unset).
+    :param session_hooks: The session's Cursor hooks; ``None`` reads the
+        runner's (:func:`omnigent.session_hooks.runner_session_hooks`).
     """
+    from omnigent.session_hooks import runner_session_hooks
+
+    if runner_session_hooks("cursor") if session_hooks is None else session_hooks:
+        return True
     value = (os.environ if env is None else env).get(PLUGIN_DIR_ENV_VAR, "").strip()
     if value:
         return value.casefold() in _TRUTHY_FLAG_VALUES
@@ -837,28 +835,14 @@ def check_plugin_route_launch(
             "session would get no Omnigent tools, no usage or turn-end hook, and "
             "completion receipts that never arrive. Remove that setting, or turn the "
             "plugin route off (unset OMNIGENT_CURSOR_PLUGIN_DIR on the host service, or "
-            "cursor_native.plugin_dir in config.yaml)."
+            "cursor_native.plugin_dir in config.yaml). A session with Cursor agent hooks "
+            "always uses the plugin route."
         )
     return plugin_dir_name_for_launch(args)
 
 
 def _write_json_atomic(path: Path, payload: _JsonObject) -> None:
-    # A per-writer tmp name: concurrent first launches in one workspace must not
-    # rename each other's half-written file.
-    try:
-        mode = path.stat().st_mode & 0o777
-    except OSError:
-        mode = 0o644
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    _write_bytes_atomic(path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode())
 
 
 def _write_bytes_atomic(path: Path, data: bytes, mode: int | None = None) -> None:
@@ -912,8 +896,7 @@ def _with_session_hooks(
     selected = runner_session_hooks("cursor") if session_hooks is None else session_hooks
     for index, hook in enumerate(selected):
         wrapper = hooks_dir / f"session-hook-{index}.sh"
-        _write_bytes_atomic(wrapper, hook_wrapper_script(str(hook["command"])).encode())
-        wrapper.chmod(0o700)
+        _write_bytes_atomic(wrapper, hook_wrapper_script(str(hook["command"])).encode(), 0o700)
         entry: _JsonObject = {"command": str(wrapper)}
         if hook.get("matcher") is not None:
             entry["matcher"] = hook["matcher"]

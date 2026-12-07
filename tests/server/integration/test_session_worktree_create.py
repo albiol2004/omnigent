@@ -1197,6 +1197,15 @@ async def test_create_without_new_fields_is_unchanged(
 
 
 _HOOK_SECRET = "./guard.sh --token hunter3-hook-secret"
+
+
+async def _create_hooks_agent(client: httpx.AsyncClient, name: str) -> dict[str, Any]:
+    """An agent whose harness is in none of the hook families, so every hook is accepted."""
+    return await create_test_agent(
+        client, name=name, executor={"type": "omnigent", "config": {"harness": "openai-agents"}}
+    )
+
+
 _HOOKS = [
     {"harness": "claude", "event": "PreToolUse", "matcher": "Bash", "command": _HOOK_SECRET},
     {"harness": "codex", "event": "Stop", "command": _HOOK_SECRET, "timeout_s": 30},
@@ -1218,7 +1227,7 @@ async def test_create_with_hooks_persists_hides_commands_and_reaches_every_launc
     in a create/GET/list response or a log line.
     """
     cap = register_worktree_host()
-    agent = await create_test_agent(client, name="hooks-agent")
+    agent = await _create_hooks_agent(client, "hooks-agent")
 
     resp = await client.post(
         "/v1/sessions",
@@ -1430,7 +1439,7 @@ async def test_old_host_refuses_hooks(
     """Hooks on a host that would drop them fail 409 at create and at relaunch."""
     old = [cap for cap in HOST_CAPABILITIES if cap != CAP_SESSION_HOOKS]
     register_worktree_host(capabilities=old)
-    agent = await create_test_agent(client, name="old-host-hooks-agent")
+    agent = await _create_hooks_agent(client, "old-host-hooks-agent")
     body = {
         "agent_id": agent["id"],
         "host_id": _HOST_ID,
@@ -1454,3 +1463,34 @@ async def test_old_host_refuses_hooks(
             conv, store, app.state.host_registry, app.state.host_registry.get(_HOST_ID)
         )
     assert cap.launches == []
+
+
+async def test_hooks_for_the_agents_own_family_on_a_harness_that_skips_them_are_a_400(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """Codex hooks on the Codex SDK are refused; other families' hooks are still ignored.
+
+    Catches a guard hook answered 2xx but never run (fail-open), and the
+    opposite: a per-repo hook list refused because it also names other CLIs.
+    """
+    cap = register_worktree_host()
+    agent = await create_test_agent(
+        client,
+        name="hooks-codex-sdk-agent",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    body = {"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _SOURCE_REPO}
+
+    refused = await client.post("/v1/sessions", json={**body, "hooks": _HOOKS})
+    other_families = [hook for hook in _HOOKS if hook["harness"] != "codex"]
+    accepted = await client.post("/v1/sessions", json={**body, "hooks": other_families})
+
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["message"] == (
+        "hooks are not supported for this agent's harness (codex)"
+    )
+    assert "hunter3-hook-secret" not in refused.text
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["hook_count"] == 2
+    assert len(cap.launches) <= 1

@@ -267,3 +267,46 @@ def test_build_harness_spawn_env_keeps_desktop_session_in_runner(
     assert {name: overrides[name] for name in session_env} == session_env
     if with_overrides:
         assert env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == "printf %s test-key"
+
+
+class _SpawnCaptured(Exception):
+    """Stops ``_spawn_entry`` once the harness env is built."""
+
+
+@pytest.mark.asyncio
+async def test_spawned_harness_env_carries_session_hooks_only_to_the_cursor_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only the Cursor SDK harness, which applies them itself, gets the session hooks.
+
+    Catches hook commands leaking into every harness subprocess (and its tools)
+    through the inherited runner env, or the Cursor SDK silently losing its
+    hooks once the runner keeps them out of its environment.
+    """
+    import json
+
+    import omnigent.session_hooks as session_hooks
+
+    hooks = [
+        {"harness": "cursor", "event": "stop", "command": "./cursor.sh"},
+        {"harness": "claude", "event": "Stop", "command": "./claude.sh"},
+    ]
+    monkeypatch.setattr(session_hooks, "_captured_hooks_json", None)
+    monkeypatch.setenv(session_hooks.SESSION_HOOKS_ENV_VAR, json.dumps(hooks))
+    session_hooks.capture_session_hooks()
+    pm = HarnessProcessManager(tmp_parent=tmp_path)
+    envs: dict[str, dict[str, str]] = {}
+
+    async def _capture(argv: list[str], env: dict[str, str]) -> None:
+        envs[argv[argv.index("--harness") + 1]] = env
+        raise _SpawnCaptured
+
+    monkeypatch.setattr(pm, "_spawn_harness_process", _capture)
+    for harness in ("cursor", "claude-sdk"):
+        with pytest.raises(_SpawnCaptured):
+            await pm._spawn_entry(f"conv_{harness}", harness, None)
+
+    forwarded = json.loads(envs["cursor"][session_hooks.SESSION_HOOKS_ENV_VAR])
+    assert [hook["command"] for hook in forwarded] == ["./cursor.sh"]
+    assert session_hooks.SESSION_HOOKS_ENV_VAR not in envs["claude-sdk"]
+    assert "claude.sh" not in json.dumps(envs)

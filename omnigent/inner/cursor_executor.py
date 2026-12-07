@@ -1232,6 +1232,11 @@ class CursorExecutor(Executor):
 
         loop = asyncio.get_running_loop()
         cwd = os.path.abspath(self._cwd or os.getcwd())
+        # Before the bridge spawns: it, Cursor's tools and every hook inherit
+        # this process's env, which must not carry the session's hook commands.
+        from omnigent.session_hooks import capture_session_hooks
+
+        capture_session_hooks()
 
         # Write .cursor/hooks.json for preToolUse policy enforcement.
         # RUNNER_SERVER_URL is inherited by the harness subprocess via

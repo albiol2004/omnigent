@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, Literal
 
 SessionHookHarness = Literal["claude", "codex", "cursor"]
@@ -24,8 +24,29 @@ MAX_HOOK_MATCHER_BYTES = 1024
 
 #: Runner environment variable carrying the hooks (JSON list) from the host to
 #: the harness launchers. Set by the host after the session env, so a session
-#: cannot set it itself (``OMNIGENT_*`` names are reserved).
+#: cannot set it itself (``OMNIGENT_*`` names are reserved). The runner moves it
+#: into memory at start (:func:`capture_session_hooks`) and it is a runner
+#: secret (``RUNNER_AUTH_SECRET_ENV_VARS``), so no pane, tool, MCP server or
+#: hook process inherits it.
 SESSION_HOOKS_ENV_VAR = "OMNIGENT_SESSION_HOOKS"
+
+#: Harnesses that apply the session's hooks of their family; the rest ignore them.
+HOOK_APPLYING_HARNESSES: Mapping[str, SessionHookHarness] = {
+    "claude-native": "claude",
+    "codex-native": "codex",
+    "cursor-native": "cursor",
+    "cursor": "cursor",
+}
+#: Hook family of every harness that could run a family's hooks.
+_HOOK_FAMILY_BY_HARNESS: Mapping[str, SessionHookHarness] = {
+    **HOOK_APPLYING_HARNESSES,
+    "claude": "claude",
+    "claude-sdk": "claude",
+    "codex": "codex",
+}
+
+# The hooks JSON this process took out of its environment (see capture_session_hooks).
+_captured_hooks_json: str | None = None
 
 UNSUPPORTED_HOST_MESSAGE = (
     "This session has agent hooks and its host is too old to apply them. "
@@ -197,16 +218,67 @@ def usable_session_hooks(hooks: object) -> list[dict[str, Any]]:
     return usable
 
 
+def unapplied_hooks_harness(hooks: Sequence[Mapping[str, Any]], harness: str | None) -> str | None:
+    """The agent's harness when it would silently skip hooks of its own family.
+
+    :param hooks: Requested hooks, e.g. ``[{"harness": "codex", ...}]``.
+    :param harness: The agent's canonical harness, e.g. ``"codex"`` (SDK);
+        ``"auto"`` or ``None`` (not decided yet) never refuses.
+    :returns: *harness* when it cannot apply hooks sent for its family, e.g.
+        ``"codex"`` for Codex hooks on the Codex SDK; else ``None``. Hooks for
+        another family (one list per repo) are fine.
+    """
+    if harness is None or harness in HOOK_APPLYING_HARNESSES:
+        return None
+    family = _HOOK_FAMILY_BY_HARNESS.get(harness)
+    if family is not None and any(hook.get("harness") == family for hook in hooks):
+        return harness
+    return None
+
+
+def capture_session_hooks(environ: MutableMapping[str, str] | None = None) -> None:
+    """Move the hooks out of the process environment into this process's memory.
+
+    Called at runner start (and by the Cursor SDK harness before it spawns
+    anything), so nothing the process starts later inherits the commands. A
+    relaunch in the same process still applies them from memory.
+
+    :param environ: Environment to take them from; ``None`` uses :data:`os.environ`.
+    """
+    global _captured_hooks_json
+    raw = (os.environ if environ is None else environ).pop(SESSION_HOOKS_ENV_VAR, None)
+    if raw is not None:
+        _captured_hooks_json = raw
+
+
+def session_hooks_spawn_env(harness: str) -> dict[str, str]:
+    """The hooks to hand a harness subprocess explicitly (runner env secrets are stripped).
+
+    :param harness: The subprocess's canonical harness, e.g. ``"cursor"``.
+    :returns: ``{SESSION_HOOKS_ENV_VAR: <json>}`` with that harness family's
+        hooks when it applies them in-process (Cursor SDK), else ``{}``.
+    """
+    if harness != "cursor":
+        return {}
+    hooks = runner_session_hooks("cursor")
+    return {SESSION_HOOKS_ENV_VAR: json.dumps(hooks)} if hooks else {}
+
+
 def runner_session_hooks(
     harness: SessionHookHarness, env: Mapping[str, str] | None = None
 ) -> list[dict[str, Any]]:
-    """The session's hooks for *harness*, read from the runner environment.
+    """The session's hooks for *harness*, as the host handed them to this runner.
 
     :param harness: ``"claude"``, ``"codex"`` or ``"cursor"``.
-    :param env: Environment to read; ``None`` uses :data:`os.environ`.
+    :param env: Environment to read; ``None`` reads the hooks this process
+        captured (:func:`capture_session_hooks`, done here if still pending).
     :returns: The valid hooks for *harness*, in request order; empty when none.
     """
-    raw = (os.environ if env is None else env).get(SESSION_HOOKS_ENV_VAR)
+    if env is None:
+        capture_session_hooks()
+        raw = _captured_hooks_json
+    else:
+        raw = env.get(SESSION_HOOKS_ENV_VAR)
     if not raw:
         return []
     try:

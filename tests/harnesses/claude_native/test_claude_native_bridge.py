@@ -4690,11 +4690,11 @@ def test_augment_claude_args_appends_session_hooks_after_omnigent_without_touchi
     bridge = tmp_path / "bridge"
     bridge.mkdir()
 
+    import omnigent.session_hooks as session_hooks
+
     def settings_with(raw_hooks: str | None) -> dict[str, Any]:
-        if raw_hooks is None:
-            monkeypatch.delenv("OMNIGENT_SESSION_HOOKS", raising=False)
-        else:
-            monkeypatch.setenv("OMNIGENT_SESSION_HOOKS", raw_hooks)
+        # What the runner captured from the host at start.
+        monkeypatch.setattr(session_hooks, "_captured_hooks_json", raw_hooks)
         return _load_invocation_settings(
             augment_claude_args(
                 (),

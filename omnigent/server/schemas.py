@@ -1634,9 +1634,24 @@ class SessionHook(BaseModel):
 
     Appended after Omnigent's own hooks in the session's private hook config
     (Claude Code ``--settings`` file, Codex private ``CODEX_HOME/hooks.json``,
-    Cursor per-session plugin or SDK hooks entry); it never replaces them and
-    the repository's own hook files are never written. Hooks for a harness
-    other than the session's are accepted and ignored.
+    Cursor per-session ``--plugin-dir`` plugin, which a Cursor native session
+    with hooks always uses, or the Cursor SDK hooks entry); it never replaces
+    them and the repository's own hook files are never written. Hooks for a
+    harness other than the session's are accepted and ignored; hooks for the
+    session's own family on a harness that cannot apply them (Claude SDK,
+    Codex SDK) are refused with 400.
+
+    Limits:
+
+    - A relaunch on another host the caller controls runs the stored commands
+      on that host, as it does with the session's env.
+    - A ``PreToolUse`` hook that allows a call skips Omnigent's approval
+      prompt when Omnigent's policy hook defers; a deny from any hook still wins.
+      For Codex, deny precedence over Omnigent's own hook is not yet verified
+      against codex-cli.
+    - The commands are not in the agent's environment, but they are written
+      to the session's private config files, which any process running as the
+      same user can read.
 
     :param harness: Harness the hook is for: ``"claude"``, ``"codex"`` or
         ``"cursor"``.

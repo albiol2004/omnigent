@@ -14635,6 +14635,18 @@ async def _create_session_from_existing_agent(
         require_spec_keeps_approval(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
+    if body.hooks:
+        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.session_hooks import unapplied_hooks_harness
+
+        _unapplied_harness = unapplied_hooks_harness(
+            [hook.model_dump() for hook in body.hooks], canonicalize_harness(selected_harness)
+        )
+        if _unapplied_harness is not None:
+            raise OmnigentError(
+                f"hooks are not supported for this agent's harness ({_unapplied_harness})",
+                code=ErrorCode.INVALID_INPUT,
+            )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,

@@ -1528,6 +1528,11 @@ class SessionHook(BaseModel):
     - The commands are not in the agent's environment, but they are written
       to the session's private config files, which any process running as the
       same user can read.
+    - Sub-agents and side chats that run in this session's runner apply its
+      hooks too.
+    - With harness ``auto`` (Smart Routing), hooks apply only when a turn lands
+      on a harness that applies them (Claude native, Codex native, Cursor
+      native, Cursor SDK); otherwise they are skipped.
 
     :param harness: Harness the hook is for: ``"claude"``, ``"codex"`` or
         ``"cursor"``.

@@ -19,6 +19,7 @@ MAX_SESSION_HOOKS = 100
 MAX_HOOK_COMMAND_BYTES = 8 * 1024
 # Of the JSON-encoded list: stays under the 65,535-byte MySQL BLOB even if incompressible.
 MAX_HOOKS_TOTAL_BYTES = 63 * 1024
+MIN_HOOK_TIMEOUT_S = 1
 MAX_HOOK_TIMEOUT_S = 600
 MAX_HOOK_MATCHER_BYTES = 1024
 
@@ -142,6 +143,23 @@ HOOK_EVENTS_BY_HARNESS: Mapping[str, frozenset[str]] = {
 }
 
 
+def session_hook_limits() -> dict[str, Any]:
+    """The limits :func:`session_hook_errors` enforces, for clients to check against.
+
+    :returns: ``{events: {harness: [event, ...]}, applying_harnesses, max_hooks,
+        max_command_bytes, max_total_bytes, max_matcher_bytes, timeout_s: {min, max}}``.
+    """
+    return {
+        "events": {harness: sorted(events) for harness, events in HOOK_EVENTS_BY_HARNESS.items()},
+        "applying_harnesses": dict(HOOK_APPLYING_HARNESSES),
+        "max_hooks": MAX_SESSION_HOOKS,
+        "max_command_bytes": MAX_HOOK_COMMAND_BYTES,
+        "max_total_bytes": MAX_HOOKS_TOTAL_BYTES,
+        "max_matcher_bytes": MAX_HOOK_MATCHER_BYTES,
+        "timeout_s": {"min": MIN_HOOK_TIMEOUT_S, "max": MAX_HOOK_TIMEOUT_S},
+    }
+
+
 def session_hook_errors(hooks: Sequence[Mapping[str, Any]]) -> list[tuple[int | None, str]]:
     """Check requested hooks without echoing any command.
 
@@ -181,8 +199,8 @@ def session_hook_errors(hooks: Sequence[Mapping[str, Any]]) -> list[tuple[int | 
             if "\x00" in str(matcher):
                 errors.append((index, "matcher may not contain NUL"))
         timeout_s = hook.get("timeout_s")
-        if timeout_s is not None and not 1 <= timeout_s <= MAX_HOOK_TIMEOUT_S:
-            errors.append((index, f"timeout_s must be 1-{MAX_HOOK_TIMEOUT_S}"))
+        if timeout_s is not None and not MIN_HOOK_TIMEOUT_S <= timeout_s <= MAX_HOOK_TIMEOUT_S:
+            errors.append((index, f"timeout_s must be {MIN_HOOK_TIMEOUT_S}-{MAX_HOOK_TIMEOUT_S}"))
     if len(json.dumps(list(hooks))) > MAX_HOOKS_TOTAL_BYTES:
         errors.append((None, f"hooks exceed {MAX_HOOKS_TOTAL_BYTES} bytes when JSON-encoded"))
     return errors

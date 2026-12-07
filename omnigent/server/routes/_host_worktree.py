@@ -550,6 +550,8 @@ async def repo_request_on_host(
     host_conn: HostConnection,
     op: str,
     params: dict[str, object],
+    capability: str = CAP_REPO_REQUESTS,
+    feature: str = "branch lists or repo config",
 ) -> dict[str, object]:
     """
     Send a ``host.repo_request`` frame and await the result.
@@ -558,16 +560,18 @@ async def repo_request_on_host(
     :param host_conn: Live host connection.
     :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
     :param params: Operation arguments (``path`` plus op-specific fields).
+    :param capability: Host capability the op needs, e.g. ``CAP_REPO_HOOK_READS``.
+    :param feature: What an older host lacks, for the refusal message.
     :returns: The host's result payload.
     :raises WorktreeHostUnavailableError: If the host is offline, does not
-        advertise ``CAP_REPO_REQUESTS`` (an older daemon would drop the frame
-        and never reply), or does not answer in time.
+        advertise ``capability`` (an older daemon would drop the frame or not
+        know the op), or does not answer in time.
     :raises RepoRequestFailedError: If the host reports a failure.
     """
-    if CAP_REPO_REQUESTS not in host_conn.hello.capabilities:
+    if capability not in host_conn.hello.capabilities:
         raise WorktreeHostUnavailableError(
             f"host '{host_conn.hello.name}' runs omnigent {host_conn.hello.version}, which "
-            "does not support branch lists or repo config; update omnigent on the host and retry"
+            f"does not support {feature}; update omnigent on the host and retry"
         )
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(HostRepoRequestFrame(request_id=request_id, op=op, params=params))

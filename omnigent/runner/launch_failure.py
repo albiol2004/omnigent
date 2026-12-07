@@ -334,6 +334,13 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "has reached its limit",
     "rate limit is set to 0",
 )
+# A Codex/Claude Code subscription cap that resets hours or days later, e.g. "You've hit
+# your weekly limit · resets Dec 9, 3pm (UTC)" or "Claude AI usage limit reached|1733760000".
+_PLAN_USAGE_LIMIT = re.compile(
+    r"\byou(?:'|\u2019)ve hit your (?:[\w-]+ ){0,2}limit\b"
+    r"|\busage limit reached\s*(?:\||[.\u00b7]\s*(?:your limit will )?resets?\b)",
+    re.IGNORECASE,
+)
 # Claude Code's retry row can cut that message to the pane width, e.g.
 # '403 Budget "example" (00000000-…', before any fragment above.
 _CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
@@ -437,6 +444,8 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return code
     if is_model_endpoint_disabled_error(message):
         return "model_endpoint_disabled"
+    if _PLAN_USAGE_LIMIT.search(message):
+        return "budget_exhausted"
     if _CLIENT_UPDATE_REQUIRED.search(message):
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):

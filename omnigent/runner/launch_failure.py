@@ -337,7 +337,8 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
 # A Codex/Claude Code subscription cap that resets hours or days later, e.g. "You've hit
 # your weekly limit · resets Dec 9, 3pm (UTC)" or "Claude AI usage limit reached|1733760000".
 _PLAN_USAGE_LIMIT = re.compile(
-    r"\byou(?:'|\u2019)ve hit your (?:[\w-]+ ){0,2}limit\b"
+    r"\byou(?:'|\u2019)ve hit your (?:(?:opus|sonnet|haiku|fable) )?"
+    r"(?:usage|weekly|daily|monthly|session|plan|\d+-hour) limit\b"
     r"|\busage limit reached\s*(?:\||[.\u00b7]\s*(?:your limit will )?resets?\b)",
     re.IGNORECASE,
 )

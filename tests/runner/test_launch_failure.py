@@ -571,6 +571,9 @@ def test_forwarder_output_limit_fallback_is_classified() -> None:
         ("native_turn_error", "line limit exceeded in file src/app.py", "native_turn_error"),
         ("codex_turn_error", "The tool hit its time limit after 600s", "codex_turn_error"),
         ("native_turn_error", "Usage limit reached for this file upload", "native_turn_error"),
+        # A transient rate limit stays retryable, not a plan cap.
+        ("native_turn_error", "You've hit your rate limit, retry in 5s", "native_turn_error"),
+        ("native_turn_error", "You've hit your Opus weekly limit", "budget_exhausted"),
     ],
 )
 def test_classifies_subscription_usage_limit_as_budget_exhausted(

@@ -293,6 +293,13 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "has reached its limit",
     "rate limit is set to 0",
 )
+# A Codex/Claude Code subscription cap that resets hours or days later, e.g. "You've hit
+# your weekly limit · resets Dec 9, 3pm (UTC)" or "Claude AI usage limit reached|1733760000".
+_PLAN_USAGE_LIMIT = re.compile(
+    r"\byou(?:'|\u2019)ve hit your (?:[\w-]+ ){0,2}limit\b"
+    r"|\busage limit reached\s*(?:\||[.\u00b7]\s*(?:your limit will )?resets?\b)",
+    re.IGNORECASE,
+)
 # Mid-stream upstream failures the gateway usually recovers from on its own;
 # the runner itself stays healthy, so the turn can be continued by the user.
 _TRANSIENT_UPSTREAM_FRAGMENTS = (
@@ -358,6 +365,8 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "budget_exhausted"
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
+    if _PLAN_USAGE_LIMIT.search(message):
+        return "budget_exhausted"
     if _CLIENT_UPDATE_REQUIRED.search(message):
         return "client_update_required"
     if detect_request_size_overflow(message) is not None:

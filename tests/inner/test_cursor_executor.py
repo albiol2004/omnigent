@@ -1997,6 +1997,52 @@ async def test_hooks_json_close_keeps_other_session_entry(
     assert hooks_file.read_bytes() == original
 
 
+async def test_hooks_json_drops_crashed_session_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """A crashed session's entry is dropped by the next session, which restores the original.
+
+    The crashed owner's wrapper survives, so a wrapper-exists check alone keeps a
+    dead-token hook in the committed file forever, stalling every tool call.
+    """
+    import subprocess
+
+    _install_fake_sdk(
+        monkeypatch,
+        [
+            {"messages": [_assistant("ok")], "result": "ok"},
+            {"messages": [_assistant("ok")], "result": "ok"},
+        ],
+    )
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    original = b'{"hooks": {"preToolUse": [{"command": "./guard.sh"}]}}'
+    hooks_file.write_bytes(original)
+
+    crashed = await _start_hooked_session(monkeypatch, tmp_path, "conv_crashed")
+    crashed_wrapper = Path(_pre_tool_use_commands(tmp_path)[-1])
+    # Record an exited process as the owner, as a crashed runner would leave it.
+    exited = subprocess.Popen([sys.executable, "-c", ""])
+    exited.wait()
+    sidecar_path = crashed_wrapper.with_name("hooks-baseline.json")
+    sidecar = json.loads(sidecar_path.read_text())
+    sidecar.update(owner_pid=exited.pid, owner_start=0.0)
+    sidecar_path.write_text(json.dumps(sidecar))
+
+    try:
+        second = await _start_hooked_session(monkeypatch, tmp_path, "conv_after_crash")
+        second_command = _pre_tool_use_commands(tmp_path)[-1]
+        assert _pre_tool_use_commands(tmp_path) == ["./guard.sh", second_command]
+        assert not crashed_wrapper.parent.exists()
+
+        await second.close()
+        assert hooks_file.read_bytes() == original
+    finally:
+        await crashed.close()
+
+
 async def test_bridge_spawns_in_workspace_cwd(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

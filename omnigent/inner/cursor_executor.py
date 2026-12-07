@@ -43,11 +43,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TypeAlias, TypedDict
@@ -501,9 +502,12 @@ def _get_conversation_id() -> str | None:
 #: token-bearing hook wrapper, so the secret never lands in the worktree.
 _SDK_HOOKS_SUBDIR = "sdk-hooks"
 _HOOK_WRAPPER_NAME = "omnigent-hook.sh"
-#: Sidecar recording the workspace ``hooks.json`` as it was before any SDK
-#: session merged into it; the last session out restores it.
+#: Sidecar next to the wrapper: the workspace ``hooks.json`` as it was before
+#: any SDK session merged into it (the last session out restores it), plus the
+#: owning process so a crashed session's entry can be recognised as stale.
 _HOOKS_BASELINE_NAME = "hooks-baseline.json"
+#: Per-workspace lock files serialising the hooks.json read-modify-write.
+_HOOKS_LOCKS_SUBDIR = "locks"
 
 
 @dataclass(frozen=True)
@@ -529,6 +533,65 @@ def _sdk_hooks_root() -> Path:
     return bridge_root() / _SDK_HOOKS_SUBDIR
 
 
+@contextlib.contextmanager
+def _workspace_hooks_lock(workspace: Path) -> Iterator[None]:
+    """Hold an exclusive cross-process lock on *workspace*'s hooks.json updates.
+
+    The lock file lives under the sdk-hooks root (keyed by the workspace's
+    realpath), never in the workspace, so it does not show in ``git status``.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows has no flock.
+        yield
+        return
+    from omnigent.harnesses.cursor_native.bridge import _ensure_secure_bridge_dir
+
+    locks_dir = _sdk_hooks_root() / _HOOKS_LOCKS_SUBDIR
+    _ensure_secure_bridge_dir(locks_dir)
+    digest = hashlib.sha256(os.path.realpath(workspace).encode()).hexdigest()[:32]
+    fd = os.open(locks_dir / f"{digest}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _current_process_owner() -> _JsonObject:
+    """Identify this process by pid plus start stamp, which survives pid reuse."""
+    import psutil  # type: ignore[import-untyped]
+
+    from ._proc import _process_start_stamp
+
+    return {"owner_pid": os.getpid(), "owner_start": _process_start_stamp(psutil.Process())}
+
+
+def _sidecar_owner_alive(sidecar: object) -> bool:
+    """Whether the process recorded in a wrapper's sidecar is still running."""
+    import psutil  # type: ignore[import-untyped]
+
+    from ._proc import _process_start_stamp
+
+    if not isinstance(sidecar, dict):
+        return False
+    pid, start = sidecar.get("owner_pid"), sidecar.get("owner_start")
+    if not isinstance(pid, int) or not isinstance(start, float):
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return _process_start_stamp(proc) == start
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True  # Unknowable: keep the entry rather than drop a live gate.
+
+
 def _is_sdk_policy_hook(entry: object) -> bool:
     """Whether a hooks.json entry is an SDK session's wrapper (any session)."""
     if not isinstance(entry, dict):
@@ -537,17 +600,47 @@ def _is_sdk_policy_hook(entry: object) -> bool:
     return command.name == _HOOK_WRAPPER_NAME and command.parent.parent == _sdk_hooks_root()
 
 
+def _sdk_hook_sidecar(entry: _JsonObject) -> object:
+    from omnigent.harnesses.cursor_native.bridge import _load_json_config
+
+    return _load_json_config(Path(str(entry["command"])).with_name(_HOOKS_BASELINE_NAME))
+
+
+def _is_stale_sdk_hook(entry: object) -> bool:
+    """An SDK entry whose wrapper is gone or whose owning process has exited."""
+    if not isinstance(entry, dict) or not _is_sdk_policy_hook(entry):
+        return False
+    if not Path(str(entry["command"])).exists():
+        return True
+    return not _sidecar_owner_alive(_sdk_hook_sidecar(entry))
+
+
 def _drop_hook_entries(config: _JsonObject, drop: Callable[[object], bool]) -> None:
-    """Remove matching ``preToolUse`` entries, and stale SDK entries whose wrapper is gone."""
+    """Remove matching ``preToolUse`` entries and stale SDK entries.
+
+    A stale entry's private wrapper dir is deleted too, but only a session dir
+    directly under the sdk-hooks root.
+    """
+    import shutil
+
     hooks = config.get("hooks")
     if not isinstance(hooks, dict) or not isinstance(hooks.get("preToolUse"), list):
         return
-    hooks["preToolUse"] = [
-        entry
-        for entry in hooks["preToolUse"]
-        if not drop(entry)
-        and not (_is_sdk_policy_hook(entry) and not Path(str(entry["command"])).exists())
-    ]
+    kept: list[object] = []
+    for entry in hooks["preToolUse"]:
+        if drop(entry):
+            continue
+        if isinstance(entry, dict) and _is_stale_sdk_hook(entry):
+            stale_dir = Path(str(entry["command"])).parent
+            if (
+                stale_dir.parent == _sdk_hooks_root()
+                and stale_dir.name != _HOOKS_LOCKS_SUBDIR
+                and not stale_dir.is_symlink()
+            ):
+                shutil.rmtree(stale_dir, ignore_errors=True)
+            continue
+        kept.append(entry)
+    hooks["preToolUse"] = kept
 
 
 def _comparable_hooks_config(config: object) -> object:
@@ -564,6 +657,26 @@ def _comparable_hooks_config(config: object) -> object:
         else:
             del out["hooks"]
     return out
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Replace *path* with *data* via a tmp file + ``os.replace``, keeping its mode."""
+    import tempfile
+
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _write_cursor_hooks(
@@ -598,7 +711,11 @@ def _write_cursor_hooks(
     workspace = Path(cwd)
     reason = shared_hooks_scope_reason(workspace)
     if reason is not None:
-        logger.warning("Cursor SDK: not writing preToolUse hook (%s)", reason)
+        logger.warning(
+            "Cursor SDK: not writing preToolUse hook (%s); Cursor's silent native "
+            "tools are NOT policy-gated in this session",
+            reason,
+        )
         return None
 
     private_dir = _sdk_hooks_root() / uuid.uuid4().hex
@@ -621,44 +738,49 @@ def _merge_session_hook(cursor_dir: Path, wrapper: Path) -> _CursorHooksInstall:
     from omnigent.harnesses.cursor_native.bridge import _load_json_config, _write_json_atomic
 
     hooks_file = cursor_dir / "hooks.json"
-    created_cursor_dir = not cursor_dir.exists()
-    cursor_dir.mkdir(parents=True, exist_ok=True)
-    baseline = hooks_file.read_bytes() if hooks_file.exists() else None
+    with _workspace_hooks_lock(cursor_dir.parent):
+        created_cursor_dir = not cursor_dir.exists()
+        cursor_dir.mkdir(parents=True, exist_ok=True)
+        baseline = hooks_file.read_bytes() if hooks_file.exists() else None
 
-    loaded = _load_json_config(hooks_file)
-    config: _JsonObject = loaded if isinstance(loaded, dict) else {}
-    _drop_hook_entries(config, lambda _entry: False)
-    hooks = config.get("hooks")
-    if not isinstance(hooks, dict):
-        hooks = {}
-    config["hooks"] = hooks
-    config.setdefault("version", 1)
-    current = hooks.get("preToolUse")
-    current = current if isinstance(current, list) else []
-    # Another live SDK session already merged here: inherit its baseline so
-    # whichever session closes last restores the pre-Omnigent file.
-    for entry in current:
-        if _is_sdk_policy_hook(entry):
-            sidecar_path = Path(str(entry["command"])).with_name(_HOOKS_BASELINE_NAME)
-            sidecar = _load_json_config(sidecar_path)
-            if isinstance(sidecar, dict):
-                original = sidecar.get("original_b64")
-                baseline = base64.b64decode(original) if isinstance(original, str) else None
-                created_cursor_dir = bool(sidecar.get("created_cursor_dir"))
-                break
-    wrapper.with_name(_HOOKS_BASELINE_NAME).write_text(
-        json.dumps(
-            {
-                "original_b64": None if baseline is None else base64.b64encode(baseline).decode(),
-                "created_cursor_dir": created_cursor_dir,
-            }
+        loaded = _load_json_config(hooks_file)
+        config: _JsonObject = loaded if isinstance(loaded, dict) else {}
+        hooks = config.get("hooks")
+        if not isinstance(hooks, dict):
+            hooks = {}
+        config["hooks"] = hooks
+        config.setdefault("version", 1)
+        # An SDK entry (live, or left by a crashed session) means the file was
+        # already rewritten: inherit its baseline so the last session out
+        # restores the pre-Omnigent file.
+        existing = hooks.get("preToolUse")
+        for entry in existing if isinstance(existing, list) else []:
+            if _is_sdk_policy_hook(entry):
+                sidecar = _sdk_hook_sidecar(entry)
+                if isinstance(sidecar, dict):
+                    original = sidecar.get("original_b64")
+                    baseline = base64.b64decode(original) if isinstance(original, str) else None
+                    created_cursor_dir = bool(sidecar.get("created_cursor_dir"))
+                    break
+        _drop_hook_entries(config, lambda _entry: False)
+        current = hooks.get("preToolUse")
+        current = current if isinstance(current, list) else []
+        wrapper.with_name(_HOOKS_BASELINE_NAME).write_text(
+            json.dumps(
+                {
+                    "original_b64": None
+                    if baseline is None
+                    else base64.b64encode(baseline).decode(),
+                    "created_cursor_dir": created_cursor_dir,
+                    **_current_process_owner(),
+                }
+            )
         )
-    )
-    hooks["preToolUse"] = [
-        *current,
-        {"command": str(wrapper), "timeout": _HOOK_APPROVAL_TIMEOUT_S},
-    ]
-    _write_json_atomic(hooks_file, config)
+        hooks["preToolUse"] = [
+            *current,
+            {"command": str(wrapper), "timeout": _HOOK_APPROVAL_TIMEOUT_S},
+        ]
+        _write_json_atomic(hooks_file, config)
     return _CursorHooksInstall(hooks_file, wrapper, baseline, created_cursor_dir)
 
 
@@ -668,36 +790,40 @@ def _remove_cursor_hooks(install: _CursorHooksInstall) -> None:
     Restores the original bytes (or removes the file and an Omnigent-created
     ``.cursor/``) when what remains equals the pre-Omnigent config, so a
     tracked file shows no diff. Otherwise, e.g. another session's entry is
-    still present, writes the remaining config.
+    still present, writes the remaining config. A file deleted meanwhile stays
+    deleted, and a file holding no hooks is never created.
     """
     import shutil
 
     from omnigent.harnesses.cursor_native.bridge import _load_json_config, _write_json_atomic
 
     command = str(install.wrapper)
-    loaded = _load_json_config(install.hooks_file)
-    if isinstance(loaded, dict):
-        _drop_hook_entries(
-            loaded, lambda entry: isinstance(entry, dict) and entry.get("command") == command
-        )
-        baseline_config: object = {}
-        if install.baseline is not None:
-            with contextlib.suppress(ValueError):
-                baseline_config = json.loads(install.baseline)
-        if _comparable_hooks_config(loaded) == _comparable_hooks_config(baseline_config):
+    with _workspace_hooks_lock(install.hooks_file.parent.parent):
+        loaded = _load_json_config(install.hooks_file)
+        if isinstance(loaded, dict):
+            _drop_hook_entries(
+                loaded, lambda entry: isinstance(entry, dict) and entry.get("command") == command
+            )
+            baseline_config: object = {}
             if install.baseline is not None:
-                install.hooks_file.write_bytes(install.baseline)
+                with contextlib.suppress(ValueError):
+                    baseline_config = json.loads(install.baseline)
+            if _comparable_hooks_config(loaded) == _comparable_hooks_config(baseline_config):
+                if install.baseline is not None:
+                    _write_bytes_atomic(install.hooks_file, install.baseline)
+                else:
+                    install.hooks_file.unlink(missing_ok=True)
+                    if install.created_cursor_dir:
+                        with contextlib.suppress(OSError):
+                            install.hooks_file.parent.rmdir()
             else:
-                install.hooks_file.unlink(missing_ok=True)
-                if install.created_cursor_dir:
-                    with contextlib.suppress(OSError):
-                        install.hooks_file.parent.rmdir()
-        else:
-            hooks = loaded.get("hooks")
-            if isinstance(hooks, dict) and hooks.get("preToolUse") == []:
-                del hooks["preToolUse"]
-            _write_json_atomic(install.hooks_file, loaded)
-    shutil.rmtree(install.wrapper.parent, ignore_errors=True)
+                hooks = loaded.get("hooks")
+                if isinstance(hooks, dict) and hooks.get("preToolUse") == []:
+                    del hooks["preToolUse"]
+                    if not hooks:
+                        del loaded["hooks"]
+                _write_json_atomic(install.hooks_file, loaded)
+        shutil.rmtree(install.wrapper.parent, ignore_errors=True)
 
 
 _BRIDGE_SPAWN_CWD_LOCK: asyncio.Lock | None = None

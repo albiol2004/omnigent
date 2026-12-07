@@ -833,6 +833,38 @@ class _UnreturnedCreate:
         self.remove_worktree = remove_worktree
 
 
+def _check_archive_script(body: UpdateSessionRequest) -> None:
+    """Reject an archive script that is not part of an archive, or exceeds the setup caps.
+
+    :raises OmnigentError: 400 naming the problem.
+    """
+    from omnigent.host.worktree_setup import MAX_SETUP_BYTES, MAX_SETUP_TIMEOUT_S
+
+    if body.archive_script is None:
+        if body.archive_timeout_s is not None:
+            raise OmnigentError(
+                "archive_timeout_s requires archive_script", code=ErrorCode.INVALID_INPUT
+            )
+        return
+    if body.archived is not True:
+        raise OmnigentError(
+            "archive_script is only valid with archived=true", code=ErrorCode.INVALID_INPUT
+        )
+    if not body.archive_script.strip():
+        raise OmnigentError("archive_script must not be empty", code=ErrorCode.INVALID_INPUT)
+    if len(body.archive_script.encode()) > MAX_SETUP_BYTES:
+        raise OmnigentError(
+            f"archive_script exceeds {MAX_SETUP_BYTES} bytes", code=ErrorCode.INVALID_INPUT
+        )
+    if (
+        body.archive_timeout_s is not None
+        and not 1 <= body.archive_timeout_s <= MAX_SETUP_TIMEOUT_S
+    ):
+        raise OmnigentError(
+            f"archive_timeout_s must be 1-{MAX_SETUP_TIMEOUT_S}", code=ErrorCode.INVALID_INPUT
+        )
+
+
 def register_core_routes(
     router: APIRouter,
     *,
@@ -4418,6 +4450,8 @@ def register_core_routes(
         delete_worktree: bool = False,
         delete_branch: bool = False,
         guard_unsaved_work: bool = False,
+        archive_script: str | None = None,
+        archive_timeout_s: int | None = None,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
@@ -4473,6 +4507,8 @@ def register_core_routes(
                 delete_branch=delete_branch,
                 guard_unsaved_work=guard_unsaved_work,
                 archive_generation=archive_generation,
+                archive_script=archive_script,
+                archive_timeout_s=archive_timeout_s,
                 host_store=getattr(request.app.state, "host_store", None),
                 sandbox_config=getattr(request.app.state, "sandbox_config", None),
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
@@ -4539,6 +4575,7 @@ def register_core_routes(
                 "force and delete_branch require delete_worktree=true",
                 code=ErrorCode.INVALID_INPUT,
             )
+        _check_archive_script(body)
         # This PATCH gates at the least level the request actually needs, in
         # three tiers matching the if/elif/else below:
         #
@@ -5745,6 +5782,8 @@ def register_core_routes(
                 delete_worktree=body.delete_worktree,
                 delete_branch=body.delete_branch,
                 guard_unsaved_work=not body.force,
+                archive_script=body.archive_script,
+                archive_timeout_s=body.archive_timeout_s,
             )
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned

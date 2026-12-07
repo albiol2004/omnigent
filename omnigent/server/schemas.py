@@ -2963,6 +2963,15 @@ class UpdateSessionRequest(BaseModel):
         Requires ``delete_worktree=True``.
     :param delete_branch: Delete the worktree branch after removing the directory.
         Requires ``delete_worktree=True``.
+    :param archive_script: With ``archived=True``, a shell script the host runs in
+        the session's worktree root after the Undo grace, once the runner has
+        stopped and before any worktree removal, with the session env plus
+        ``OMNIGENT_ROOT_PATH``, ``OMNIGENT_WORKTREE_PATH``, ``OMNIGENT_BRANCH``
+        and ``OMNIGENT_BASE_BRANCH``. A failure never blocks the archive. The
+        outcome lands in the ``omnigent.worktree.archive_script*`` labels. Max
+        64 KiB; rejected (400) without ``archived=True``.
+    :param archive_timeout_s: Seconds ``archive_script`` may run, 1 to 1800;
+        default 300. Requires ``archive_script``.
     :param project_id: File this session into a first-class project (see
         ``designs/PROJECTS_PRD.md``). A non-empty id moves the session into
         that project; the empty string ``""`` unfiles it. **Omitting** the
@@ -2992,6 +3001,8 @@ class UpdateSessionRequest(BaseModel):
     delete_worktree: bool = False
     force: bool = False
     delete_branch: bool = False
+    archive_script: str | None = None
+    archive_timeout_s: int | None = None
     project_id: str | None = None
     silent: bool = False
 

@@ -95,6 +95,7 @@ from omnigent.host.frames import (
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
     HostRemoveWorktreeResultFrame,
+    HostRunArchiveScriptFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -13795,3 +13796,17 @@ async def test_runner_watcher_falls_back_to_prompt_polling(
             os.close(write_fd)
     assert delays == [0.5]
     host._report_runner_exit.assert_awaited_once()
+
+
+async def test_dispatch_archive_script_reports_outcome_as_json(tmp_path: Path) -> None:
+    """The host must answer an archive script request, or the archive waits out its bound."""
+    host = _make_host_process()
+    tunnel = _FakeTunnel()
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        tunnel,  # type: ignore[arg-type]
+        HostRunArchiveScriptFrame("request", str(tmp_path / "gone"), "true"),
+    )
+    result = decode_host_frame(tunnel.sent[0])
+    assert isinstance(result, HostRemoveWorktreeResultFrame)
+    assert result.status == "ok"
+    assert json.loads(result.error or "{}") == {"status": "skipped", "reason": "worktree_missing"}

@@ -119,6 +119,8 @@ CAP_REPO_REQUESTS = "repo_requests"
 CAP_WORKTREE_SETUP = "worktree_setup"
 # The host applies ``HostLaunchRunnerFrame.session_env`` to the runner it spawns:
 CAP_SESSION_ENV = "session_env"
+# The host answers ``host.run_archive_script`` (a session's archive script):
+CAP_ARCHIVE_SCRIPT = "archive_script"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -141,6 +143,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_REPO_REQUESTS,
     CAP_WORKTREE_SETUP,
     CAP_SESSION_ENV,
+    CAP_ARCHIVE_SCRIPT,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_CLONE_REPOSITORY,
@@ -280,6 +283,7 @@ class HostFrameKind(str, Enum):
     REMOVE_WORKTREE = "host.remove_worktree"
     REMOVE_WORKTREE_RESULT = "host.remove_worktree_result"
     WORKTREE_REMOVAL_RISKS = "host.worktree_removal_risks"
+    RUN_ARCHIVE_SCRIPT = "host.run_archive_script"
     LIST_WORKTREES = "host.list_worktrees"
     LIST_WORKTREES_RESULT = "host.list_worktrees_result"
     REPO_REQUEST = "host.repo_request"
@@ -884,6 +888,33 @@ class HostWorktreeRemovalRisksFrame:
 
     request_id: str
     worktree_path: str
+
+
+@dataclass
+class HostRunArchiveScriptFrame:
+    """Server → host: run a session's archive script in its worktree before removal.
+
+    Sent only to hosts advertising ``CAP_ARCHIVE_SCRIPT``. The host answers with a
+    :class:`HostRemoveWorktreeResultFrame` whose ``error`` holds the JSON report
+    ``{"status": "ok"|"failed"|"timeout"|"skipped", "exit_code"?, "output_tail"?,
+    "reason"?}``.
+
+    :param request_id: Correlates the result, e.g. ``"req_wt_arch_1"``.
+    :param worktree_path: Worktree root the script runs in.
+    :param script: Shell script text, run with ``/bin/sh -c``.
+    :param branch: Session branch, exported as ``OMNIGENT_BRANCH``.
+    :param base_branch: Exported as ``OMNIGENT_BASE_BRANCH`` (empty when unknown).
+    :param timeout_s: Seconds the script may run.
+    :param env: Session environment variables (secrets), masked in the output tail.
+    """
+
+    request_id: str
+    worktree_path: str
+    script: str
+    branch: str | None = None
+    base_branch: str | None = None
+    timeout_s: float | None = None
+    env: dict[str, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -1981,6 +2012,7 @@ HostFrame = (
     | HostCreateWorktreeResultFrame
     | HostRemoveWorktreeFrame
     | HostWorktreeRemovalRisksFrame
+    | HostRunArchiveScriptFrame
     | HostRemoveWorktreeResultFrame
     | HostListWorktreesFrame
     | HostListWorktreesResultFrame
@@ -2340,6 +2372,19 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "worktree_path": frame.worktree_path,
             }
         )
+    if isinstance(frame, HostRunArchiveScriptFrame):
+        archive_payload: dict[str, Any] = {
+            "kind": HostFrameKind.RUN_ARCHIVE_SCRIPT.value,
+            "request_id": frame.request_id,
+            "worktree_path": frame.worktree_path,
+            "script": frame.script,
+            "branch": frame.branch,
+            "base_branch": frame.base_branch,
+            "timeout_s": frame.timeout_s,
+        }
+        if frame.env:
+            archive_payload["env"] = frame.env
+        return _encode_payload(archive_payload)
     if isinstance(frame, HostRemoveWorktreeFrame):
         return _encode_payload(
             {
@@ -3264,6 +3309,16 @@ def _decode_known_host_frame(
             return HostWorktreeRemovalRisksFrame(
                 request_id=_required_str(msg, "request_id"),
                 worktree_path=_required_str(msg, "worktree_path"),
+            )
+        case HostFrameKind.RUN_ARCHIVE_SCRIPT:
+            return HostRunArchiveScriptFrame(
+                request_id=_required_str(msg, "request_id"),
+                worktree_path=_required_str(msg, "worktree_path"),
+                script=_required_str(msg, "script"),
+                branch=_optional_nullable_str(msg, "branch"),
+                base_branch=_optional_nullable_str(msg, "base_branch"),
+                timeout_s=_optional_positive_float(msg, "timeout_s"),
+                env=_optional_str_map(msg, "env"),
             )
         case HostFrameKind.REMOVE_WORKTREE_RESULT:
             return _decode_remove_worktree_result(msg)

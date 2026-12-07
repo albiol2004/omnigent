@@ -69,6 +69,7 @@ from omnigent.host.frames import (
     HostRemoveWorktreeResultFrame,
     HostRepoRequestFrame,
     HostRepoResultFrame,
+    HostRunArchiveScriptFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -3411,3 +3412,16 @@ def test_create_worktree_result_setup_report_round_trip() -> None:
     assert decode_host_frame(encode_host_frame(result)) == result
     bare = HostCreateWorktreeResultFrame(request_id="r", status="ok")
     assert decode_host_frame(encode_host_frame(bare)).setup_report is None  # type: ignore[union-attr]
+
+
+def test_archive_script_frame_round_trip() -> None:
+    """A dropped script, timeout or session env would run the wrong archive script."""
+    frame = HostRunArchiveScriptFrame(
+        request_id="arch",
+        worktree_path="/repo-worktrees/feature",
+        script="make clean",
+        branch="feature",
+        timeout_s=12.0,
+        env={"TOKEN": "secret"},
+    )
+    assert decode_host_frame(encode_host_frame(frame)) == frame

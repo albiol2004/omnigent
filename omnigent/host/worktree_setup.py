@@ -1,7 +1,8 @@
 """Copy files into, and run a setup script in, a freshly created git worktree.
 
 Runs on the host after ``git worktree add``. The caller removes the worktree
-when :func:`copy_into_worktree` or :func:`run_setup_script` raises.
+when :func:`copy_into_worktree` or :func:`run_setup_script` raises. The same
+runner executes a session's archive script before its worktree is removed.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from omnigent.inner._proc import kill_tree
 from omnigent.session_env import MAX_ENV_VALUE_BYTES, usable_session_env
 
 if TYPE_CHECKING:
-    from omnigent.host.frames import HostCreateWorktreeFrame
+    from omnigent.host.frames import HostCreateWorktreeFrame, HostRunArchiveScriptFrame
 
 MAX_COPY_PATTERNS = 50
 MAX_COPY_PATTERN_CHARS = 512
@@ -313,14 +314,14 @@ def _prepare(
     if frame.setup is None:
         return report
     session_env = usable_session_env(frame.setup_env)
-    env = {
-        **host_environment,
-        **session_env,
-        "OMNIGENT_ROOT_PATH": str(repo_root),
-        "OMNIGENT_WORKTREE_PATH": str(worktree),
-        "OMNIGENT_BRANCH": created.branch,
-        "OMNIGENT_BASE_BRANCH": frame.base_branch or "",
-    }
+    env = _script_env(
+        host_environment,
+        session_env,
+        root=str(repo_root),
+        worktree=str(worktree),
+        branch=created.branch,
+        base_branch=frame.base_branch,
+    )
     timeout_s = frame.setup_timeout_s or DEFAULT_SETUP_TIMEOUT_S
     outcome = run_setup_script(
         frame.setup, cwd=worktree, env=env, timeout_s=timeout_s, session_env=session_env
@@ -339,3 +340,67 @@ def _prepare(
         setup_output_tail=outcome.output_tail,
     )
     return report
+
+
+def _script_env(
+    host_environment: Mapping[str, str],
+    session_env: Mapping[str, str],
+    *,
+    root: str,
+    worktree: str,
+    branch: str,
+    base_branch: str | None,
+) -> dict[str, str]:
+    """Environment of a setup or archive script: host, session, then ``OMNIGENT_*``."""
+    return {
+        **host_environment,
+        **session_env,
+        "OMNIGENT_ROOT_PATH": root,
+        "OMNIGENT_WORKTREE_PATH": worktree,
+        "OMNIGENT_BRANCH": branch,
+        "OMNIGENT_BASE_BRANCH": base_branch or "",
+    }
+
+
+def run_archive_script(
+    *,
+    frame: HostRunArchiveScriptFrame,
+    host_environment: Mapping[str, str],
+) -> dict[str, Any]:
+    """Run a session's archive script in its worktree; a failing script is reported, not raised.
+
+    :param frame: The request, carrying the script, worktree root, branch and session env.
+    :param host_environment: The host's environment, inherited by the script.
+    :returns: ``{"status": "ok"|"failed"|"timeout"|"skipped", "exit_code"?,
+        "output_tail"?, "reason"?}``.
+    """
+    worktree = Path(frame.worktree_path)
+    if not worktree.is_dir():
+        return {"status": "skipped", "reason": "worktree_missing"}
+    try:
+        root = _main_work_tree(frame.worktree_path)
+    except WorktreeError:
+        return {"status": "skipped", "reason": "not_a_worktree"}
+    session_env = usable_session_env(frame.env)
+    env = _script_env(
+        host_environment,
+        session_env,
+        root=root,
+        worktree=str(worktree),
+        branch=frame.branch or "",
+        base_branch=frame.base_branch,
+    )
+    outcome = run_setup_script(
+        frame.script,
+        cwd=worktree,
+        env=env,
+        timeout_s=frame.timeout_s or DEFAULT_SETUP_TIMEOUT_S,
+        session_env=session_env,
+    )
+    if outcome.timed_out:
+        return {"status": "timeout", "output_tail": outcome.output_tail}
+    return {
+        "status": "ok" if outcome.exit_code == 0 else "failed",
+        "exit_code": outcome.exit_code,
+        "output_tail": outcome.output_tail,
+    }

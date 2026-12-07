@@ -171,7 +171,6 @@ _CURSOR_PLUMBING_PATHS: frozenset[str] = frozenset(
     {
         ".cursor/hooks.json",
         ".cursor/mcp.json",
-        ".cursor/omnigent-hook.sh",
     }
 )
 

@@ -829,6 +829,11 @@ def check_plugin_route_launch(
 
 
 def _write_json_atomic(path: Path, payload: _JsonObject) -> None:
+    _write_bytes_atomic(path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode())
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Replace *path* with *data* via a tmp file + ``os.replace``, keeping its mode."""
     # A per-writer tmp name: concurrent first launches in one workspace must not
     # rename each other's half-written file.
     try:
@@ -837,8 +842,8 @@ def _write_json_atomic(path: Path, payload: _JsonObject) -> None:
         mode = 0o644
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:

@@ -943,6 +943,125 @@ async def _stop_host_runner_intentionally(
         return acknowledged
 
 
+# Outcome of an archive's ``archive_script``, stamped with the archive's generation.
+ARCHIVE_SCRIPT_LABEL_KEY = "omnigent.worktree.archive_script"
+ARCHIVE_SCRIPT_REASON_LABEL_KEY = "omnigent.worktree.archive_script_reason"
+ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY = "omnigent.worktree.archive_script_exit_code"
+ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY = "omnigent.worktree.archive_script_output_tail"
+ARCHIVE_SCRIPT_GENERATION_LABEL_KEY = "omnigent.worktree.archive_script_generation"
+# Labels hold at most 256 characters; keep the end of the output, where errors are.
+_ARCHIVE_SCRIPT_LABEL_TAIL_CHARS = 256
+_ARCHIVE_SCRIPT_STATUSES = frozenset({"ok", "failed", "timeout", "skipped"})
+
+
+async def _run_archive_script(
+    conv: Any,
+    *,
+    script: str,
+    timeout_s: int | None,
+    host_registry: Any,
+    conversation_store: ConversationStore,
+) -> dict[str, Any]:
+    """Run an archive script on the session's host, in its worktree root.
+
+    Never raises: every failure is an outcome, since the archive proceeds regardless.
+
+    :param conv: The archived session row.
+    :param script: Shell script text.
+    :param timeout_s: Seconds the script may run; ``None`` means the setup default.
+    :param host_registry: Live host tunnels, or ``None`` when not wired.
+    :param conversation_store: Store holding the session env.
+    :returns: ``{"status": "ok"|"failed"|"timeout"|"skipped"|"unsupported",
+        "exit_code"?, "output_tail"?, "reason"?}``.
+    """
+    from omnigent.host.frames import (
+        CAP_ARCHIVE_SCRIPT,
+        HostRunArchiveScriptFrame,
+        encode_host_frame,
+    )
+    from omnigent.host.worktree_setup import DEFAULT_SETUP_TIMEOUT_S
+    from omnigent.server.routes._host_worktree import (
+        _WORKTREE_TIMEOUT_S,
+        WORKTREE_ROOT_LABEL_KEY,
+        WorktreeHostUnavailableError,
+        _await_host_worktree_result,
+        recorded_worktree_root,
+    )
+
+    if not (conv.git_branch and conv.workspace and conv.host_id):
+        return {"status": "skipped", "reason": "no_worktree"}
+    root = recorded_worktree_root(conv.workspace, conv.labels.get(WORKTREE_ROOT_LABEL_KEY))
+    if root is None:
+        return {"status": "skipped", "reason": "root_mismatch"}
+    host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+    if host_conn is None:
+        return {"status": "skipped", "reason": "host_offline"}
+    if CAP_ARCHIVE_SCRIPT not in host_conn.hello.capabilities:
+        return {"status": "unsupported", "reason": "host_too_old"}
+    timeout = timeout_s or DEFAULT_SETUP_TIMEOUT_S
+    try:
+        env = await asyncio.to_thread(conversation_store.get_session_env, conv.id)
+        request_id = secrets.token_hex(8)
+        result = await _await_host_worktree_result(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            pending=host_conn.pending_remove_worktrees,
+            request_id=request_id,
+            frame=encode_host_frame(
+                HostRunArchiveScriptFrame(
+                    request_id=request_id,
+                    worktree_path=root,
+                    script=script,
+                    branch=conv.git_branch,
+                    timeout_s=timeout,
+                    env=env or None,
+                )
+            ),
+            op="archive script",
+            # The host kills the script at ``timeout``; outwait its reply.
+            timeout=timeout + _WORKTREE_TIMEOUT_S,
+            older_host_hint=False,
+        )
+    except WorktreeHostUnavailableError:
+        return {"status": "skipped", "reason": "host_unavailable"}
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Archive script dispatch failed for %s",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
+        return {"status": "failed", "reason": "dispatch_failed"}
+    if result.get("status") != "ok":
+        return {"status": "failed", "reason": str(result.get("error") or "host_error")}
+    try:
+        report = json.loads(str(result.get("error")))
+    except ValueError:
+        report = None
+    if not isinstance(report, dict) or report.get("status") not in _ARCHIVE_SCRIPT_STATUSES:
+        return {"status": "failed", "reason": "invalid_host_report"}
+    return {
+        key: report[key]
+        for key in ("status", "exit_code", "output_tail", "reason")
+        if report.get(key) is not None
+    }
+
+
+def _archive_script_labels(outcome: dict[str, Any], generation: str | None) -> dict[str, str]:
+    """Labels carrying an archive-script outcome; values fit the label length limit."""
+    tail = str(outcome.get("output_tail") or "").rstrip()
+    exit_code = outcome.get("exit_code")
+    return {
+        ARCHIVE_SCRIPT_LABEL_KEY: str(outcome["status"]),
+        ARCHIVE_SCRIPT_REASON_LABEL_KEY: str(outcome.get("reason") or "")[
+            :_ARCHIVE_SCRIPT_LABEL_TAIL_CHARS
+        ],
+        ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY: "" if exit_code is None else str(exit_code),
+        ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY: tail[-_ARCHIVE_SCRIPT_LABEL_TAIL_CHARS:],
+        ARCHIVE_SCRIPT_GENERATION_LABEL_KEY: generation or "",
+    }
+
+
 async def _archive_stop(
     session_id: str,
     conversation_store: ConversationStore,
@@ -953,6 +1072,8 @@ async def _archive_stop(
     delete_branch: bool = False,
     guard_unsaved_work: bool = False,
     archive_generation: str | None = None,
+    archive_script: str | None = None,
+    archive_timeout_s: int | None = None,
 ) -> tuple[bool, str | None] | None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -980,6 +1101,9 @@ async def _archive_stop(
         server-created worktree directory.
     :param delete_branch: Delete the branch after removing the worktree.
     :param guard_unsaved_work: Recheck for work created during teardown.
+    :param archive_script: Run on the host in the worktree after the stop and
+        before any removal; its outcome is stamped in labels, never blocking.
+    :param archive_timeout_s: Seconds ``archive_script`` may run.
     """
     # Resolve through the facade so a test's monkeypatch is honored here.
     from omnigent.server.routes import sessions as _facade
@@ -1046,17 +1170,42 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+
+    def is_current_archive() -> bool:
+        current = conversation_store.get_conversation(session_id)
+        return (
+            current is not None
+            and current.archived
+            and current.labels.get("omnigent.archive.generation") == archive_generation
+        )
+
+    # Runs after the runner stop and before removal, so the script sees the worktree.
+    if archive_script is not None:
+        if archive_generation is not None and not await asyncio.to_thread(is_current_archive):
+            return None
+        script_outcome = await _run_archive_script(
+            conv,
+            script=archive_script,
+            timeout_s=archive_timeout_s,
+            host_registry=host_registry,
+            conversation_store=conversation_store,
+        )
+        try:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                _archive_script_labels(script_outcome, archive_generation),
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Could not record the archive script outcome for %s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
     # Runs after the runner teardown so the agent isn't left in a deleted cwd.
     if delete_worktree and conv.git_branch and conv.workspace and conv.host_id:
         from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
-
-        def is_current_archive() -> bool:
-            current = conversation_store.get_conversation(session_id)
-            return (
-                current is not None
-                and current.archived
-                and current.labels.get("omnigent.archive.generation") == archive_generation
-            )
 
         try:
             if archive_generation is not None and not await asyncio.to_thread(is_current_archive):
@@ -1106,6 +1255,8 @@ def _spawn_archive_stop(
     delete_branch: bool = False,
     guard_unsaved_work: bool = False,
     archive_generation: str | None = None,
+    archive_script: str | None = None,
+    archive_timeout_s: int | None = None,
 ) -> None:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1136,6 +1287,8 @@ def _spawn_archive_stop(
     :param delete_worktree: Forwarded to :func:`_archive_stop`.
     :param delete_branch: Delete the branch after worktree removal.
     :param guard_unsaved_work: Check again after the undo window.
+    :param archive_script: Forwarded to :func:`_archive_stop`.
+    :param archive_timeout_s: Forwarded to :func:`_archive_stop`.
     """
     # Replace any pending stop from an earlier archive of this session.
     _cancel_pending_archive_stop(session_id)
@@ -1158,6 +1311,8 @@ def _spawn_archive_stop(
             delete_branch=delete_branch,
             guard_unsaved_work=guard_unsaved_work,
             archive_generation=archive_generation,
+            archive_script=archive_script,
+            archive_timeout_s=archive_timeout_s,
         )
         if delete_worktree and outcome is not None:
             removed, reason = outcome

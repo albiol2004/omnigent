@@ -11,9 +11,11 @@ are used. See designs/SESSION_GIT_WORKTREE.md.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import shutil
+import subprocess
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -26,10 +28,13 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host import worktree_setup
 from omnigent.host.frames import (
+    CAP_ARCHIVE_SCRIPT,
     HostHelloFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
+    HostRunArchiveScriptFrame,
     HostStatFrame,
     HostWorktreeRemovalRisksFrame,
     decode_host_frame,
@@ -97,12 +102,15 @@ async def _register_fake_host(
     worktree_path: str | None = None,
     risks: dict[str, object] | None = None,
     branch_delete_error: bool = False,
+    capabilities: list[str] | None = None,
 ) -> list[HostRemoveWorktreeFrame]:
     """Register a fake host and start a drain that captures remove frames.
 
     :param app: The app whose ``host_registry`` to register into.
     :param db_uri: DB URI so the host row (FK target) can be upserted.
     :param worktree_path: Optional root returned by the host's worktree listing.
+    :param capabilities: Hello capabilities; with ``CAP_ARCHIVE_SCRIPT`` the host
+        runs archive scripts for real.
     :returns: A list that accumulates every ``HostRemoveWorktreeFrame``
         the server sends to this host.
     """
@@ -112,7 +120,12 @@ async def _register_fake_host(
     conn = registry.register(
         host_id=_HOST_ID,
         ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
-        hello=HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="wt-host"),
+        hello=HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="wt-host",
+            capabilities=list(capabilities or []),
+        ),
         owner=RESERVED_USER_LOCAL,
     )
     captured: list[HostRemoveWorktreeFrame] = []
@@ -124,7 +137,14 @@ async def _register_fake_host(
             if frame_text is None:
                 return
             frame = decode_host_frame(frame_text.data)
-            if isinstance(frame, HostWorktreeRemovalRisksFrame):
+            if isinstance(frame, HostRunArchiveScriptFrame):
+                report = await asyncio.to_thread(
+                    worktree_setup.run_archive_script, frame=frame, host_environment=os.environ
+                )
+                fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
+                if fut is not None and not fut.done():
+                    fut.set_result({"status": "ok", "error": json.dumps(report)})
+            elif isinstance(frame, HostWorktreeRemovalRisksFrame):
                 fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
                 if fut is not None and not fut.done():
                     fut.set_result(
@@ -194,6 +214,7 @@ def _make_worktree_conversation(
     workspace: str = _WORKTREE_PATH,
     worktree_root: str | None = _WORKTREE_PATH,
     agent_id: str | None = None,
+    session_env: dict[str, str] | None = None,
 ) -> str:
     """Create a session row that looks like a server-created worktree.
 
@@ -201,6 +222,7 @@ def _make_worktree_conversation(
     :param workspace: Worktree path to record; defaults to the shared
         fixture path so two calls produce two sessions in one directory.
     :param worktree_root: Recorded cleanup root, or None for a legacy session.
+    :param session_env: Session environment variables (secrets).
     :returns: The new conversation id.
     """
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -209,6 +231,7 @@ def _make_worktree_conversation(
         host_id=_HOST_ID,
         workspace=workspace,
         git_branch="feature/login",
+        session_env=session_env,
         labels=(
             {WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(worktree_root)}
             if worktree_root is not None
@@ -1579,3 +1602,180 @@ async def test_host_worktree_delete_force_on_host_without_guarded_removal(
     forced = await _delete_host_worktree(hosts_client, worktree, force=True)
     assert forced.status_code == 200, forced.text
     assert not worktree.exists()
+
+
+# ── Archive script ──────────────────────────────────────
+
+_ARCHIVE_SECRET = "archive-s3cr3t-token"
+
+
+def _archive_script_outcome(db_uri: str, session_id: str) -> dict[str, str]:
+    return {
+        key.removeprefix("omnigent.worktree."): value
+        for key, value in _cleanup_labels(db_uri, session_id).items()
+        if key.startswith("omnigent.worktree.archive_script")
+    }
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+async def test_archive_script_runs_in_worktree_before_removal_and_never_blocks(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    real_host_repo: tuple[Path, Path],
+    exit_code: int,
+) -> None:
+    """The script runs in the worktree, with the vars and session env, before removal.
+
+    Catches a script that runs after the worktree is gone, in the wrong directory,
+    without the session env, a failure that blocks the archive, or a secret leaked
+    into the reported output.
+    """
+    await _register_fake_host(app, db_uri, capabilities=[CAP_ARCHIVE_SCRIPT])
+    repo, worktree = real_host_repo
+    seed = await create_test_session(client, name="archive-script-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri,
+        workspace=str(worktree),
+        worktree_root=str(worktree),
+        agent_id=seed["agent_id"],
+        session_env={"TOKEN": _ARCHIVE_SECRET},
+    )
+    marker = tmp_path / "archive-marker"
+    script = (
+        f'test -f README.md && echo "$PWD|$OMNIGENT_WORKTREE_PATH|$OMNIGENT_ROOT_PATH|'
+        f'$OMNIGENT_BRANCH|$TOKEN" > "{marker}"; echo "token=$TOKEN"; echo oops >&2; '
+        f"exit {exit_code}"
+    )
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={"archived": True, "delete_worktree": True, "archive_script": script},
+    )
+    assert response.status_code == 200, response.text
+    generation = response.json()["labels"]["omnigent.archive.generation"]
+    await _finish_archive(conv_id)
+
+    cwd, worktree_var, root_var, branch, token = marker.read_text().strip().split("|")
+    assert Path(cwd) == worktree and Path(worktree_var) == worktree
+    assert Path(root_var) == repo
+    assert (branch, token) == ("feature/login", _ARCHIVE_SECRET)
+    assert not worktree.exists(), "the archive must still remove the worktree"
+    outcome = _archive_script_outcome(db_uri, conv_id)
+    assert outcome["archive_script"] == ("ok" if exit_code == 0 else "failed")
+    assert outcome["archive_script_exit_code"] == str(exit_code)
+    assert "oops" in outcome["archive_script_output_tail"]
+    assert _ARCHIVE_SECRET not in outcome["archive_script_output_tail"]
+    assert outcome["archive_script_generation"] == generation
+    labels = _cleanup_labels(db_uri, conv_id)
+    assert labels["omnigent.worktree.cleanup"] == "removed"
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived  # type: ignore[union-attr]
+
+
+async def test_archive_script_timeout_is_reported_and_archive_proceeds(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script that outlives its timeout is reported as such; the worktree is still removed."""
+
+    def expire(process: object, timeout_s: float) -> None:
+        raise subprocess.TimeoutExpired("archive", timeout_s)
+
+    monkeypatch.setattr(
+        worktree_setup,
+        "run_setup_script",
+        functools.partial(worktree_setup.run_setup_script, wait_for_exit=expire),
+    )
+    await _register_fake_host(app, db_uri, capabilities=[CAP_ARCHIVE_SCRIPT])
+    _repo, worktree = real_host_repo
+    seed = await create_test_session(client, name="archive-script-timeout-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri, workspace=str(worktree), worktree_root=str(worktree), agent_id=seed["agent_id"]
+    )
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={
+            "archived": True,
+            "delete_worktree": True,
+            "archive_script": "echo started",
+            "archive_timeout_s": 5,
+        },
+    )
+    assert response.status_code == 200, response.text
+    await _finish_archive(conv_id)
+    outcome = _archive_script_outcome(db_uri, conv_id)
+    assert outcome["archive_script"] == "timeout"
+    assert outcome["archive_script_exit_code"] == ""
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize(
+    ("host", "worktree", "status", "reason"),
+    [
+        ("current", False, "skipped", "no_worktree"),
+        ("offline", True, "skipped", "host_offline"),
+        ("old", True, "unsupported", "host_too_old"),
+    ],
+)
+async def test_archive_script_outcome_without_a_runnable_host(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    host: str,
+    worktree: bool,
+    status: str,
+    reason: str,
+) -> None:
+    """No worktree, an offline host or an old host skip the script; the archive still happens.
+
+    Catches an old host being sent a frame kind it cannot decode, or a missing
+    outcome that leaves a polling client waiting forever.
+    """
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
+    captured: list[HostRemoveWorktreeFrame] = []
+    if host != "offline":
+        capabilities = [CAP_ARCHIVE_SCRIPT] if host == "current" else []
+        captured = await _register_fake_host(app, db_uri, capabilities=capabilities)
+    seed = await create_test_session(client, name=f"archive-script-{host}-seed")
+    conv_id = (
+        _make_worktree_conversation(db_uri, agent_id=seed["agent_id"]) if worktree else seed["id"]
+    )
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={"archived": True, "archive_script": "touch should-not-run"},
+    )
+    assert response.status_code == 200, response.text
+    await _finish_archive(conv_id)
+    outcome = _archive_script_outcome(db_uri, conv_id)
+    assert (outcome["archive_script"], outcome["archive_script_reason"]) == (status, reason)
+    assert (
+        outcome["archive_script_generation"]
+        == response.json()["labels"]["omnigent.archive.generation"]
+    )
+    assert captured == [], "archive_script alone must not remove the worktree"
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(conv_id).archived  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"archive_script": "true"},
+        {"archived": False, "archive_script": "true"},
+        {"archived": True, "archive_timeout_s": 10},
+        {"archived": True, "archive_script": "true", "archive_timeout_s": 0},
+        {"archived": True, "archive_script": "true", "archive_timeout_s": 1801},
+        {"archived": True, "archive_script": "   "},
+    ],
+)
+async def test_archive_script_request_validation(
+    client: httpx.AsyncClient, db_uri: str, body: dict[str, object]
+) -> None:
+    """An archive script outside an archive, or past the setup caps, is refused unapplied."""
+    conv_id = _make_worktree_conversation(db_uri)
+    response = await client.patch(f"/v1/sessions/{conv_id}", json=body)
+    assert response.status_code == 400, response.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(conv_id)
+    assert conv is not None and not conv.archived

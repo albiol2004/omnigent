@@ -125,6 +125,7 @@ from omnigent.host.frames import (
     HostRemoveWorktreeResultFrame,
     HostRepoRequestFrame,
     HostRepoResultFrame,
+    HostRunArchiveScriptFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -158,7 +159,11 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.repo_settings import run_repo_request
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
-from omnigent.host.worktree_setup import WorktreeSetupError, prepare_new_worktree
+from omnigent.host.worktree_setup import (
+    WorktreeSetupError,
+    prepare_new_worktree,
+    run_archive_script,
+)
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -4624,6 +4629,34 @@ class HostProcess:
             status="ok",
         )
 
+    async def _handle_archive_script(
+        self,
+        frame: HostRunArchiveScriptFrame,
+    ) -> HostRemoveWorktreeResultFrame:
+        """Run a session's archive script and report its outcome as JSON in ``error``.
+
+        :param frame: The archive-script request frame.
+        :returns: ``status: "ok"`` with the script report, or ``"failed"`` when
+            the host could not run it at all.
+        """
+        try:
+            with self._host_subprocess_op():
+                report = await asyncio.to_thread(
+                    run_archive_script, frame=frame, host_environment=os.environ
+                )
+        except Exception as exc:
+            _logger.warning(
+                "Archive script could not run in %s", frame.worktree_path, exc_info=True
+            )
+            return HostRemoveWorktreeResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=f"archive script could not run on the host ({type(exc).__name__})",
+            )
+        return HostRemoveWorktreeResultFrame(
+            request_id=frame.request_id, status="ok", error=json.dumps(report)
+        )
+
     async def _handle_list_worktrees(
         self,
         frame: HostListWorktreesFrame,
@@ -6019,6 +6052,8 @@ class HostProcess:
                     request_id=frame.request_id, status="failed", error=str(exc)
                 )
             await self._send_text(ws, encode_host_frame(result))
+        elif isinstance(frame, HostRunArchiveScriptFrame):
+            await self._send_text(ws, encode_host_frame(await self._handle_archive_script(frame)))
         elif isinstance(frame, HostRemoveWorktreeFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_remove_worktree(frame)))
         elif isinstance(frame, HostListWorktreesFrame):

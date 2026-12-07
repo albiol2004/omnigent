@@ -10786,6 +10786,31 @@
             "description": "Codex-native approval mode to switch a running session to, one of `\"ask-for-approval\"`, `\"approve-for-me\"`, `\"full-access\"`, `\"read-only\"` \u2014 Codex's own `/permissions` presets (the set is codex-version-dependent, so an older build may not offer every one). Only valid for sessions stamped with the codex-native wrapper label. The runner applies it by driving Codex's `/permissions` popup and confirms the switch echoed before returning, so a failure to reach the mode surfaces as an error. The confirmed mode is stored on the read-back label only (Codex owns the durable approval state), so it is not written to `terminal_launch_args`. Omitted leaves unchanged.",
             "title": "Approval Mode"
           },
+          "archive_script": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `archived=True`, a shell script the host runs in the session's worktree root after the Undo grace, once the runner has stopped and before any worktree removal, with the session env plus `OMNIGENT_ROOT_PATH`, `OMNIGENT_WORKTREE_PATH`, `OMNIGENT_BRANCH` and `OMNIGENT_BASE_BRANCH`. A failure never blocks the archive. The outcome lands in the `omnigent.worktree.archive_script*` labels. Max 64 KiB; rejected (400) without `archived=True`.",
+            "title": "Archive Script"
+          },
+          "archive_timeout_s": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds `archive_script` may run, 1 to 1800; default 300. Requires `archive_script`.",
+            "title": "Archive Timeout S"
+          },
           "archived": {
             "anyOf": [
               {

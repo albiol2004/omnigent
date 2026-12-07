@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from omnigent.host import worktree_setup
-from omnigent.host.frames import HostCreateWorktreeFrame
+from omnigent.host.frames import HostCreateWorktreeFrame, HostRunArchiveScriptFrame
 from omnigent.host.git_worktree import CreatedWorktree, create_worktree
 from omnigent.host.worktree_setup import (
     OUTPUT_TAIL_BYTES,
@@ -32,6 +32,7 @@ from omnigent.host.worktree_setup import (
     copy_into_worktree,
     copy_pattern_errors,
     prepare_new_worktree,
+    run_archive_script,
     run_setup_script,
 )
 from tests.host.test_git_worktree import _git
@@ -354,3 +355,52 @@ def test_copy_failure_also_rolls_back(git_repo: Path, monkeypatch: pytest.Monkey
     with pytest.raises(WorktreeSetupError, match="more than 1 files"):
         prepare_new_worktree(frame=frame, created=created, host_environment=os.environ)
     assert not worktree.exists()
+
+
+def test_archive_script_skips_a_missing_worktree(tmp_path: Path) -> None:
+    """A deleted worktree folder is reported as skipped, not run in some other directory."""
+    report = run_archive_script(
+        frame=HostRunArchiveScriptFrame("r", str(tmp_path / "gone"), "touch ran"),
+        host_environment=os.environ,
+    )
+    assert report == {"status": "skipped", "reason": "worktree_missing"}
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="needs pidfd")
+def test_archive_script_timeout_kills_the_process_group_and_keeps_the_worktree(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung archive script is killed with its children and reported as a timeout.
+
+    Catches a timeout that raises (blocking the archive) or leaves a child running.
+    The worktree stays: removing it is the archive's job, after the script.
+    """
+    _frame_unused, worktree = _new_worktree(git_repo)
+    fifo = tmp_path / "never-written"
+    pid_file = tmp_path / "child.pid"
+    armed = tmp_path / "armed"
+    os.mkfifo(fifo)
+    os.mkfifo(armed)
+    monkeypatch.setattr(
+        worktree_setup,
+        "run_setup_script",
+        functools.partial(run_setup_script, wait_for_exit=_time_out_once_armed(armed)),
+    )
+    script = (
+        f'(read x < "{fifo}") & echo $! > "{pid_file}"; echo {_SECRET}; '
+        f'echo go > "{armed}"; read y < "{fifo}"'
+    )
+    try:
+        report = run_archive_script(
+            frame=HostRunArchiveScriptFrame(
+                "r", str(worktree), script, timeout_s=0.5, env={"TOKEN": _SECRET}
+            ),
+            host_environment=os.environ,
+        )
+        _assert_exits(int(pid_file.read_text()))
+    finally:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    assert report["status"] == "timeout"
+    assert _SECRET not in report["output_tail"] and "***" in report["output_tail"]
+    assert worktree.is_dir()

@@ -84,6 +84,10 @@ class WorktreeBranchDeletionError(WorktreeError):
     """The worktree was removed, but branch deletion failed."""
 
 
+class WorktreeNotRootError(WorktreeError):
+    """The path is inside a work tree but is not its root (a subdirectory or a symlink)."""
+
+
 def validate_branch_name(name: str) -> None:
     """Validate a git branch name against ``git check-ref-format`` rules.
 
@@ -1056,7 +1060,7 @@ def _resolve_removable_worktree(
     if root.returncode != 0:
         raise _git_error("could not resolve worktree root", root)
     if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
-        raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
+        raise WorktreeNotRootError(f"path is not the expected worktree root: {worktree_path}")
     return main_repo, root.stdout.strip()
 
 

@@ -2722,7 +2722,9 @@ class UpdateSessionRequest(BaseModel):
         ``OMNIGENT_ROOT_PATH``, ``OMNIGENT_WORKTREE_PATH``, ``OMNIGENT_BRANCH``
         and ``OMNIGENT_BASE_BRANCH``. A failure never blocks the archive. The
         outcome lands in the ``omnigent.worktree.archive_script*`` labels. Max
-        64 KiB; rejected (400) without ``archived=True``.
+        64 KiB; rejected (400) without ``archived=True``. An Undo after the script
+        has started does not interrupt it. Session env values shorter than 4
+        characters are not masked in the reported output tail.
     :param archive_timeout_s: Seconds ``archive_script`` may run, 1 to 1800;
         default 300. Requires ``archive_script``.
     :param project_id: File this session into a first-class project (see

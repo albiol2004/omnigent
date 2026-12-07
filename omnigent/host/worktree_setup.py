@@ -23,7 +23,9 @@ from typing import IO, TYPE_CHECKING, Any
 from omnigent.host.git_worktree import (
     CreatedWorktree,
     WorktreeError,
+    WorktreeNotRootError,
     _main_work_tree,
+    _resolve_removable_worktree,
     remove_worktree,
 )
 from omnigent.inner._proc import kill_tree
@@ -377,9 +379,15 @@ def run_archive_script(
     worktree = Path(frame.worktree_path)
     if not worktree.is_dir():
         return {"status": "skipped", "reason": "worktree_missing"}
+    # Same checks as removal: only a linked worktree's own root, never the
+    # main checkout, a subdirectory or a symlink to a worktree.
     try:
-        root = _main_work_tree(frame.worktree_path)
+        root, worktree_root = _resolve_removable_worktree(frame.worktree_path)
+    except WorktreeNotRootError:
+        return {"status": "skipped", "reason": "not_worktree_root"}
     except WorktreeError:
+        return {"status": "skipped", "reason": "not_a_worktree"}
+    if os.path.realpath(root) == os.path.realpath(worktree_root):
         return {"status": "skipped", "reason": "not_a_worktree"}
     session_env = usable_session_env(frame.env)
     env = _script_env(

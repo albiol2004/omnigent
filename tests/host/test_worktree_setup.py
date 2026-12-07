@@ -404,3 +404,36 @@ def test_archive_script_timeout_kills_the_process_group_and_keeps_the_worktree(
     assert report["status"] == "timeout"
     assert _SECRET not in report["output_tail"] and "***" in report["output_tail"]
     assert worktree.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("target", "reason"),
+    [
+        ("main_checkout", "not_a_worktree"),
+        ("worktree_subdir", "not_worktree_root"),
+        ("worktree_symlink", "not_worktree_root"),
+    ],
+)
+def test_archive_script_runs_only_in_a_linked_worktree_root(
+    git_repo: Path, tmp_path: Path, target: str, reason: str
+) -> None:
+    """Catches an archive script (e.g. ``git clean -fdx``) running in the user's main checkout.
+
+    A session without a recorded worktree root may point at the main checkout,
+    a subdirectory of a worktree, or a symlink to one; none of them may run it.
+    """
+    _frame_unused, worktree = _new_worktree(git_repo)
+    subdir = worktree / "sub"
+    subdir.mkdir()
+    symlink = tmp_path / "link-to-worktree"
+    symlink.symlink_to(worktree)
+    path = {"main_checkout": git_repo, "worktree_subdir": subdir, "worktree_symlink": symlink}[
+        target
+    ]
+    marker = tmp_path / "ran"
+    report = run_archive_script(
+        frame=HostRunArchiveScriptFrame("r", str(path), f'touch "{marker}"'),
+        host_environment=os.environ,
+    )
+    assert report == {"status": "skipped", "reason": reason}
+    assert not marker.exists()

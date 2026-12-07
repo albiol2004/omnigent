@@ -178,16 +178,26 @@ def pinned_label_key(user_id: str | None) -> str:
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 
-# Outcome of the deferred worktree teardown after an archive. The store clears
-# all three when a session is archived; the teardown writes them back with the
-# generation of the archive that produced the outcome.
+# Outcome of the deferred worktree teardown and of the archive script after an
+# archive. The store clears all of them when a session is archived; the teardown
+# writes them back with the generation of the archive that produced the outcome.
 WORKTREE_CLEANUP_LABEL_KEY = "omnigent.worktree.cleanup"
 WORKTREE_CLEANUP_REASON_LABEL_KEY = "omnigent.worktree.cleanup_reason"
 WORKTREE_CLEANUP_GENERATION_LABEL_KEY = "omnigent.worktree.cleanup_generation"
+ARCHIVE_SCRIPT_LABEL_KEY = "omnigent.worktree.archive_script"
+ARCHIVE_SCRIPT_REASON_LABEL_KEY = "omnigent.worktree.archive_script_reason"
+ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY = "omnigent.worktree.archive_script_exit_code"
+ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY = "omnigent.worktree.archive_script_output_tail"
+ARCHIVE_SCRIPT_GENERATION_LABEL_KEY = "omnigent.worktree.archive_script_generation"
 WORKTREE_CLEANUP_LABEL_KEYS = (
     WORKTREE_CLEANUP_LABEL_KEY,
     WORKTREE_CLEANUP_REASON_LABEL_KEY,
     WORKTREE_CLEANUP_GENERATION_LABEL_KEY,
+    ARCHIVE_SCRIPT_LABEL_KEY,
+    ARCHIVE_SCRIPT_REASON_LABEL_KEY,
+    ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY,
+    ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY,
+    ARCHIVE_SCRIPT_GENERATION_LABEL_KEY,
 )
 
 # Server-owned origin, retained when a schedule's run history is deleted.

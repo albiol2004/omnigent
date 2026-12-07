@@ -10795,7 +10795,7 @@
                 "type": "null"
               }
             ],
-            "description": "With `archived=True`, a shell script the host runs in the session's worktree root after the Undo grace, once the runner has stopped and before any worktree removal, with the session env plus `OMNIGENT_ROOT_PATH`, `OMNIGENT_WORKTREE_PATH`, `OMNIGENT_BRANCH` and `OMNIGENT_BASE_BRANCH`. A failure never blocks the archive. The outcome lands in the `omnigent.worktree.archive_script*` labels. Max 64 KiB; rejected (400) without `archived=True`.",
+            "description": "With `archived=True`, a shell script the host runs in the session's worktree root after the Undo grace, once the runner has stopped and before any worktree removal, with the session env plus `OMNIGENT_ROOT_PATH`, `OMNIGENT_WORKTREE_PATH`, `OMNIGENT_BRANCH` and `OMNIGENT_BASE_BRANCH`. A failure never blocks the archive. The outcome lands in the `omnigent.worktree.archive_script*` labels. Max 64 KiB; rejected (400) without `archived=True`. An Undo after the script has started does not interrupt it. Session env values shorter than 4 characters are not masked in the reported output tail.",
             "title": "Archive Script"
           },
           "archive_timeout_s": {

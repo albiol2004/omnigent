@@ -4640,10 +4640,11 @@ class HostProcess:
             the host could not run it at all.
         """
         try:
-            with self._host_subprocess_op():
-                report = await asyncio.to_thread(
-                    run_archive_script, frame=frame, host_environment=os.environ
-                )
+            # A cancelled handler must keep the orphan reaper paused until the
+            # script's worker thread (and its shell) has finished.
+            report = await self._run_host_subprocess_in_thread(
+                lambda: run_archive_script(frame=frame, host_environment=os.environ)
+            )
         except Exception as exc:
             _logger.warning(
                 "Archive script could not run in %s", frame.worktree_path, exc_info=True

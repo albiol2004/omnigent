@@ -11517,3 +11517,38 @@ async def test_dispatch_archive_script_reports_outcome_as_json(tmp_path: Path) -
     assert isinstance(result, HostRemoveWorktreeResultFrame)
     assert result.status == "ok"
     assert json.loads(result.error or "{}") == {"status": "skipped", "reason": "worktree_missing"}
+
+
+async def test_cancelled_archive_script_keeps_orphan_reaper_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches a tunnel drop that unpauses the reaper while the archive script still runs.
+
+    The reaper would then ``waitpid`` the script's shell, and a shutdown would
+    leave it running unowned.
+    """
+    host = _make_host_process()
+    script_started = threading.Event()
+    script_release = threading.Event()
+
+    def _blocking_script(**_kwargs: object) -> dict[str, object]:
+        script_started.set()
+        script_release.wait()
+        return {"status": "ok", "exit_code": 0, "output_tail": ""}
+
+    monkeypatch.setattr("omnigent.host.connect.run_archive_script", _blocking_script)
+    handler = asyncio.create_task(
+        host._handle_archive_script(HostRunArchiveScriptFrame("request", "/wt", "true"))
+    )
+    try:
+        assert await asyncio.to_thread(script_started.wait, 5.0)
+        handler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+        assert host._owned_subprocess_ops == 1
+        (worker,) = host._host_subprocess_tasks
+    finally:
+        script_release.set()
+    await worker
+    await asyncio.sleep(0)
+    assert host._owned_subprocess_ops == 0

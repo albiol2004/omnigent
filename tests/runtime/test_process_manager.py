@@ -274,14 +274,14 @@ class _SpawnCaptured(Exception):
 
 
 @pytest.mark.asyncio
-async def test_spawned_harness_env_carries_session_hooks_only_to_the_cursor_sdk(
+async def test_spawned_harness_env_never_carries_session_hooks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Only the Cursor SDK harness, which applies them itself, gets the session hooks.
+    """No SDK harness subprocess gets the session hooks, the Cursor SDK included.
 
-    Catches hook commands leaking into every harness subprocess (and its tools)
-    through the inherited runner env, or the Cursor SDK silently losing its
-    hooks once the runner keeps them out of its environment.
+    Catches hook commands leaking into a harness subprocess (and its tools, and
+    its ``/proc/<pid>/environ``) through the env, e.g. forwarded to the Cursor
+    SDK, which can only apply them through the workspace's shared hooks.json.
     """
     import json
 
@@ -306,7 +306,6 @@ async def test_spawned_harness_env_carries_session_hooks_only_to_the_cursor_sdk(
         with pytest.raises(_SpawnCaptured):
             await pm._spawn_entry(f"conv_{harness}", harness, None)
 
-    forwarded = json.loads(envs["cursor"][session_hooks.SESSION_HOOKS_ENV_VAR])
-    assert [hook["command"] for hook in forwarded] == ["./cursor.sh"]
-    assert session_hooks.SESSION_HOOKS_ENV_VAR not in envs["claude-sdk"]
+    assert set(envs) == {"cursor", "claude-sdk"}
+    assert "cursor.sh" not in json.dumps(envs)
     assert "claude.sh" not in json.dumps(envs)

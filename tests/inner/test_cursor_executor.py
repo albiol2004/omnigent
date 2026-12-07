@@ -1955,16 +1955,16 @@ async def test_hooks_json_merges_with_committed_repo_hooks(
     assert hooks_file.read_bytes() == original
 
 
-async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_close(
+async def test_hooks_json_never_carries_session_owner_hooks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
     cursor_hooks_root: Any,
 ) -> None:
-    """The session owner's Cursor hooks join the workspace file after the policy entry.
+    """The owner's Cursor hooks never enter the shared workspace ``hooks.json``.
 
-    Catches session hooks that replace the repo's own entries or Omnigent's
-    gate, wrappers written into the worktree, entries left behind after close,
-    a repo entry that merely looks like a session wrapper being reaped, or the
+    Catches owner hooks merged into the file every other Cursor process in the
+    workspace reads (another session, the user's IDE would run them), a repo
+    entry that merely looks like a session wrapper being reaped, or the
     commands left in the env the Cursor bridge (and its tools) inherits.
     """
     import omnigent.session_hooks as session_hooks
@@ -1975,16 +1975,16 @@ async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_c
     hooks_file = tmp_path / ".cursor" / "hooks.json"
     hooks_file.parent.mkdir()
     lookalike = f"{_sdk_hooks_root()}/../{'a' * 32}/session-hook-0.sh"
-    original = json.dumps(
-        {
-            "version": 1,
-            "hooks": {
-                "preToolUse": [{"command": "./guard.sh"}],
-                "stop": [{"command": lookalike}],
-            },
-        }
-    ).encode()
+    repo_config = {
+        "version": 1,
+        "hooks": {
+            "preToolUse": [{"command": "./guard.sh"}],
+            "stop": [{"command": lookalike}],
+        },
+    }
+    original = json.dumps(repo_config).encode()
     hooks_file.write_bytes(original)
+    # An older host or runner may still hand the hooks to this process.
     monkeypatch.setenv(
         "OMNIGENT_SESSION_HOOKS",
         json.dumps(
@@ -1997,30 +1997,24 @@ async def test_hooks_json_adds_session_hooks_beside_repo_hooks_and_restores_on_c
                     "timeout_s": 9,
                 },
                 {"harness": "cursor", "event": "stop", "command": "echo done"},
-                {"harness": "claude", "event": "Stop", "command": "./claude-only.sh"},
             ]
         ),
     )
 
     executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_user_hooks")
     config = json.loads(hooks_file.read_text())
-    pre = _pre_tool_use_commands(tmp_path)
-    assert pre[0] == "./guard.sh" and pre[1].endswith("omnigent-hook.sh")
-    [shell] = config["hooks"]["beforeShellExecution"]
-    assert (shell["matcher"], shell["timeout"]) == ("rm", 9)
-    assert config["hooks"]["stop"][0] == {"command": lookalike}
-    stop_wrapper = Path(config["hooks"]["stop"][1]["command"])
-    for wrapper in (Path(shell["command"]), stop_wrapper):
-        assert wrapper.parent == Path(pre[1]).parent
-        assert not wrapper.is_relative_to(tmp_path)
-    assert Path(shell["command"]).read_text() == "#!/bin/sh\n./deny-rm.sh\n"
-    assert "claude-only" not in hooks_file.read_text()
-    assert sorted(p.name for p in (tmp_path / ".cursor").iterdir()) == ["hooks.json"]
+    policy_entry = config["hooks"]["preToolUse"].pop()
+    assert policy_entry["command"].endswith("omnigent-hook.sh")
+    assert config == repo_config
+    policy_dir = Path(policy_entry["command"]).parent
+    assert sorted(p.name for p in policy_dir.iterdir()) == [
+        "hooks-baseline.json",
+        "omnigent-hook.sh",
+    ]
     assert sdk_state["launch_session_hooks_env"] == [None]
 
     await executor.close()
     assert hooks_file.read_bytes() == original
-    assert not stop_wrapper.exists()
 
 
 async def test_hooks_json_cleaned_up_on_close(
@@ -2075,7 +2069,9 @@ async def test_hooks_json_drops_crashed_session_entry(
     """A crashed session's entry is dropped by the next session, which restores the original.
 
     The crashed owner's wrapper survives, so a wrapper-exists check alone keeps a
-    dead-token hook in the committed file forever, stalling every tool call.
+    dead-token hook in the committed file forever, stalling every tool call. An
+    owner-hook entry an older runner merged beside it must go with it, or the
+    shared file keeps running that owner's hook for every Cursor process.
     """
     import subprocess
 
@@ -2100,11 +2096,17 @@ async def test_hooks_json_drops_crashed_session_entry(
     sidecar = json.loads(sidecar_path.read_text())
     sidecar.update(owner_pid=exited.pid, owner_start=0.0)
     sidecar_path.write_text(json.dumps(sidecar))
+    legacy_owner_hook = crashed_wrapper.with_name("session-hook-0.sh")
+    legacy_owner_hook.write_text("#!/bin/sh\n./owner.sh\n")
+    config = json.loads(hooks_file.read_text())
+    config["hooks"]["stop"] = [{"command": str(legacy_owner_hook)}]
+    hooks_file.write_text(json.dumps(config))
 
     try:
         second = await _start_hooked_session(monkeypatch, tmp_path, "conv_after_crash")
         second_command = _pre_tool_use_commands(tmp_path)[-1]
         assert _pre_tool_use_commands(tmp_path) == ["./guard.sh", second_command]
+        assert str(legacy_owner_hook) not in hooks_file.read_text()
         assert not crashed_wrapper.parent.exists()
 
         await second.close()

@@ -266,7 +266,6 @@ def test_classifies_native_429_and_rate_limit_errors(code: str, message: str) ->
         "API Error: 401 Unauthorized. Previous request: rate limit exceeded.",
         "HTTP/1.1 403: See rate_limit_exceeded troubleshooting",
         "There's an issue with the selected model. It may not exist.",
-        "You've hit your usage limit.",
         "Error loading model-429",
         "Request rejected (4290)",
     ],
@@ -349,6 +348,39 @@ def test_content_length_text_does_not_override_specific_failure_codes(code: str)
 )
 def test_classifies_budget_exhausted(code: str, message: str) -> None:
     assert classify_native_turn_error(code, message) == "budget_exhausted"
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "expected"),
+    [
+        (
+            "codex_turn_error",
+            "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase"
+            " more credits or try again at Dec 10th, 2026 7:38 AM.",
+            "budget_exhausted",
+        ),
+        (
+            "native_turn_error",
+            "You've hit your weekly limit · resets Dec 9, 3pm (UTC)",
+            "budget_exhausted",
+        ),
+        ("native_turn_error", "You've hit your 5-hour limit · resets 3pm", "budget_exhausted"),
+        ("native_turn_error", "You’ve hit your session limit", "budget_exhausted"),
+        ("native_turn_error", "Claude AI usage limit reached|1733760000", "budget_exhausted"),
+        ("native_turn_error", "Usage limit reached · resets 9pm", "budget_exhausted"),
+        # Ordinary failures that only mention a limit stay generic.
+        ("native_turn_error", "line limit exceeded in file src/app.py", "native_turn_error"),
+        ("codex_turn_error", "The tool hit its time limit after 600s", "codex_turn_error"),
+        ("native_turn_error", "Usage limit reached for this file upload", "native_turn_error"),
+        # A transient rate limit stays retryable, not a plan cap.
+        ("native_turn_error", "You've hit your rate limit, retry in 5s", "native_turn_error"),
+        ("native_turn_error", "You've hit your Opus weekly limit", "budget_exhausted"),
+    ],
+)
+def test_classifies_subscription_usage_limit_as_budget_exhausted(
+    code: str, message: str, expected: str
+) -> None:
+    assert classify_native_turn_error(code, message) == expected
 
 
 def test_genuine_reauth_codex_reauth_required_is_preserved() -> None:

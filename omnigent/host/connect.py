@@ -157,7 +157,7 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
-from omnigent.host.repo_settings import run_repo_request
+from omnigent.host.repo_settings import RepoRequestOutcome, run_repo_request
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.worktree_setup import (
     WorktreeSetupError,
@@ -4737,8 +4737,13 @@ class HostProcess:
         :param frame: The repo request frame.
         :returns: Result frame carrying the payload or a classified failure.
         """
-        with self._host_subprocess_op():
-            outcome = await asyncio.to_thread(run_repo_request, frame.op, frame.params)
+        try:
+            with self._host_subprocess_op():
+                outcome = await asyncio.to_thread(run_repo_request, frame.op, frame.params)
+        except Exception:
+            # Always answer: the route is waiting on this request id.
+            _logger.exception("host.repo_request %r failed", frame.op)
+            outcome = RepoRequestOutcome(error=f"repo request {frame.op!r} failed unexpectedly")
         if outcome.error is not None:
             return HostRepoResultFrame(
                 request_id=frame.request_id,

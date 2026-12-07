@@ -1,8 +1,9 @@
-"""Host-side branch listing and shared repo config (``.suite/worktree.toml``).
+"""Host-side branch listing, repo remote and shared repo config (``.suite/worktree.toml``).
 
 Backs the ``host.repo_request`` frame: ``list_branches`` feeds the base-branch
-picker and ``read_repo_config`` / ``write_repo_config`` manage one fixed file
-in the repo's main checkout. Nothing here ever stages or commits.
+picker, ``read_repo_remote`` keys the personal layer by remote, and
+``read_repo_config`` / ``write_repo_config`` manage one fixed file in the repo's
+main checkout. Nothing here ever stages or commits.
 """
 
 from __future__ import annotations
@@ -11,16 +12,21 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import logging
 import os
+import re
 import stat
 import subprocess
 import tomllib
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from omnigent.host.git_worktree import _GIT_TIMEOUT_S, WorktreeError, _run_git
+
+_logger = logging.getLogger(__name__)
 
 REPO_CONFIG_DIRNAME = ".suite"
 REPO_CONFIG_FILENAME = "worktree.toml"
@@ -429,6 +435,85 @@ def write_repo_config(*, repo_path: str, content: str, if_match: str | None) -> 
     return {"repo_root": repo_root, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
 
 
+_HOST_PORT_RE = re.compile(r"[^/@:\[\]]+(?::\d*)?|\[[0-9A-Fa-f:.]+\](?::\d*)?")
+
+
+def normalize_remote_url(url: str) -> str | None:
+    """Drop credentials, query and fragment, and lowercase the scheme and host of a git remote.
+
+    :param url: ``remote.origin.url``, e.g. ``"https://user:tok@GitHub.com/a/b.git"``
+        or ``"git@GitHub.com:a/b.git"``.
+    :returns: e.g. ``"https://github.com/a/b.git"`` / ``"github.com:a/b.git"``; a
+        local path is returned unchanged; ``None`` when the URL may still hold
+        credentials after stripping (an ``@`` left in the path).
+    """
+    url = url.strip()
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        rest = re.split(r"[?#]", rest, maxsplit=1)[0]
+        authority, slash, path = rest.partition("/")
+        if "@" in path:
+            # ``u:p/w@host/x``: a ``/`` in the userinfo splits it early. Strip it only when
+            # the part before the ``/`` cannot be a host and one ``@`` marks the host.
+            if "@" in authority or _HOST_PORT_RE.fullmatch(authority) or rest.count("@") != 1:
+                return None
+            authority, slash, path = rest.partition("@")[2].partition("/")
+        host = authority.rpartition("@")[2].lower()
+        return f"{scheme.lower()}://{host}{slash}{path}"
+    # scp-like ``[user@]host:path``; a colon after a slash makes it a local path.
+    head = url.partition("/")[0]
+    if "@" in head and ":" in head.rpartition("@")[2]:
+        url = url[len(head.rpartition("@")[0]) + 1 :]
+    host_part, colon, path = url.partition(":")
+    if colon and "/" not in host_part and host_part:
+        if "@" in host_part or "@" in path:
+            return None
+        return f"{host_part.lower()}:{path}"
+    return url
+
+
+def remote_key(normalized_url: str | None) -> str | None:
+    """Canonical ``host/path`` for a normalized network remote, so one repo has one key.
+
+    :param normalized_url: Output of :func:`normalize_remote_url`.
+    :returns: e.g. ``"github.com/a/b"`` for ``git@github.com:a/b.git``,
+        ``https://github.com/a/b`` and ``ssh://git@github.com/a/b.git``; ``None`` for
+        a local path, a ``file://`` URL or no URL.
+    """
+    if not normalized_url:
+        return None
+    if "://" in normalized_url:
+        scheme, _, rest = normalized_url.partition("://")
+        if scheme == "file":
+            return None
+        authority, _, path = rest.partition("/")
+        host = urllib.parse.urlsplit(f"//{authority}").hostname or ""
+    else:
+        host, colon, path = normalized_url.partition(":")
+        if not colon or "/" in host:
+            return None
+    path = path.strip("/").removesuffix(".git").rstrip("/")
+    if not host or not path:
+        return None
+    return f"{host.lower()}/{path}"
+
+
+def read_repo_remote(*, repo_path: str) -> dict[str, Any]:
+    """Read the repo's ``remote.origin.url``, without credentials.
+
+    :param repo_path: Any directory inside the repo.
+    :returns: ``{repo_root, remote_url, remote_key}``; ``remote_url`` is ``None``
+        without an origin (or when it cannot be stripped safely), and ``remote_key``
+        is the canonical ``host/path`` of a network remote, else ``None``.
+    :raises RepoConfigError: On a non-repo path or bare repo.
+    """
+    repo_root = _main_checkout(repo_path)
+    probe = _run_git(["config", "--get", "remote.origin.url"], cwd=repo_root)
+    url = probe.stdout.strip() if probe.returncode == 0 else ""
+    normalized = normalize_remote_url(url) if url else None
+    return {"repo_root": repo_root, "remote_url": normalized, "remote_key": remote_key(normalized)}
+
+
 @dataclass
 class RepoRequestOutcome:
     """Frame-ready outcome of one repo request.
@@ -448,7 +533,8 @@ class RepoRequestOutcome:
 def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
     """Dispatch one ``host.repo_request`` operation.
 
-    :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
+    :param op: ``"branches"``, ``"repo_config_read"``, ``"repo_config_write"``,
+        ``"repo_remote_read"`` or ``"repo_native_hooks_read"``.
     :param params: Operation arguments (``path`` plus ``limit`` / ``content`` / ``if_match``).
     :returns: The outcome; failures are captured, never raised.
     """
@@ -462,6 +548,12 @@ def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
             return RepoRequestOutcome(data=list_branches(repo_path=path, limit=limit))
         if op == "repo_config_read":
             return RepoRequestOutcome(data=read_repo_config(repo_path=path))
+        if op == "repo_remote_read":
+            return RepoRequestOutcome(data=read_repo_remote(repo_path=path))
+        if op == "repo_native_hooks_read":
+            from omnigent.host.repo_native_hooks import read_repo_native_hooks
+
+            return RepoRequestOutcome(data=read_repo_native_hooks(repo_path=path))
         if op == "repo_config_write":
             content = params.get("content")
             if_match = params.get("if_match")
@@ -482,4 +574,8 @@ def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
         return RepoRequestOutcome(
             error=f"repo config I/O failed: {exc.strerror or exc}", code="invalid"
         )
+    except Exception:
+        # An unexpected failure must still answer the waiting route, not go silent.
+        _logger.exception("repo request %r failed", op)
+        return RepoRequestOutcome(error=f"repo request {op!r} failed unexpectedly")
     return RepoRequestOutcome(error=f"unknown repo request op: {op}", code="invalid")

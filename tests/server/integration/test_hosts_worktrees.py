@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_REPO_HOOK_READS,
     CAP_REPO_REQUESTS,
     HostHelloFrame,
     HostListWorktreesFrame,
@@ -114,7 +115,7 @@ async def wt_setup(
     await comm.send_input({"type": "websocket.connect"})
     accepted = await comm.receive_output(timeout=1.0)
     assert accepted["type"] == "websocket.accept"
-    hello = _hello_text(capabilities=[CAP_REPO_REQUESTS])
+    hello = _hello_text(capabilities=[CAP_REPO_REQUESTS, CAP_REPO_HOOK_READS])
     await comm.send_input({"type": "websocket.receive", "text": hello})
     while registry.get(_HOST_ID) is None:
         await asyncio.sleep(0.01)
@@ -460,10 +461,59 @@ async def test_repo_routes_old_host_without_capability_409_without_waiting(
     assert conn.outbound_queue.empty()
 
 
+@pytest.mark.parametrize(
+    ("route", "op"),
+    [("repo-native-hooks", "repo_native_hooks_read"), ("repo-remote", "repo_remote_read")],
+)
+async def test_repo_read_routes_send_their_op_and_return_host_payload(
+    route: str,
+    op: str,
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Catches a route wired to the wrong host op or reshaping the host's answer."""
+    app, _reg, _comm, replies = wt_setup
+    payload = {"repo_root": "/r", "remote_url": None, "files": []}
+    replies[f"{op}:/r/sub"] = {"data": payload}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/{route}", params={"path": "/r/sub"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    sent = app.state.repo_frames_for_test[0]
+    assert (sent.op, sent.params) == (op, {"path": "/r/sub"})
+
+
+async def test_repo_read_routes_old_host_409_without_sending(
+    wt_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Catches a host with repo-config but no hook reads being sent a frame it can't run."""
+    app, registry, host_store, _cs = wt_app
+    host_store.upsert_on_connect(host_id=_HOST_ID, name=_HOST_NAME, user_id="local")
+    ws = type("WS", (), {"send_text": lambda self, d: None})()
+    conn = registry.register(
+        host_id=_HOST_ID,
+        ws=ws,  # type: ignore[arg-type]
+        hello=HostHelloFrame(
+            version="0.24.0",
+            frame_protocol_version=1,
+            name=_HOST_NAME,
+            capabilities=[CAP_REPO_REQUESTS],
+        ),
+        owner=None,
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = [
+            await client.get(f"/v1/hosts/{_HOST_ID}/{route}", params={"path": "/r"})
+            for route in ("repo-native-hooks", "repo-remote")
+        ]
+    assert [r.status_code for r in responses] == [409, 409]
+    assert all("update omnigent on the host" in r.json()["detail"] for r in responses)
+    assert conn.outbound_queue.empty()
+
+
 async def test_repo_routes_owner_only(
     wt_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
-    """Another user's host is 403 on all three repo routes, before any frame is sent."""
+    """Another user's host is 403 on every repo route, before any frame is sent."""
     from omnigent.server.auth import AuthProvider
 
     _app, _reg, host_store, conv_store = wt_app
@@ -500,5 +550,7 @@ async def test_repo_routes_owner_only(
                 json={"content": "", "if_match": None},
                 headers=headers,
             ),
+            await client.get(f"{url}/repo-native-hooks", params={"path": "/r"}, headers=headers),
+            await client.get(f"{url}/repo-remote", params={"path": "/r"}, headers=headers),
         ]
-    assert [r.status_code for r in responses] == [403, 403, 403]
+    assert [r.status_code for r in responses] == [403, 403, 403, 403, 403]

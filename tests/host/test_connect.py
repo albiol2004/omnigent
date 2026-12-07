@@ -625,6 +625,31 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
     _cleanup_host(host)
 
 
+async def test_handle_repo_request_answers_when_the_op_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches an unexpected exception in a repo op leaving the route without a result frame."""
+    from omnigent.host import connect as host_connect
+    from omnigent.host.frames import HostRepoRequestFrame, HostRepoResultFrame
+
+    def _boom(_op: str, _params: dict[str, object]) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(host_connect, "run_repo_request", _boom)
+    host = _make_host_process()
+
+    result = await host._handle_repo_request(
+        HostRepoRequestFrame(request_id="req_repo", op="repo_native_hooks_read", params={})
+    )
+
+    assert result == HostRepoResultFrame(
+        request_id="req_repo",
+        status="failed",
+        error="repo request 'repo_native_hooks_read' failed unexpectedly",
+    )
+    _cleanup_host(host)
+
+
 async def test_handle_model_options_uses_host_pi_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

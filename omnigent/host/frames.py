@@ -85,6 +85,8 @@ CAP_MCP_REGISTRY = "mcp_registry"
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
 # The host answers ``host.repo_request`` (branch list, shared repo config):
 CAP_REPO_REQUESTS = "repo_requests"
+# The host answers the ``repo_remote_read`` / ``repo_native_hooks_read`` repo requests:
+CAP_REPO_HOOK_READS = "repo_hook_reads"
 # The host runs ``HostCreateWorktreeFrame.copy`` / ``setup`` after creating the worktree:
 CAP_WORKTREE_SETUP = "worktree_setup"
 # The host applies ``HostLaunchRunnerFrame.session_env`` to the runner it spawns:
@@ -109,6 +111,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_REPO_REQUESTS,
+    CAP_REPO_HOOK_READS,
     CAP_WORKTREE_SETUP,
     CAP_SESSION_ENV,
     CAP_SESSION_HOOKS,
@@ -844,13 +847,15 @@ class HostListWorktreesResultFrame:
 
 @dataclass
 class HostRepoRequestFrame:
-    """Server → host: a read-only branch list or a shared repo-config read/write.
+    """Server → host: a read-only repo query or a shared repo-config read/write.
 
-    Backs ``GET /v1/hosts/{id}/branches`` and ``GET|PUT /v1/hosts/{id}/repo-config``.
-    The host picks the file path itself; the server never sends one.
+    Backs ``GET /v1/hosts/{id}/branches``, ``GET|PUT /v1/hosts/{id}/repo-config``,
+    ``GET /v1/hosts/{id}/repo-remote`` and ``GET /v1/hosts/{id}/repo-native-hooks``.
+    The host picks the file paths itself; the server never sends one.
 
     :param request_id: Correlates the result, e.g. ``"req_repo_1"``.
-    :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
+    :param op: ``"branches"``, ``"repo_config_read"``, ``"repo_config_write"``,
+        ``"repo_remote_read"`` or ``"repo_native_hooks_read"``.
     :param params: Operation arguments: ``path`` plus ``limit`` (branches) or
         ``content`` / ``if_match`` (write).
     """

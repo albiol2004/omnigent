@@ -477,6 +477,11 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY,
+    ARCHIVE_SCRIPT_GENERATION_LABEL_KEY,
+    ARCHIVE_SCRIPT_LABEL_KEY,
+    ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY,
+    ARCHIVE_SCRIPT_REASON_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -1038,12 +1043,6 @@ async def _stop_host_runner_intentionally(
         return acknowledged
 
 
-# Outcome of an archive's ``archive_script``, stamped with the archive's generation.
-ARCHIVE_SCRIPT_LABEL_KEY = "omnigent.worktree.archive_script"
-ARCHIVE_SCRIPT_REASON_LABEL_KEY = "omnigent.worktree.archive_script_reason"
-ARCHIVE_SCRIPT_EXIT_CODE_LABEL_KEY = "omnigent.worktree.archive_script_exit_code"
-ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY = "omnigent.worktree.archive_script_output_tail"
-ARCHIVE_SCRIPT_GENERATION_LABEL_KEY = "omnigent.worktree.archive_script_generation"
 # Labels hold at most 256 characters; keep the end of the output, where errors are.
 _ARCHIVE_SCRIPT_LABEL_TAIL_CHARS = 256
 _ARCHIVE_SCRIPT_STATUSES = frozenset({"ok", "failed", "timeout", "skipped"})

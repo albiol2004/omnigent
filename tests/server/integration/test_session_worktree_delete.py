@@ -392,12 +392,17 @@ async def test_archive_clean_worktree_deletes_branch_without_force(
 
 
 async def test_archive_worktree_undo_keeps_directory_and_runner(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, tmp_path: Path
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    real_host_repo: tuple[Path, Path],
 ) -> None:
-    """Undo during the grace period must cancel both stop and removal."""
-    worktree_path = tmp_path / "worktree"
-    worktree_path.mkdir()
-    captured = await _register_fake_host(app, db_uri, worktree_path=str(worktree_path))
+    """Undo during the grace period must cancel the stop, the archive script and removal."""
+    _repo, worktree_path = real_host_repo
+    captured = await _register_fake_host(
+        app, db_uri, worktree_path=str(worktree_path), capabilities=[CAP_ARCHIVE_SCRIPT]
+    )
     seed = await create_test_session(client, name="archive-undo-seed")
     conv_id = _make_worktree_conversation(
         db_uri,
@@ -405,6 +410,7 @@ async def test_archive_worktree_undo_keeps_directory_and_runner(
         worktree_root=str(worktree_path),
         agent_id=seed["agent_id"],
     )
+    marker = tmp_path / "archive-marker"
 
     async def wait_for_undo(_seconds: float) -> None:
         await asyncio.Event().wait()
@@ -414,7 +420,12 @@ async def test_archive_worktree_undo_keeps_directory_and_runner(
         patch.object(_sessions_facade, "_best_effort_stop", new=AsyncMock()) as stop,
     ):
         response = await client.patch(
-            f"/v1/sessions/{conv_id}", json={"archived": True, "delete_worktree": True}
+            f"/v1/sessions/{conv_id}",
+            json={
+                "archived": True,
+                "delete_worktree": True,
+                "archive_script": f'touch "{marker}"',
+            },
         )
         assert response.status_code == 200
         task = _sessions_orchestration._pending_archive_stops[conv_id]
@@ -424,7 +435,10 @@ async def test_archive_worktree_undo_keeps_directory_and_runner(
     assert worktree_path.is_dir()
     assert captured == []
     stop.assert_not_awaited()
-    assert "omnigent.worktree.cleanup" not in _cleanup_labels(db_uri, conv_id)
+    assert not marker.exists(), "an Undo during the grace must not run the archive script"
+    labels = _cleanup_labels(db_uri, conv_id)
+    assert "omnigent.worktree.cleanup" not in labels
+    assert "omnigent.worktree.archive_script" not in labels
 
 
 async def test_archive_keeps_work_created_during_stop(
@@ -1750,9 +1764,10 @@ async def test_archive_script_timeout_is_reported_and_archive_proceeds(
 @pytest.mark.parametrize(
     ("host", "worktree", "status", "reason"),
     [
-        ("current", False, "skipped", "no_worktree"),
-        ("offline", True, "skipped", "host_offline"),
-        ("old", True, "unsupported", "host_too_old"),
+        ("current", "none", "skipped", "no_worktree"),
+        ("current", "root_mismatch", "skipped", "root_mismatch"),
+        ("offline", "recorded", "skipped", "host_offline"),
+        ("old", "recorded", "unsupported", "host_too_old"),
     ],
 )
 async def test_archive_script_outcome_without_a_runnable_host(
@@ -1760,14 +1775,15 @@ async def test_archive_script_outcome_without_a_runnable_host(
     client: httpx.AsyncClient,
     db_uri: str,
     host: str,
-    worktree: bool,
+    worktree: str,
     status: str,
     reason: str,
 ) -> None:
-    """No worktree, an offline host or an old host skip the script; the archive still happens.
+    """No worktree, a root mismatch, an offline or an old host skip the script; archive proceeds.
 
-    Catches an old host being sent a frame kind it cannot decode, or a missing
-    outcome that leaves a polling client waiting forever.
+    Catches an old host being sent a frame kind it cannot decode, a script sent to a
+    directory whose recorded worktree root no longer matches, or a missing outcome
+    that leaves a polling client waiting forever.
     """
     HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
     captured: list[HostRemoveWorktreeFrame] = []
@@ -1775,9 +1791,14 @@ async def test_archive_script_outcome_without_a_runnable_host(
         capabilities = [CAP_ARCHIVE_SCRIPT] if host == "current" else []
         captured = await _register_fake_host(app, db_uri, capabilities=capabilities)
     seed = await create_test_session(client, name=f"archive-script-{host}-seed")
-    conv_id = (
-        _make_worktree_conversation(db_uri, agent_id=seed["agent_id"]) if worktree else seed["id"]
-    )
+    if worktree == "none":
+        conv_id = seed["id"]
+    else:
+        conv_id = _make_worktree_conversation(
+            db_uri,
+            agent_id=seed["agent_id"],
+            worktree_root="/different-root" if worktree == "root_mismatch" else _WORKTREE_PATH,
+        )
     response = await client.patch(
         f"/v1/sessions/{conv_id}",
         json={"archived": True, "archive_script": "touch should-not-run"},
@@ -1814,3 +1835,98 @@ async def test_archive_script_request_validation(
     assert response.status_code == 400, response.text
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(conv_id)
     assert conv is not None and not conv.archived
+
+
+@pytest.mark.parametrize("change", ["undone", "rearchived"])
+async def test_archive_script_skipped_when_superseded_during_stop(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    real_host_repo: tuple[Path, Path],
+    change: str,
+) -> None:
+    """Catches an older archive's task running its script after an Undo or a newer archive.
+
+    The change lands during the runner stop, past the grace, so only the
+    generation recheck before the script can stop it.
+    """
+    await _register_fake_host(app, db_uri, capabilities=[CAP_ARCHIVE_SCRIPT])
+    _repo, worktree = real_host_repo
+    seed = await create_test_session(client, name=f"archive-script-{change}-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri, workspace=str(worktree), worktree_root=str(worktree), agent_id=seed["agent_id"]
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+
+    async def supersede_during_stop(*_args: object) -> None:
+        if change == "undone":
+            store.update_conversation_with_changes(conv_id, archived=False)
+        else:
+            store.set_labels(conv_id, {"omnigent.archive.generation": "newer"})
+
+    marker = tmp_path / "archive-marker"
+    with patch.object(_sessions_facade, "_best_effort_stop", new=supersede_during_stop):
+        response = await client.patch(
+            f"/v1/sessions/{conv_id}",
+            json={"archived": True, "archive_script": f'touch "{marker}"'},
+        )
+        assert response.status_code == 200, response.text
+        await _finish_archive(conv_id)
+    assert not marker.exists()
+    assert _archive_script_outcome(db_uri, conv_id) == {}
+    assert worktree.is_dir()
+
+
+async def test_archive_script_runs_from_recorded_root_for_subdirectory_workspace(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    real_host_repo: tuple[Path, Path],
+) -> None:
+    """Catches a script sent to the session's subdirectory, which the host refuses as no root."""
+    await _register_fake_host(app, db_uri, capabilities=[CAP_ARCHIVE_SCRIPT])
+    _repo, worktree = real_host_repo
+    subdir = worktree / "packages" / "app"
+    subdir.mkdir(parents=True)
+    seed = await create_test_session(client, name="archive-script-subdir-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri, workspace=str(subdir), worktree_root=str(worktree), agent_id=seed["agent_id"]
+    )
+    marker = tmp_path / "archive-marker"
+    response = await client.patch(
+        f"/v1/sessions/{conv_id}",
+        json={"archived": True, "archive_script": f'echo "$PWD" > "{marker}"'},
+    )
+    assert response.status_code == 200, response.text
+    await _finish_archive(conv_id)
+    assert Path(marker.read_text().strip()) == worktree
+    assert _archive_script_outcome(db_uri, conv_id)["archive_script"] == "ok"
+
+
+async def test_rearchive_without_script_clears_earlier_archive_script_outcome(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    real_host_repo: tuple[Path, Path],
+) -> None:
+    """Catches a re-archive without a script still showing the previous archive's ``ok``."""
+    await _register_fake_host(app, db_uri, capabilities=[CAP_ARCHIVE_SCRIPT])
+    _repo, worktree = real_host_repo
+    seed = await create_test_session(client, name="archive-script-rearchive-seed")
+    conv_id = _make_worktree_conversation(
+        db_uri, workspace=str(worktree), worktree_root=str(worktree), agent_id=seed["agent_id"]
+    )
+    first = await client.patch(
+        f"/v1/sessions/{conv_id}", json={"archived": True, "archive_script": "true"}
+    )
+    assert first.status_code == 200, first.text
+    await _finish_archive(conv_id)
+    assert _archive_script_outcome(db_uri, conv_id)["archive_script"] == "ok"
+    assert (await client.patch(f"/v1/sessions/{conv_id}", json={"archived": False})).is_success
+
+    second = await client.patch(f"/v1/sessions/{conv_id}", json={"archived": True})
+    assert second.status_code == 200, second.text
+    await _finish_archive(conv_id)
+    assert _archive_script_outcome(db_uri, conv_id) == {}

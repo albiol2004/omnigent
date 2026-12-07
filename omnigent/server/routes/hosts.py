@@ -2922,7 +2922,8 @@ def create_hosts_router(
         :param request: FastAPI request (for auth).
         :param host_id: Host identifier.
         :param path: Any directory inside the repo on the host.
-        :returns: ``{repo_root, remote_url}``; ``remote_url`` is ``null`` without an origin.
+        :returns: ``{repo_root, remote_url, remote_key}``; ``remote_url`` is ``null``
+            without an origin, ``remote_key`` is the canonical ``host/path`` or ``null``.
         :raises HTTPException: 404/403 host lookup, 409 offline or older host,
             400 non-git path.
         """

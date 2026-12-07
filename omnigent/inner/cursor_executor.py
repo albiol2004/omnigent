@@ -47,6 +47,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -508,6 +509,11 @@ _HOOK_WRAPPER_NAME = "omnigent-hook.sh"
 _HOOKS_BASELINE_NAME = "hooks-baseline.json"
 #: Per-workspace lock files serialising the hooks.json read-modify-write.
 _HOOKS_LOCKS_SUBDIR = "locks"
+#: Wrapper dirs are ``uuid4().hex``; anything else under the root is not one.
+_WRAPPER_DIR_NAME_RE = re.compile(r"[0-9a-f]{32}")
+#: Upper bound on waiting for another process's hooks.json lock.
+_HOOKS_LOCK_TIMEOUT_S = 10.0
+_HOOKS_LOCK_POLL_S = 0.05
 
 
 @dataclass(frozen=True)
@@ -534,8 +540,11 @@ def _sdk_hooks_root() -> Path:
 
 
 @contextlib.contextmanager
-def _workspace_hooks_lock(workspace: Path) -> Iterator[None]:
+def _workspace_hooks_lock(workspace: Path, timeout: float | None = None) -> Iterator[None]:
     """Hold an exclusive cross-process lock on *workspace*'s hooks.json updates.
+
+    Raises :class:`TimeoutError` when the lock stays held for *timeout* seconds
+    (default :data:`_HOOKS_LOCK_TIMEOUT_S`), so a wedged holder never hangs us.
 
     The lock file lives under the sdk-hooks root (keyed by the workspace's
     realpath), never in the workspace, so it does not show in ``git status``.
@@ -552,7 +561,7 @@ def _workspace_hooks_lock(workspace: Path) -> Iterator[None]:
     digest = hashlib.sha256(os.path.realpath(workspace).encode()).hexdigest()[:32]
     fd = os.open(locks_dir / f"{digest}.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _acquire_flock(fd, _HOOKS_LOCK_TIMEOUT_S if timeout is None else timeout)
         try:
             yield
         finally:
@@ -561,13 +570,41 @@ def _workspace_hooks_lock(workspace: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _acquire_flock(fd: int, timeout: float) -> None:
+    """Take an exclusive flock on *fd*, polling non-blockingly for up to *timeout* s."""
+    import fcntl
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out waiting for the hooks.json lock") from None
+            time.sleep(_HOOKS_LOCK_POLL_S)
+
+
+def _pid_namespace_id() -> int | None:
+    """This process's pid-namespace inode, or ``None`` where ``/proc`` is unavailable."""
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
 def _current_process_owner() -> _JsonObject:
-    """Identify this process by pid plus start stamp, which survives pid reuse."""
+    """Identify this process by pid plus start stamp (survives pid reuse) and pid namespace."""
     import psutil  # type: ignore[import-untyped]
 
     from ._proc import _process_start_stamp
 
-    return {"owner_pid": os.getpid(), "owner_start": _process_start_stamp(psutil.Process())}
+    return {
+        "owner_pid": os.getpid(),
+        "owner_start": _process_start_stamp(psutil.Process()),
+        "owner_pidns": _pid_namespace_id(),
+    }
 
 
 def _sidecar_owner_alive(sidecar: object) -> bool:
@@ -581,6 +618,9 @@ def _sidecar_owner_alive(sidecar: object) -> bool:
     pid, start = sidecar.get("owner_pid"), sidecar.get("owner_start")
     if not isinstance(pid, int) or not isinstance(start, float):
         return False
+    pidns = sidecar.get("owner_pidns")
+    if not isinstance(pidns, int) or pidns != _pid_namespace_id():
+        return True  # Another (or unknown) pid namespace: its pids mean nothing here.
     try:
         proc = psutil.Process(pid)
         if proc.status() == psutil.STATUS_ZOMBIE:
@@ -593,11 +633,24 @@ def _sidecar_owner_alive(sidecar: object) -> bool:
 
 
 def _is_sdk_policy_hook(entry: object) -> bool:
-    """Whether a hooks.json entry is an SDK session's wrapper (any session)."""
+    """Whether a hooks.json entry is an SDK session's wrapper (any session).
+
+    Only a normalised absolute ``<sdk-hooks root>/<uuid hex>/<wrapper>`` path
+    qualifies; anything else (e.g. a repo-committed ``<root>/../x``) is a repo entry.
+    """
     if not isinstance(entry, dict):
         return False
-    command = Path(str(entry.get("command", "")))
-    return command.name == _HOOK_WRAPPER_NAME and command.parent.parent == _sdk_hooks_root()
+    command = entry.get("command")
+    if not isinstance(command, str) or not os.path.isabs(command):
+        return False
+    if os.path.normpath(command) != command:
+        return False
+    path = Path(command)
+    return (
+        path.name == _HOOK_WRAPPER_NAME
+        and _WRAPPER_DIR_NAME_RE.fullmatch(path.parent.name) is not None
+        and path.parent.parent == _sdk_hooks_root()
+    )
 
 
 def _sdk_hook_sidecar(entry: _JsonObject) -> object:
@@ -632,10 +685,10 @@ def _drop_hook_entries(config: _JsonObject, drop: Callable[[object], bool]) -> N
             continue
         if isinstance(entry, dict) and _is_stale_sdk_hook(entry):
             stale_dir = Path(str(entry["command"])).parent
+            logger.warning("Cursor SDK: dropping stale preToolUse hook entry %s", stale_dir)
             if (
-                stale_dir.parent == _sdk_hooks_root()
-                and stale_dir.name != _HOOKS_LOCKS_SUBDIR
-                and not stale_dir.is_symlink()
+                not stale_dir.is_symlink()
+                and stale_dir.resolve().parent == _sdk_hooks_root().resolve()
             ):
                 shutil.rmtree(stale_dir, ignore_errors=True)
             continue
@@ -657,26 +710,6 @@ def _comparable_hooks_config(config: object) -> object:
         else:
             del out["hooks"]
     return out
-
-
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    """Replace *path* with *data* via a tmp file + ``os.replace``, keeping its mode."""
-    import tempfile
-
-    try:
-        mode = path.stat().st_mode & 0o777
-    except OSError:
-        mode = 0o644
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
 
 
 def _write_cursor_hooks(
@@ -726,6 +759,13 @@ def _write_cursor_hooks(
 
     try:
         return _merge_session_hook(workspace / ".cursor", wrapper)
+    except TimeoutError:
+        shutil.rmtree(private_dir, ignore_errors=True)
+        logger.warning(
+            "Cursor SDK: not writing preToolUse hook (hooks.json lock timed out); "
+            "Cursor's silent native tools are NOT policy-gated in this session"
+        )
+        return None
     except BaseException:
         shutil.rmtree(private_dir, ignore_errors=True)
         raise
@@ -795,7 +835,23 @@ def _remove_cursor_hooks(install: _CursorHooksInstall) -> None:
     """
     import shutil
 
-    from omnigent.harnesses.cursor_native.bridge import _load_json_config, _write_json_atomic
+    try:
+        _remove_session_hook(install)
+    except TimeoutError:
+        # The entry stays; with its wrapper gone below, the next session drops it.
+        logger.warning(
+            "Cursor SDK: hooks.json lock timed out; leaving a stale entry in %s",
+            install.hooks_file,
+        )
+    shutil.rmtree(install.wrapper.parent, ignore_errors=True)
+
+
+def _remove_session_hook(install: _CursorHooksInstall) -> None:
+    from omnigent.harnesses.cursor_native.bridge import (
+        _load_json_config,
+        _write_bytes_atomic,
+        _write_json_atomic,
+    )
 
     command = str(install.wrapper)
     with _workspace_hooks_lock(install.hooks_file.parent.parent):
@@ -823,7 +879,6 @@ def _remove_cursor_hooks(install: _CursorHooksInstall) -> None:
                     if not hooks:
                         del loaded["hooks"]
                 _write_json_atomic(install.hooks_file, loaded)
-        shutil.rmtree(install.wrapper.parent, ignore_errors=True)
 
 
 _BRIDGE_SPAWN_CWD_LOCK: asyncio.Lock | None = None
@@ -1128,7 +1183,9 @@ class CursorExecutor(Executor):
         conv_id = _get_conversation_id()
         if server_url and conv_id:
             hook_script = str(Path(__file__).with_name("cursor_policy_hook.py"))
-            state.hooks_install = _write_cursor_hooks(cwd, hook_script, server_url, conv_id)
+            state.hooks_install = await asyncio.to_thread(
+                _write_cursor_hooks, cwd, hook_script, server_url, conv_id
+            )
 
         # Spawn the bridge with the process cwd pointing at the workspace so
         # Cursor's shell tools execute there, not in the runner daemon's
@@ -1382,7 +1439,7 @@ class CursorExecutor(Executor):
         # Best-effort: drop this session's hook entry and its out-of-tree wrapper.
         if state.hooks_install is not None:
             with contextlib.suppress(OSError):
-                _remove_cursor_hooks(state.hooks_install)
+                await asyncio.to_thread(_remove_cursor_hooks, state.hooks_install)
             state.hooks_install = None
 
     async def close_session(self, session_key: str) -> None:

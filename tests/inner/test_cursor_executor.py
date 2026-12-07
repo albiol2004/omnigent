@@ -2043,6 +2043,70 @@ async def test_hooks_json_drops_crashed_session_entry(
         await crashed.close()
 
 
+async def test_hooks_json_crafted_parent_path_is_a_repo_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """A committed ``<sdk-hooks root>/../omnigent-hook.sh`` entry is kept, never "cleaned up".
+
+    Treating it as a stale SDK entry would rmtree the whole bridge root.
+    """
+    from omnigent.inner.cursor_executor import _sdk_hooks_root
+
+    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
+    sibling = cursor_hooks_root / "other-session-state"
+    sibling.mkdir(parents=True)
+    crafted = f"{_sdk_hooks_root()}/../omnigent-hook.sh"
+    hooks_file = tmp_path / ".cursor" / "hooks.json"
+    hooks_file.parent.mkdir()
+    original = json.dumps({"hooks": {"preToolUse": [{"command": crafted}]}}).encode()
+    hooks_file.write_bytes(original)
+
+    executor = await _start_hooked_session(monkeypatch, tmp_path, "conv_crafted")
+    assert _pre_tool_use_commands(tmp_path)[0] == crafted
+    await executor.close()
+
+    assert sibling.is_dir()
+    assert hooks_file.read_bytes() == original
+
+
+async def test_hooks_json_keeps_entry_owned_in_another_pid_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    cursor_hooks_root: Any,
+) -> None:
+    """An entry owned from another pid namespace is kept even if its pid looks dead here.
+
+    Runners sharing TMPDIR across pid namespaces would otherwise drop each other's gates.
+    """
+    import subprocess
+
+    _install_fake_sdk(
+        monkeypatch,
+        [
+            {"messages": [_assistant("ok")], "result": "ok"},
+            {"messages": [_assistant("ok")], "result": "ok"},
+        ],
+    )
+    other = await _start_hooked_session(monkeypatch, tmp_path, "conv_other_ns")
+    other_wrapper = Path(_pre_tool_use_commands(tmp_path)[-1])
+    exited = subprocess.Popen([sys.executable, "-c", ""])
+    exited.wait()
+    sidecar_path = other_wrapper.with_name("hooks-baseline.json")
+    sidecar = json.loads(sidecar_path.read_text())
+    sidecar.update(owner_pid=exited.pid, owner_start=0.0, owner_pidns=-1)
+    sidecar_path.write_text(json.dumps(sidecar))
+
+    try:
+        second = await _start_hooked_session(monkeypatch, tmp_path, "conv_this_ns")
+        await second.close()
+        assert _pre_tool_use_commands(tmp_path) == [str(other_wrapper)]
+        assert other_wrapper.exists()
+    finally:
+        await other.close()
+
+
 async def test_bridge_spawns_in_workspace_cwd(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

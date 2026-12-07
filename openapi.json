@@ -13790,6 +13790,118 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/repo-native-hooks": {
+      "get": {
+        "description": "List the hooks the repo commits for Claude Code, Codex and Cursor.\n\nRead-only. Covers `.claude/settings{,.local}.json`, `.codex/hooks.json`,\n`.codex/config.toml` and `.cursor/hooks.json` of the path's work tree;\nentries Omnigent writes itself carry `omnigent_managed: true`.\n\n**Returns:** `{repo_root, files: [{path, harness, sha256, size, hooks, skipped, error}]}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
+        "operationId": "get_host_repo_native_hooks_v1_hosts__host_id__repo_native_hooks_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo or worktree on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Native Hooks V1 Hosts  Host Id  Repo Native Hooks Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Native Hooks",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-remote": {
+      "get": {
+        "description": "Read the repo's `remote.origin.url` with credentials and userinfo removed.\n\n**Returns:** `{repo_root, remote_url}`; `remote_url` is `null` without an origin.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
+        "operationId": "get_host_repo_remote_v1_hosts__host_id__repo_remote_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Remote V1 Hosts  Host Id  Repo Remote Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Remote",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/runners": {
       "post": {
         "description": "Launch a runner on a host for a session.\n\nGenerates a binding token, writes the expected runner_id\nto the session row, sends the launch command to the host,\nand waits for the host's acknowledgement.\n\n**Parameters**\n\n- `body` \u2014 Launch request with `session_id` and `workspace`.\n\n**Returns:** `{\"runner_id\": ..., \"status\": \"launching\"}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 409 if host offline, 403 if caller doesn't own the host, 400 if session already has a runner.",
@@ -15045,6 +15157,30 @@
         "summary": "Model Options",
         "tags": [
           "sandbox inference"
+        ]
+      }
+    },
+    "/v1/session-hooks/limits": {
+      "get": {
+        "description": "Return the hook events per harness and the caps session creates enforce.\n\n**Returns:** See `omnigent.session_hooks.session_hook_limits`.",
+        "operationId": "get_session_hook_limits_v1_session_hooks_limits_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Hook Limits V1 Session Hooks Limits Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Session Hook Limits",
+        "tags": [
+          "harnesses"
         ]
       }
     },

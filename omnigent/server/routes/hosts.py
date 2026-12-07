@@ -43,6 +43,8 @@ from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_REFRESH_HARNESSES,
+    CAP_REPO_HOOK_READS,
+    CAP_REPO_REQUESTS,
     CAP_SESSION_ENV,
     CAP_SESSION_HOOKS,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -2630,7 +2632,13 @@ def create_hosts_router(
         )
 
     async def _repo_request(
-        request: Request, host_id: str, op: str, params: dict[str, Any]
+        request: Request,
+        host_id: str,
+        op: str,
+        params: dict[str, Any],
+        *,
+        capability: str = CAP_REPO_REQUESTS,
+        feature: str = "branch lists or repo config",
     ) -> dict[str, Any]:
         """
         Run an owner-scoped host repo request, mapping failures to HTTP errors.
@@ -2639,6 +2647,8 @@ def create_hosts_router(
         :param host_id: Host identifier.
         :param op: Host repo operation name.
         :param params: Operation arguments; ``path`` is validated here.
+        :param capability: Host capability the op needs.
+        :param feature: What a host without ``capability`` lacks, for its 409.
         :returns: The host's result payload.
         :raises HTTPException: 404/403 host lookup, 400 bad path or repo,
             409 offline host or stale ``if_match`` (body carries ``current_sha256``),
@@ -2669,7 +2679,12 @@ def create_hosts_router(
             raise _host_absent_error(host)
         try:
             return await repo_request_on_host(
-                host_registry=host_registry, host_conn=conn, op=op, params=params
+                host_registry=host_registry,
+                host_conn=conn,
+                op=op,
+                params=params,
+                capability=capability,
+                feature=feature,
             )
         except WorktreeHostUnavailableError as exc:
             raise HTTPException(status_code=409, detail=exc.message) from exc
@@ -2746,6 +2761,61 @@ def create_hosts_router(
             host_id,
             "repo_config_write",
             {"path": path, "content": body.content, "if_match": body.if_match},
+        )
+
+    @router.get("/hosts/{host_id}/repo-remote")
+    async def get_host_repo_remote(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+    ) -> dict[str, Any]:
+        """
+        Read the repo's ``remote.origin.url`` with credentials and userinfo removed.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param path: Any directory inside the repo on the host.
+        :returns: ``{repo_root, remote_url}``; ``remote_url`` is ``null`` without an origin.
+        :raises HTTPException: 404/403 host lookup, 409 offline or older host,
+            400 non-git path.
+        """
+        return await _repo_request(
+            request,
+            host_id,
+            "repo_remote_read",
+            {"path": path},
+            capability=CAP_REPO_HOOK_READS,
+            feature="repo remote reads",
+        )
+
+    @router.get("/hosts/{host_id}/repo-native-hooks")
+    async def get_host_repo_native_hooks(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+    ) -> dict[str, Any]:
+        """
+        List the hooks the repo commits for Claude Code, Codex and Cursor.
+
+        Read-only. Covers ``.claude/settings{,.local}.json``, ``.codex/hooks.json``,
+        ``.codex/config.toml`` and ``.cursor/hooks.json`` of the path's work tree;
+        entries Omnigent writes itself carry ``omnigent_managed: true``.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param path: Any directory inside the repo or worktree on the host.
+        :returns: ``{repo_root, files: [{path, harness, sha256, size, hooks,
+            skipped, error}]}``.
+        :raises HTTPException: 404/403 host lookup, 409 offline or older host,
+            400 non-git path.
+        """
+        return await _repo_request(
+            request,
+            host_id,
+            "repo_native_hooks_read",
+            {"path": path},
+            capability=CAP_REPO_HOOK_READS,
+            feature="repo-native hook reads",
         )
 
     return router

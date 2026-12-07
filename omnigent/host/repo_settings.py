@@ -1,8 +1,9 @@
-"""Host-side branch listing and shared repo config (``.suite/worktree.toml``).
+"""Host-side branch listing, repo remote and shared repo config (``.suite/worktree.toml``).
 
 Backs the ``host.repo_request`` frame: ``list_branches`` feeds the base-branch
-picker and ``read_repo_config`` / ``write_repo_config`` manage one fixed file
-in the repo's main checkout. Nothing here ever stages or commits.
+picker, ``read_repo_remote`` keys the personal layer by remote, and
+``read_repo_config`` / ``write_repo_config`` manage one fixed file in the repo's
+main checkout. Nothing here ever stages or commits.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import stat
 import subprocess
 import tomllib
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -429,6 +431,41 @@ def write_repo_config(*, repo_path: str, content: str, if_match: str | None) -> 
     return {"repo_root": repo_root, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
 
 
+def normalize_remote_url(url: str) -> str:
+    """Drop credentials/userinfo and lowercase the scheme and host of a git remote.
+
+    :param url: ``remote.origin.url``, e.g. ``"https://user:tok@GitHub.com/a/b.git"``
+        or ``"git@GitHub.com:a/b.git"``.
+    :returns: e.g. ``"https://github.com/a/b.git"`` / ``"github.com:a/b.git"``;
+        a local path is returned unchanged.
+    """
+    url = url.strip()
+    if "://" in url:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.netloc.rpartition("@")[2].lower()
+        return urllib.parse.urlunsplit(
+            (parts.scheme.lower(), host, parts.path, parts.query, parts.fragment)
+        )
+    host_part, colon, path = url.partition(":")
+    # scp-like ``[user@]host:path``; a colon after a slash makes it a local path.
+    if colon and "/" not in host_part and host_part:
+        return f"{host_part.rpartition('@')[2].lower()}:{path}"
+    return url
+
+
+def read_repo_remote(*, repo_path: str) -> dict[str, Any]:
+    """Read the repo's ``remote.origin.url``, without credentials.
+
+    :param repo_path: Any directory inside the repo.
+    :returns: ``{repo_root, remote_url}``; ``remote_url`` is ``None`` without an origin.
+    :raises RepoConfigError: On a non-repo path or bare repo.
+    """
+    repo_root = _main_checkout(repo_path)
+    probe = _run_git(["config", "--get", "remote.origin.url"], cwd=repo_root)
+    url = probe.stdout.strip() if probe.returncode == 0 else ""
+    return {"repo_root": repo_root, "remote_url": normalize_remote_url(url) if url else None}
+
+
 @dataclass
 class RepoRequestOutcome:
     """Frame-ready outcome of one repo request.
@@ -448,7 +485,8 @@ class RepoRequestOutcome:
 def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
     """Dispatch one ``host.repo_request`` operation.
 
-    :param op: ``"branches"``, ``"repo_config_read"`` or ``"repo_config_write"``.
+    :param op: ``"branches"``, ``"repo_config_read"``, ``"repo_config_write"``,
+        ``"repo_remote_read"`` or ``"repo_native_hooks_read"``.
     :param params: Operation arguments (``path`` plus ``limit`` / ``content`` / ``if_match``).
     :returns: The outcome; failures are captured, never raised.
     """
@@ -462,6 +500,12 @@ def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
             return RepoRequestOutcome(data=list_branches(repo_path=path, limit=limit))
         if op == "repo_config_read":
             return RepoRequestOutcome(data=read_repo_config(repo_path=path))
+        if op == "repo_remote_read":
+            return RepoRequestOutcome(data=read_repo_remote(repo_path=path))
+        if op == "repo_native_hooks_read":
+            from omnigent.host.repo_native_hooks import read_repo_native_hooks
+
+            return RepoRequestOutcome(data=read_repo_native_hooks(repo_path=path))
         if op == "repo_config_write":
             content = params.get("content")
             if_match = params.get("if_match")

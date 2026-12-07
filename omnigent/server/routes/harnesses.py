@@ -1,4 +1,4 @@
-"""Read-only route for installed harness catalog metadata."""
+"""Read-only routes for installed harness catalog metadata and session-hook limits."""
 
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from fastapi import APIRouter, Request
 from omnigent.harness_plugins import harness_catalog, harness_setup_steps_by_spelling
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.session_hooks import session_hook_limits
 
 
 def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> APIRouter:
-    """Build the router for ``GET /v1/harnesses``."""
+    """Build the router for ``GET /v1/harnesses`` and ``GET /v1/session-hooks/limits``."""
     router = APIRouter()
 
     @router.get("/harnesses")
@@ -28,5 +29,15 @@ def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> API
             "data": harness_catalog(),
             "setup_steps": harness_setup_steps_by_spelling(),
         }
+
+    @router.get("/session-hooks/limits")
+    async def get_session_hook_limits(request: Request) -> dict[str, Any]:
+        """Return the hook events per harness and the caps session creates enforce.
+
+        :param request: FastAPI request (for auth).
+        :returns: See :func:`omnigent.session_hooks.session_hook_limits`.
+        """
+        require_user(request, auth_provider)
+        return session_hook_limits()
 
     return router

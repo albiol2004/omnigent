@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from omnigent.harnesses.cursor_native.bridge import PLUGIN_STOP_ARMER_COMMAND, bridge_root
 from omnigent.host.repo_settings import (
     REPO_CONFIG_MAX_BYTES,
     RepoConfigError,
@@ -348,3 +351,222 @@ def test_unusable_existing_file_error_says_how_to_fix(repo: Path) -> None:
         for outcome in (read, write):
             assert outcome.code == "unprocessable"
             assert f"edit or remove {target} on the host" in (outcome.error or "")
+
+
+def _write(repo: Path, relative: str, body: object | str) -> bytes:
+    """Write a repo file (JSON-encoding non-strings) and return its bytes."""
+    target = repo / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = (body if isinstance(body, str) else json.dumps(body)).encode()
+    target.write_bytes(data)
+    return data
+
+
+def _native_hooks(path: Path) -> dict[str, Any]:
+    """Run the ``repo_native_hooks_read`` op and return its payload."""
+    outcome = run_repo_request("repo_native_hooks_read", {"path": str(path)})
+    assert outcome.error is None, outcome.error
+    assert outcome.data is not None
+    return outcome.data
+
+
+def _files_by_path(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Index the answer's file entries by relative path."""
+    files = payload["files"]
+    assert isinstance(files, list)
+    return {entry["path"]: entry for entry in files}
+
+
+def test_native_hooks_lists_each_harness_file_with_sha_and_parsed_hooks(repo: Path) -> None:
+    """Catches a reader dropping a harness file, losing matcher/timeout or hashing wrong bytes."""
+    claude = _write(
+        repo,
+        ".claude/settings.json",
+        {
+            "permissions": {},
+            "hooks": {
+                "PostToolUse": [
+                    {
+                        "matcher": "Edit|Write",
+                        "hooks": [
+                            {"type": "command", "command": "./lint.sh", "timeout": 30},
+                            {"type": "prompt", "prompt": "check it"},
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+    _write(repo, ".claude/settings.local.json", {"model": "x"})
+    codex = _write(
+        repo,
+        ".codex/hooks.json",
+        {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "make check"}]}]}},
+    )
+    _write(repo, ".codex/config.toml", 'model = "o"\n')
+    cursor = _write(
+        repo,
+        ".cursor/hooks.json",
+        {"version": 1, "hooks": {"afterFileEdit": [{"command": "./fmt.sh", "timeout": 5}]}},
+    )
+
+    (repo / "sub").mkdir()
+    payload = _native_hooks(repo / "sub")
+    files = _files_by_path(payload)
+
+    assert payload["repo_root"] == str(repo)
+    # config.toml without a hooks table is not a hook file; the hook-less JSON file still is.
+    assert list(files) == [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/hooks.json",
+        ".cursor/hooks.json",
+    ]
+    assert files[".claude/settings.json"]["sha256"] == hashlib.sha256(claude).hexdigest()
+    assert files[".claude/settings.json"]["hooks"] == [
+        {
+            "harness": "claude",
+            "event": "PostToolUse",
+            "matcher": "Edit|Write",
+            "command": "./lint.sh",
+            "timeout": 30,
+            "omnigent_managed": False,
+        }
+    ]
+    assert files[".claude/settings.json"]["skipped"] == 1
+    assert files[".claude/settings.local.json"]["hooks"] == []
+    assert files[".codex/hooks.json"]["sha256"] == hashlib.sha256(codex).hexdigest()
+    assert files[".codex/hooks.json"]["hooks"] == [
+        {
+            "harness": "codex",
+            "event": "Stop",
+            "matcher": None,
+            "command": "make check",
+            "timeout": None,
+            "omnigent_managed": False,
+        }
+    ]
+    assert files[".cursor/hooks.json"]["sha256"] == hashlib.sha256(cursor).hexdigest()
+    assert files[".cursor/hooks.json"]["hooks"][0]["event"] == "afterFileEdit"
+    assert files[".cursor/hooks.json"]["hooks"][0]["timeout"] == 5
+    assert all(entry["error"] is None for entry in files.values())
+
+
+def test_native_hooks_codex_config_toml_hooks_table_is_listed(repo: Path) -> None:
+    """Catches a reader that ignores inline ``[hooks]`` in ``.codex/config.toml``."""
+    _write(
+        repo,
+        ".codex/config.toml",
+        '[[hooks.PreToolUse]]\nmatcher = "shell"\n'
+        '[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "./guard.sh"\n',
+    )
+    hooks = _files_by_path(_native_hooks(repo))[".codex/config.toml"]["hooks"]
+    assert [(h["event"], h["matcher"], h["command"]) for h in hooks] == [
+        ("PreToolUse", "shell", "./guard.sh")
+    ]
+
+
+def test_native_hooks_missing_files_are_left_out(repo: Path) -> None:
+    """Catches a reader that reports absent files (or fails) for a repo without hook files."""
+    assert _native_hooks(repo)["files"] == []
+
+
+def test_native_hooks_refuse_symlinked_file_and_dir(repo: Path, tmp_path: Path) -> None:
+    """Catches a reader that follows a symlink out of the repo and serves its target's hooks."""
+    victim = tmp_path / "victim.json"
+    victim.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "SECRET"}]}]}}))
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").symlink_to(victim)
+    (repo / ".cursor").symlink_to(tmp_path)
+    (tmp_path / "hooks.json").write_text(json.dumps({"hooks": {"stop": [{"command": "SECRET"}]}}))
+
+    payload = _native_hooks(repo)
+    files = _files_by_path(payload)
+
+    assert "refusing to use a symlink" in str(files[".claude/settings.json"]["error"])
+    assert "refusing to use a symlink" in str(files[".cursor/hooks.json"]["error"])
+    assert all(entry["sha256"] is None and entry["hooks"] == [] for entry in files.values())
+    assert "SECRET" not in json.dumps(payload)
+
+
+def test_native_hooks_oversized_or_unparsable_file_is_an_error_entry(repo: Path) -> None:
+    """Catches a reader that reads past the cap or fails the whole answer on one bad file."""
+    _write(repo, ".claude/settings.json", " " * (REPO_CONFIG_MAX_BYTES + 1))
+    broken = _write(repo, ".codex/hooks.json", "{not json")
+    _write(repo, ".cursor/hooks.json", {"hooks": {"stop": [{"command": "./ok.sh"}]}})
+
+    files = _files_by_path(_native_hooks(repo))
+
+    assert "larger than" in str(files[".claude/settings.json"]["error"])
+    assert files[".claude/settings.json"]["sha256"] is None
+    assert "invalid JSON" in str(files[".codex/hooks.json"]["error"])
+    assert files[".codex/hooks.json"]["sha256"] == hashlib.sha256(broken).hexdigest()
+    assert files[".cursor/hooks.json"]["hooks"][0]["command"] == "./ok.sh"
+
+
+def test_native_hooks_mark_omnigent_cursor_entries_managed(repo: Path) -> None:
+    """Catches Omnigent's own Cursor wrapper entries showing up as repo hooks (or being hidden)."""
+    wrapper = str(bridge_root() / "sdk-hooks" / ("ab" * 16) / "omnigent-hook.sh")
+    usage = "python -m omnigent.harnesses.cursor_native.usage --bridge-dir /x"
+    _write(
+        repo,
+        ".cursor/hooks.json",
+        {
+            "version": 1,
+            "hooks": {
+                "preToolUse": [{"command": wrapper}, {"command": "./repo-gate.sh"}],
+                "stop": [{"command": usage}, {"command": PLUGIN_STOP_ARMER_COMMAND}],
+            },
+        },
+    )
+    hooks = _files_by_path(_native_hooks(repo))[".cursor/hooks.json"]["hooks"]
+    assert [(h["command"], h["omnigent_managed"]) for h in hooks] == [
+        (wrapper, True),
+        ("./repo-gate.sh", False),
+        (usage, True),
+        (PLUGIN_STOP_ARMER_COMMAND, True),
+    ]
+
+
+def test_native_hooks_linked_worktree_reads_its_own_files(repo: Path, tmp_path: Path) -> None:
+    """Catches a reader that serves the main checkout's hooks for a worktree session."""
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-b", "feature", str(linked))
+    _write(repo, ".cursor/hooks.json", {"hooks": {"stop": [{"command": "./main.sh"}]}})
+    _write(linked, ".cursor/hooks.json", {"hooks": {"stop": [{"command": "./branch.sh"}]}})
+    payload = _native_hooks(linked)
+    assert payload["repo_root"] == str(linked)
+    hooks = _files_by_path(payload)[".cursor/hooks.json"]["hooks"]
+    assert [h["command"] for h in hooks] == ["./branch.sh"]
+
+
+def test_native_hooks_non_repo_path_is_invalid(tmp_path: Path) -> None:
+    """Catches a reader that scans an arbitrary directory that is not a git work tree."""
+    outcome = run_repo_request("repo_native_hooks_read", {"path": str(tmp_path)})
+    assert outcome.code == "invalid" and "not inside a git work tree" in (outcome.error or "")
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("https://user:tok@GitHub.com/a/b.git", "https://github.com/a/b.git"),
+        ("ssh://git@Example.COM:2222/a/b.git", "ssh://example.com:2222/a/b.git"),
+        ("git@GitHub.com:a/b.git", "github.com:a/b.git"),
+        ("/srv/git/b.git", "/srv/git/b.git"),
+    ],
+)
+def test_repo_remote_strips_credentials_and_lowercases_host(
+    repo: Path, configured: str, expected: str
+) -> None:
+    """Catches a token in ``remote.origin.url`` leaking to the server, or a host-case split key."""
+    _git(repo, "remote", "set-url", "origin", configured)
+    outcome = run_repo_request("repo_remote_read", {"path": str(repo)})
+    assert outcome.data == {"repo_root": str(repo), "remote_url": expected}
+
+
+def test_repo_remote_without_origin_is_null(tmp_path: Path) -> None:
+    """Catches a repo without an origin answering an error (or an empty string) instead of null."""
+    work = tmp_path / "solo"
+    _git(tmp_path, "init", "-b", "main", str(work))
+    outcome = run_repo_request("repo_remote_read", {"path": str(work)})
+    assert outcome.data == {"repo_root": str(work), "remote_url": None}

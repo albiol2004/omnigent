@@ -809,6 +809,7 @@ def test_subscribe_until_ready_fails_the_turn_it_can_never_subscribe_to(
     expected_code: str,
 ) -> None:
     """Giving up must end a stuck turn as failed, keeping the cause Codex recorded."""
+    monkeypatch.setattr(codex_native_forwarder, "_UNSUBSCRIBED_TURN_IDLE_SECONDS", 0.0)
     _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
     if rollout_error is not None:
         _write_task_complete(tmp_path, error=rollout_error)
@@ -859,6 +860,34 @@ def test_subscribe_until_ready_waits_for_an_unsubscribed_rollout_to_go_idle(
     [data] = [event["data"] for event in posted]
     assert data["status"] == "failed"
     assert classify_native_turn_error("codex_turn_error", data["output"]) == "codex_turn_error"
+
+
+def test_subscribe_until_ready_waits_for_a_rollout_that_appears_late(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A turn whose rollout is not written yet must not be failed straight away."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    rollout = tmp_path / "codex-home" / "sessions" / "rollout-1-thread_123.jsonl"
+    fake_client = _RefusingResumeClient(failures=float("inf"), error="boom")
+    now = 0.0
+    monkeypatch.setattr(codex_native_forwarder, "_monotonic", lambda: now)
+
+    async def tick(_client: httpx.AsyncClient) -> None:
+        nonlocal now
+        now += 1.0
+        if now >= 30:
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            with rollout.open("a") as lines:
+                lines.write("{}\n")
+        if now == 60:
+            fake_client.subscribed = True
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client, tick)
+
+    assert now == 60
+    assert "turn/interrupt" not in fake_client.methods()
+    assert posted == []
 
 
 def test_subscribe_until_ready_posts_one_status_for_a_turn_completed_between_retries(

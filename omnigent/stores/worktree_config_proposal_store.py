@@ -108,6 +108,7 @@ class WorktreeConfigProposalStore:
         base_sha256: str | None,
         created_by: str,
         via_agent: bool,
+        requested_by_message: str | None,
         max_pending: int,
     ) -> WorktreeConfigProposal:
         """Add a pending proposal.
@@ -145,6 +146,7 @@ class WorktreeConfigProposalStore:
                 base_sha256=base_sha256,
                 status=_STATUS_CODES["pending"],
                 created_by=created_by,
+                requested_by_message=requested_by_message,
                 via_agent=via_agent,
                 created_at=now_epoch(),
             )

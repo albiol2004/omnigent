@@ -11,8 +11,9 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, MessageData
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_TEXT
 from omnigent.host.frames import CAP_REPO_HOOK_READS, CAP_REPO_REQUESTS
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -31,6 +32,7 @@ from omnigent.server.routes._host_worktree import (
 )
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.sessions import announce_worktree_config_changed
+from omnigent.server.scheduled.fire import UNATTENDED_RUN_NOTE
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.worktree_config_proposal_store import (
@@ -67,6 +69,25 @@ class WorktreeConfigResolveBody(BaseModel):
 
 def _proposal_response(proposal: WorktreeConfigProposal) -> dict[str, Any]:
     return {**asdict(proposal), "summary": summarize_worktree_ops(proposal.ops)}
+
+
+def _requesting_message_id(store: ConversationStore, conversation: Conversation) -> str | None:
+    """Id of the user's message behind the current turn; ``None`` if no user asked."""
+    # A sub-agent's input comes from its parent, which stored items do not record.
+    if conversation.kind == "sub_agent":
+        return None
+    for item in store.list_items(conversation.id, order="desc", type="message").data:
+        data = item.data
+        if not isinstance(data, MessageData) or data.role != "user" or data.is_meta:
+            continue
+        text = "\n".join(str(block.get("text") or "") for block in data.content).strip()
+        if text.startswith("[Message from session ") or text == PEER_MESSAGE_WAKE_TEXT:
+            return None
+        # Other framework notices continue the turn the user started.
+        if text.startswith("[System: "):
+            continue
+        return None if text.endswith(UNATTENDED_RUN_NOTE) else item.id
+    return None
 
 
 def _parsed_toml(content: str) -> dict[str, Any]:
@@ -224,6 +245,12 @@ def create_worktree_config_router(
             if from_agent
             else user_id or RESERVED_USER_LOCAL
         )
+        # Read from the transcript, never from the body: an agent cannot claim user intent.
+        requested_by_message = (
+            await asyncio.to_thread(_requesting_message_id, conversation_store, conversation)
+            if from_agent
+            else None
+        )
         try:
             proposal = await asyncio.to_thread(
                 store.create,
@@ -238,6 +265,7 @@ def create_worktree_config_router(
                 base_sha256=shared.get("sha256") if body.scope == "shared" else None,
                 created_by=created_by,
                 via_agent=from_agent,
+                requested_by_message=requested_by_message,
                 max_pending=MAX_PENDING_PER_SESSION,
             )
         except TooManyPendingProposalsError as exc:

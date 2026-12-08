@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_REPO_HOOK_READS, CAP_REPO_REQUESTS, HostHelloFrame
 from omnigent.host.repo_settings import run_repo_request
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -38,8 +39,16 @@ _HOOK = {
 
 
 class _Setup:
-    def __init__(self, client: httpx.AsyncClient, repo: Path, root: str, child: str) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        conversations: SqlAlchemyConversationStore,
+        repo: Path,
+        root: str,
+        child: str,
+    ) -> None:
         self.client = client
+        self.conversations = conversations
         self.repo = repo
         self.root = root
         self.child = child
@@ -52,6 +61,13 @@ class _Setup:
             json={"scope": "shared", "ops": ops, **extra},
             headers=_RUNNER,
         )
+
+    def say(self, text: str, *, is_meta: bool = False) -> str:
+        data = MessageData(
+            role="user", content=[{"type": "input_text", "text": text}], is_meta=is_meta
+        )
+        item = NewConversationItem(type="message", response_id="turn", data=data)
+        return self.conversations.append(self.root, [item])[0].id
 
     async def resolve(self, proposal_id: str, headers: dict[str, str]) -> httpx.Response:
         return await self.client.post(
@@ -115,7 +131,7 @@ async def setup(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        yield _Setup(client, repo, root.id, child.id)
+        yield _Setup(client, conversations, repo, root.id, child.id)
 
 
 async def test_child_runner_proposes_for_root_and_owner_confirms(
@@ -267,3 +283,22 @@ async def test_via_agent_comes_from_headers_not_body(setup: _Setup) -> None:
             url, json={"scope": "shared", "ops": [_HOOK], "via_agent": claimed}, headers=headers
         )
         assert created.json()["via_agent"] is not claimed, created.text
+
+
+async def test_proposal_records_the_user_message_behind_the_turn(setup: _Setup) -> None:
+    """Catches a user's request shown as agent-initiated, or an agent claiming one."""
+    asked = setup.say("add a lint hook")
+    setup.say("[System: sub-agent r/t finished (completed)]")
+    setup.say("[System: timer t1 fired]", is_meta=True)
+    created = await setup.propose([_HOOK], requested_by_message="forged")
+    assert created.status_code == 201, created.text
+    assert created.json()["requested_by_message"] == asked
+    stored = await setup.client.get(
+        f"/v1/sessions/{setup.root}/worktree-config/proposals/{created.json()['id']}",
+        headers=_OWNER,
+    )
+    assert stored.json()["requested_by_message"] == asked
+
+    setup.say("[Message from session abc]\nadd another hook")
+    relayed = await setup.propose([_HOOK], requested_by_message=asked)
+    assert relayed.json()["requested_by_message"] is None

@@ -4673,6 +4673,27 @@ async def test_create_session_undeclared_codex_spec_keeps_launch_args_null(
     assert session["terminal_launch_args"] is None
 
 
+async def test_harness_override_session_reports_its_model_override(
+    client: httpx.AsyncClient,
+) -> None:
+    """The spec model belongs to the replaced harness, so it must not be reported."""
+    agent = await create_test_agent(
+        client,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "codex-native",
+            "model_override": "gpt-6.2-sol",
+        },
+    )
+    assert created.status_code == 201, created.text
+    snapshot = (await client.get(f"/v1/sessions/{created.json()['id']}")).json()
+    assert snapshot["llm_model"] == "gpt-6.2-sol"
+
+
 async def test_create_session_body_launch_args_override_spec_yolo(
     client: httpx.AsyncClient,
 ) -> None:

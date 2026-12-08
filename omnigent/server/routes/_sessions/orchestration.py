@@ -16786,6 +16786,9 @@ async def _get_session_snapshot(
     llm_model, context_window = await asyncio.to_thread(
         _session_model_and_context_window, conv, resolved_spec
     )
+    # The spec's model belongs to the harness an override replaced.
+    if conv.harness_override and conv.model_override:
+        llm_model = conv.model_override
     # The harness's own report is the display authority: when a session has
     # a verbatim ``reported_model``, it supersedes the spec-derived value on
     # the wire's ``llm_model`` field (the web renders and highlights only

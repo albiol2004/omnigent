@@ -102,6 +102,8 @@ _logger = logging.getLogger(__name__)
 
 _AGENT_NAME = "codex-native-ui"
 _SUBSCRIBE_RETRY_DELAY_SECONDS = 0.2
+# Resume errors other than "not ready" before giving up (about 10s of retries).
+_SUBSCRIBE_ERROR_MAX_ATTEMPTS = 50
 # Bounds the first ``thread/resume`` attempt, which holds the session's delivery
 # scope: an unanswered resume would otherwise block every live post. Each timed-out
 # retry doubles the bound, up to the max, so a resume slower than the first bound
@@ -3561,6 +3563,10 @@ async def _subscribe_until_ready(
     If Codex cannot list turns, retry without history so live notifications
     can still be mirrored. Items preceding that subscription remain unreplayed.
 
+    Any other resume error (e.g. ``list_turns is not supported yet`` while the
+    first turn is starting) is retried a bounded number of times, replaying
+    the in-flight turn; after that the turn is failed.
+
     :param client: Codex app-server client.
     :param ap_client: Omnigent HTTP client used for replayed items.
     :param session_id: Omnigent conversation id.
@@ -3593,6 +3599,7 @@ async def _subscribe_until_ready(
     )
     saw_not_ready = False
     history_unavailable = False
+    failed_attempts = 0
     resume_timeout = _SUBSCRIBE_RESUME_TIMEOUT_SECONDS
     replay_owed = replay_from_turn_id is not None or shell_pending
     async with (
@@ -3607,6 +3614,7 @@ async def _subscribe_until_ready(
                 ):
                     params["excludeTurns"] = True
                 timed_out = False
+                resume_error: Exception | None = None
                 try:
                     response = await asyncio.wait_for(
                         client.request("thread/resume", params),
@@ -3618,7 +3626,7 @@ async def _subscribe_until_ready(
                 except asyncio.CancelledError:
                     raise
                 # App-server error envelopes are surfaced as RuntimeError.
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - retried, then surfaced.
                     if (
                         not params.get("excludeTurns")
                         and isinstance(exc, CodexAppServerResponseError)
@@ -3633,10 +3641,7 @@ async def _subscribe_until_ready(
                         )
                         continue
                     if not _is_thread_not_ready_error(exc):
-                        _logger.warning(
-                            "failed to subscribe to Codex thread %s", thread_id, exc_info=True
-                        )
-                        return
+                        resume_error = exc
                     response = None
                     timed_out = False
                 if response is not None:
@@ -3664,6 +3669,35 @@ async def _subscribe_until_ready(
                 resume_timeout = min(resume_timeout * 2, _SUBSCRIBE_RESUME_MAX_TIMEOUT_SECONDS)
                 await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
                 continue
+            if resume_error is not None:
+                failed_attempts += 1
+                if failed_attempts >= _SUBSCRIBE_ERROR_MAX_ATTEMPTS:
+                    _logger.warning(
+                        "failed to subscribe to Codex thread %s",
+                        thread_id,
+                        exc_info=resume_error,
+                    )
+                    await _fail_unsubscribed_turn(
+                        client,
+                        ap_client,
+                        session_id=session_id,
+                        bridge_dir=bridge_dir,
+                        thread_id=thread_id,
+                        error=resume_error,
+                        forwarder_state=forwarder_state,
+                    )
+                    return
+                # The turn may end before the retry lands: replay it so its
+                # outcome is not lost with the live events.
+                bridge_state = read_bridge_state(bridge_dir)
+                if (
+                    replay_from_turn_id is None
+                    and bridge_state is not None
+                    and bridge_state.thread_id == thread_id
+                ):
+                    replay_from_turn_id = bridge_state.active_turn_id
+                await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
+                continue
             if not saw_not_ready:
                 _logger.info(
                     "Codex thread %s is not ready yet (no/empty rollout); retrying subscription",
@@ -3682,6 +3716,91 @@ async def _subscribe_until_ready(
                 await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
     if on_subscribed is not None:
         await on_subscribed()
+
+
+async def _fail_unsubscribed_turn(
+    client: CodexAppServerClient,
+    ap_client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    thread_id: str,
+    error: Exception,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Fail the in-flight turn of a thread this connection could not subscribe to.
+
+    Its outcome may never arrive, so the session would stay ``running``. The
+    rollout's own turn error wins over the subscription error, which keeps
+    causes such as a plan usage limit classifiable.
+
+    :param client: Codex app-server client used to interrupt the turn.
+    :param ap_client: Omnigent HTTP client.
+    :param session_id: Omnigent conversation id.
+    :param bridge_dir: Native Codex bridge directory.
+    :param thread_id: Codex thread id.
+    :param error: Last ``thread/resume`` failure.
+    :param forwarder_state: Optional state used to keep a late terminal
+        boundary from overriding this failure.
+    :returns: None. No-op when no turn of this thread is in flight.
+    """
+    state = read_bridge_state(bridge_dir)
+    if state is None or state.thread_id != thread_id or state.active_turn_id is None:
+        return
+    turn_id = state.active_turn_id
+    rollout = _latest_thread_rollout(state)
+    message = (
+        await asyncio.to_thread(_rollout_turn_error, rollout, turn_id)
+        if rollout is not None
+        else None
+    )
+    if message is None:
+        message = f"Omnigent lost track of this Codex turn: could not subscribe ({error})"
+        # Stop Codex working on a turn that is about to be reported as failed.
+        try:
+            await asyncio.wait_for(
+                client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}),
+                timeout=_SUBSCRIBE_RESUME_TIMEOUT_SECONDS,
+            )
+        except Exception:  # the failure is surfaced either way.
+            _logger.warning("Codex turn interrupt after a failed subscribe failed", exc_info=True)
+    if not clear_active_turn_id_if_matches(bridge_dir, turn_id):
+        return
+    if forwarder_state is not None:
+        forwarder_state.surfaced_terminal_error_turns.add(turn_id)
+    async with _conversation_item_delivery_scope(session_id):
+        await _post_turn_status_edge(
+            ap_client,
+            session_id,
+            _CodexTurnStatusEdge(
+                status="failed",
+                turn_id=turn_id,
+                source="thread/resume:subscribe-failed",
+                error=_CodexTerminalError(message=message, kind=_CODEX_ERROR_KIND_GENERIC),
+            ),
+        )
+
+
+def _rollout_turn_error(rollout_path: Path, turn_id: str) -> str | None:
+    """Return the error message a rollout recorded for *turn_id*, if any."""
+    try:
+        with rollout_path.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                try:
+                    payload = json.loads(line).get("payload")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("type") == "task_complete"
+                    and payload.get("turn_id") == turn_id
+                    and isinstance(payload.get("error"), dict)
+                ):
+                    return _error_payload_message(payload["error"])
+    except OSError:
+        _logger.warning("Could not read the Codex rollout's turn error", exc_info=True)
+    return None
 
 
 async def _finish_subscription(

@@ -10,7 +10,12 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, desc, func, select, update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlWorktreeConfigProposal, current_workspace_id, normalize_uuid
+from omnigent.db.db_models import (
+    SqlConversation,
+    SqlWorktreeConfigProposal,
+    current_workspace_id,
+    normalize_uuid,
+)
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -111,6 +116,11 @@ class WorktreeConfigProposalStore:
         """
 
         def write(session: Session) -> WorktreeConfigProposal:
+            # SQLite serializes on ``immediate``; Postgres and MySQL need the root row
+            # locked so concurrent proposals cannot both pass the count.
+            session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
             pending = session.scalar(
                 select(func.count())
                 .select_from(SqlWorktreeConfigProposal)

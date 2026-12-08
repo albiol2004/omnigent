@@ -11338,11 +11338,6 @@
             ],
             "title": "Scope",
             "type": "string"
-          },
-          "via_agent": {
-            "default": false,
-            "title": "Via Agent",
-            "type": "boolean"
           }
         },
         "required": [
@@ -20736,7 +20731,7 @@
     },
     "/v1/sessions/{session_id}/worktree-config/proposals": {
       "post": {
-        "description": "Store a pending change for the owner to confirm; nothing is written to the repo.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 invalid ops or too many pending, 404 unknown session, 409 host offline.",
+        "description": "Store a pending change for the owner to confirm; nothing is written to the repo.\n\n`via_agent` comes from the agent request headers; a headerless caller\ncounts as the user.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 invalid ops or too many pending, 404 unknown session, 409 host offline.",
         "operationId": "create_worktree_config_proposal_v1_sessions__session_id__worktree_config_proposals_post",
         "parameters": [
           {

@@ -56,7 +56,6 @@ class WorktreeConfigProposalBody(BaseModel):
     scope: Literal["shared", "personal"]
     branch: str | None = Field(default=None, min_length=1, max_length=255)
     ops: list[dict[str, Any]]
-    via_agent: bool = False
 
 
 class WorktreeConfigResolveBody(BaseModel):
@@ -207,6 +206,9 @@ def create_worktree_config_router(
         """
         Store a pending change for the owner to confirm; nothing is written to the repo.
 
+        ``via_agent`` comes from the agent request headers; a headerless caller
+        counts as the user.
+
         :raises OmnigentError: 400 invalid ops or too many pending, 404 unknown
             session, 409 host offline.
         """
@@ -235,7 +237,7 @@ def create_worktree_config_router(
                 ops=body.ops,
                 base_sha256=shared.get("sha256") if body.scope == "shared" else None,
                 created_by=created_by,
-                via_agent=from_agent or body.via_agent,
+                via_agent=from_agent,
                 max_pending=MAX_PENDING_PER_SESSION,
             )
         except TooManyPendingProposalsError as exc:

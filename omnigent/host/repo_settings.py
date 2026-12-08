@@ -565,6 +565,22 @@ def clone_url_error(url: str) -> str | None:
     return None
 
 
+def _clone_ssh_env() -> dict[str, str]:
+    """Make the user's own ssh choice non-interactive.
+
+    :returns: The ``GIT_SSH_COMMAND`` override, or nothing when ``GIT_SSH``
+        (which cannot take arguments) picks the program.
+    """
+    command = os.environ.get("GIT_SSH_COMMAND")
+    if not command:
+        if os.environ.get("GIT_SSH"):
+            return {}
+        # Read from "/" so only the host's own config applies, not an enclosing repo's.
+        configured = _run_git(["config", "--get", "core.sshCommand"], cwd="/", timeout=10)
+        command = configured.stdout.strip() or "ssh"
+    return {"GIT_SSH_COMMAND": f"{command} -o BatchMode=yes"}
+
+
 def _run_clone(url: str, destination: str) -> int | None:
     """Run ``git clone`` with the host's own credentials.
 
@@ -572,7 +588,6 @@ def _run_clone(url: str, destination: str) -> int | None:
 
     :returns: git's exit code, or ``None`` when it ran past the git timeout.
     """
-    ssh_command = os.environ.get("GIT_SSH_COMMAND") or "ssh"
     process = subprocess.Popen(
         [
             "git",
@@ -592,7 +607,7 @@ def _run_clone(url: str, destination: str) -> int | None:
             **os.environ,
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_ALLOW_PROTOCOL": "https:ssh",
-            "GIT_SSH_COMMAND": f"{ssh_command} -o BatchMode=yes",
+            **_clone_ssh_env(),
             "SSH_ASKPASS_REQUIRE": "never",
         },
         stdin=subprocess.DEVNULL,

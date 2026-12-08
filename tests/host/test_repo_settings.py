@@ -706,6 +706,52 @@ def test_clone_checks_out_with_no_shell_prompt_or_other_transport(
     assert env["SSH_ASKPASS_REQUIRE"] == "never"
 
 
+@pytest.mark.parametrize(
+    ("variables", "configured", "expected"),
+    [
+        ({"GIT_SSH_COMMAND": "ssh -i env"}, "ssh -i cfg", "ssh -i env -o BatchMode=yes"),
+        ({"GIT_SSH": "/opt/my-ssh"}, "ssh -i cfg", None),
+        ({}, "ssh -i cfg", "ssh -i cfg -o BatchMode=yes"),
+        ({}, None, "ssh -o BatchMode=yes"),
+    ],
+    ids=["env-command", "git-ssh", "core-ssh-command", "default"],
+)
+def test_clone_keeps_the_users_ssh_choice_in_batch_mode(
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variables: dict[str, str],
+    configured: str | None,
+    expected: str | None,
+) -> None:
+    """Catches a clone that overrides the user's ssh program or keys."""
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[core]\n\tsshCommand = {configured}\n" if configured else "")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    monkeypatch.delenv("GIT_SSH", raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    environments: list[dict[str, str]] = []
+    popen = subprocess.Popen
+
+    def _fake_clone(argv: Any, **kwargs: Any) -> Any:
+        if "clone" in argv:
+            environments.append(kwargs["env"])
+            argv = ["false"]
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_clone)
+
+    run_repo_request("repo_clone", {"path": str(home / "app"), "url": _CLONE_URL})
+
+    [env] = environments
+    assert env.get("GIT_SSH_COMMAND") == expected
+    assert env.get("GIT_SSH") == variables.get("GIT_SSH")
+    assert env["SSH_ASKPASS_REQUIRE"] == "never"
+
+
 def test_clone_refuses_a_non_empty_destination_untouched(home: Path) -> None:
     """Catches a clone writing into, or clearing, a directory that holds files."""
     destination = home / "app"

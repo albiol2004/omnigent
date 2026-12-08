@@ -107,7 +107,7 @@ _SUBSCRIBE_RETRY_DELAY_SECONDS = 0.2
 _SUBSCRIBE_ERROR_MAX_ATTEMPTS = 50
 # An unsubscribed turn is failed only once its rollout has stopped growing this long.
 _UNSUBSCRIBED_TURN_POLL_SECONDS = 1.0
-_UNSUBSCRIBED_TURN_IDLE_SECONDS = 60.0
+_UNSUBSCRIBED_TURN_IDLE_SECONDS = 300.0
 # Paginated threads refuse a resume that asks for turns while one is in flight.
 _LIST_TURNS_UNSUPPORTED_FRAGMENT = "list_turns is not supported yet"
 # Bounds the first ``thread/resume`` attempt, which holds the session's delivery
@@ -3760,7 +3760,7 @@ async def _watch_unsubscribed_turn(
 
     The turn's rollout outcome is posted when it has one. A turn whose events
     reach this connection is left alone. One showing neither is interrupted
-    and failed when it has no rollout, or its rollout stops growing.
+    and failed once its rollout stays missing or unchanged for the idle limit.
 
     :param client: Codex app-server client.
     :param ap_client: Omnigent HTTP client.
@@ -3771,7 +3771,7 @@ async def _watch_unsubscribed_turn(
     :param forwarder_state: Optional state holding the turns seen live.
     :returns: None. No-op when no turn of this thread is in flight.
     """
-    last_stamp: tuple[int, int] | None = None
+    last_stamp: object = object()
     grown_at = 0.0
     while True:
         state = read_bridge_state(bridge_dir)
@@ -3791,10 +3791,11 @@ async def _watch_unsubscribed_turn(
         ):
             return
         rollout = _latest_thread_rollout(state)
-        if rollout is None:
-            break
-        stat = rollout.stat()
-        stamp = (stat.st_size, stat.st_mtime_ns)
+        stamp: tuple[int, int] | None = None
+        if rollout is not None:
+            with contextlib.suppress(OSError):
+                stat = rollout.stat()
+                stamp = (stat.st_size, stat.st_mtime_ns)
         if stamp != last_stamp:
             last_stamp, grown_at = stamp, _monotonic()
         elif _monotonic() - grown_at >= _UNSUBSCRIBED_TURN_IDLE_SECONDS:

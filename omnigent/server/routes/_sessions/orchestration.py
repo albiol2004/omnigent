@@ -11955,14 +11955,10 @@ def _reject_session_hooks_request(body: SessionCreateInput, request: Request) ->
     """
     if not body.hooks:
         return
-    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.routes._auth_helpers import is_agent_request
     from omnigent.session_hooks import session_hook_errors
 
-    if (
-        body.parent_session_id is not None
-        or ORCHESTRATION_SOURCE_HEADER in request.headers
-        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
-    ):
+    if body.parent_session_id is not None or is_agent_request(request):
         raise OmnigentError(
             "Only the session owner can set agent hooks; agents and runners cannot.",
             code=ErrorCode.FORBIDDEN,

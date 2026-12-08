@@ -11307,6 +11307,82 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "WorktreeConfigProposalBody": {
+        "description": "A proposed change. Host and repository always come from the session.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "ops": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ops",
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "shared",
+              "personal"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "via_agent": {
+            "default": false,
+            "title": "Via Agent",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scope",
+          "ops"
+        ],
+        "title": "WorktreeConfigProposalBody",
+        "type": "object"
+      },
+      "WorktreeConfigResolveBody": {
+        "description": "The owner's decision on a pending proposal.",
+        "properties": {
+          "result_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Sha"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "dismissed",
+              "stale"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "WorktreeConfigResolveBody",
+        "type": "object"
+      },
       "WorktreeConflictDetail": {
         "description": "Reason a worktree operation could not safely proceed.",
         "properties": {
@@ -13726,7 +13802,7 @@
         ]
       },
       "put": {
-        "description": "Write the repo's shared `.suite/worktree.toml` with optimistic concurrency.\n\nThe file path is fixed on the host; nothing is ever staged or committed.\n\n**Parameters**\n\n- `body` \u2014 New content and the sha256 it replaces (`null` = new file).\n\n**Returns:** `{repo_root, sha256, size}` of the written file.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or stale `if_match`, 422 invalid or oversized TOML, 400 non-git path or unsafe target.",
+        "description": "Write the repo's shared `.suite/worktree.toml` with optimistic concurrency.\n\nThe file path is fixed on the host; nothing is ever staged or committed.\n\n**Parameters**\n\n- `body` \u2014 New content and the sha256 it replaces (`null` = new file).\n\n**Returns:** `{repo_root, sha256, size}` of the written file.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or stale `if_match`, 422 invalid or oversized TOML, 400 non-git path or unsafe target.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
         "operationId": "put_host_repo_config_v1_hosts__host_id__repo_config_put",
         "parameters": [
           {
@@ -20613,6 +20689,160 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/worktree-config": {
+      "get": {
+        "description": "Read the session repo's shared config, committed hooks and proposals.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 unknown session, 400 no repository, 409 host offline.",
+        "operationId": "get_session_worktree_config_v1_sessions__session_id__worktree_config_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Worktree Config V1 Sessions  Session Id  Worktree Config Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Worktree Config",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/worktree-config/proposals": {
+      "post": {
+        "description": "Store a pending change for the owner to confirm; nothing is written to the repo.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 invalid ops or too many pending, 404 unknown session, 409 host offline.",
+        "operationId": "create_worktree_config_proposal_v1_sessions__session_id__worktree_config_proposals_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorktreeConfigProposalBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Worktree Config Proposal V1 Sessions  Session Id  Worktree Config Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/worktree-config/proposals/{proposal_id}": {
+      "get": {
+        "description": "Read one proposal made in this session's tree.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 unknown session or proposal.",
+        "operationId": "get_session_worktree_config_proposal_v1_sessions__session_id__worktree_config_proposals__proposal_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Worktree Config Proposal V1 Sessions  Session Id  Worktree Config Proposals  Proposal Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
     "/v1/sessions/{source_id}/fork": {
       "post": {
         "description": "Fork an existing session into a new session.\n\nDeep-copies the source session's conversation items and\nclones the agent into a new session. When `body.agent_id`\nis set, the fork binds that agent instead of the\nsource's \u2014 switching harness (e.g. Claude-SDK \u2192 Claude Code,\nor Claude \u2192 Codex). The source's model settings carry over\nonly within the same provider family; a same-family native\ntarget also carries conversation history (the runner rebuilds\nits transcript). The REPL/CLI binds the fork to its runner via\n`PATCH /v1/sessions/{id}` after creation.\n\nWhen `body.up_to_response_id` is set, only history up to and\nincluding that response is copied into the fork (a \"fork from\nthis response\"); a native target then rebuilds its transcript\nfrom the truncated items instead of resuming the source's full\nnative transcript.\n\nThe dialog's run-config picks (`body.model_override`,\n`body.reasoning_effort`, `body.terminal_launch_args` \u2014 the\npermission-/approval-mode selector) override what the fork would\notherwise inherit. Each is opt-in: a field omitted from the request\nkeeps the inherited value (model/effort within the same provider\nfamily; launch args on a same-agent fork), while a field present\nwins \u2014 a clear alias (`\"default\"`) resets to the bound agent's\ndefault, and an explicit launch-args list also drops the source's\ncopied permission-mode / codex-bypass labels so they can't shadow\nthe freshly chosen mode.\n\nA sub-agent source is allowed, which is how a sub-agent is\npromoted to a session of its own: the fork is always a fresh\ntop-level conversation (no parent, its own spawn-tree root, its\nown owner grant), so it appears in the sidebar and outlives the\nparent. The source keeps running under its parent untouched,\nand the fork does not adopt the source's own children.\n\n`body.host_type: \"managed\"` gives the fork its own\nserver-provisioned sandbox instead of leaving it unbound for the\ncaller to bind a host to. It schedules the same background launch\na managed create does \u2014 this POST returns before the sandbox\nexists \u2014 and the sandbox is registered to the FORKING caller, not\nto the source session's owner. The fork's workspace is the\nrepository named by `body.workspace`, or the one the source\nrecorded when that field is omitted. `body.host_id` names the\nfork's new sandbox host, as on a managed create.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionForkRequest`.\n\n**Returns:** A `SessionResponse` describing the newly created fork (status `\"idle\"`).\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if *source_id* does not exist or `body.agent_id` names no agent; 403/404 if the caller lacks read access on the source, or on the session that owns a session-scoped `body.agent_id`; 400 if the source has no agent binding, `body.up_to_response_id` names no response in the source session, or a managed fork asks for a sandbox this server has not configured; 409 if `body.host_id` is already in use; 410 if the source's agent was removed or a required bundle copy finds its source missing.",
@@ -20871,6 +21101,151 @@
         "summary": "Get Usage",
         "tags": [
           "usage"
+        ]
+      }
+    },
+    "/v1/worktree-config/proposals": {
+      "get": {
+        "description": "List proposals of sessions the caller owns, newest first (at most 200).\n\n**Raises**\n\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "operationId": "list_worktree_config_proposals_v1_worktree_config_proposals_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pending",
+                    "confirmed",
+                    "dismissed",
+                    "stale"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "repo_root",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repo Root"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Worktree Config Proposals V1 Worktree Config Proposals Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Worktree Config Proposals",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/worktree-config/proposals/{proposal_id}/resolve": {
+      "post": {
+        "description": "Record the owner's decision on a pending proposal.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner, 404 unknown or another user's proposal, 409 already resolved.",
+        "operationId": "resolve_worktree_config_proposal_v1_worktree_config_proposals__proposal_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorktreeConfigResolveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Resolve Worktree Config Proposal V1 Worktree Config Proposals  Proposal Id  Resolve Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
         ]
       }
     }

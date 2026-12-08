@@ -473,7 +473,7 @@ def normalize_remote_url(url: str) -> str | None:
 
 
 def remote_key(normalized_url: str | None) -> str | None:
-    """Canonical ``host/path`` for a normalized network remote, so one repo has one key.
+    """Canonical lowercase ``host/path`` for a network remote, so one repo has one key.
 
     :param normalized_url: Output of :func:`normalize_remote_url`.
     :returns: e.g. ``"github.com/a/b"`` for ``git@github.com:a/b.git``,
@@ -495,7 +495,7 @@ def remote_key(normalized_url: str | None) -> str | None:
     path = path.strip("/").removesuffix(".git").rstrip("/")
     if not host or not path:
         return None
-    return f"{host.lower()}/{path}"
+    return f"{host}/{path}".lower()
 
 
 def read_repo_remote(*, repo_path: str) -> dict[str, Any]:

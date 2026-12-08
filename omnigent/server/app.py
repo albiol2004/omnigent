@@ -4967,6 +4967,8 @@ def create_app(
         from omnigent.server.routes.plugins import create_plugins_router
         from omnigent.server.routes.skill_content import create_skill_content_router
         from omnigent.server.routes.skills import create_skills_router
+        from omnigent.server.routes.worktree_config import create_worktree_config_router
+        from omnigent.stores.worktree_config_proposal_store import WorktreeConfigProposalStore
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
@@ -4987,6 +4989,17 @@ def create_app(
             ),
             prefix="/v1",
             tags=["hosts"],
+        )
+        app.include_router(
+            create_worktree_config_router(
+                WorktreeConfigProposalStore(conversation_store.storage_location),
+                conversation_store,
+                host_registry,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["worktree_config"],
         )
         app.include_router(
             create_hosts_router(

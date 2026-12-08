@@ -189,6 +189,7 @@ class ToolManager:
         # opting in; a spec drops one it cannot use via ``tool_groups:``.
         self._register_comment_tools()
         self._register_policy_tools()
+        self._register_worktree_config_tool()
         self._register_scheduled_task_tools()
         self._register_browser_tools()
 
@@ -208,6 +209,17 @@ class ToolManager:
 
         self._tools[SysAddPolicyTool.name()] = SysAddPolicyTool()
         self._tools[SysPolicyRegistryTool.name()] = SysPolicyRegistryTool()
+
+    def _register_worktree_config_tool(self) -> None:
+        """
+        Auto-register ``sys_worktree_config``; ``tool_groups.worktree_config: false``
+        drops it. The runner dispatches it via the session's worktree-config routes.
+        """
+        if not self._spec.tool_groups.worktree_config:
+            return
+        from omnigent.tools.builtins.worktree_config import SysWorktreeConfigTool
+
+        self._tools[SysWorktreeConfigTool.name()] = SysWorktreeConfigTool()
 
     def _register_scheduled_task_tools(self) -> None:
         """

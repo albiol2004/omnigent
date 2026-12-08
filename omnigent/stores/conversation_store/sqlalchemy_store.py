@@ -49,6 +49,7 @@ from omnigent.db.db_models import (
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
+    SqlWorktreeConfigProposal,
     current_workspace_id,
     uuid_to_bytes,
 )
@@ -6079,6 +6080,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 delete(SqlPolicy).where(
                     SqlPolicy.workspace_id == current_workspace_id(),
                     SqlPolicy.session_id.in_(subtree_ids),
+                )
+            )
+            session.execute(
+                delete(SqlWorktreeConfigProposal).where(
+                    SqlWorktreeConfigProposal.workspace_id == current_workspace_id(),
+                    SqlWorktreeConfigProposal.session_id.in_(subtree_ids),
                 )
             )
             session.execute(

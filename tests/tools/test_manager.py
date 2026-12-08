@@ -80,6 +80,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # browse the registry and add policies at runtime.
         "sys_add_policy",
         "sys_policy_registry",
+        # Repo worktree config reads and owner-confirmed proposals.
+        "sys_worktree_config",
         # Scheduled-task management tools are always auto-registered
         # so agents can create, list, update, and delete recurring
         # runs without spec opt-in. They are runner-dispatched via
@@ -1710,6 +1712,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     ),
     "comments": frozenset({"list_comments", "update_comment"}),
     "policies": frozenset({"sys_add_policy", "sys_policy_registry"}),
+    "worktree_config": frozenset({"sys_worktree_config"}),
     "agent_discovery": frozenset({"sys_agent_get", "sys_agent_download", "sys_agent_list"}),
 }
 
@@ -1725,7 +1728,7 @@ def _grouped_spec(**groups: bool) -> AgentSpec:
 
 
 def test_tool_groups_default_registers_every_group() -> None:
-    """An absent ``tool_groups:`` block changes nothing: all 16 register."""
+    """An absent ``tool_groups:`` block changes nothing: all of them register."""
     names = _tool_names(_grouped_spec())
     for group, members in _TOOL_GROUP_MEMBERS.items():
         assert members <= names, f"{group} members missing by default: {members - names}"
@@ -1743,13 +1746,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 16 gated tools are gone but the session
+    With every group off, the 17 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 16
+    assert len(gated) == 17
     assert not (gated & names)
     assert {
         "sys_session_list",

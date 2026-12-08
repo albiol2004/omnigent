@@ -397,6 +397,7 @@ _AGY_ENABLED_TOOLS = [
     "sys_terminal_list",
     "sys_terminal_read",
     "sys_terminal_send",
+    "sys_worktree_config",
     "update_comment",
 ]
 

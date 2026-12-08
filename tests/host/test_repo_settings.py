@@ -590,6 +590,8 @@ def test_native_hooks_non_repo_path_is_invalid(tmp_path: Path) -> None:
         ),
         ("git@GitHub.com:a/b.git", "github.com:a/b.git", "github.com/a/b"),
         ("https://github.com/a/b/", "https://github.com/a/b/", "github.com/a/b"),
+        # The hub only accepts an all-lowercase key.
+        ("git@GitHub.com:Owner/Repo.git", "github.com:Owner/Repo.git", "github.com/owner/repo"),
         # Query and fragment can carry tokens.
         (
             "https://github.com/a/b.git?access_token=SECRET#SECRET",
@@ -605,11 +607,11 @@ def test_native_hooks_non_repo_path_is_invalid(tmp_path: Path) -> None:
         ("/srv/git/b.git", "/srv/git/b.git", None),
     ],
 )
-def test_repo_remote_strips_credentials_and_lowercases_host(
+def test_repo_remote_strips_credentials_and_lowercases_key(
     repo: Path, configured: str, expected: str | None, key: str | None
 ) -> None:
     """Catches a token in ``remote.origin.url`` leaking to the server, or one repo giving
-    several keys (scheme, user, ``.git`` or host case)."""
+    several keys (scheme, user, ``.git`` or letter case)."""
     _git(repo, "remote", "set-url", "origin", configured)
     outcome = run_repo_request("repo_remote_read", {"path": str(repo)})
     assert outcome.data == {"repo_root": str(repo), "remote_url": expected, "remote_key": key}

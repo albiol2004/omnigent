@@ -217,3 +217,45 @@ async def test_policy_registry_no_server() -> None:
         server_client=None,
     )
     assert "error" in json.loads(result)
+
+
+# ── sys_worktree_config ─────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_worktree_config_propose_forwards_only_the_proposal() -> None:
+    """Catches the tool passing an agent-chosen repo or host, or posting as the user."""
+    import httpx
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            201, json={"proposal_id": "p1", "status": "pending", "summary": ["set_env A"]}
+        )
+
+    ops = [{"op": "set_env", "name": "A", "value": "1"}]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_worktree_config",
+            arguments=json.dumps(
+                {"action": "propose", "scope": "shared", "ops": ops, "repo_root": "/other"}
+            ),
+            conversation_id="conv_1",
+            server_client=client,
+        )
+
+    assert json.loads(output) == {
+        "proposal_id": "p1",
+        "status": "pending",
+        "summary": ["set_env A"],
+    }
+    assert sent[0].url.path == "/v1/sessions/conv_1/worktree-config/proposals"
+    assert json.loads(sent[0].content) == {"scope": "shared", "ops": ops}
+    assert sent[0].headers[ORCHESTRATION_SOURCE_HEADER] == "conv_1"

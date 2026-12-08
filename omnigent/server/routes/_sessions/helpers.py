@@ -733,6 +733,25 @@ def announce_hosts_changed(user_id: str | None) -> None:
     user_session_stream.publish(_discovery_key(user_id), {"type": "hosts_changed"})
 
 
+def announce_worktree_config_changed(
+    user_id: str | None, *, proposal_id: str, session_id: str, status: str
+) -> None:
+    """
+    Tell the owner's session-updates streams a worktree-config proposal changed.
+
+    :param user_id: Proposal owner, or ``None`` without authentication.
+    """
+    user_session_stream.publish(
+        _discovery_key(user_id),
+        {
+            "type": "worktree_config_changed",
+            "proposal_id": proposal_id,
+            "session_id": session_id,
+            "status": status,
+        },
+    )
+
+
 def announce_projects_changed(user_id: str | None) -> None:
     """
     Push a ``projects_changed`` event to a user's session-updates streams.

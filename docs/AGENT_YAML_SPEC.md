@@ -114,6 +114,16 @@ authoritative approval surface; supported one-time tool approvals can also be
 mirrored into Chat cards, while persistent trust choices remain explicit Kiro
 TUI/flag actions. See `kiro-native-elicitation.md`.
 
+### Launch arguments under a harness override
+
+`POST /v1/sessions` accepts `harness_override`. Native launch arguments derived
+from the spec (`permission_mode`, `exec_mode`, `yolo`) are translated for the
+overriding harness, so a Claude-only `--permission-mode` never reaches Codex.
+When the override is in a different harness family from the spec, only what the
+spec explicitly declares is translated: the headless full-bypass default for
+Codex and Cursor workers is not applied. `harness_override: "auto"` keeps the
+spec's harness.
+
 ### Antigravity (Gemini)
 
 `harness: antigravity` runs the agent through Google's
@@ -1356,6 +1366,7 @@ tool_groups:
   scheduled_tasks: false  # sys_scheduled_task_create / _list / _update / _delete, sys_reminder_set
   comments: false         # list_comments / update_comment
   policies: false         # sys_add_policy / sys_policy_registry
+  worktree_config: false  # sys_worktree_config (see worktree-config.md)
   agent_discovery: false  # sys_agent_get / sys_agent_download / sys_agent_list
   journal: false          # sys_journal_read / _write_plan / _write_status / _write_note, sys_workflow_request_input / _save / _load / _list
   projects: false         # sys_project_* / sys_session_update

@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_REPO_CLONE,
     CAP_REPO_HOOK_READS,
     CAP_REPO_REQUESTS,
     HostHelloFrame,
@@ -31,6 +32,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
@@ -115,7 +117,7 @@ async def wt_setup(
     await comm.send_input({"type": "websocket.connect"})
     accepted = await comm.receive_output(timeout=1.0)
     assert accepted["type"] == "websocket.accept"
-    hello = _hello_text(capabilities=[CAP_REPO_REQUESTS, CAP_REPO_HOOK_READS])
+    hello = _hello_text(capabilities=[CAP_REPO_REQUESTS, CAP_REPO_HOOK_READS, CAP_REPO_CLONE])
     await comm.send_input({"type": "websocket.receive", "text": hello})
     while registry.get(_HOST_ID) is None:
         await asyncio.sleep(0.01)
@@ -505,9 +507,97 @@ async def test_repo_read_routes_old_host_409_without_sending(
             await client.get(f"/v1/hosts/{_HOST_ID}/{route}", params={"path": "/r"})
             for route in ("repo-native-hooks", "repo-remote")
         ]
-    assert [r.status_code for r in responses] == [409, 409]
+        responses.append(
+            await client.post(
+                f"/v1/hosts/{_HOST_ID}/repo-clone",
+                json={"url": "https://github.com/acme/app", "destination": "/r"},
+            )
+        )
+    assert [r.status_code for r in responses] == [409, 409, 409]
     assert all("update omnigent on the host" in r.json()["detail"] for r in responses)
     assert conn.outbound_queue.empty()
+
+
+_CLONE_BODY = {"url": "git@github.com:Acme/App.git", "destination": "/code/app"}
+
+
+async def test_repo_clone_sends_url_and_destination_and_returns_host_payload(
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Catches the clone route sending the wrong op or refusing a matching repo_key."""
+    app, _reg, _comm, replies = wt_setup
+    payload = {"path": "/code/app", "remote_url": "github.com:Acme/App.git"}
+    replies["repo_clone:/code/app"] = {"data": payload}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/v1/hosts/{_HOST_ID}/repo-clone",
+            json={**_CLONE_BODY, "repo_key": "github.com/acme/app"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == payload
+    [sent] = app.state.repo_frames_for_test
+    assert (sent.op, sent.params) == (
+        "repo_clone",
+        {"path": "/code/app", "url": _CLONE_BODY["url"]},
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [("destination_not_empty", 409), ("clone_failed", 422)]
+)
+async def test_repo_clone_maps_host_failures_to_typed_errors(
+    code: str,
+    status: int,
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Catches the client losing why a clone was refused."""
+    app, _reg, _comm, replies = wt_setup
+    replies["repo_clone:/code/app"] = {"status": "failed", "error": "no", "code": code}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"/v1/hosts/{_HOST_ID}/repo-clone", json=_CLONE_BODY)
+    assert resp.status_code == status, resp.text
+    assert resp.json()["detail"] == {"code": code, "message": "no"}
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({"url": "https://u:tok@github.com/acme/app"}, "invalid_clone_url"),
+        ({"url": "file:///srv/acme/app"}, "invalid_clone_url"),
+        ({"repo_key": "github.com/acme/other"}, "repo_key_mismatch"),
+    ],
+)
+async def test_repo_clone_refuses_bad_url_before_the_host(
+    body: dict[str, str],
+    code: str,
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Catches a secret-bearing, local or mislabelled URL reaching the host."""
+    app, _reg, _comm, _replies = wt_setup
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"/v1/hosts/{_HOST_ID}/repo-clone", json={**_CLONE_BODY, **body})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"]["code"] == code
+    assert "tok" not in resp.text
+    assert app.state.repo_frames_for_test == []
+
+
+@pytest.mark.parametrize("header", ["runner", "agent"])
+async def test_repo_clone_refuses_runners_and_agents(
+    header: str,
+    wt_setup: tuple[FastAPI, HostRegistry, ApplicationCommunicator, dict[str, dict[str, Any]]],
+) -> None:
+    """Catches an agent or runner cloning onto the user's machine."""
+    app, _reg, _comm, _replies = wt_setup
+    name = ORCHESTRATION_SOURCE_HEADER if header == "agent" else RUNNER_TUNNEL_TOKEN_HEADER
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        with pytest.raises(OmnigentError) as caught:
+            await client.post(
+                f"/v1/hosts/{_HOST_ID}/repo-clone", json=_CLONE_BODY, headers={name: "x"}
+            )
+    assert caught.value.code == ErrorCode.APPROVAL_REQUIRES_USER
+    assert caught.value.http_status == 403
+    assert app.state.repo_frames_for_test == []
 
 
 async def test_repo_routes_owner_only(
@@ -552,5 +642,10 @@ async def test_repo_routes_owner_only(
             ),
             await client.get(f"{url}/repo-native-hooks", params={"path": "/r"}, headers=headers),
             await client.get(f"{url}/repo-remote", params={"path": "/r"}, headers=headers),
+            await client.post(
+                f"{url}/repo-clone",
+                json={"url": "https://github.com/acme/app", "destination": "/r"},
+                headers=headers,
+            ),
         ]
-    assert [r.status_code for r in responses] == [403, 403, 403, 403, 403]
+    assert [r.status_code for r in responses] == [403] * 6

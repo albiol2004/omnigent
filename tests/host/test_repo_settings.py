@@ -20,6 +20,7 @@ from omnigent.harnesses.cursor_native.bridge import (
 from omnigent.host.repo_settings import (
     REPO_CONFIG_MAX_BYTES,
     RepoConfigError,
+    clone_url_error,
     list_branches,
     read_repo_config,
     remote_key,
@@ -619,7 +620,7 @@ def test_repo_remote_strips_credentials_and_lowercases_key(
     assert "SECRET" not in json.dumps(outcome.data)
 
 
-# Copy of work-hub docs/api/repo-key-vectors.json @ b77b04c; "hub" rows are the hub's alone.
+# Copy of work-hub docs/api/repo-key-vectors.json @ e479328; "hub" rows are the hub's alone.
 _KEY_VECTORS = json.loads(
     (Path(__file__).parent / "data" / "repo-key-vectors.json").read_text(encoding="utf-8")
 )
@@ -644,3 +645,115 @@ def test_repo_remote_without_origin_is_null(tmp_path: Path) -> None:
     _git(tmp_path, "init", "-b", "main", str(work))
     outcome = run_repo_request("repo_remote_read", {"path": str(work)})
     assert outcome.data == {"repo_root": str(work), "remote_url": None, "remote_key": None}
+
+
+_CLONE_URL = "https://example.test/acme/app.git"
+
+
+def test_clone_checks_out_with_no_shell_and_no_prompt(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a clone run through a shell, able to prompt, or answering the wrong key."""
+    config = tmp_path / "gitconfig"
+    # Git's own URL rewrite serves the network URL from the local bare origin.
+    config.write_text(f'[url "{tmp_path / "origin.git"}"]\n\tinsteadOf = {_CLONE_URL}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    spawned: list[tuple[Any, dict[str, Any]]] = []
+    popen = subprocess.Popen
+
+    def _spy(argv: Any, **kwargs: Any) -> Any:
+        spawned.append((argv, kwargs))
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _spy)
+    destination = tmp_path / "code" / "app"
+
+    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+
+    assert outcome.data == {
+        "path": str(destination),
+        "remote_url": _CLONE_URL,
+        "remote_key": "example.test/acme/app",
+    }, outcome.error
+    assert (destination / ".git").is_dir()
+    [(argv, kwargs)] = spawned
+    assert argv == ["git", "clone", "--", _CLONE_URL, str(destination)]
+    assert not kwargs.get("shell")
+    assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_clone_refuses_a_non_empty_destination_untouched(tmp_path: Path) -> None:
+    """Catches a clone writing into, or clearing, a directory that holds files."""
+    destination = tmp_path / "app"
+    destination.mkdir()
+    (destination / "mine.txt").write_text("keep")
+
+    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+
+    assert outcome.code == "destination_not_empty"
+    assert [p.name for p in destination.iterdir()] == ["mine.txt"]
+    assert (destination / "mine.txt").read_text() == "keep"
+
+
+@pytest.mark.parametrize("existed", [False, True], ids=["created-by-clone", "was-empty"])
+def test_failed_clone_removes_only_what_it_created(
+    existed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a killed clone leaving a half checkout, or cleanup removing a prior directory."""
+
+    def _half_clone(url: str, destination: str) -> int:
+        (Path(destination) / ".git").mkdir()
+        (Path(destination) / "partial").write_text("x")
+        return 128
+
+    monkeypatch.setattr("omnigent.host.repo_settings._run_clone", _half_clone)
+    destination = tmp_path / "app"
+    if existed:
+        destination.mkdir()
+
+    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+
+    assert outcome.code == "clone_failed"
+    assert destination.exists() is existed
+    assert not existed or list(destination.iterdir()) == []
+
+
+@pytest.mark.parametrize("linked", ["destination", "parent"])
+def test_clone_refuses_symlinked_destination_or_parent(linked: str, tmp_path: Path) -> None:
+    """Catches a clone following a symlink to write somewhere the user did not name."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    destination = link if linked == "destination" else link / "app"
+
+    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+
+    assert outcome.code == "invalid"
+    assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://github.com/acme/app.git", True),
+        ("ssh://git@github.com:22/acme/app", True),
+        ("git+ssh://git@github.com/acme/app", True),
+        ("git@github.com:acme/app.git", True),
+        ("https://user:tok@github.com/acme/app", False),
+        ("https://tok@github.com/acme/app", False),
+        ("ssh://git:pw@github.com/acme/app", False),
+        ("git:pw@github.com:acme/app", False),
+        ("https://github.com/acme/app?token=x", False),
+        ("file:///srv/acme/app", False),
+        ("/srv/acme/app", False),
+        ("../acme/app", False),
+        ("ext::sh -c id", False),
+        ("--upload-pack=id", False),
+        ("ssh://-oProxyCommand=id/acme/app", False),
+        ("-oProxyCommand=id@github.com:acme/app", False),
+    ],
+)
+def test_clone_url_allows_only_credential_free_network_urls(url: str, allowed: bool) -> None:
+    """Catches a clone URL that reads local files, runs a command or carries a secret."""
+    assert (clone_url_error(url) is None) is allowed

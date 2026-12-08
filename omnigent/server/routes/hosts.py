@@ -43,6 +43,7 @@ from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_REFRESH_HARNESSES,
+    CAP_REPO_CLONE,
     CAP_REPO_HOOK_READS,
     CAP_REPO_REQUESTS,
     CAP_SESSION_ENV,
@@ -64,6 +65,7 @@ from omnigent.host.frames import (
     optional_str_bool_map,
     workspace_missing_message,
 )
+from omnigent.host.repo_settings import clone_url_error, remote_key
 from omnigent.onboarding.harness_install import (
     ui_credential_configurable_harnesses,
     ui_install_key,
@@ -703,6 +705,19 @@ class RepoConfigWriteBody(BaseModel):
 
     content: str = Field(max_length=65536)
     if_match: str | None = None
+
+
+class RepoCloneBody(BaseModel):
+    """Body of ``POST /v1/hosts/{host_id}/repo-clone``.
+
+    :param url: Credential-free network git URL.
+    :param destination: Absolute path on the host for the checkout.
+    :param repo_key: When given, the repository key ``url`` must have.
+    """
+
+    url: str = Field(max_length=2048)
+    destination: str = Field(max_length=4096)
+    repo_key: str | None = None
 
 
 class StoreHarnessCredentialRequest(BaseModel):
@@ -2694,6 +2709,11 @@ def create_hosts_router(
                     status_code=409,
                     detail={"message": exc.message, "current_sha256": exc.current_sha256},
                 ) from exc
+            if exc.code in ("destination_not_empty", "clone_failed"):
+                raise HTTPException(
+                    status_code=409 if exc.code == "destination_not_empty" else 422,
+                    detail={"code": exc.code, "message": str(exc)},
+                ) from exc
             status = 422 if exc.code == "unprocessable" else 400
             raise HTTPException(status_code=status, detail=exc.message) from exc
         except WorktreeProxyError as exc:
@@ -2789,6 +2809,44 @@ def create_hosts_router(
             {"path": path},
             capability=CAP_REPO_HOOK_READS,
             feature="repo remote reads",
+        )
+
+    @router.post("/hosts/{host_id}/repo-clone")
+    async def clone_host_repo(
+        request: Request,
+        host_id: str,
+        body: RepoCloneBody,
+    ) -> dict[str, Any]:
+        """
+        Clone a repository onto a host with the host's own git credentials.
+
+        :param request: FastAPI request (for auth).
+        :param host_id: Host identifier.
+        :param body: Clone URL, destination and optional expected ``repo_key``.
+        :returns: ``{path, remote_url, remote_key}``; ``remote_url`` is credential-free.
+        :raises HTTPException: 404/403 host lookup, 400 unusable URL or destination
+            (``invalid_clone_url``, ``repo_key_mismatch``), 409 offline or older host
+            or ``destination_not_empty``, 422 ``clone_failed``.
+        :raises OmnigentError: 403 ``approval_requires_user`` for an agent or runner.
+        """
+        require_user_principal(request)
+        reason = clone_url_error(body.url)
+        if reason is not None:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_clone_url", "message": reason}
+            )
+        if body.repo_key is not None and remote_key(body.url) != body.repo_key:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "repo_key_mismatch", "message": "url is not that repository"},
+            )
+        return await _repo_request(
+            request,
+            host_id,
+            "repo_clone",
+            {"path": body.destination, "url": body.url},
+            capability=CAP_REPO_CLONE,
+            feature="repo clones",
         )
 
     @router.get("/hosts/{host_id}/repo-native-hooks")

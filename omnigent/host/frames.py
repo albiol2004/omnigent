@@ -87,6 +87,8 @@ CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
 CAP_REPO_REQUESTS = "repo_requests"
 # The host answers the ``repo_remote_read`` / ``repo_native_hooks_read`` repo requests:
 CAP_REPO_HOOK_READS = "repo_hook_reads"
+# The host answers the ``repo_clone`` repo request:
+CAP_REPO_CLONE = "repo_clone"
 # The host runs ``HostCreateWorktreeFrame.copy`` / ``setup`` after creating the worktree:
 CAP_WORKTREE_SETUP = "worktree_setup"
 # The host applies ``HostLaunchRunnerFrame.session_env`` to the runner it spawns:
@@ -112,6 +114,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_REPO_REQUESTS,
     CAP_REPO_HOOK_READS,
+    CAP_REPO_CLONE,
     CAP_WORKTREE_SETUP,
     CAP_SESSION_ENV,
     CAP_SESSION_HOOKS,
@@ -847,17 +850,17 @@ class HostListWorktreesResultFrame:
 
 @dataclass
 class HostRepoRequestFrame:
-    """Server → host: a read-only repo query or a shared repo-config read/write.
+    """Server → host: a repo query, a shared repo-config read/write, or a clone.
 
     Backs ``GET /v1/hosts/{id}/branches``, ``GET|PUT /v1/hosts/{id}/repo-config``,
-    ``GET /v1/hosts/{id}/repo-remote`` and ``GET /v1/hosts/{id}/repo-native-hooks``.
-    The host picks the file paths itself; the server never sends one.
+    ``GET /v1/hosts/{id}/repo-remote``, ``GET /v1/hosts/{id}/repo-native-hooks`` and
+    ``POST /v1/hosts/{id}/repo-clone``. Only a clone names the path to write.
 
     :param request_id: Correlates the result, e.g. ``"req_repo_1"``.
     :param op: ``"branches"``, ``"repo_config_read"``, ``"repo_config_write"``,
-        ``"repo_remote_read"`` or ``"repo_native_hooks_read"``.
-    :param params: Operation arguments: ``path`` plus ``limit`` (branches) or
-        ``content`` / ``if_match`` (write).
+        ``"repo_remote_read"``, ``"repo_native_hooks_read"`` or ``"repo_clone"``.
+    :param params: Operation arguments: ``path`` plus ``limit`` (branches),
+        ``content`` / ``if_match`` (write) or ``url`` (clone into ``path``).
     """
 
     request_id: str

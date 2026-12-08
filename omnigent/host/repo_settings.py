@@ -1,7 +1,8 @@
 """Host-side branch listing, repo remote and shared repo config (``.suite/worktree.toml``).
 
 Backs the ``host.repo_request`` frame: ``list_branches`` feeds the base-branch
-picker, ``read_repo_remote`` keys the personal layer by remote, and
+picker, ``read_repo_remote`` keys the personal layer by remote, ``clone_repo``
+clones a repo onto the host, and
 ``read_repo_config`` / ``write_repo_config`` manage one fixed file in the repo's
 main checkout. Nothing here ever stages or commits.
 """
@@ -15,8 +16,10 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess
+import threading
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -24,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from omnigent.host.git_worktree import _GIT_TIMEOUT_S, WorktreeError, _run_git
+from omnigent.host.worktree_setup import _kill_process_group
 
 _logger = logging.getLogger(__name__)
 
@@ -526,13 +530,150 @@ def read_repo_remote(*, repo_path: str) -> dict[str, Any]:
     return {"repo_root": repo_root, "remote_url": normalized, "remote_key": remote_key(url)}
 
 
+_CLONE_SCHEMES = frozenset({"https", "ssh", "git+ssh"})
+# Destinations being cloned into, so a failing call never removes another's files.
+_CLONING: set[str] = set()
+_CLONING_LOCK = threading.Lock()
+
+
+def clone_url_error(url: str) -> str | None:
+    """Why ``url`` may not be cloned, or ``None`` when it may.
+
+    Only credential-free https, ssh, git+ssh and scp-form network URLs pass; local
+    paths, ``file://``, transport helpers (``ext::``) and option-like values do not.
+    The message never repeats the URL, which may hold a secret.
+    """
+    if url.startswith("-") or "::" in url or any(c <= " " or c == "\x7f" for c in url):
+        return "url is not a network git URL"
+    if "?" in url or "#" in url:
+        return "url must not carry a query or fragment"
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        if scheme not in _CLONE_SCHEMES:
+            return "url must use https, ssh or git+ssh"
+        user, _, host = rest.partition("/")[0].rpartition("@")
+        # An https username is often a token; an ssh username is only a login name.
+        if user and (scheme == "https" or ":" in user):
+            return "url must not carry credentials"
+    else:
+        head = url.partition("/")[0]
+        user, _, host = head.rpartition("@")
+        if "@" in head and ":" in user:
+            return "url must not carry credentials"
+    if user.startswith("-") or host.startswith("-") or remote_key(url) is None:
+        return "url is not a network git URL"
+    return None
+
+
+def _run_clone(url: str, destination: str) -> int | None:
+    """Run ``git clone`` with the host's own credentials.
+
+    Output is discarded: it can name credentials and host paths.
+
+    :returns: git's exit code, or ``None`` when it ran past the git timeout.
+    """
+    process = subprocess.Popen(
+        ["git", "clone", "--", url, destination],
+        cwd=os.path.dirname(destination),
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        # No controlling terminal for ssh to prompt on, and one group to kill.
+        start_new_session=True,
+    )
+    try:
+        return process.wait(timeout=_GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if process.poll() is None:
+            _kill_process_group(process)
+            process.wait()
+
+
+def _remove_clone_leftovers(destination: Path, *, created: bool) -> None:
+    """Delete what a failed clone left; a directory that existed before stays, empty."""
+    if destination.is_symlink() or not destination.is_dir():
+        return
+    if created:
+        shutil.rmtree(destination)
+        return
+    for child in destination.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def clone_repo(*, url: str, destination: str) -> dict[str, Any]:
+    """Clone ``url`` into ``destination``, which must be absent or an empty directory.
+
+    A missing parent directory is created (one level only).
+
+    :param url: Credential-free network git URL.
+    :param destination: Absolute host path for the checkout.
+    :returns: ``{path, remote_url, remote_key}``.
+    :raises RepoConfigError: ``invalid`` (URL or destination), ``destination_not_empty``,
+        or ``clone_failed``; a failed clone leaves nothing it created in ``destination``.
+    """
+    reason = clone_url_error(url)
+    if reason is not None:
+        raise RepoConfigError(reason)
+    if not os.path.isabs(destination) or ".." in Path(destination).parts:
+        raise RepoConfigError("destination must be an absolute path without '..'")
+    target = Path(os.path.normpath(destination))
+    if target.is_symlink() or target.parent.is_symlink():
+        raise RepoConfigError("destination and its parent must not be symlinks")
+    with _CLONING_LOCK:
+        if str(target) in _CLONING:
+            raise RepoConfigError(
+                "a clone into this destination is already running", code="destination_not_empty"
+            )
+        _CLONING.add(str(target))
+    try:
+        created = not os.path.lexists(target)
+        if not created and (not target.is_dir() or any(target.iterdir())):
+            raise RepoConfigError(
+                "destination exists and is not empty", code="destination_not_empty"
+            )
+        if created:
+            target.parent.mkdir(exist_ok=True)
+            target.mkdir()
+        returncode: int | None = None
+        try:
+            returncode = _run_clone(url, str(target))
+        finally:
+            if returncode != 0:
+                _remove_clone_leftovers(target, created=created)
+        if returncode is None:
+            raise RepoConfigError(
+                f"git clone timed out after {_GIT_TIMEOUT_S:.0f}s", code="clone_failed"
+            )
+        if returncode != 0:
+            raise RepoConfigError(
+                f"git clone failed (exit {returncode}); check the URL and the host's "
+                "git credentials",
+                code="clone_failed",
+            )
+    finally:
+        with _CLONING_LOCK:
+            _CLONING.discard(str(target))
+    return {
+        "path": str(target),
+        "remote_url": normalize_remote_url(url),
+        "remote_key": remote_key(url),
+    }
+
+
 @dataclass
 class RepoRequestOutcome:
     """Frame-ready outcome of one repo request.
 
     :param data: Result payload on success.
     :param error: Failure message, else ``None``.
-    :param code: Failure class (``invalid``/``conflict``/``unprocessable``), else ``None``.
+    :param code: Failure class (``invalid``/``conflict``/``unprocessable``/
+        ``destination_not_empty``/``clone_failed``), else ``None``.
     :param current_sha256: Current digest accompanying a ``conflict``.
     """
 
@@ -546,8 +687,9 @@ def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
     """Dispatch one ``host.repo_request`` operation.
 
     :param op: ``"branches"``, ``"repo_config_read"``, ``"repo_config_write"``,
-        ``"repo_remote_read"`` or ``"repo_native_hooks_read"``.
-    :param params: Operation arguments (``path`` plus ``limit`` / ``content`` / ``if_match``).
+        ``"repo_remote_read"``, ``"repo_native_hooks_read"`` or ``"repo_clone"``.
+    :param params: Operation arguments (``path`` plus ``limit`` / ``content`` / ``if_match``
+        / ``url``; ``path`` is the destination of a clone).
     :returns: The outcome; failures are captured, never raised.
     """
     path = params.get("path")
@@ -562,6 +704,11 @@ def run_repo_request(op: str, params: dict[str, Any]) -> RepoRequestOutcome:
             return RepoRequestOutcome(data=read_repo_config(repo_path=path))
         if op == "repo_remote_read":
             return RepoRequestOutcome(data=read_repo_remote(repo_path=path))
+        if op == "repo_clone":
+            url = params.get("url")
+            if not isinstance(url, str):
+                return RepoRequestOutcome(error="url is required", code="invalid")
+            return RepoRequestOutcome(data=clone_repo(url=url, destination=path))
         if op == "repo_native_hooks_read":
             from omnigent.host.repo_native_hooks import read_repo_native_hooks
 

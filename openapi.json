@@ -5457,6 +5457,41 @@
         "title": "ReasoningTextDeltaEvent",
         "type": "object"
       },
+      "RepoCloneBody": {
+        "description": "Body of `POST /v1/hosts/{host_id}/repo-clone`.",
+        "properties": {
+          "destination": {
+            "description": "Absolute path on the host for the checkout.",
+            "maxLength": 4096,
+            "title": "Destination",
+            "type": "string"
+          },
+          "repo_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When given, the repository key `url` must have.",
+            "title": "Repo Key"
+          },
+          "url": {
+            "description": "Credential-free network git URL.",
+            "maxLength": 2048,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "destination"
+        ],
+        "title": "RepoCloneBody",
+        "type": "object"
+      },
       "RepoConfigWriteBody": {
         "description": "Body of `PUT /v1/hosts/{host_id}/repo-config`.",
         "properties": {
@@ -13736,6 +13771,62 @@
           }
         },
         "summary": "Get Plugins",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-clone": {
+      "post": {
+        "description": "Clone a repository onto a host with the host's own git credentials.\n\n**Parameters**\n\n- `body` \u2014 Clone URL, destination and optional expected `repo_key`.\n\n**Returns:** `{path, remote_url, remote_key}`; `remote_url` is credential-free.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 400 unusable URL or destination (`invalid_clone_url`, `repo_key_mismatch`), 409 offline or older host or `destination_not_empty`, 422 `clone_failed`.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "operationId": "clone_host_repo_v1_hosts__host_id__repo_clone_post",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoCloneBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Clone Host Repo V1 Hosts  Host Id  Repo Clone Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clone Host Repo",
         "tags": [
           "hosts"
         ]

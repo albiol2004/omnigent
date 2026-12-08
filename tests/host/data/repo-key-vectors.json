@@ -26,6 +26,10 @@
   {"input": "file:///srv/git/x.git", "key": null, "note": "file URL"},
   {"input": "file://server/share/x.git", "key": null, "note": "file URL with a host"},
   {"input": "ftp://host.example/a/b", "key": null, "note": "not a network git scheme"},
+  {"input": "git@gitlab:grp/sub/repo", "key": "gitlab/grp/sub/repo", "note": "scp form, host without a dot"},
+  {"input": "ssh://git@gitlab/grp/repo.git", "key": "gitlab/grp/repo", "note": "ssh URL, host without a dot"},
+  {"input": "myhost/acme/app", "key": null, "scope": "hub", "note": "typed URL: a bare form needs a dot in the host, even when it fits the key grammar"},
+  {"input": "localhost/a/b", "key": "localhost/a/b", "scope": "hub", "note": "bare localhost"},
   {"input": "/srv/git/x.git", "key": null, "note": "absolute local path"},
   {"input": "../org/repo", "key": null, "note": "relative local path"},
   {"input": "org/repo", "key": null, "note": "relative local path"},
@@ -39,6 +43,6 @@
   {"input": "", "key": null, "note": "empty"},
   {"input": "github.com/Acme/App.git", "key": "github.com/acme/app", "scope": "hub", "note": "bare host.tld/path"},
   {"input": "gitlab.com/Grp/Sub/Repo/", "key": "gitlab.com/grp/sub/repo", "scope": "hub", "note": "bare form with subgroups and trailing slash"},
-  {"input": "myhost/acme/app", "key": null, "scope": "hub", "note": "bare form needs a dot in the host"},
+  {"input": "myhost/Acme/App", "key": null, "scope": "hub", "note": "bare form needs a dot in the host"},
   {"input": "github.com/acme", "key": null, "scope": "hub", "note": "bare form, one path segment"}
 ]

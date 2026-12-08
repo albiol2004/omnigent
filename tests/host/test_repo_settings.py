@@ -22,6 +22,7 @@ from omnigent.host.repo_settings import (
     RepoConfigError,
     list_branches,
     read_repo_config,
+    remote_key,
     run_repo_request,
     write_repo_config,
 )
@@ -598,8 +599,8 @@ def test_native_hooks_non_repo_path_is_invalid(tmp_path: Path) -> None:
             "https://github.com/a/b.git",
             "github.com/a/b",
         ),
-        # An unencoded ``/`` in the password splits the authority early.
-        ("https://u:p/wSECRET@GitHub.com/a/b.git", "https://github.com/a/b.git", "github.com/a/b"),
+        # An unencoded ``/`` in the password splits the authority early: stripped, but no key.
+        ("https://u:p/wSECRET@GitHub.com/a/b.git", "https://github.com/a/b.git", None),
         # Ambiguous: the part before ``/`` could be a host, so the ``@`` may end userinfo.
         ("https://u/SECRET@github.com/a/b.git", None, None),
         ("u:SECRET@Host.example:a/b", "host.example:a/b", "host.example/a/b"),
@@ -616,6 +617,25 @@ def test_repo_remote_strips_credentials_and_lowercases_key(
     outcome = run_repo_request("repo_remote_read", {"path": str(repo)})
     assert outcome.data == {"repo_root": str(repo), "remote_url": expected, "remote_key": key}
     assert "SECRET" not in json.dumps(outcome.data)
+
+
+# Copy of work-hub docs/api/repo-key-vectors.json @ b77b04c; "hub" rows are the hub's alone.
+_KEY_VECTORS = json.loads(
+    (Path(__file__).parent / "data" / "repo-key-vectors.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    ("url", "key"),
+    [
+        pytest.param(row["input"], row["key"], id=row["note"])
+        for row in _KEY_VECTORS
+        if row.get("scope") != "hub"
+    ],
+)
+def test_remote_key_matches_shared_vectors(url: str, key: str | None) -> None:
+    """Catches the host and the hub deriving different keys for one remote."""
+    assert remote_key(url) == key
 
 
 def test_repo_remote_without_origin_is_null(tmp_path: Path) -> None:

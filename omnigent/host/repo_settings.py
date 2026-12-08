@@ -18,7 +18,6 @@ import re
 import stat
 import subprocess
 import tomllib
-import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -472,30 +471,43 @@ def normalize_remote_url(url: str) -> str | None:
     return url
 
 
-def remote_key(normalized_url: str | None) -> str | None:
-    """Canonical lowercase ``host/path`` for a network remote, so one repo has one key.
+_NETWORK_SCHEMES = frozenset({"https", "http", "ssh", "git", "git+ssh", "ssh+git"})
+_REPO_KEY_RE = re.compile(r"[a-z0-9._-]+(?:/[a-z0-9._~+-]+){2,}")
+_REPO_KEY_MAX = 512
 
-    :param normalized_url: Output of :func:`normalize_remote_url`.
-    :returns: e.g. ``"github.com/a/b"`` for ``git@github.com:a/b.git``,
-        ``https://github.com/a/b`` and ``ssh://git@github.com/a/b.git``; ``None`` for
-        a local path, a ``file://`` URL or no URL.
+
+def remote_key(url: str | None) -> str | None:
+    """Shared repository key (lowercase ``host/path``) of a git remote, so one repo has one key.
+
+    :param url: ``remote.origin.url`` as configured; not :func:`normalize_remote_url` output,
+        which recovers some credential forms that have no key.
+    :returns: e.g. ``"github.com/a/b"`` for ``git@github.com:a/b.git`` and
+        ``https://github.com/a/b``; ``None`` for a local path, a non-git scheme, or
+        anything outside the key grammar (one path segment, ``..``, ``%``, spaces).
     """
-    if not normalized_url:
-        return None
-    if "://" in normalized_url:
-        scheme, _, rest = normalized_url.partition("://")
-        if scheme == "file":
+    url = (url or "").strip()
+    if "://" in url:
+        scheme, _, rest = url.partition("://")
+        if scheme.lower() not in _NETWORK_SCHEMES:
             return None
-        authority, _, path = rest.partition("/")
-        host = urllib.parse.urlsplit(f"//{authority}").hostname or ""
+        authority, _, path = re.split(r"[?#]", rest, maxsplit=1)[0].partition("/")
+        host = re.sub(r":\d*\Z", "", authority.rpartition("@")[2])
     else:
-        host, colon, path = normalized_url.partition(":")
-        if not colon or "/" in host:
+        # scp ``[user@]host:path``; a colon after the first slash makes it a local path.
+        user_end = url.partition("/")[0].rfind("@") + 1
+        host, _, path = url[user_end:].partition(":")
+        if "/" in host or host.lower() == "local":
             return None
-    path = path.strip("/").removesuffix(".git").rstrip("/")
-    if not host or not path:
+    # A one-letter host is a Windows drive; an ``@`` in the path may end credentials.
+    if len(host) < 2 or "@" in path:
         return None
-    return f"{host}/{path}".lower()
+    path = re.sub(r"/{2,}", "/", path).strip("/")
+    if path.lower().endswith(".git"):
+        path = path[:-4].rstrip("/")
+    key = f"{host}/{path}".lower()
+    if len(key) > _REPO_KEY_MAX or not _REPO_KEY_RE.fullmatch(key) or key.endswith(".git"):
+        return None
+    return None if {".", ".."} & set(key.split("/")) else key
 
 
 def read_repo_remote(*, repo_path: str) -> dict[str, Any]:
@@ -504,14 +516,14 @@ def read_repo_remote(*, repo_path: str) -> dict[str, Any]:
     :param repo_path: Any directory inside the repo.
     :returns: ``{repo_root, remote_url, remote_key}``; ``remote_url`` is ``None``
         without an origin (or when it cannot be stripped safely), and ``remote_key``
-        is the canonical ``host/path`` of a network remote, else ``None``.
+        is the :func:`remote_key` of the configured URL.
     :raises RepoConfigError: On a non-repo path or bare repo.
     """
     repo_root = _main_checkout(repo_path)
     probe = _run_git(["config", "--get", "remote.origin.url"], cwd=repo_root)
     url = probe.stdout.strip() if probe.returncode == 0 else ""
     normalized = normalize_remote_url(url) if url else None
-    return {"repo_root": repo_root, "remote_url": normalized, "remote_key": remote_key(normalized)}
+    return {"repo_root": repo_root, "remote_url": normalized, "remote_key": remote_key(url)}
 
 
 @dataclass

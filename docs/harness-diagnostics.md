@@ -635,3 +635,14 @@ A replacement tunnel does not change that snapshot. For external status posts,
 `bound_runner_at_intake` describes the currently bound local runner and does not
 claim it sent the event. An absent local connection is explicitly unavailable;
 it may be owned by another server replica. No version is inferred from the server.
+
+## Plan usage limits
+
+A native turn that fails because a subscription or plan cap is used up (Codex
+"You've hit your usage limit", Claude "You've hit your weekly limit" and similar
+daily, monthly, session or N-hour caps) has its generic `native_turn_error` or
+`codex_turn_error` code replaced by `budget_exhausted`. Callers can act on that
+code, for example by moving to another harness, without parsing harness text.
+The web UI offers no retry for it, since the limit resets hours or days later.
+Short rate limits ("hit your rate limit", HTTP 429) stay
+`rate_limit_exceeded` and remain retryable.

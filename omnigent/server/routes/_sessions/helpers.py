@@ -2094,7 +2094,9 @@ def _session_display_model(
 
     The harness's verbatim ``reported_model`` wins; a session with a
     configured inference binding and no report shows its request or the
-    binding default; otherwise the spec model applies.
+    binding default; a harness override with a model override shows that
+    model (the spec's belongs to another harness); otherwise the spec model
+    applies.
 
     :param conv: The session's conversation row.
     :param spec_model: :attr:`SessionSpecModel.model`, or ``None``.
@@ -2104,6 +2106,8 @@ def _session_display_model(
     """
     from omnigent.server.routes.sandbox_inference import configured_snapshot
 
+    if conv.harness_override and conv.model_override:
+        spec_model = conv.model_override
     llm_model = concrete_reported_model(conv.reported_model) or spec_model
     if configured_snapshot(conv.inference_snapshot) and not conv.reported_model:
         llm_model = conv.model_override or inference_default_model

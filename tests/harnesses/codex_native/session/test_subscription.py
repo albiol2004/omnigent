@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
 )
+from omnigent.runner.launch_failure import classify_native_turn_error
 from tests.harnesses.codex_native.session._support import (
     _elicitation_tracker,
     _expected_status_data,
@@ -680,6 +682,245 @@ def test_resume_turn_status_requires_current_explicit_state(
     assert (edge.status if edge is not None else None) == expected_status
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id == expected_active
+
+
+_LIST_TURNS_UNSUPPORTED = "{'code': -32601, 'message': 'list_turns is not supported yet'}"
+_USAGE_LIMIT = "You\u2019ve hit your usage limit. Try again later."
+
+
+class _RefusingResumeClient(_FakeCodexAppServerClient):
+    """Refuses the first *failures* resumes; subscribed only once one succeeds."""
+
+    def __init__(
+        self,
+        failures: float,
+        *,
+        error: str = _LIST_TURNS_UNSUPPORTED,
+        subscribed: bool = False,
+    ) -> None:
+        super().__init__()
+        self.failures = failures
+        self.refusal = error
+        self.subscribed = subscribed
+
+    async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.requests.append((method, params))
+        if method == "thread/resume":
+            if self.failures > 0:
+                self.failures -= 1
+                raise RuntimeError(self.refusal)
+            self.subscribed = True
+        return self.response
+
+    def is_subscribed_to_thread(self, _thread_id: str) -> bool:
+        return self.subscribed
+
+    def methods(self) -> list[str]:
+        return [method for method, _ in self.requests]
+
+
+def _write_task_complete(bridge_dir: Path, error: str | None) -> None:
+    rollout = bridge_dir / "codex-home" / "sessions" / "rollout-1-thread_123.jsonl"
+    rollout.parent.mkdir(parents=True)
+    payload: dict[str, Any] = {"type": "task_complete", "turn_id": "turn_123"}
+    if error is not None:
+        payload["error"] = {"message": error}
+    rollout.write_text(json.dumps({"type": "event_msg", "payload": payload}) + "\n")
+
+
+def _subscribe_recording(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    fake_client: _RefusingResumeClient,
+    between_retries: Callable[[httpx.AsyncClient], Awaitable[None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Run one subscription with instant retries and return the posted events."""
+    posted: list[dict[str, Any]] = []
+    monkeypatch.setattr(codex_native_forwarder, "_SUBSCRIBE_ERROR_MAX_ATTEMPTS", 3)
+
+    async def run() -> None:
+        async with _recording_forwarder_client(posted) as client:
+
+            async def no_delay(_delay: float) -> None:
+                if between_retries is not None:
+                    await between_retries(client)
+
+            monkeypatch.setattr(codex_native_forwarder, "_sleep", no_delay)
+            await codex_native_forwarder._subscribe_until_ready(
+                fake_client,  # type: ignore[arg-type]
+                client,
+                thread_id="thread_123",
+                **_forwarder_context(client, bridge_dir),
+            )
+
+    asyncio.run(run())
+    return posted
+
+
+def test_subscribe_until_ready_drops_the_turn_list_and_reads_the_rollout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A resume refused for its turn list is retried without one; the ended turn is kept."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    _write_task_complete(tmp_path, error=None)
+    fake_client = _RefusingResumeClient(failures=1)
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client)
+
+    assert fake_client.methods() == ["thread/resume"] * 2
+    assert fake_client.requests[-1][1]["excludeTurns"] is True
+    assert [event["data"] for event in posted] == [_expected_status_data("idle", "turn_123")]
+
+
+def test_subscribe_until_ready_leaves_a_subscribed_turn_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Events already reach the connection, so refused resumes must not kill the turn."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    fake_client = _RefusingResumeClient(failures=float("inf"), subscribed=True)
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client)
+
+    assert "turn/interrupt" not in fake_client.methods()
+    assert posted == []
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id == "turn_123"
+
+
+@pytest.mark.parametrize(
+    ("refusal", "rollout_error", "resumes", "interrupted", "expected_code"),
+    [
+        (_LIST_TURNS_UNSUPPORTED, None, 3, True, "codex_turn_error"),
+        (_LIST_TURNS_UNSUPPORTED, _USAGE_LIMIT, 3, False, "budget_exhausted"),
+        ("boom", None, 1, True, "codex_turn_error"),
+        ("boom", _USAGE_LIMIT, 1, False, "budget_exhausted"),
+    ],
+    ids=["silent", "usage-limit", "other-error-silent", "other-error-usage-limit"],
+)
+def test_subscribe_until_ready_fails_the_turn_it_can_never_subscribe_to(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    refusal: str,
+    rollout_error: str | None,
+    resumes: int,
+    interrupted: bool,
+    expected_code: str,
+) -> None:
+    """Giving up must end a stuck turn as failed, keeping the cause Codex recorded."""
+    monkeypatch.setattr(codex_native_forwarder, "_UNSUBSCRIBED_TURN_IDLE_SECONDS", 0.0)
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    if rollout_error is not None:
+        _write_task_complete(tmp_path, error=rollout_error)
+    fake_client = _RefusingResumeClient(failures=float("inf"), error=refusal)
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client)
+
+    assert fake_client.methods().count("thread/resume") == resumes
+    assert ("turn/interrupt" in fake_client.methods()) is interrupted
+    [data] = [event["data"] for event in posted]
+    assert (data["status"], data["response_id"]) == ("failed", "codex_turn_123")
+    assert classify_native_turn_error("codex_turn_error", data["output"]) == expected_code
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id is None
+
+
+def test_subscribe_until_ready_waits_for_an_unsubscribed_rollout_to_go_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A long turn still writing its rollout must not be interrupted; a stalled one must."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    rollout = tmp_path / "codex-home" / "sessions" / "rollout-1-thread_123.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("{}\n")
+    fake_client = _RefusingResumeClient(failures=float("inf"), error="boom")
+    now = 0.0
+    monkeypatch.setattr(codex_native_forwarder, "_monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(
+        codex_native_forwarder, "_UNSUBSCRIBED_TURN_POLL_SECONDS", 1.0, raising=False
+    )
+    monkeypatch.setattr(
+        codex_native_forwarder, "_UNSUBSCRIBED_TURN_IDLE_SECONDS", 60.0, raising=False
+    )
+
+    async def tick(_client: httpx.AsyncClient) -> None:
+        nonlocal now
+        assert "turn/interrupt" not in fake_client.methods()
+        now += 1.0
+        if now <= 30:
+            with rollout.open("a") as lines:
+                lines.write("{}\n")
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client, tick)
+
+    assert now == 90
+    assert "turn/interrupt" in fake_client.methods()
+    [data] = [event["data"] for event in posted]
+    assert data["status"] == "failed"
+    assert classify_native_turn_error("codex_turn_error", data["output"]) == "codex_turn_error"
+
+
+def test_subscribe_until_ready_waits_for_a_rollout_that_appears_late(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A turn whose rollout is not written yet must not be failed straight away."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    rollout = tmp_path / "codex-home" / "sessions" / "rollout-1-thread_123.jsonl"
+    fake_client = _RefusingResumeClient(failures=float("inf"), error="boom")
+    now = 0.0
+    monkeypatch.setattr(codex_native_forwarder, "_monotonic", lambda: now)
+
+    async def tick(_client: httpx.AsyncClient) -> None:
+        nonlocal now
+        now += 1.0
+        if now >= 30:
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            with rollout.open("a") as lines:
+                lines.write("{}\n")
+        if now == 60:
+            fake_client.subscribed = True
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client, tick)
+
+    assert now == 60
+    assert "turn/interrupt" not in fake_client.methods()
+    assert posted == []
+
+
+def test_subscribe_until_ready_posts_one_status_for_a_turn_completed_between_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The live boundary already posted the outcome; the rollout must not repeat it."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    _write_task_complete(tmp_path, error=None)
+
+    forwarder_state = codex_native_forwarder._CodexForwarderState()
+    forwarder_state.live_turn_ids.add("turn_123")
+
+    async def complete_live(client: httpx.AsyncClient) -> None:
+        event = {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread_123",
+                "turn": {"id": "turn_123", "status": "completed"},
+            },
+        }
+        codex_native_forwarder._note_live_turn(forwarder_state, event)
+        await codex_native_forwarder._handle_event(
+            client, event=event, **_forwarder_context(client, tmp_path)
+        )
+
+    posted = _subscribe_recording(
+        monkeypatch, tmp_path, _RefusingResumeClient(failures=1), complete_live
+    )
+
+    statuses = [e["data"] for e in posted if e["type"] == "external_session_status"]
+    assert statuses == [_expected_status_data("idle", "turn_123")]
+    assert forwarder_state.live_turn_ids == set()
 
 
 def test_subscribe_until_ready_replays_completed_turn_status(

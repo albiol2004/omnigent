@@ -269,6 +269,8 @@ class ErrorCode:
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
+    # 403: an agent or runner tried something only the user may approve.
+    APPROVAL_REQUIRES_USER = "approval_requires_user"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -333,6 +335,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # succeed — the fix is to restart the enumeration without the cursor. The
     # distinct code is what a paging client keys that restart off.
     ErrorCode.STALE_CURSOR: 400,
+    ErrorCode.APPROVAL_REQUIRES_USER: 403,
 }
 
 
@@ -345,6 +348,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # rejection of a well-formed request and a schema-invalid request body.
     ErrorCode.UNAUTHORIZED: ErrorCategory.USER,
     ErrorCode.FORBIDDEN: ErrorCategory.USER,
+    ErrorCode.APPROVAL_REQUIRES_USER: ErrorCategory.USER,
     ErrorCode.NOT_FOUND: ErrorCategory.USER,
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
@@ -421,6 +425,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
+    ErrorCode.APPROVAL_REQUIRES_USER: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
     ErrorCode.NOT_FOUND: ErrorImpact.BENIGN,
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
@@ -453,6 +458,7 @@ def impact_for_code(code: str) -> ErrorImpact:
 _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.UNAUTHORIZED: ErrorPhase.REQUEST,
     ErrorCode.FORBIDDEN: ErrorPhase.REQUEST,
+    ErrorCode.APPROVAL_REQUIRES_USER: ErrorPhase.REQUEST,
     ErrorCode.NOT_FOUND: ErrorPhase.REQUEST,
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,

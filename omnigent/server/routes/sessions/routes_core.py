@@ -4197,6 +4197,17 @@ def register_core_routes(
                                 "hosts-changed push failed; client will rely on fallback poll",
                                 exc_info=True,
                             )
+                elif evt_type == "worktree_config_changed":
+                    async with emit_lock:
+                        try:
+                            await _send(evt)
+                        except WebSocketDisconnect:
+                            raise
+                        except Exception:
+                            _logger.warning(
+                                "worktree-config push failed; client converges on next list",
+                                exc_info=True,
+                            )
                 elif evt_type == "projects_changed":
                     async with emit_lock:
                         try:

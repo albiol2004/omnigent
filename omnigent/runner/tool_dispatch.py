@@ -499,6 +499,9 @@ _AGENT_TOOLS = frozenset({"sys_agent_get", "sys_agent_download", "sys_agent_list
 # The runner proxies the Omnigent server's session policy REST endpoint.
 _POLICY_TOOLS = frozenset({"sys_add_policy", "sys_policy_registry"})
 
+# Repo worktree config: read, propose and check proposals via the session routes.
+_WORKTREE_CONFIG_TOOLS = frozenset({"sys_worktree_config"})
+
 # Priority 5l.1: Scheduled-task management — the runner proxies the Omnigent
 # server's /v1/scheduled-tasks REST endpoints (same posture as _POLICY_TOOLS).
 # sys_reminder_set creates a one-time task that continues the calling session.
@@ -589,6 +592,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _TASK_LIFECYCLE_TOOLS
     | _AGENT_TOOLS
     | _POLICY_TOOLS
+    | _WORKTREE_CONFIG_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
@@ -723,6 +727,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
                 _append(function)
     else:
         from omnigent.tools.builtins.policy import SysAddPolicyTool, SysPolicyRegistryTool
+        from omnigent.tools.builtins.worktree_config import SysWorktreeConfigTool
 
         for _cls in (
             ListCommentsTool,
@@ -742,6 +747,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysAgentDownloadTool,
             SysAddPolicyTool,
             SysPolicyRegistryTool,
+            SysWorktreeConfigTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -1115,6 +1121,7 @@ _ALL_LOCAL_TOOLS = (
     | _COMMENT_TOOLS
     | _AGENT_TOOLS
     | _POLICY_TOOLS
+    | _WORKTREE_CONFIG_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
@@ -5536,6 +5543,55 @@ async def _execute_add_policy(
         return json.dumps({"error": f"sys_add_policy failed: {exc}"})
 
 
+async def _execute_worktree_config_tool(
+    args: _JsonObject,
+    *,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """
+    Runner-local handler for ``sys_worktree_config``.
+
+    Only ``scope``, ``branch`` and ``ops`` are forwarded: the server takes the host
+    and repository from the calling session.
+
+    :returns: Tool output JSON string.
+    """
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": "sys_worktree_config requires a session on a server"})
+    url = f"{_session_url(conversation_id)}/worktree-config"
+    # Marks the call as an agent's even on a runner without a tunnel token.
+    headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+    action = args.get("action")
+    try:
+        if action == "get":
+            resp = await server_client.get(url, headers=headers, timeout=60.0)
+        elif action == "propose":
+            body = {key: args[key] for key in ("scope", "branch", "ops") if key in args}
+            resp = await server_client.post(
+                f"{url}/proposals", json=body, headers=headers, timeout=60.0
+            )
+        elif action == "status":
+            proposal_id = args.get("id")
+            if not isinstance(proposal_id, str) or not proposal_id.isalnum():
+                return json.dumps({"error": "status requires the proposal 'id'"})
+            resp = await server_client.get(
+                f"{url}/proposals/{proposal_id}", headers=headers, timeout=30.0
+            )
+        else:
+            return json.dumps({"error": "action must be get, propose or status"})
+        if resp.status_code not in (200, 201):
+            return json.dumps(
+                {"error": f"server returned {resp.status_code}", "details": resp.text[:4000]}
+            )
+        result = resp.json()
+        if action == "propose":
+            result = {key: result[key] for key in ("proposal_id", "status", "summary")}
+        return json.dumps(result)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_worktree_config failed: {exc}"})
+
+
 # Fields the create tool forwards to POST /v1/scheduled-tasks.
 _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
@@ -9024,6 +9080,12 @@ async def execute_tool(
             output = await _execute_policy_tool(
                 tool_name,
                 arguments,
+                conversation_id=conversation_id,
+                server_client=server_client,
+            )
+        elif tool_name in _WORKTREE_CONFIG_TOOLS:
+            output = await _execute_worktree_config_tool(
+                args,
                 conversation_id=conversation_id,
                 server_client=server_client,
             )

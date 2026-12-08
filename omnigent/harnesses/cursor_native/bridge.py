@@ -125,6 +125,7 @@ _CURSOR_AUTO_APPROVE_TOOLS = [
     "sys_terminal_list",
     "sys_terminal_read",
     "sys_terminal_send",
+    "sys_worktree_config",
     "update_comment",
 ]
 _TMUX_READY_TIMEOUT_S = 30.0

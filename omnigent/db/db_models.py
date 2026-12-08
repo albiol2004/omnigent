@@ -353,6 +353,57 @@ class SqlPreference(OmnigentBase):
     value: Mapped[str] = mapped_column(CompressedText, nullable=False)
 
 
+class SqlWorktreeConfigProposal(OmnigentBase):
+    """A change to a repo's worktree config, proposed by a session and resolved by its owner."""
+
+    __tablename__ = "worktree_config_proposals"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # The root session of the tree that proposed it.
+    session_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    host_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    repo_root: Mapped[str] = mapped_column(String(2048), nullable=False)
+    repo_key: Mapped[str] = mapped_column(String(2304), nullable=False)
+    scope: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    branch: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ops: Mapped[str] = mapped_column(CompressedText, nullable=False)
+    base_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    result_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(256), nullable=False)
+    requested_by_message: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    via_agent: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    resolved_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_worktree_config_proposals_owner_status",
+            "workspace_id",
+            "owner_id",
+            "status",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_worktree_config_proposals_session",
+            "workspace_id",
+            "session_id",
+            "status",
+            "created_at",
+            "id",
+        ),
+    )
+
+
 class SqlAccountToken(OmnigentBase):
     """
     SQLAlchemy model for the ``account_tokens`` table.

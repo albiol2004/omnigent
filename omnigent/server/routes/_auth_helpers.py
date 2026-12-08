@@ -27,6 +27,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.entities.agent import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import (
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
@@ -130,6 +131,30 @@ def require_user(
             code=ErrorCode.UNAUTHORIZED,
         )
     return user_id
+
+
+def is_agent_request(request: Request) -> bool:
+    """Whether an agent tool or a runner sent the request, rather than the user.
+
+    Agents reach the server through the runner, whose client carries its tunnel
+    token; its tools may also name their session in the orchestration-source header.
+    """
+    return (
+        ORCHESTRATION_SOURCE_HEADER in request.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+    )
+
+
+def require_user_principal(request: Request) -> None:
+    """Refuse an approval or a config write from an agent or runner.
+
+    :raises OmnigentError: 403 ``approval_requires_user``.
+    """
+    if is_agent_request(request):
+        raise OmnigentError(
+            "Only the user can approve or write this; agents and runners cannot.",
+            code=ErrorCode.APPROVAL_REQUIRES_USER,
+        )
 
 
 def _require_access_sync(

@@ -40,6 +40,7 @@ from omnigent.db.db_models import (
     SqlUser,
     SqlUserDailyCost,
     SqlWorkflow,
+    SqlWorktreeConfigProposal,
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import (
@@ -601,6 +602,12 @@ class SqlAlchemyAccountStore:
                 delete(SqlPreference).where(
                     SqlPreference.workspace_id == current_workspace_id(),
                     SqlPreference.user_id == user_id,
+                )
+            )
+            session.execute(
+                delete(SqlWorktreeConfigProposal).where(
+                    SqlWorktreeConfigProposal.workspace_id == current_workspace_id(),
+                    SqlWorktreeConfigProposal.owner_id == user_id,
                 )
             )
             target.deleted_at = int(time.time())

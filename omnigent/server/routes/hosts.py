@@ -94,7 +94,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
-from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._auth_helpers import require_user, require_user_principal
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
     host_absent_error,
@@ -2902,7 +2902,9 @@ def create_hosts_router(
         :returns: ``{repo_root, sha256, size}`` of the written file.
         :raises HTTPException: 404/403 host lookup, 409 offline or stale ``if_match``,
             422 invalid or oversized TOML, 400 non-git path or unsafe target.
+        :raises OmnigentError: 403 ``approval_requires_user`` for an agent or runner.
         """
+        require_user_principal(request)
         return await _repo_request(
             request,
             host_id,

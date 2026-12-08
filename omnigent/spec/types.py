@@ -914,6 +914,7 @@ class ToolGroupsConfig:
         default.
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
+    :param worktree_config: ``sys_worktree_config``.
     """
 
     browser: bool = True
@@ -927,6 +928,7 @@ class ToolGroupsConfig:
     memory: bool = True
     files: bool = False
     spaces: bool = True
+    worktree_config: bool = True
 
 
 @dataclass

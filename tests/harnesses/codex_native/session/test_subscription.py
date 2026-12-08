@@ -1058,6 +1058,42 @@ def test_subscribe_until_ready_fails_the_turn_it_can_never_subscribe_to(
     assert state is not None and state.active_turn_id is None
 
 
+def test_subscribe_until_ready_waits_for_an_unsubscribed_rollout_to_go_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A long turn still writing its rollout must not be interrupted; a stalled one must."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    rollout = tmp_path / "codex-home" / "sessions" / "rollout-1-thread_123.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("{}\n")
+    fake_client = _RefusingResumeClient(failures=float("inf"), error="boom")
+    now = 0.0
+    monkeypatch.setattr(codex_native_forwarder, "_monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(
+        codex_native_forwarder, "_UNSUBSCRIBED_TURN_POLL_SECONDS", 1.0, raising=False
+    )
+    monkeypatch.setattr(
+        codex_native_forwarder, "_UNSUBSCRIBED_TURN_IDLE_SECONDS", 60.0, raising=False
+    )
+
+    async def tick(_client: httpx.AsyncClient) -> None:
+        nonlocal now
+        assert "turn/interrupt" not in fake_client.methods()
+        now += 1.0
+        if now <= 30:
+            with rollout.open("a") as lines:
+                lines.write("{}\n")
+
+    posted = _subscribe_recording(monkeypatch, tmp_path, fake_client, tick)
+
+    assert now == 90
+    assert "turn/interrupt" in fake_client.methods()
+    [data] = [event["data"] for event in posted]
+    assert data["status"] == "failed"
+    assert classify_native_turn_error("codex_turn_error", data["output"]) == "codex_turn_error"
+
+
 def test_subscribe_until_ready_posts_one_status_for_a_turn_completed_between_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1066,17 +1102,20 @@ def test_subscribe_until_ready_posts_one_status_for_a_turn_completed_between_ret
     _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
     _write_task_complete(tmp_path, error=None)
 
+    forwarder_state = codex_native_forwarder._CodexForwarderState()
+    forwarder_state.live_turn_ids.add("turn_123")
+
     async def complete_live(client: httpx.AsyncClient) -> None:
-        await codex_native_forwarder._handle_event(
-            client,
-            event={
-                "method": "turn/completed",
-                "params": {
-                    "threadId": "thread_123",
-                    "turn": {"id": "turn_123", "status": "completed"},
-                },
+        event = {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread_123",
+                "turn": {"id": "turn_123", "status": "completed"},
             },
-            **_forwarder_context(client, tmp_path),
+        }
+        codex_native_forwarder._note_live_turn(forwarder_state, event)
+        await codex_native_forwarder._handle_event(
+            client, event=event, **_forwarder_context(client, tmp_path)
         )
 
     posted = _subscribe_recording(
@@ -1085,6 +1124,7 @@ def test_subscribe_until_ready_posts_one_status_for_a_turn_completed_between_ret
 
     statuses = [e["data"] for e in posted if e["type"] == "external_session_status"]
     assert statuses == [_expected_status_data("idle", "turn_123")]
+    assert forwarder_state.live_turn_ids == set()
 
 
 def test_subscribe_until_ready_replays_completed_turn_status(

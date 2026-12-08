@@ -11,7 +11,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.entities import MessageData, NewConversationItem
+from omnigent.entities import FunctionCallData, MessageData, NewConversationItem
 from omnigent.host.frames import CAP_REPO_HOOK_READS, CAP_REPO_REQUESTS, HostHelloFrame
 from omnigent.host.repo_settings import run_repo_request
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -68,6 +68,11 @@ class _Setup:
         )
         item = NewConversationItem(type="message", response_id="turn", data=data)
         return self.conversations.append(self.root, [item])[0].id
+
+    def work(self, response_id: str) -> None:
+        data = FunctionCallData(agent="agent", name="read", arguments="{}", call_id=response_id)
+        item = NewConversationItem(type="function_call", response_id=response_id, data=data)
+        self.conversations.append(self.root, [item])
 
     async def resolve(self, proposal_id: str, headers: dict[str, str]) -> httpx.Response:
         return await self.client.post(
@@ -288,8 +293,7 @@ async def test_via_agent_comes_from_headers_not_body(setup: _Setup) -> None:
 async def test_proposal_records_the_user_message_behind_the_turn(setup: _Setup) -> None:
     """Catches a user's request shown as agent-initiated, or an agent claiming one."""
     asked = setup.say("add a lint hook")
-    setup.say("[System: sub-agent r/t finished (completed)]")
-    setup.say("[System: timer t1 fired]", is_meta=True)
+    setup.work("resp_asked")
     created = await setup.propose([_HOOK], requested_by_message="forged")
     assert created.status_code == 201, created.text
     assert created.json()["requested_by_message"] == asked
@@ -302,3 +306,32 @@ async def test_proposal_records_the_user_message_behind_the_turn(setup: _Setup) 
     setup.say("[Message from session abc]\nadd another hook")
     relayed = await setup.propose([_HOOK], requested_by_message=asked)
     assert relayed.json()["requested_by_message"] is None
+
+
+@pytest.mark.parametrize("is_meta", [True, False], ids=["timer", "sub-agent"])
+async def test_notice_turn_is_not_credited_to_an_older_message(
+    setup: _Setup, is_meta: bool
+) -> None:
+    """Catches a wake-up hours later being shown as the user's earlier request."""
+    setup.say("add a lint hook")
+    setup.say("[System: timer t1 fired]", is_meta=is_meta)
+    created = await setup.propose([_HOOK])
+    assert created.json()["requested_by_message"] is None, created.text
+
+
+async def test_later_turn_without_a_message_is_not_credited(setup: _Setup) -> None:
+    """Catches a self-started turn borrowing the previous turn's user message."""
+    setup.say("explain the hooks")
+    setup.work("resp_asked")
+    setup.work("resp_later")
+    created = await setup.propose([_HOOK])
+    assert created.json()["requested_by_message"] is None, created.text
+
+
+async def test_proposal_names_the_proposing_session_and_its_parent(setup: _Setup) -> None:
+    """Catches a sub-agent's proposal that cannot be badged under its parent."""
+    by_child = (await setup.propose([_HOOK], session_id=setup.child)).json()
+    listed = await setup.client.get("/v1/worktree-config/proposals", headers=_OWNER)
+    for proposal in (by_child, listed.json()["data"][0]):
+        assert proposal["proposed_by_session_id"] == setup.child
+        assert proposal["parent_session_id"] == setup.root

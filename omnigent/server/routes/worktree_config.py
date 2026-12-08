@@ -31,7 +31,10 @@ from omnigent.server.routes._host_worktree import (
     repo_request_on_host,
 )
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.routes.sessions import announce_worktree_config_changed
+from omnigent.server.routes.sessions import (
+    _session_active_response_cache,
+    announce_worktree_config_changed,
+)
 from omnigent.server.scheduled.fire import UNATTENDED_RUN_NOTE
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -52,6 +55,11 @@ _PERSONAL_NOTE = (
 )
 
 
+_AGENT_OUTPUT_TYPES = frozenset(
+    {"function_call", "function_call_output", "reasoning", "native_tool"}
+)
+
+
 class WorktreeConfigProposalBody(BaseModel):
     """A proposed change. Host and repository always come from the session."""
 
@@ -67,26 +75,52 @@ class WorktreeConfigResolveBody(BaseModel):
     result_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-def _proposal_response(proposal: WorktreeConfigProposal) -> dict[str, Any]:
-    return {**asdict(proposal), "summary": summarize_worktree_ops(proposal.ops)}
+def _proposal_response(
+    proposal: WorktreeConfigProposal, store: ConversationStore
+) -> dict[str, Any]:
+    # An agent's ``created_by`` is ``<name>:<conversation id>``.
+    proposer_id = proposal.created_by.rpartition(":")[2] if proposal.via_agent else None
+    proposer = store.get_conversation(proposer_id) if proposer_id else None
+    return {
+        **asdict(proposal),
+        "summary": summarize_worktree_ops(proposal.ops),
+        "proposed_by_session_id": proposer_id,
+        "parent_session_id": proposer.parent_conversation_id if proposer else None,
+    }
 
 
-def _requesting_message_id(store: ConversationStore, conversation: Conversation) -> str | None:
-    """Id of the user's message behind the current turn; ``None`` if no user asked."""
+def _requesting_message_id(
+    store: ConversationStore, conversation: Conversation, active_response_id: str | None
+) -> str | None:
+    """Id of the user's message behind the current turn; ``None`` unless that is certain."""
     # A sub-agent's input comes from its parent, which stored items do not record.
     if conversation.kind == "sub_agent":
         return None
-    for item in store.list_items(conversation.id, order="desc", type="message").data:
+    # A user message and its turn have different response ids, so the turn is
+    # bound by the agent's output since the message: more than one id means
+    # a later turn started without a new message.
+    turn_ids = {active_response_id} if active_response_id else set()
+    for item in store.list_items(conversation.id, limit=500, order="desc").data:
         data = item.data
-        if not isinstance(data, MessageData) or data.role != "user" or data.is_meta:
-            continue
-        text = "\n".join(str(block.get("text") or "") for block in data.content).strip()
-        if text.startswith("[Message from session ") or text == PEER_MESSAGE_WAKE_TEXT:
+        if item.type == "slash_command":
             return None
-        # Other framework notices continue the turn the user started.
-        if text.startswith("[System: "):
-            continue
-        return None if text.endswith(UNATTENDED_RUN_NOTE) else item.id
+        if item.type in _AGENT_OUTPUT_TYPES or (
+            isinstance(data, MessageData) and data.role == "assistant"
+        ):
+            turn_ids.add(item.response_id)
+            if len(turn_ids) > 1:
+                return None
+        elif isinstance(data, MessageData):
+            # Notices and relayed messages carry the same authorship fields as a
+            # user's send, so only their marker or text tells them apart.
+            text = "\n".join(str(block.get("text") or "") for block in data.content).strip()
+            not_asked = (
+                data.is_meta
+                or text.startswith(("[System: ", "[Message from session "))
+                or text == PEER_MESSAGE_WAKE_TEXT
+                or text.endswith(UNATTENDED_RUN_NOTE)
+            )
+            return None if not_asked else item.id
     return None
 
 
@@ -178,6 +212,11 @@ def create_worktree_config_router(
         repo_key = key.lower() if key else f"local:{host_id}/{shared['repo_root']}"
         return host_id, conn, shared, repo_key
 
+    async def _responses(proposals: list[WorktreeConfigProposal]) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            lambda: [_proposal_response(item, conversation_store) for item in proposals]
+        )
+
     def _announce(proposal: WorktreeConfigProposal) -> None:
         announce_worktree_config_changed(
             proposal.owner_id if auth_provider is not None else None,
@@ -212,7 +251,7 @@ def create_worktree_config_router(
             "repo_key": repo_key,
             "shared": shared,
             "repo_hooks": hooks,
-            "proposals": [_proposal_response(proposal) for proposal in proposals],
+            "proposals": await _responses(proposals),
             "personal": _PERSONAL_NOTE,
         }
 
@@ -247,7 +286,12 @@ def create_worktree_config_router(
         )
         # Read from the transcript, never from the body: an agent cannot claim user intent.
         requested_by_message = (
-            await asyncio.to_thread(_requesting_message_id, conversation_store, conversation)
+            await asyncio.to_thread(
+                _requesting_message_id,
+                conversation_store,
+                conversation,
+                _session_active_response_cache.get(conversation.id),
+            )
             if from_agent
             else None
         )
@@ -275,7 +319,7 @@ def create_worktree_config_router(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
         _announce(proposal)
-        return {**_proposal_response(proposal), "proposal_id": proposal.id}
+        return {**(await _responses([proposal]))[0], "proposal_id": proposal.id}
 
     @router.get("/sessions/{session_id}/worktree-config/proposals/{proposal_id}")
     async def get_session_worktree_config_proposal(
@@ -290,7 +334,7 @@ def create_worktree_config_router(
         proposal = await asyncio.to_thread(store.get, proposal_id)
         if proposal is None or proposal.session_id != conversation.root_conversation_id:
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-        return _proposal_response(proposal)
+        return (await _responses([proposal]))[0]
 
     @router.get("/worktree-config/proposals")
     async def list_worktree_config_proposals(
@@ -313,7 +357,7 @@ def create_worktree_config_router(
             host_id=host_id,
             repo_root=repo_root,
         )
-        return {"data": [_proposal_response(proposal) for proposal in proposals]}
+        return {"data": await _responses(proposals)}
 
     @router.post("/worktree-config/proposals/{proposal_id}/resolve", dependencies=write_guards)
     async def resolve_worktree_config_proposal(
@@ -337,6 +381,6 @@ def create_worktree_config_router(
         resolved = await asyncio.to_thread(store.get, proposal.id)
         assert resolved is not None
         _announce(resolved)
-        return _proposal_response(resolved)
+        return (await _responses([resolved]))[0]
 
     return router

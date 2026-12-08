@@ -25,10 +25,13 @@ outside a git repository answers 400.
 `POST /v1/hosts/{id}/repo-clone` is the one write: only the user may call it
 (agents and runners get 403). It takes `url` (https, ssh, git+ssh or
 `git@host:path`, without credentials), an absolute `destination` that is absent
-or empty, and an optional `repo_key` the URL must match. The host clones with
-its own git credentials and returns `path`, `remote_url` and `remote_key`.
-Errors: 400 `invalid_clone_url` or `repo_key_mismatch`, 409
-`destination_not_empty`, 422 `clone_failed` (including the 120 s limit).
+or empty, and an optional `repo_key` the URL must match. The destination must be
+under the home directory (after resolving symlinks) and must not itself be a
+symlink; one missing parent level is created. The host clones with its own git
+credentials, never prompting, and returns `path`, `remote_url` and `remote_key`.
+Errors: 400 `invalid_clone_url`, `repo_key_mismatch`, `invalid_destination` or
+`destination_not_allowed`, 409 `destination_not_empty`, 422 `clone_failed`
+(including the 120 s limit).
 
 ## Session hooks
 

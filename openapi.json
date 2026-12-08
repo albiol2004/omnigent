@@ -13778,7 +13778,7 @@
     },
     "/v1/hosts/{host_id}/repo-clone": {
       "post": {
-        "description": "Clone a repository onto a host with the host's own git credentials.\n\n**Parameters**\n\n- `body` \u2014 Clone URL, destination and optional expected `repo_key`.\n\n**Returns:** `{path, remote_url, remote_key}`; `remote_url` is credential-free.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 400 unusable URL or destination (`invalid_clone_url`, `repo_key_mismatch`), 409 offline or older host or `destination_not_empty`, 422 `clone_failed`.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "description": "Clone a repository onto a host with the host's own git credentials.\n\n**Parameters**\n\n- `body` \u2014 Clone URL, destination and optional expected `repo_key`.\n\n**Returns:** `{path, remote_url, remote_key}`; `remote_url` is credential-free.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 400 unusable URL or destination (`invalid_clone_url`, `repo_key_mismatch`, `invalid_destination`, `destination_not_allowed`), 409 offline or older host or `destination_not_empty`, 422 `clone_failed`.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
         "operationId": "clone_host_repo_v1_hosts__host_id__repo_clone_post",
         "parameters": [
           {

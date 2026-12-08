@@ -2684,10 +2684,14 @@ def create_hosts_router(
             raise HTTPException(status_code=403, detail="not your host")
 
         path = params["path"]
+        bad_path = None
         if not path.strip():
-            raise HTTPException(status_code=400, detail="path must not be empty")
-        if "\x00" in path:
-            raise HTTPException(status_code=400, detail="path must not contain NUL bytes")
+            bad_path = "path must not be empty"
+        elif "\x00" in path:
+            bad_path = "path must not contain NUL bytes"
+        if bad_path is not None:
+            typed = {"code": "invalid_destination", "message": bad_path}
+            raise HTTPException(status_code=400, detail=typed if op == "repo_clone" else bad_path)
 
         conn = host_registry.get(host.host_id)
         if conn is None:
@@ -2709,9 +2713,15 @@ def create_hosts_router(
                     status_code=409,
                     detail={"message": exc.message, "current_sha256": exc.current_sha256},
                 ) from exc
-            if exc.code in ("destination_not_empty", "clone_failed"):
+            clone_statuses = {
+                "invalid_destination": 400,
+                "destination_not_allowed": 400,
+                "destination_not_empty": 409,
+                "clone_failed": 422,
+            }
+            if exc.code in clone_statuses:
                 raise HTTPException(
-                    status_code=409 if exc.code == "destination_not_empty" else 422,
+                    status_code=clone_statuses[exc.code],
                     detail={"code": exc.code, "message": str(exc)},
                 ) from exc
             status = 422 if exc.code == "unprocessable" else 400
@@ -2825,7 +2835,8 @@ def create_hosts_router(
         :param body: Clone URL, destination and optional expected ``repo_key``.
         :returns: ``{path, remote_url, remote_key}``; ``remote_url`` is credential-free.
         :raises HTTPException: 404/403 host lookup, 400 unusable URL or destination
-            (``invalid_clone_url``, ``repo_key_mismatch``), 409 offline or older host
+            (``invalid_clone_url``, ``repo_key_mismatch``, ``invalid_destination``,
+            ``destination_not_allowed``), 409 offline or older host
             or ``destination_not_empty``, 422 ``clone_failed``.
         :raises OmnigentError: 403 ``approval_requires_user`` for an agent or runner.
         """

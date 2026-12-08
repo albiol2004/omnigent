@@ -650,14 +650,27 @@ def test_repo_remote_without_origin_is_null(tmp_path: Path) -> None:
 _CLONE_URL = "https://example.test/acme/app.git"
 
 
-def test_clone_checks_out_with_no_shell_and_no_prompt(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture()
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Make ``tmp_path/home`` the home directory that clones are confined to."""
+    directory = tmp_path / "home"
+    directory.mkdir()
+    monkeypatch.setenv("HOME", str(directory))
+    return directory
+
+
+def test_clone_checks_out_with_no_shell_prompt_or_other_transport(
+    repo: Path, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Catches a clone run through a shell, able to prompt, or answering the wrong key."""
-    config = tmp_path / "gitconfig"
-    # Git's own URL rewrite serves the network URL from the local bare origin.
-    config.write_text(f'[url "{tmp_path / "origin.git"}"]\n\tinsteadOf = {_CLONE_URL}\n')
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    """Catches a clone run through a shell, able to prompt, or free to use any transport."""
+    # A stand-in ssh serves the bare origin, so git's real ssh transport runs offline.
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        f"#!/bin/sh\n[ \"$1\" = -G ] && exit 1\nexec git-upload-pack '{tmp_path / 'origin.git'}'\n"
+    )
+    ssh.chmod(0o755)
+    monkeypatch.setenv("GIT_SSH_COMMAND", str(ssh))
+    url = "ssh://git@example.test/acme/app.git"
     spawned: list[tuple[Any, dict[str, Any]]] = []
     popen = subprocess.Popen
 
@@ -666,25 +679,36 @@ def test_clone_checks_out_with_no_shell_and_no_prompt(
         return popen(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", _spy)
-    destination = tmp_path / "code" / "app"
+    destination = home / "code" / "app"
 
-    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": url})
 
     assert outcome.data == {
         "path": str(destination),
-        "remote_url": _CLONE_URL,
+        "remote_url": "ssh://example.test/acme/app.git",
         "remote_key": "example.test/acme/app",
     }, outcome.error
     assert (destination / ".git").is_dir()
+    assert [p.name for p in destination.parent.iterdir()] == ["app"]
     [(argv, kwargs)] = spawned
-    assert argv == ["git", "clone", "--", _CLONE_URL, str(destination)]
+    assert argv[:-1] == [
+        "git",
+        *("-c", "protocol.allow=never"),
+        *("-c", "protocol.https.allow=always"),
+        *("-c", "protocol.ssh.allow=always"),
+        *("clone", "--", url),
+    ]
     assert not kwargs.get("shell")
-    assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    env = kwargs["env"]
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_ALLOW_PROTOCOL"] == "https:ssh"
+    assert env["GIT_SSH_COMMAND"] == f"{ssh} -o BatchMode=yes"
+    assert env["SSH_ASKPASS_REQUIRE"] == "never"
 
 
-def test_clone_refuses_a_non_empty_destination_untouched(tmp_path: Path) -> None:
+def test_clone_refuses_a_non_empty_destination_untouched(home: Path) -> None:
     """Catches a clone writing into, or clearing, a directory that holds files."""
-    destination = tmp_path / "app"
+    destination = home / "app"
     destination.mkdir()
     (destination / "mine.txt").write_text("keep")
 
@@ -697,40 +721,59 @@ def test_clone_refuses_a_non_empty_destination_untouched(tmp_path: Path) -> None
 
 @pytest.mark.parametrize("existed", [False, True], ids=["created-by-clone", "was-empty"])
 def test_failed_clone_removes_only_what_it_created(
-    existed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    existed: bool, home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Catches a killed clone leaving a half checkout, or cleanup removing a prior directory."""
+    """Catches a half checkout left behind, or cleanup removing files the user added."""
+    destination = home / "app"
+    if existed:
+        destination.mkdir()
 
-    def _half_clone(url: str, destination: str) -> int:
-        (Path(destination) / ".git").mkdir()
-        (Path(destination) / "partial").write_text("x")
+    def _half_clone(url: str, staging: str) -> int:
+        (Path(staging) / ".git").mkdir()
+        (Path(staging) / "partial").write_text("x")
+        if existed:
+            (destination / "mine.txt").write_text("keep")
         return 128
 
     monkeypatch.setattr("omnigent.host.repo_settings._run_clone", _half_clone)
-    destination = tmp_path / "app"
-    if existed:
-        destination.mkdir()
 
     outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
 
     assert outcome.code == "clone_failed"
-    assert destination.exists() is existed
-    assert not existed or list(destination.iterdir()) == []
+    assert [p.name for p in home.iterdir()] == (["app"] if existed else [])
+    if existed:
+        assert [p.name for p in destination.iterdir()] == ["mine.txt"]
 
 
-@pytest.mark.parametrize("linked", ["destination", "parent"])
-def test_clone_refuses_symlinked_destination_or_parent(linked: str, tmp_path: Path) -> None:
+def test_clone_refuses_a_symlinked_destination(home: Path) -> None:
     """Catches a clone following a symlink to write somewhere the user did not name."""
-    real = tmp_path / "real"
+    real = home / "real"
     real.mkdir()
-    link = tmp_path / "link"
-    link.symlink_to(real)
-    destination = link if linked == "destination" else link / "app"
+    (home / "link").symlink_to(real)
 
-    outcome = run_repo_request("repo_clone", {"path": str(destination), "url": _CLONE_URL})
+    outcome = run_repo_request("repo_clone", {"path": str(home / "link"), "url": _CLONE_URL})
 
-    assert outcome.code == "invalid"
+    assert outcome.code == "invalid_destination"
     assert list(real.iterdir()) == []
+
+
+@pytest.mark.parametrize("via", ["outside", "symlinked-ancestor"])
+def test_clone_refuses_a_destination_outside_home(
+    via: str, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a clone writing outside the home directory, directly or through a symlink."""
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (home / "link").symlink_to(outside)
+    monkeypatch.setattr("omnigent.host.repo_settings._run_clone", lambda url, staging: 0)
+    parent = outside if via == "outside" else home / "link"
+
+    outcome = run_repo_request(
+        "repo_clone", {"path": str(parent / "sub" / "app"), "url": _CLONE_URL}
+    )
+
+    assert outcome.code == "destination_not_allowed"
+    assert list((outside / "sub").iterdir()) == []
 
 
 @pytest.mark.parametrize(

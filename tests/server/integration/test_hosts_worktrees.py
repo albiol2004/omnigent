@@ -553,7 +553,13 @@ async def test_repo_clone_sends_url_and_destination_and_returns_host_payload(
 
 
 @pytest.mark.parametrize(
-    ("code", "status"), [("destination_not_empty", 409), ("clone_failed", 422)]
+    ("code", "status"),
+    [
+        ("invalid_destination", 400),
+        ("destination_not_allowed", 400),
+        ("destination_not_empty", 409),
+        ("clone_failed", 422),
+    ],
 )
 async def test_repo_clone_maps_host_failures_to_typed_errors(
     code: str,
@@ -575,6 +581,7 @@ async def test_repo_clone_maps_host_failures_to_typed_errors(
         ({"url": "https://u:tok@github.com/acme/app"}, "invalid_clone_url"),
         ({"url": "file:///srv/acme/app"}, "invalid_clone_url"),
         ({"repo_key": "github.com/acme/other"}, "repo_key_mismatch"),
+        ({"destination": " "}, "invalid_destination"),
     ],
 )
 async def test_repo_clone_refuses_bad_url_before_the_host(

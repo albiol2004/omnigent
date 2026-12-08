@@ -572,10 +572,29 @@ def _run_clone(url: str, destination: str) -> int | None:
 
     :returns: git's exit code, or ``None`` when it ran past the git timeout.
     """
+    ssh_command = os.environ.get("GIT_SSH_COMMAND") or "ssh"
     process = subprocess.Popen(
-        ["git", "clone", "--", url, destination],
+        [
+            "git",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "clone",
+            "--",
+            url,
+            destination,
+        ],
         cwd=os.path.dirname(destination),
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        env={
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": "https:ssh",
+            "GIT_SSH_COMMAND": f"{ssh_command} -o BatchMode=yes",
+            "SSH_ASKPASS_REQUIRE": "never",
+        },
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -592,39 +611,39 @@ def _run_clone(url: str, destination: str) -> int | None:
             process.wait()
 
 
-def _remove_clone_leftovers(destination: Path, *, created: bool) -> None:
-    """Delete what a failed clone left; a directory that existed before stays, empty."""
-    if destination.is_symlink() or not destination.is_dir():
-        return
-    if created:
-        shutil.rmtree(destination)
-        return
-    for child in destination.iterdir():
-        if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
+def _remove_clone_leftovers(staging: Path) -> None:
+    """Delete the temporary directory of a clone that did not reach its destination."""
+    if staging.is_dir() and not staging.is_symlink():
+        shutil.rmtree(staging)
 
 
 def clone_repo(*, url: str, destination: str) -> dict[str, Any]:
     """Clone ``url`` into ``destination``, which must be absent or an empty directory.
 
-    A missing parent directory is created (one level only).
+    The destination must be under the home directory; a missing parent is created
+    (one level only). The clone runs in a temporary sibling renamed into place.
 
     :param url: Credential-free network git URL.
     :param destination: Absolute host path for the checkout.
     :returns: ``{path, remote_url, remote_key}``.
-    :raises RepoConfigError: ``invalid`` (URL or destination), ``destination_not_empty``,
-        or ``clone_failed``; a failed clone leaves nothing it created in ``destination``.
+    :raises RepoConfigError: ``invalid`` (URL), ``invalid_destination``,
+        ``destination_not_allowed``, ``destination_not_empty`` or ``clone_failed``.
     """
     reason = clone_url_error(url)
     if reason is not None:
         raise RepoConfigError(reason)
     if not os.path.isabs(destination) or ".." in Path(destination).parts:
-        raise RepoConfigError("destination must be an absolute path without '..'")
+        raise RepoConfigError(
+            "destination must be an absolute path without '..'", code="invalid_destination"
+        )
     target = Path(os.path.normpath(destination))
-    if target.is_symlink() or target.parent.is_symlink():
-        raise RepoConfigError("destination and its parent must not be symlinks")
+    if target.is_symlink():
+        raise RepoConfigError("destination must not be a symlink", code="invalid_destination")
+    home = Path(os.path.realpath(Path.home()))
+    if not Path(os.path.realpath(target.parent)).is_relative_to(home):
+        raise RepoConfigError(
+            "destination must be under the home directory", code="destination_not_allowed"
+        )
     with _CLONING_LOCK:
         if str(target) in _CLONING:
             raise RepoConfigError(
@@ -632,30 +651,12 @@ def clone_repo(*, url: str, destination: str) -> dict[str, Any]:
             )
         _CLONING.add(str(target))
     try:
-        created = not os.path.lexists(target)
-        if not created and (not target.is_dir() or any(target.iterdir())):
-            raise RepoConfigError(
-                "destination exists and is not empty", code="destination_not_empty"
-            )
-        if created:
-            target.parent.mkdir(exist_ok=True)
-            target.mkdir()
-        returncode: int | None = None
-        try:
-            returncode = _run_clone(url, str(target))
-        finally:
-            if returncode != 0:
-                _remove_clone_leftovers(target, created=created)
-        if returncode is None:
-            raise RepoConfigError(
-                f"git clone timed out after {_GIT_TIMEOUT_S:.0f}s", code="clone_failed"
-            )
-        if returncode != 0:
-            raise RepoConfigError(
-                f"git clone failed (exit {returncode}); check the URL and the host's "
-                "git credentials",
-                code="clone_failed",
-            )
+        _clone_into(url, target)
+    except OSError as exc:
+        raise RepoConfigError(
+            f"destination cannot be used: {exc.strerror or 'I/O error'}",
+            code="invalid_destination",
+        ) from exc
     finally:
         with _CLONING_LOCK:
             _CLONING.discard(str(target))
@@ -666,6 +667,39 @@ def clone_repo(*, url: str, destination: str) -> dict[str, Any]:
     }
 
 
+def _clone_into(url: str, target: Path) -> None:
+    """Clone into a temporary sibling of ``target``, then rename it into place."""
+    not_empty = RepoConfigError(
+        "destination exists and is not empty", code="destination_not_empty"
+    )
+    if os.path.lexists(target) and (not target.is_dir() or any(target.iterdir())):
+        raise not_empty
+    target.parent.mkdir(exist_ok=True)
+    staging = target.parent / f".clone-{uuid.uuid4().hex}"
+    staging.mkdir()
+    try:
+        returncode = _run_clone(url, str(staging))
+        if returncode is None:
+            raise RepoConfigError(
+                f"git clone timed out after {_GIT_TIMEOUT_S:.0f}s", code="clone_failed"
+            )
+        if returncode != 0:
+            raise RepoConfigError(
+                f"git clone failed (exit {returncode}); check the URL and the host's "
+                "git credentials",
+                code="clone_failed",
+            )
+        try:
+            # Replaces an empty directory only, so files added meanwhile survive.
+            os.rename(staging, target)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR):
+                raise not_empty from exc
+            raise
+    finally:
+        _remove_clone_leftovers(staging)
+
+
 @dataclass
 class RepoRequestOutcome:
     """Frame-ready outcome of one repo request.
@@ -673,7 +707,8 @@ class RepoRequestOutcome:
     :param data: Result payload on success.
     :param error: Failure message, else ``None``.
     :param code: Failure class (``invalid``/``conflict``/``unprocessable``/
-        ``destination_not_empty``/``clone_failed``), else ``None``.
+        ``invalid_destination``/``destination_not_allowed``/``destination_not_empty``/
+        ``clone_failed``), else ``None``.
     :param current_sha256: Current digest accompanying a ``conflict``.
     """
 

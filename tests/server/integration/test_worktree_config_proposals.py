@@ -217,3 +217,53 @@ async def test_invalid_and_excess_proposals_are_refused(setup: _Setup) -> None:
     eleventh = await setup.propose([_HOOK], session_id=setup.child)
     assert eleventh.status_code == 400
     assert "10 pending" in eleventh.text
+
+
+@pytest.mark.parametrize(
+    ("op", "secret"),
+    [
+        (
+            {"op": "set_env", "name": "DATABASE_URL", "value": "postgres://u:pw@h/db"},
+            "u:pw@h",
+        ),
+        (
+            {
+                "op": "add_hook",
+                "hook": {**_HOOK["hook"], "command": "GH=ghp_" + "a1B2" * 9 + " make"},
+            },
+            "ghp_" + "a1B2" * 9,
+        ),
+        (
+            {
+                "op": "add_policy",
+                "policy": {"type": "p", "params": {"keys": ["sk-live-" + "a1B2" * 6]}},
+            },
+            "sk-live-" + "a1B2" * 6,
+        ),
+    ],
+    ids=["url-credentials", "hook-command-token", "policy-param-key"],
+)
+async def test_secret_values_are_refused_without_echo(
+    setup: _Setup, op: dict[str, Any], secret: str
+) -> None:
+    """Catches a credential being stored in plain text and shown to readers of the list."""
+    refused = await setup.propose([op])
+    assert refused.status_code == 400, refused.text
+    assert "looks like a secret value; use add_secret with a reference" in refused.text
+    assert secret not in refused.text
+
+
+async def test_token_count_setting_is_not_a_secret(setup: _Setup) -> None:
+    """Catches a name that merely contains TOKEN being refused."""
+    created = await setup.propose([{"op": "set_env", "name": "MAX_TOKENS", "value": "4000"}])
+    assert created.status_code == 201, created.text
+
+
+async def test_via_agent_comes_from_headers_not_body(setup: _Setup) -> None:
+    """Catches a caller choosing the agent marker the owner relies on."""
+    url = f"/v1/sessions/{setup.root}/worktree-config/proposals"
+    for headers, claimed in ((_OWNER, True), (_RUNNER, False)):
+        created = await setup.client.post(
+            url, json={"scope": "shared", "ops": [_HOOK], "via_agent": claimed}, headers=headers
+        )
+        assert created.json()["via_agent"] is not claimed, created.text

@@ -20,7 +20,18 @@ OP_NAMES = ("add_hook", "set_env", "add_secret", "add_policy", "remove", "set_sc
 SECRET_REF_SCHEMES = ("keychain:", "env:", "device:")
 
 _ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
-_SECRET_NAME_RE = re.compile(r"TOKEN|KEY|SECRET|PASSWORD")
+_SECRET_NAME_RE = re.compile(r"(^|_)(TOKEN|KEY|SECRET|PASSWORD|PASS|PAT|CREDENTIALS?)(_|$)")
+# Well-known credential shapes only: an entropy guess would refuse ordinary commands.
+_SECRET_VALUE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?:ghp|gho|ghs)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}"
+    r"|sk-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,})"
+    # URL credentials; a password that is only ``$NAME`` is a reference.
+    r"""|(?<=[A-Za-z0-9+.-])://[^/\s:@'"]*:(?!\$\{?\w+\}?@)[^/\s@'"]+@"""
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]+"
+)
 # ``$NAME`` / ``${NAME}`` points at a value instead of holding one.
 _VARIABLE_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?")
 
@@ -37,6 +48,22 @@ _HOOK_KEYS = frozenset({"harness", "event", "matcher", "command", "timeout"})
 
 def _is_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
+
+
+def _holds_secret(value: object) -> bool:
+    """Whether any string in ``value``, keys included, looks like a credential."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if _SECRET_VALUE_RE.search(item):
+                return True
+        elif isinstance(item, Mapping):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return False
 
 
 def _env_name_error(name: object) -> str | None:
@@ -123,6 +150,13 @@ def worktree_op_errors(ops: Sequence[Mapping[str, Any]]) -> list[str]:
         return ["ops must be plain JSON"]
     if size > MAX_OPS_BYTES:
         return [f"ops exceed {MAX_OPS_BYTES} bytes"]
+    # Before the other checks, whose messages may quote a string from the op.
+    if secrets := [
+        f"ops[{index}]: looks like a secret value; use add_secret with a reference"
+        for index, op in enumerate(ops)
+        if _holds_secret(op)
+    ]:
+        return secrets
     errors = [f"ops[{index}]: {error}" for index, op in enumerate(ops) if (error := _op_error(op))]
     if errors:
         return errors

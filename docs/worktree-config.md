@@ -21,6 +21,11 @@ outside a git repository answers 400.
   query or fragment, plus `remote_key`, a lowercase `host/path` that is the same
   for SSH and HTTPS forms. Either is `null` when it cannot be given safely, and
   `remote_key` is also `null` for a local remote.
+  `remote_key` follows the shared repository-key spec, so Suite and Omnigent
+  agree on repo identity: lowercase, with no scheme, user, port or `.git`
+  suffix (`git@GitHub.com:A/B.git` and `https://github.com/a/b` both give
+  `github.com/a/b`). A single path segment, `..`, `%`, spaces or a non-git
+  scheme give `null`. Test vectors: `tests/host/data/repo-key-vectors.json`.
 
 `POST /v1/hosts/{id}/repo-clone` is the one write: only the user may call it
 (agents and runners get 403). It takes `url` (https, ssh, git+ssh or
@@ -29,6 +34,12 @@ or empty, and an optional `repo_key` the URL must match. The destination must be
 under the home directory (after resolving symlinks) and must not itself be a
 symlink; one missing parent level is created. The host clones with its own git
 credentials, never prompting, and returns `path`, `remote_url` and `remote_key`.
+The clone goes into a temporary sibling directory that is renamed to the
+destination on success, so a failed or timed-out clone leaves nothing behind.
+Only https and ssh may be used. Over ssh the host adds `-o BatchMode=yes` to
+your own `GIT_SSH_COMMAND` or `core.sshCommand` (or plain `ssh`); when
+`GIT_SSH` picks the program, it is used unchanged and no option is added.
+A host that is offline or too old to know the route answers 409.
 Errors: 400 `invalid_clone_url`, `repo_key_mismatch`, `invalid_destination` or
 `destination_not_allowed`, 409 `destination_not_empty`, 422 `clone_failed`
 (including the 120 s limit).

@@ -1263,7 +1263,7 @@ class AzureDevOpsPullRequests:
 
         :raises ValueError: Always.
         """
-        raise ValueError("Merging Azure DevOps pull requests from Omnigent is not supported yet.")
+        raise ValueError("Merging Azure DevOps pull requests from Ekai is not supported yet.")
 
     def merge(
         self,
@@ -1277,7 +1277,7 @@ class AzureDevOpsPullRequests:
 
         :raises ValueError: Always.
         """
-        raise ValueError("Merging Azure DevOps pull requests from Omnigent is not supported yet.")
+        raise ValueError("Merging Azure DevOps pull requests from Ekai is not supported yet.")
 
     def disable_auto_merge(
         self,
@@ -1288,7 +1288,7 @@ class AzureDevOpsPullRequests:
 
         :raises ValueError: Always.
         """
-        raise ValueError("Merging Azure DevOps pull requests from Omnigent is not supported yet.")
+        raise ValueError("Merging Azure DevOps pull requests from Ekai is not supported yet.")
 
     def review_candidates(
         self,

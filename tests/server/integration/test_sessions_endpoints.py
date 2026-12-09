@@ -1447,7 +1447,7 @@ async def test_native_message_with_unprovable_delivery_is_unconfirmed_across_res
                 status = await _input_status(after_restart, session_id, stable_id)
                 assert status["status"] == "unconfirmed", stable_id
                 assert status["reason"] == (
-                    "Omnigent couldn't confirm whether the agent received this message."
+                    "Ekai couldn't confirm whether the agent received this message."
                 )
 
 
@@ -1874,7 +1874,7 @@ async def test_session_snapshot_reflects_terminal_pending_cache(
     """The GET snapshot reads ``_session_terminal_pending_cache`` so a
     client connecting mid-spin-up sees ``terminal_pending=True``.
 
-    This is the reconnect channel: the Omnigent session stream has no replay
+    This is the reconnect channel: the Ekai session stream has no replay
     buffer, so a client that connects after the runner emitted the
     pending event would otherwise miss it. Re-reading via GET proves
     the value travels cache → response builder → snapshot.
@@ -14156,7 +14156,7 @@ async def test_patch_reasoning_effort_forwards_effort_change_event(
     )
 
     # No POST to the legacy ``/claude-native-effort`` route should
-    # happen anymore — its callsite is gone from Omnigent server. A non-
+    # happen anymore — its callsite is gone from Ekai server. A non-
     # empty list here means the deleted ``_forward_claude_native_effort``
     # helper (or an equivalent native-only branch) was re-introduced.
     legacy_forwards = [f for f in captured if "/claude-native-effort" in f.url]

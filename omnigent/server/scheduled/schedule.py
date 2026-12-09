@@ -283,9 +283,11 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
 TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
+# Prompts saved before the Ekai rename still say Omnigent.
 _TRIGGER_PROMPT_OPENINGS = tuple(
-    f"This automation watches {source} and starts one Omnigent session"
+    f"This automation watches {source} and starts one {product} session"
     for source in TRIGGER_SERVICE_NAMES
+    for product in ("Ekai", "Omnigent")
 )
 # The trigger form saves its state as the prompt's first line; the model never sees it.
 # Keep in sync with TRIGGER_HEADER_PATTERN in web/src/components/scheduled/triggerTemplates.ts.

@@ -68,7 +68,7 @@ describe("parseToolOutput", () => {
     expect(parseToolOutput(output)).toEqual({ kind: "text", text: "First part.\n\nSecond part." });
   });
 
-  it("unwraps Omnigent's result wrapper around a harness's non-JSON output", () => {
+  it("unwraps Ekai's result wrapper around a harness's non-JSON output", () => {
     // WHY: a dispatched claude-sdk MCP failure is stored as `{"result": "Error: ..."}`.
     expect(parseToolOutput('{"result": "Error: 422 Validation Failed"}')).toEqual({
       kind: "text",

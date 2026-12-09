@@ -267,7 +267,7 @@ def record_hook_payload(
         )
     url = _conversation_url_for_active_session(bridge_dir, conversation_url)
     if url and payload.get("hook_event_name") == "SessionStart":
-        return {"systemMessage": f"Open this session in Omnigent: {url}"}
+        return {"systemMessage": f"Open this session in Ekai: {url}"}
     return None
 
 

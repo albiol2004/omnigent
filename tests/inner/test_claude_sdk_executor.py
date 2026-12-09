@@ -1123,7 +1123,7 @@ class TestConstructor(unittest.TestCase):
         """Neutral gateway (base URL supplied directly) + no model → ``None``.
 
         The neutral generic-provider gateway transport never falls back to a
-        ``databricks-*`` model: the Omnigent producer resolves a concrete model
+        ``databricks-*`` model: the Ekai producer resolves a concrete model
         before spawning, so the executor passes ``None`` through to the SDK.
         """
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
@@ -7804,7 +7804,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
             )
 
             self.assertIsInstance(result, PermissionResultDeny)
-            self.assertIn("Unexpected Omnigent TOOL_CALL policy verdict", result.message)
+            self.assertIn("Unexpected Ekai TOOL_CALL policy verdict", result.message)
 
         _run(_t())
 
@@ -8822,7 +8822,7 @@ class TestAskUserQuestionHook(unittest.TestCase):
                 self.assertEqual(hso["permissionDecision"], "deny")
                 self.assertEqual(
                     hso["permissionDecisionReason"],
-                    "AskUserQuestion failed in Omnigent; ask in plain text instead.",
+                    "AskUserQuestion failed in Ekai; ask in plain text instead.",
                 )
 
     def test_hook_lets_cancellation_propagate(self):

@@ -13,7 +13,7 @@ import { setEmbedRoot, setEmbedScopeRoot } from "./host";
 import { applyThemePalette, PALETTES } from "./themePalette";
 
 const NORD = PALETTES.find((palette) => palette.id === "nord")!;
-const OMNI = PALETTES.find((palette) => palette.id === "omni")!;
+const OMNI = PALETTES.find((palette) => palette.id === "ekai")!;
 const WARM = { ...DEFAULT_CUSTOM_THEME, tint: "#e9dcc3", darkTint: "#1c1914", accent: "#c2410c" };
 
 afterEach(() => {

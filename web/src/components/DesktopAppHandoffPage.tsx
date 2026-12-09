@@ -1,4 +1,4 @@
-import omnigentLogo from "@/assets/omnigent-starfish-icon.png";
+import omnigentLogo from "@/assets/ekai-mark.svg";
 import { Button } from "@/components/ui/button";
 import { continueInBrowser, desktopAppDeepLink } from "@/lib/desktopAppHandoff";
 

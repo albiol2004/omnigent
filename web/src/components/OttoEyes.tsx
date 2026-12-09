@@ -357,7 +357,7 @@ export const OttoEyes = memo(function OttoEyes({ className }: { className?: stri
       // The hero mascot is meaningful (not decorative), so OttoIcon's
       // decorative aria-hidden default is overridden with image semantics.
       role="img"
-      aria-label="Omnigent"
+      aria-label="Ekai"
       aria-hidden={false}
     />
   );

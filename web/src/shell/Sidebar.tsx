@@ -169,7 +169,8 @@ import {
   useRebasePath,
 } from "@/lib/routing";
 import { SidebarHeaderActions, SidebarSearchButton } from "./SidebarHeaderActions";
-import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
+import omnigentWordmark from "@/assets/ekai-wordmark.svg";
+import ekaiWordmarkDark from "@/assets/ekai-wordmark-dark.svg";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import {
@@ -1698,12 +1699,20 @@ function SidebarImpl({
                     {branding.app_name}
                   </span>
                 ) : (
-                  <img
-                    src={omnigentWordmark}
-                    alt="Omnigent"
-                    data-testid="sidebar-wordmark"
-                    className="h-[15px] w-auto shrink-0 translate-y-px max-md:h-[18px] dark:invert"
-                  />
+                  <>
+                    <img
+                      src={omnigentWordmark}
+                      alt="Ekai"
+                      data-testid="sidebar-wordmark"
+                      className="h-[17px] w-auto shrink-0 translate-y-px dark:hidden"
+                    />
+                    <img
+                      src={ekaiWordmarkDark}
+                      alt="Ekai"
+                      data-testid="sidebar-wordmark-dark"
+                      className="hidden h-[17px] w-auto shrink-0 translate-y-px dark:block"
+                    />
+                  </>
                 )}
               </Link>
               {isMacElectronShell() && (

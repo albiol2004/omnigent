@@ -26,8 +26,8 @@ export function OnboardingHeading({
 /** Main action label: install the CLI first, start the stopped local server, or
  *  just open (a running local server or a remote one). */
 export function installActionLabel(installed?: boolean, startsLocal?: boolean): string {
-  if (!installed) return "Install Omnigent";
-  return startsLocal ? "Start Omnigent" : "Open Omnigent";
+  if (!installed) return "Install Ekai";
+  return startsLocal ? "Start Ekai" : "Open Ekai";
 }
 
 /** Leading icon for the install/start/open action, paired with installActionLabel. */

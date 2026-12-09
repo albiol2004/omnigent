@@ -164,7 +164,7 @@ describe("Share file", () => {
     renderHost({ info: { ...MULTI_USER, sharing_mode: "off" } as ServerInfo });
     expect(focusedShare("docs/guide.md")?.availability).toMatchObject({
       available: false,
-      reason: "Sharing has been disabled for this Omnigent server.",
+      reason: "Sharing has been disabled for this Ekai server.",
     });
   });
 

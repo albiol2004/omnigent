@@ -166,7 +166,7 @@ _CODEX_SHELL_AUTHORIZATION_REQUIRED = CodexStartupFailure(
     "native shell execution.",
     code="codex_shell_authorization_required",
     title="Shell command authorization required",
-    remediation="Update the Omnigent server and runner, then send the command again "
+    remediation="Update the Ekai server and runner, then send the command again "
     "as the session owner.",
 )
 

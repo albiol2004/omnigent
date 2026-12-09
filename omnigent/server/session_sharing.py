@@ -96,7 +96,7 @@ def require_sharing_mode_allows_grant(
     mode = _sharing_mode(state)
     if mode == SharingMode.OFF:
         raise OmnigentError(
-            "Sharing has been disabled for this Omnigent server.",
+            "Sharing has been disabled for this Ekai server.",
             code=ErrorCode.FORBIDDEN,
         )
     if mode == SharingMode.RESTRICTED_READ_ONLY:
@@ -105,19 +105,19 @@ def require_sharing_mode_allows_grant(
         if workspace_sharing_blocked(workspace):
             raise OmnigentError(
                 "This session's working directory (a home or root directory) "
-                "cannot be shared on this Omnigent server.",
+                "cannot be shared on this Ekai server.",
                 code=ErrorCode.FORBIDDEN,
             )
         if not workspace and not allow_unknown_workspace:
             raise OmnigentError(
                 "This session has no known working directory, so it cannot be shared "
-                "on this Omnigent server.",
+                "on this Ekai server.",
                 code=ErrorCode.FORBIDDEN,
             )
     read_only = mode in (SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY)
     if read_only and level not in READ_ONLY_MODE_LEVELS | also_read_only:
         raise OmnigentError(
-            "Sharing is limited to read-only access on this Omnigent server.",
+            "Sharing is limited to read-only access on this Ekai server.",
             code=ErrorCode.FORBIDDEN,
         )
 
@@ -137,7 +137,7 @@ def require_public_grant_allowed(state: Any, *, level: int) -> None:
     """
     if not getattr(state, "public_sharing", lambda: True)():
         raise OmnigentError(
-            "Public access has been disabled for this Omnigent server.",
+            "Public access has been disabled for this Ekai server.",
             code=ErrorCode.FORBIDDEN,
         )
     ceiling = getattr(state, "public_sharing_max_level", lambda: PublicSharingMaxLevel.READ)()

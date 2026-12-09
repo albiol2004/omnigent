@@ -7617,7 +7617,7 @@ async def test_an_automation_its_store_cannot_share_is_reported_and_refused(
     # Sharing off is the reason given, as in the web app.
     auth_app.state.sharing_mode = lambda: SharingMode.OFF
     off = await _share(auth_client, legacy_id, "bob@example.com")
-    assert off.json()["error"]["message"] == "Sharing has been disabled for this Omnigent server."
+    assert off.json()["error"]["message"] == "Sharing has been disabled for this Ekai server."
 
 
 async def test_owners_still_remove_grants_after_automations_v2_is_turned_off(

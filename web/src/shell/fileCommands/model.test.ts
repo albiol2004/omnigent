@@ -164,7 +164,7 @@ describe("fileCommands", () => {
   });
 
   it("hides a folder even where the session itself can't be shared", () => {
-    const sharingOff = unavailableBecause("Sharing has been disabled for this Omnigent server.");
+    const sharingOff = unavailableBecause("Sharing has been disabled for this Ekai server.");
     expect(
       fileCommandsById(facts({ directory: true, share: sharingOff })).share.availability,
     ).toEqual(HIDDEN);
@@ -224,7 +224,7 @@ describe("fileShareAvailability", () => {
 
   it("says why, server reasons first, then the owner, then the workspace", () => {
     expect(fileShare({ ...server({ sharingOff: true, local: true }), owner: false })).toEqual(
-      unavailableBecause("Sharing has been disabled for this Omnigent server."),
+      unavailableBecause("Sharing has been disabled for this Ekai server."),
     );
     expect(fileShare(server({ local: true }))).toEqual(
       unavailableBecause("Sharing is unavailable from a local server."),

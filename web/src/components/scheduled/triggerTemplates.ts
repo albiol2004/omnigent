@@ -747,7 +747,7 @@ const TASK_SESSION_HISTORY_ITEMS = 50;
 const TASK_SESSION_TITLE_MAX_CHARS = 200;
 
 /** Ends whatever the manager and its workers post, since they post with the owner's account. */
-export const OMNIGENT_ATTRIBUTION = "Sent with Omnigent";
+export const OMNIGENT_ATTRIBUTION = "Sent with Ekai";
 
 /**
  * The headings that separate a template's manager text from the owner's instructions.
@@ -1039,17 +1039,20 @@ export function triggerMcpService<T extends { id: string; title: string }>(
 }
 
 /** How every rendered trigger prompt begins, e.g. "This automation watches Jira and starts". */
-function triggerPromptOpening(source: TriggerSource): string {
-  return `This automation watches ${triggerServiceName(source)} and starts one Omnigent session`;
+function triggerPromptOpening(source: TriggerSource, product = "Ekai"): string {
+  return `This automation watches ${triggerServiceName(source)} and starts one ${product} session`;
 }
+
+// Prompts saved before the Ekai rename still say Omnigent.
+const SAVED_PRODUCT_NAMES = ["Ekai", "Omnigent"];
 
 /**
  * How a continue-mode prompt begins. It extends the shared opening, which the
  * server also matches to recognize a trigger automation; the server matches this
  * one to recognize a task session (omnigent/server/scheduled/workflow_automations.py).
  */
-function taskSessionPromptOpening(source: TriggerSource): string {
-  return `${triggerPromptOpening(source)}, its task session,`;
+function taskSessionPromptOpening(source: TriggerSource, product?: string): string {
+  return `${triggerPromptOpening(source, product)}, its task session,`;
 }
 
 /**
@@ -1063,13 +1066,19 @@ export function isTriggerPrompt(prompt: string): boolean {
 /** The service a rendered trigger prompt watches, from its opening line; null otherwise. */
 export function triggerPromptSource(prompt: string): TriggerSource | null {
   const body = stripTriggerHeader(prompt);
-  return TRIGGER_SOURCES.find((source) => body.startsWith(triggerPromptOpening(source))) ?? null;
+  return (
+    TRIGGER_SOURCES.find((source) =>
+      SAVED_PRODUCT_NAMES.some((name) => body.startsWith(triggerPromptOpening(source, name))),
+    ) ?? null
+  );
 }
 
 /** Whether a trigger prompt sends every match to one task session. */
 export function isTaskSessionTriggerPrompt(prompt: string): boolean {
   const body = stripTriggerHeader(prompt);
-  return TRIGGER_SOURCES.some((source) => body.startsWith(taskSessionPromptOpening(source)));
+  return TRIGGER_SOURCES.some((source) =>
+    SAVED_PRODUCT_NAMES.some((name) => body.startsWith(taskSessionPromptOpening(source, name))),
+  );
 }
 
 /** Who each worker session is and where it starts. */
@@ -2088,7 +2097,7 @@ function slackThreadRepliesStep(shared: boolean, messageMaxChars: number, factor
     `Follow at most the ${MAX_FOLLOWED_SLACK_THREADS} with the newest through.`,
     `To mark the mentions Omnigent markers below, use the bot IDs in bot_user_ids on your latest "${SLACK_IDS}" line, and for any other <@U...> or <@U...|label> mention in a forwarded reply, check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case. Save each ID you verified as the bot in bot_user_ids on the "${SLACK_IDS}" line, so later runs skip the lookup. A check that fails leaves that mention unknown; still forward the reply.`,
     "For each thread you follow, read the replies posted in it after its through and by the time you noted, for example with conversations.replies with the channel ID, ts set to the thread ts, oldest set to its through, latest set to the time you noted as a Unix timestamp, inclusive false, limit 200 and caching off, following the cursor while has_more is true; if your Slack tool takes an analysis_prompt, pass the same one as for history reads. If a read fails or you can't read every page of a thread, keep its through and send nothing for it in this run, so the next run reads it again.",
-    `Leave out the message that started the thread, replies posted after the time you noted (the next run reads them), messages with a system subtype or the bot_message subtype, posts that end with a "${OMNIGENT_ATTRIBUTION}" line, which Omnigent sessions add to what they post, and posts by bots. A person can post through an app, so a reply with a bot_id is a bot's only when its user is a bot: check each such user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot), and leave the reply out only when is_bot is true. If a lookup fails, keep that thread's through and send nothing for it in this run, so the next run checks again. A reply whose user is missing or hidden counts as a person's, since a filter can hide the user of a person's reply. The conditions above apply only to the message that starts a thread, so every other reply counts. When a reply has no permalink, build it as for a message, followed by ?thread_ts=<thread ts>&cid=<channel ID>.`,
+    `Leave out the message that started the thread, replies posted after the time you noted (the next run reads them), messages with a system subtype or the bot_message subtype, posts that end with a "${OMNIGENT_ATTRIBUTION}" line, which Ekai sessions add to what they post, and posts by bots. A person can post through an app, so a reply with a bot_id is a bot's only when its user is a bot: check each such user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot), and leave the reply out only when is_bot is true. If a lookup fails, keep that thread's through and send nothing for it in this run, so the next run checks again. A reply whose user is missing or hidden counts as a person's, since a filter can hide the user of a person's reply. The conditions above apply only to the message that starts a thread, so every other reply counts. When a reply has no permalink, build it as for a message, followed by ?thread_ts=<thread ts>&cid=<channel ID>.`,
     ...(factory
       ? [
           `Before sending a thread's replies, inspect your own earlier calls and history for the title "Slack <channel> <thread ts> replies through <ts>". Only accepted or uncertain calls count as handled; ignore refused calls. Treat replies through the newest handled timestamp as already sent, even if a poll stopped before recording them. Never discover the router session ID or read its history.`,
@@ -2224,7 +2233,7 @@ export function renderTriggerPrompt(
     ...(followsThreads ? [slackThreadRepliesStep(shared, messageMaxChars)] : []),
     ...(managerPostsLink
       ? [
-          text.linkBack(`Omnigent session: ${ctx.sessionLink}`) +
+          text.linkBack(`Ekai session: ${ctx.sessionLink}`) +
             ` End each one with a line "${OMNIGENT_ATTRIBUTION}", since it posts with the owner's account. Replace ${SESSION_LINK_ID_PLACEHOLDER} with ${shared ? "the conversation_id of the task session that item went to, which differs from the current one if it was replaced later in the run" : "the conversation_id that sys_session_create returned"}, and post each link with its own command or tool call so a permission rule for that command can allow it. If posting fails, don't retry it in this run: list it as "<title> <conversation_id>" on a "${LINK_BACK_PENDING}" line in your reply.`,
         ]
       : []),

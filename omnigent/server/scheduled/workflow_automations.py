@@ -47,7 +47,7 @@ _JS_WHITESPACE = "\t\n\v\f\r \xa0" + "".join(
 # TASK_SESSION_HEADINGS and taskSessionPromptOpening in triggerTemplates.ts.
 _POSTING_INSTRUCTIONS = (
     "Anything you post for this, such as a comment, reply, message, issue or pull request, "
-    'ends with a line "Sent with Omnigent", since it posts with the owner\'s account.'
+    'ends with a line "Sent with Ekai", since it posts with the owner\'s account.'
 )
 # (instructions heading, posting heading) of a prompt that starts a session per match,
 # then of one that sends every match to one task session.
@@ -63,8 +63,9 @@ _TEMPLATE_PROMPT_STARTS = tuple(
     f"This automation watches {name} " for name in TRIGGER_SERVICE_NAMES
 )
 _TASK_SESSION_OPENINGS = tuple(
-    f"This automation watches {name} and starts one Omnigent session, its task session,"
+    f"This automation watches {name} and starts one {product} session, its task session,"
     for name in TRIGGER_SERVICE_NAMES
+    for product in ("Ekai", "Omnigent")
 )
 
 

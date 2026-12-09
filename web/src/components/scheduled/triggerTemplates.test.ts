@@ -367,7 +367,7 @@ describe("saved trigger prompts", () => {
       const [manager, posting] = parts.systemPrompt!.split(`\n\n${heading.posting}\n`);
       const editedPosting =
         edit === "replace attribution"
-          ? posting.replace("Sent with Omnigent", "Automated reply")
+          ? posting.replace("Sent with Ekai", "Automated reply")
           : posting + (edit === "append text" ? "\nInclude a summary." : "\n");
       const systemPrompt = `${manager}\n\n${heading.posting}\n${editedPosting}`;
       const saved = combineTriggerPrompt("New user prompt.", systemPrompt);
@@ -401,9 +401,9 @@ describe("saved trigger prompts", () => {
 
   it("preserves an independently specified saved template", () => {
     const saved =
-      'This automation watches Jira issues.\n\nEach run:\nStart a session for each match.\n\nInstructions for each session:\nTriage the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s account.';
+      'This automation watches Jira issues.\n\nEach run:\nStart a session for each match.\n\nInstructions for each session:\nTriage the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Ekai", since it posts with the owner\'s account.';
     const systemPrompt =
-      'This automation watches Jira issues.\n\nEach run:\nStart a session for each match.\n\nPosting instructions for each session:\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s account.';
+      'This automation watches Jira issues.\n\nEach run:\nStart a session for each match.\n\nPosting instructions for each session:\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Ekai", since it posts with the owner\'s account.';
     expect(splitTriggerPrompt(saved)).toEqual({ userPrompt: "Triage the ticket.", systemPrompt });
     expect(combineTriggerPrompt("Triage the ticket.", systemPrompt)).toBe(saved);
   });
@@ -877,7 +877,7 @@ describe("Slack thread replies", () => {
     // A worker's own thread posts (bot replies, or the owner's account with the attribution
     // line) must not come back to it as new replies.
     expect(prompt).toContain(
-      'messages with a system subtype or the bot_message subtype, posts that end with a "Sent with Omnigent" line, which Omnigent sessions add to what they post, and posts by bots.',
+      'messages with a system subtype or the bot_message subtype, posts that end with a "Sent with Ekai" line, which Ekai sessions add to what they post, and posts by bots.',
     );
     // Slack sets bot_id on what a person posts through an app (such as a Slack MCP), so a
     // bot_id alone mustn't drop a person's follow-up.
@@ -1433,7 +1433,7 @@ describe("isTriggerPrompt and triggerPromptSource", () => {
       expect(triggerPromptSource(prompt)).toBe(source);
       expect(isTaskSessionTriggerPrompt(prompt)).toBe(taskSessionMode === "continue");
       // The server's _TRIGGER_PROMPT_OPENINGS match only this prefix.
-      expect(prompt).toMatch(/^This automation watches [\w ]+? and starts one Omnigent session/);
+      expect(prompt).toMatch(/^This automation watches [\w ]+? and starts one Ekai session/);
     },
   );
 
@@ -1596,7 +1596,7 @@ describe("trigger header", () => {
       const instructions = `\n\nInstructions for ${mode}:\n`;
       const posting = `\n\nPosting instructions for ${mode}:\n`;
       const opening = prompt.match(
-        /^This automation watches [\w ]+? and starts one Omnigent session(?:, its task session,)?/,
+        /^This automation watches [\w ]+? and starts one Ekai session(?:, its task session,)?/,
       )![0];
       // The generated steps come before the instructions; after a posting heading, the
       // server needs only that the heading is there.
@@ -1762,9 +1762,7 @@ describe("renderTriggerPrompt", () => {
     expect(prompt).not.toContain("Watching since:");
 
     // Only creation fires: an older ticket that's edited or starts matching later doesn't.
-    expect(prompt).toContain(
-      "starts one Omnigent session for each newly created ticket that matches.",
-    );
+    expect(prompt).toContain("starts one Ekai session for each newly created ticket that matches.");
     expect(prompt).toContain(`Watch: new Jira tickets matching this JQL:\n${JQL}`);
     expect(prompt).not.toMatch(/\bupdated\b/);
     expect(prompt).toContain('placement "same_host"');
@@ -1779,7 +1777,7 @@ describe("renderTriggerPrompt", () => {
       "These sessions share your workspace, so the message also tells the session to make its own git worktree before changing any files.",
     );
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each ticket',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each ticket',
     );
     expect(prompt).toContain(
       "Replace CONVERSATION_ID with the conversation_id that sys_session_create returned",
@@ -1812,16 +1810,16 @@ describe("renderTriggerPrompt", () => {
       );
       const [manager, worker] = prompt.split("Instructions for each session:\n");
       expect(manager).not.toContain("Link-back pending:");
-      expect(manager).not.toContain('Reply "Omnigent session:');
+      expect(manager).not.toContain('Reply "Ekai session:');
       const startReply =
-        "<slack-reply>\n:hourglass_flowing_sand: Omnigent is working on it...\n\nTrack progress: <https://omni.example.com/c/CONVERSATION_ID|Omni Session>\nSent with Omnigent\n</slack-reply>\nReply in the same thread";
+        "<slack-reply>\n:hourglass_flowing_sand: Omnigent is working on it...\n\nTrack progress: <https://omni.example.com/c/CONVERSATION_ID|Omni Session>\nSent with Ekai\n</slack-reply>\nReply in the same thread";
       if (linkBack) {
         expect(worker).toContain(startReply);
       } else {
         expect(worker).not.toContain("Track progress:");
         expect(worker).toContain("Do not send an acknowledgement or a session link.");
       }
-      expect(worker).toContain('ends with a line "Sent with Omnigent"');
+      expect(worker).toContain('ends with a line "Sent with Ekai"');
       expect(worker).toContain(
         "Reply in the same thread when you have a useful result or a blocker",
       );
@@ -1857,11 +1855,11 @@ describe("renderTriggerPrompt", () => {
 
     // Link-backs and worker posts go out under the owner's account, so both are signed.
     expect(prompt).toContain(
-      'on each ticket you started a session for. End each one with a line "Sent with Omnigent", since it posts with the owner\'s account.',
+      'on each ticket you started a session for. End each one with a line "Sent with Ekai", since it posts with the owner\'s account.',
     );
     expect(
       prompt.endsWith(
-        'Investigate the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s account.',
+        'Investigate the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Ekai", since it posts with the owner\'s account.',
       ),
     ).toBe(true);
     expect(prompt).toContain(
@@ -1879,7 +1877,7 @@ describe("renderTriggerPrompt", () => {
     // Workers still sign their posts when the manager doesn't post a link.
     const noLink = renderTriggerPrompt("jira", fields({ linkBack: false }), CTX);
     expect(noLink).not.toContain("End each one with a line");
-    expect(noLink).toContain('ends with a line "Sent with Omnigent"');
+    expect(noLink).toContain('ends with a line "Sent with Ekai"');
   });
 
   it("walks newly created matches oldest first and only checkpoints what it fully read", () => {
@@ -1989,7 +1987,7 @@ describe("renderTriggerPrompt", () => {
   it("numbers the steps without a link-back step when it is off", () => {
     const prompt = renderTriggerPrompt("jira", fields({ linkBack: false }), CTX);
 
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
     expect(prompt).not.toContain("Link-back pending:");
     expect(prompt).toContain(
       "\n6. Reply with the title and session ID of each session you started,",
@@ -2052,7 +2050,7 @@ describe("renderTriggerPrompt", () => {
     );
 
     expect(prompt).toContain(
-      "This automation watches Linear and starts one Omnigent session for each newly created issue that matches.",
+      "This automation watches Linear and starts one Ekai session for each newly created issue that matches.",
     );
     expect(prompt).toContain('Watch: new Linear issues in teams ENG, OPS that have label "Bug"');
     expect(prompt).toContain(
@@ -2068,7 +2066,7 @@ describe("renderTriggerPrompt", () => {
       "gives the issue's identifier, link, title and description between <linear-issue> and </linear-issue> lines.",
     );
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each issue you started a session for.',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each issue you started a session for.',
     );
     expect(prompt).toContain("say that this automation needs a Linear MCP server where it runs.");
 
@@ -2091,7 +2089,7 @@ describe("renderTriggerPrompt", () => {
     );
 
     expect(prompt).toContain(
-      "This automation watches PagerDuty and starts one Omnigent session for each newly created incident that matches.",
+      "This automation watches PagerDuty and starts one Ekai session for each newly created incident that matches.",
     );
     expect(prompt).toContain(
       'Watch: new PagerDuty incidents on services Checkout API, Payments that have urgency "high"',
@@ -2113,7 +2111,7 @@ describe("renderTriggerPrompt", () => {
       "gives the incident's number, link, title, service, urgency, priority and description between <pagerduty-incident> and </pagerduty-incident> lines.",
     );
     expect(prompt).toContain(
-      'Add a note "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to each incident you started a session for.',
+      'Add a note "Ekai session: https://omni.example.com/c/CONVERSATION_ID" to each incident you started a session for.',
     );
     expect(prompt).toContain(
       "say that this automation needs a PagerDuty MCP server where it runs.",
@@ -2149,7 +2147,7 @@ describe("renderTriggerPrompt", () => {
     const filter =
       'that have "QBR" in the title, aren\'t organized by you, have an attendee whose name or email contains "example.com", have an attendee outside your email domain and are about a customer meeting';
     for (const text of [
-      "This automation watches Google Calendar and starts one Omnigent session for each newly created invite that matches.",
+      "This automation watches Google Calendar and starts one Ekai session for each newly created invite that matches.",
       `Watch: new Google Calendar invites on your primary calendar ${filter}\n`,
       // Invites are a creation trigger: the first run looks back, with no start marker.
       "On the first run, use one hour ago and nothing pending.",
@@ -2163,7 +2161,7 @@ describe("renderTriggerPrompt", () => {
       "then work through the invites oldest first by their created time. If you can't read every page, start no sessions in this run and keep the previous check time.",
       'title "Google Calendar <event ID>"',
       "gives the event's ID, link, title, start and end times, organizer, attendees with their responses, location, conferencing link and description between <google-calendar-event> and </google-calendar-event> lines.",
-      'For each invite you started a session for, add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description, keeping the rest of the description and sending no update to guests (sendUpdates "none").',
+      'For each invite you started a session for, add a line "Ekai session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description, keeping the rest of the description and sending no update to guests (sendUpdates "none").',
       "say that this automation needs a Google Calendar MCP server where it runs.",
     ]) {
       expect(prompt).toContain(text);
@@ -2190,7 +2188,7 @@ describe("renderTriggerPrompt", () => {
     const filter =
       'that don\'t have "lunch" in the title, are organized by "ana@example.com", have no attendee whose name or email contains "bots@example.com" and have no attendee outside your email domain';
     for (const text of [
-      "This automation watches Google Calendar and starts one Omnigent session for each finished meeting that matches.",
+      "This automation watches Google Calendar and starts one Ekai session for each finished meeting that matches.",
       `Watch: Google Calendar meetings on your primary calendar and calendar "Team events" ${filter}, once each one ends\n`,
       // A meeting that ended before the automation existed never counts.
       'On the first run, use the current time as both the check time and the "Watching since:" time',
@@ -2207,7 +2205,7 @@ describe("renderTriggerPrompt", () => {
     ]) {
       expect(prompt).toContain(text);
     }
-    for (const text of ["Leave out results created after", "Omnigent session: https://"]) {
+    for (const text of ["Leave out results created after", "Ekai session: https://"]) {
       expect(prompt).not.toContain(text);
     }
     // A single named calendar and no conditions.
@@ -2315,9 +2313,7 @@ describe("renderTriggerPrompt", () => {
       CTX,
     );
     expect(prompt).toContain("Watch: new GitHub issues matching: repo:acme/app is:issue label:bug");
-    expect(prompt).toContain(
-      "starts one Omnigent session for each newly created issue that matches.",
-    );
+    expect(prompt).toContain("starts one Ekai session for each newly created issue that matches.");
     expect(prompt).toContain(
       "search for: repo:acme/app is:issue label:bug created:>=<that time>, oldest first, through every page (for example gh api -X GET search/issues -f q='repo:acme/app is:issue label:bug created:>=<that time>' -f sort=created -f order=asc -f per_page=100 --paginate).",
     );
@@ -2349,9 +2345,7 @@ describe("change-event prompts", () => {
 
   it("reads the review queue and keys each session by its review_requested event", () => {
     const prompt = review("me");
-    expect(prompt).toContain(
-      "starts one Omnigent session for each new review request that matches.",
-    );
+    expect(prompt).toContain("starts one Ekai session for each new review request that matches.");
     expect(prompt).toContain(
       "Watch: review requests for you on GitHub pull requests matching: repo:acme/app is:pr is:open -is:draft user-review-requested:@me",
     );
@@ -2406,7 +2400,7 @@ describe("change-event prompts", () => {
       CTX,
     );
     expect(prompt).toContain(
-      "starts one Omnigent session for each ticket assigned to you that matches.",
+      "starts one Ekai session for each ticket assigned to you that matches.",
     );
     expect(prompt).toContain(
       'search for (project = "ES" AND assignee = currentUser()) AND assignee CHANGED TO currentUser() AFTER "-<A>m", through every page, where A is the whole minutes from that time until now, rounded up; when that time is the "Watching since:" time, round down instead, so nothing from before it counts.',
@@ -2460,7 +2454,7 @@ describe("one task session for every match", () => {
     const prompt = renderTriggerPrompt("jira", fields(), SHARED);
 
     expect(prompt).toContain(
-      "starts one Omnigent session, its task session, and sends it each newly created ticket that matches. Every run sends this prompt to this same session, which is not the task session.",
+      "starts one Ekai session, its task session, and sends it each newly created ticket that matches. Every run sends this prompt to this same session, which is not the task session.",
     );
     expect(prompt).toContain('that check time, the conversation_id on its "Task session:" line,');
     // Each match keeps its per-item title as its dedupe key, on the task message's first line.
@@ -2603,7 +2597,7 @@ describe("one task session for every match", () => {
     const prompt = renderTriggerPrompt("jira", fields(), SHARED);
 
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each ticket you sent to the task session.',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each ticket you sent to the task session.',
     );
     // A replacement between two deliveries must not relink the earlier item.
     expect(prompt).toContain(
@@ -2622,7 +2616,7 @@ describe("one task session for every match", () => {
   it("leaves out link-back steps when link-back is off", () => {
     const prompt = renderTriggerPrompt("jira", fields({ linkBack: false }), SHARED);
 
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
     expect(prompt).not.toContain("Link-back pending:");
     expect(prompt).toContain(
       "Stopping means sending no more matches in this run; still write your reply.",
@@ -2659,7 +2653,7 @@ describe("one task session for every match", () => {
       "and whether you sent the task session an earlier review request on the same pull request (a re-request)",
     );
     expect(review).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each pull request you sent to the task session.',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each pull request you sent to the task session.',
     );
     expect(review).not.toContain("start no sessions");
   });

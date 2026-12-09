@@ -564,7 +564,7 @@ _BROWSER_ACTION_TIMEOUT = httpx.Timeout(60.0, connect=30.0)
 # browser-action await elapses with no renderer result — a clear
 # "is the session open?" message so the LLM gets a clean, actionable error.
 _BROWSER_TIMEOUT_ERROR = (
-    '{"error": "browser action timed out — is the session open in the Omnigent desktop app?"}'
+    '{"error": "browser action timed out — is the session open in the Ekai desktop app?"}'
 )
 
 # Builtin tools the claude-native / codex-native relay advertises to the
@@ -5918,7 +5918,7 @@ async def _scheduled_task_session_fields_refusal(
             if type(payload.get("max_retries")) is int and payload["max_retries"] == 0:
                 continue
             reason = _RETRIES_TURNED_OFF
-        return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
+        return json.dumps({"error": f"{tool_name}: this Ekai server {reason}"})
     for field, capability in gated_values:
         accepted = advertised.get(capability)
         if not isinstance(accepted, list) or not accepted:

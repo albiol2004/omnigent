@@ -1139,7 +1139,7 @@ class ExecutorAdapter(HarnessApp):
         ctx = self._current_ctx
         if ctx is None:
             _logger.error("ask-question callback fired with no active turn context; denying")
-            return "AskUserQuestion is unavailable outside an active Omnigent turn."
+            return "AskUserQuestion is unavailable outside an active Ekai turn."
         ask_payload = structured_ask_user_question(tool_input)
         if ask_payload is None:
             return (

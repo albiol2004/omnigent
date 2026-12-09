@@ -26,22 +26,22 @@ function openPresetDropdown() {
 describe("ServerSelectorV2", () => {
   it("starts on the landing step", () => {
     render(<ServerSelectorV2 setup={makeSetup()} />);
-    expect(screen.getByRole("heading", { name: "Meet Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Meet Ekai" })).toBeInTheDocument();
   });
 
   it("Get started locally shows the local intro (not install yet)", () => {
     render(<ServerSelectorV2 setup={makeSetup()} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
     // Local/Cloud switcher was replaced by a single local intro; install starts
-    // only after clicking Install Omnigent.
-    expect(screen.getByRole("heading", { name: /set up omnigent locally/i })).toBeInTheDocument();
+    // only after clicking Install Ekai.
+    expect(screen.getByRole("heading", { name: /set up ekai locally/i })).toBeInTheDocument();
     expect(screen.queryByText(/starting the local server/i)).not.toBeInTheDocument();
   });
 
-  it("Install Omnigent from the local intro starts the install", () => {
+  it("Install Ekai from the local intro starts the install", () => {
     render(<ServerSelectorV2 setup={makeSetup()} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
-    fireEvent.click(screen.getByRole("button", { name: /install omnigent/i }));
+    fireEvent.click(screen.getByRole("button", { name: /install ekai/i }));
     expect(screen.getByText(/starting the local server/i)).toBeInTheDocument();
   });
 
@@ -50,12 +50,12 @@ describe("ServerSelectorV2", () => {
       <ServerSelectorV2 setup={makeSetup({ recentServers: ["https://team.example.com/"] })} />,
     );
     expect(screen.getByText(/^Recents$/)).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Meet Omnigent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Meet Ekai" })).not.toBeInTheDocument();
   });
 
   it("an installed CLI alone doesn't make a returning user", () => {
     render(<ServerSelectorV2 setup={makeSetup({ installed: true })} />);
-    expect(screen.getByRole("heading", { name: "Meet Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Meet Ekai" })).toBeInTheDocument();
   });
 
   it.each([true, false])(
@@ -98,7 +98,7 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() =>
       expect(onConnect).toHaveBeenCalledWith("https://team.example.com/", expect.any(Function)),
     );
@@ -132,13 +132,13 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    expect(screen.getByRole("heading", { name: "Meet Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Meet Ekai" })).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("Could not load");
   });
 
   it("a returning user who cleared every server starts on the landing", () => {
     render(<ServerSelectorV2 setup={makeSetup({ connectedBefore: true })} />);
-    expect(screen.getByRole("heading", { name: "Meet Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Meet Ekai" })).toBeInTheDocument();
   });
 
   it("Join your team advances to the server-select step", () => {
@@ -147,7 +147,7 @@ describe("ServerSelectorV2", () => {
     expect(screen.getByLabelText("Server URL")).toBeInTheDocument();
   });
 
-  it("a local install that's down reads 'Start Omnigent' and boots it", async () => {
+  it("a local install that's down reads 'Start Ekai' and boots it", async () => {
     const onConnect = vi.fn().mockResolvedValue({});
     const onStartLocal = vi.fn().mockResolvedValue({ ok: true });
     render(
@@ -163,13 +163,13 @@ describe("ServerSelectorV2", () => {
       />,
     );
     expect(await screen.findAllByText("Not running")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "Start Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Ekai" }));
     expect(screen.getByText(/starting the local server/i)).toBeInTheDocument();
     await waitFor(() => expect(onStartLocal).toHaveBeenCalledOnce());
     expect(onConnect).not.toHaveBeenCalled();
   });
 
-  it("a local install that's up reads 'Open Omnigent' and opens the exact URL", async () => {
+  it("a local install that's up reads 'Open Ekai' and opens the exact URL", async () => {
     const onConnect = vi.fn().mockResolvedValue({});
     const onStartLocal = vi.fn().mockResolvedValue({ ok: true });
     render(
@@ -182,8 +182,8 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    expect(await screen.findByText("Omnigent server")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    expect(await screen.findByText("Ekai server")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() =>
       expect(onConnect).toHaveBeenCalledWith("http://localhost:6767/", expect.any(Function)),
     );
@@ -204,7 +204,7 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await waitFor(() => expect(onStartLocal).toHaveBeenCalledOnce());
     expect(onInstallCli).toHaveBeenCalledOnce();
   });
@@ -227,8 +227,8 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    expect(await screen.findByText("Omnigent server")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    expect(await screen.findByText("Ekai server")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() => expect(onStartLocal).toHaveBeenCalledOnce());
     expect(onConnect).not.toHaveBeenCalled();
   });
@@ -249,7 +249,7 @@ describe("ServerSelectorV2", () => {
           })}
         />,
       );
-      fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
       await waitFor(() => expect(onConnect).toHaveBeenCalledWith(url, expect.any(Function)));
       expect(onStartLocal).not.toHaveBeenCalled();
     },
@@ -258,11 +258,11 @@ describe("ServerSelectorV2", () => {
   it("the local intro reads 'Start' when stopped and 'Open' when running", () => {
     const { unmount } = render(<ServerSelectorV2 setup={makeSetup({ installed: true })} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
-    expect(screen.getByRole("button", { name: "Start Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start Ekai" })).toBeInTheDocument();
     unmount();
     render(<ServerSelectorV2 setup={makeSetup({ installed: true, localServerRunning: true })} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     expect(screen.getByText(/connecting to the local server/i)).toBeInTheDocument();
   });
 
@@ -322,7 +322,7 @@ describe("ServerSelectorV2", () => {
     joinManagedServer({ onConnect, onInstallCli, onConnectRunner });
     await screen.findByRole("heading", { name: /how do you want to join/i });
     expect(screen.getByRole("radio", { name: /just join/i })).toBeChecked();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() =>
       expect(onConnect).toHaveBeenCalledWith("https://team.example.com/", expect.any(Function)),
     );
@@ -357,7 +357,7 @@ describe("ServerSelectorV2", () => {
     fireEvent.keyDown(screen.getByLabelText("Server URL"), { key: "Enter" });
     fireEvent.click(screen.getByRole("button", { name: "Join your team (typed.example.com)" }));
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await waitFor(() => expect(calls).toEqual(["install", "runner", "connect"]));
     expect(onConnectRunner).toHaveBeenCalledWith("https://typed.example.com/", "local");
   });
@@ -444,7 +444,7 @@ describe("ServerSelectorV2", () => {
     expect(laptop).toBeChecked();
     expect(screen.queryByRole("radio", { name: "Arca" })).not.toBeInTheDocument();
     expect(onConnect).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
     expect(onConnect).toHaveBeenCalledWith("https://typed.example.com/", expect.any(Function));
   });
@@ -513,7 +513,7 @@ describe("ServerSelectorV2", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: /join your team \(team\)/i }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Ekai" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("unreachable");
   });
 
@@ -546,7 +546,7 @@ describe("ServerSelectorV2", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: /join your team \(team\)/i }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Ekai" }));
     await waitFor(() =>
       expect(onConnect).toHaveBeenCalledWith("https://team.example.com/", expect.any(Function)),
     );
@@ -559,13 +559,13 @@ describe("ServerSelectorV2", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /join your team \(team\)/i }));
     fireEvent.click(await screen.findByRole("button", { name: "Back" }));
-    expect(screen.getByRole("heading", { name: "Meet Omnigent" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Meet Ekai" })).toBeInTheDocument();
   });
 
   async function installFromRunnerStep(
     over: Partial<ServerSelectorV2Setup>,
     pick?: string | RegExp,
-    action: string | RegExp = /(install|open) omnigent/i,
+    action: string | RegExp = /(install|open) ekai/i,
   ) {
     render(
       <ServerSelectorV2
@@ -737,7 +737,7 @@ describe("ServerSelectorV2", () => {
         })}
       />,
     );
-    return screen.getByRole("button", { name: /open omnigent/i });
+    return screen.getByRole("button", { name: /open ekai/i });
   }
 
   it("a direct connect shows its sign-in phase and Cancelling…, then goes idle", async () => {
@@ -841,7 +841,7 @@ describe("ServerSelectorV2", () => {
       },
       /my laptop/i,
       // Nothing is installed, so the action only opens.
-      "Open Omnigent",
+      "Open Ekai",
     );
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
     expect(onConnectRunner).toHaveBeenCalledWith("https://team.example.com/", "local");
@@ -871,7 +871,7 @@ describe("ServerSelectorV2", () => {
         getRunnerOptions: vi.fn().mockResolvedValue({ remote: true }),
       },
       /my laptop/i,
-      "Install Omnigent",
+      "Install Ekai",
     );
     await waitFor(() => expect(calls).toEqual(["install", "runner", "connect"]));
     expect(onConnectRunner).toHaveBeenCalledWith("https://team.example.com/", "local");
@@ -953,7 +953,7 @@ describe("ServerSelectorV2", () => {
       target: { value: "team.example.com" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Join" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
   }
 
   it("a new user without the CLI can just join from the server list, installing nothing", async () => {
@@ -966,7 +966,7 @@ describe("ServerSelectorV2", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /just join/i })).toBeChecked();
     expect(screen.getByRole("radio", { name: /install cli first/i })).not.toBeChecked();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await waitFor(() =>
       expect(onConnect).toHaveBeenCalledWith("https://team.example.com/", expect.any(Function)),
     );
@@ -989,7 +989,7 @@ describe("ServerSelectorV2", () => {
       onConnect: record("connect", {}),
     });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await waitFor(() => expect(calls).toEqual(["install", "runner", "connect"]));
     expect(onConnectRunner).toHaveBeenCalledWith("https://team.example.com/", "local");
   });
@@ -1000,7 +1000,7 @@ describe("ServerSelectorV2", () => {
     const onInstallCli = vi.fn().mockResolvedValue({ ok: false, error: "Installer failed" });
     joinTypedServer({ installed: false, onInstallCli, onConnectRunner, onConnect });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("Installer failed");
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     onConnect.mockResolvedValueOnce({ error: "Server unavailable" });
@@ -1022,7 +1022,7 @@ describe("ServerSelectorV2", () => {
       .mockResolvedValueOnce({ ok: true });
     joinTypedServer({ installed: false, onInstallCli, onConnectRunner, onConnect });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("Installer failed");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
@@ -1042,7 +1042,7 @@ describe("ServerSelectorV2", () => {
     const onConnect = vi.fn().mockResolvedValue({});
     joinTypedServer({ installed: false, onInstallCli, onConnectRunner, onConnect });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await waitFor(() => expect(onInstallCli).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await screen.findByRole("heading", { name: /how do you want to join/i });
@@ -1067,7 +1067,7 @@ describe("ServerSelectorV2", () => {
         onCancelRunnerConnect,
       });
       fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-      fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
       await waitFor(() => expect(onConnectRunner).toHaveBeenCalledOnce());
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
       await screen.findByRole("heading", { name: /how do you want to join/i });
@@ -1093,7 +1093,7 @@ describe("ServerSelectorV2", () => {
       onCancelRunnerConnect: vi.fn().mockResolvedValue(true),
     });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await waitFor(() => expect(onConnectRunner).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await screen.findByRole("heading", { name: /how do you want to join/i });
@@ -1112,7 +1112,7 @@ describe("ServerSelectorV2", () => {
         onConnectRunner: vi.fn(() => new Promise<{ ok: boolean }>(() => {})),
       },
       undefined,
-      "Open Omnigent",
+      "Open Ekai",
     );
     await screen.findByText(/connecting your remote environment/i);
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
@@ -1122,7 +1122,7 @@ describe("ServerSelectorV2", () => {
     const onStartLocal = vi.fn(() => new Promise<{ ok: boolean }>(() => {}));
     render(<ServerSelectorV2 setup={makeSetup({ installed: true, onStartLocal })} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
-    fireEvent.click(screen.getByRole("button", { name: /^(start|open) omnigent$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^(start|open) ekai$/i }));
     await waitFor(() => expect(onStartLocal).toHaveBeenCalledOnce());
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
@@ -1137,15 +1137,15 @@ describe("ServerSelectorV2", () => {
       onConnect,
     });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("no host");
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     await screen.findByRole("heading", { name: /how do you want to join/i });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByText("team.example.com")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("no host");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(onConnectRunner).toHaveBeenCalledTimes(3));
@@ -1196,7 +1196,7 @@ describe("ServerSelectorV2", () => {
       onConnect,
     });
     fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("Installer failed");
     fireEvent.click(screen.getByRole("button", { name: "Continue anyway" }));
     await waitFor(() => expect(onConnect).toHaveBeenCalledOnce());
@@ -1211,7 +1211,7 @@ describe("ServerSelectorV2", () => {
       const onConnect = vi.fn().mockResolvedValue({});
       joinTypedServer({ installed: false, installSupported: false, onConnect, ...over });
       fireEvent.click(await screen.findByRole("radio", { name: /install cli first/i }));
-      fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
       expect(screen.getByRole("link", { name: "Installation instructions" })).toBeInTheDocument();
       expect(onConnect).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Continue anyway" }));
@@ -1228,7 +1228,7 @@ describe("ServerSelectorV2", () => {
     await screen.findByRole("heading", { name: /how do you want to join/i });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByText("team.example.com")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Open Omnigent" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Open Ekai" })).toBeEnabled();
     fireEvent.pointerDown(
       screen.getByRole("button", { name: /More options for team.example.com/ }),
       {
@@ -1257,7 +1257,7 @@ describe("ServerSelectorV2", () => {
       { button: 0 },
     );
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete from list" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await screen.findByRole("heading", { name: /how do you want to join/i });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByText("second.example.com")).toBeInTheDocument();
@@ -1287,7 +1287,7 @@ describe("ServerSelectorV2", () => {
       target: { value: "second.example.com" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Join" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
     await screen.findByRole("heading", { name: /how do you want to join/i });
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByText("team.example.com")).toBeInTheDocument();
@@ -1408,7 +1408,7 @@ describe("onboarding parity", () => {
         onConnect: vi.fn().mockResolvedValue(result),
       });
       render(<ServerSelectorV2 setup={setup} />);
-      fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
       fireEvent.click(await screen.findByRole("button", { name: "Continue anyway" }));
       await screen.findByText(message);
       expect(setup.onConnect).toHaveBeenCalledWith("http://localhost:6767/", expect.any(Function));
@@ -1424,7 +1424,7 @@ describe("onboarding parity", () => {
     });
     render(<ServerSelectorV2 setup={setup} />);
     fireEvent.click(screen.getByRole("button", { name: /get started locally/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     await screen.findByText("Installer failed");
     expect(screen.queryByRole("button", { name: "Continue anyway" })).not.toBeInTheDocument();
   });
@@ -1436,10 +1436,10 @@ describe("onboarding parity", () => {
       .mockReturnValueOnce(true);
     const setup = makeSetup({ recentServers: ["http://team.example.com/"] });
     render(<ServerSelectorV2 setup={setup} />);
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Ekai" })));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("unencrypted HTTP"));
     expect(setup.onConnect).not.toHaveBeenCalled();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Ekai" })));
     expect(setup.onConnect).toHaveBeenCalledWith("http://team.example.com/", expect.any(Function));
   });
 
@@ -1456,7 +1456,7 @@ describe("onboarding parity", () => {
     });
     render(<ServerSelectorV2 setup={setup} />);
     fireEvent.click(screen.getByRole("button", { name: /join your team/i }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open Omnigent" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open Ekai" }));
     await screen.findByText("Connection cancelled.");
     expect(setup.onConnectRunner).not.toHaveBeenCalled();
     expect(setup.onConnect).not.toHaveBeenCalled();
@@ -1472,7 +1472,7 @@ describe("onboarding parity", () => {
       const confirm = vi.spyOn(window, "confirm");
       const setup = makeSetup({ installed: true, recentServers: [url] });
       render(<ServerSelectorV2 setup={setup} />);
-      fireEvent.click(screen.getByRole("button", { name: "Open Omnigent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Open Ekai" }));
       await waitFor(() => expect(setup.onConnect).toHaveBeenCalledOnce());
       expect(confirm).not.toHaveBeenCalled();
     },
@@ -1485,7 +1485,7 @@ describe("onboarding parity", () => {
       recentServers: ["http://localhost:6767/"],
     });
     render(<ServerSelectorV2 setup={setup} />);
-    fireEvent.click(screen.getByRole("button", { name: "Install Omnigent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Install Ekai" }));
     expect(screen.getByRole("link", { name: "Installation instructions" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Continue anyway" }));
     await waitFor(() => expect(setup.onConnect).toHaveBeenCalledOnce());

@@ -23,7 +23,7 @@ export interface CustomTheme {
 }
 
 export const DEFAULT_CUSTOM_THEME: CustomTheme = {
-  basePalette: "omni",
+  basePalette: "ekai",
   accent: "#df3c85",
   darkAccent: "#df3c85",
   tint: "#ffffff",

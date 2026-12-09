@@ -26,7 +26,7 @@ export function SetupTerminalStep({
   onSetupLog,
   onBack,
   onConnectAnyway,
-  runningLabel = "Starting Omnigent",
+  runningLabel = "Starting Ekai",
   runningHint = "Starting the local server…",
   connection = null,
   onCancelConnect,
@@ -120,7 +120,7 @@ export function SetupTerminalStep({
         if (canceled || !alive.current) return;
         if (!res.ok) {
           setPhase("failed");
-          setError(res.errorMessage ?? res.error ?? "Couldn't install the Omnigent CLI.");
+          setError(res.errorMessage ?? res.error ?? "Couldn't install the Ekai CLI.");
           setErrorAction(res.errorAction);
           return;
         }
@@ -155,11 +155,11 @@ export function SetupTerminalStep({
   const streamed = lines.length > 0;
   const baseLabel =
     phase === "ready"
-      ? "Omnigent is ready"
+      ? "Ekai is ready"
       : phase === "failed"
-        ? "Couldn't set up Omnigent"
+        ? "Couldn't set up Ekai"
         : phase === "installing"
-          ? "Installing the Omnigent CLI"
+          ? "Installing the Ekai CLI"
           : runningLabel;
   const phaseLabel = inProgress ? `${baseLabel}${".".repeat(dots)}` : baseLabel;
   const pendingHint = phase === "installing" ? "Installing the CLI…" : runningHint;
@@ -215,7 +215,7 @@ export function SetupTerminalStep({
               <span className="select-none" aria-hidden="true">
                 ✕
               </span>{" "}
-              {error ?? "Could not set up Omnigent."}
+              {error ?? "Could not set up Ekai."}
             </div>
             {errorAction && (
               <div className="text-cyan-700 dark:text-cyan-300">

@@ -119,7 +119,7 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
         "worker": {"placement": "same_host", "agentId": None, "model": "", "effort": ""},
     }
     body = (
-        "This automation watches Slack and starts one Omnigent session, "
+        "This automation watches Slack and starts one Ekai session, "
         f"its continuing manager for channel {channel_id}. Every run continues "
         "this private manager. Never create a Lead, router, task session or "
         "per-thread worker.\n\n"
@@ -133,7 +133,7 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
         "identifies your account, not the bot. Only top-level messages containing the exact "
         "canonical <@BOT_ID> mention start tracked threads. Plain @omni text is not a "
         "mention. "
-        "Ignore bot, system and Omnigent-attributed messages. Read all result pages oldest "
+        "Ignore bot, system and Ekai-attributed messages. Read all result pages oldest "
         "first. Follow-ups in tracked threads need no new mention.\n\n"
         'Forward only to sys_session_message with session_id "lead". The server resolves '
         "the live project router. Never discover or store its session ID. Include author, "

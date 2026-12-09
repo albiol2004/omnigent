@@ -332,7 +332,7 @@ async def _wait_for_bind(
             raise RuntimeError(
                 f"harness {harness!r} for conversation "
                 f"{conversation_id!r} exited with "
-                f"{process.returncode} during spawn (see Omnigent stderr)"
+                f"{process.returncode} during spawn (see Ekai stderr)"
             )
         if await endpoint.can_connect():
             # Lock down the socket file's permissions defensively

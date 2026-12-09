@@ -47,7 +47,7 @@ function declarationsOf(css: string, selector: string): [string, string][] {
 
 /** The selector the generated palette CSS uses for one palette and scheme. */
 function paletteSelector(palette: ThemePalette, mode: Mode): string {
-  if (palette === "omni") {
+  if (palette === "ekai") {
     return mode === "light" ? ":root:not(.dark):not([data-theme])" : ".dark:not([data-theme])";
   }
   return mode === "light"
@@ -252,7 +252,7 @@ describe("design kit", () => {
   it.each(["light", "dark"] as const)(
     "keeps filled-control text readable on its hover fill in the default palette, %s",
     (mode) => {
-      const variables = appVariables("omni", mode);
+      const variables = appVariables("ekai", mode);
       const text = resolveVariable(variables, "--foreground").rgb;
       for (const [fillToken, onToken] of [
         ["--omni-action", "--omni-on-action"],

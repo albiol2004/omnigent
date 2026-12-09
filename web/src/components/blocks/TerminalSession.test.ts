@@ -1554,7 +1554,7 @@ describe("TerminalSession", () => {
     const colors = terminalSurfaceColors(true);
     session.setTheme(true, colors);
     expect(term.options.theme).toMatchObject({
-      background: "#0e0b19",
+      background: "#0a0a0a",
       selectionForeground: colors.selectionForeground,
     });
     session.setTheme(true);

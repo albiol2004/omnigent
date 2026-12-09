@@ -12943,7 +12943,7 @@ _OUTPUT_TOKEN_LIMIT_REPLACEMENT = (
 _LOGIN_COMMAND_RE = re.compile(r"(?<![\w/])/login\b")
 
 _LOGIN_GUIDANCE = (
-    "`/login` is not available from the Omnigent web chat — run "
+    "`/login` is not available from the Ekai web chat — run "
     "`omni setup` on the host to sign in again."
 )
 # Shared with the executor's /login short-circuit so the two surfaces cannot
@@ -12954,7 +12954,7 @@ MANAGED_SANDBOX_SIGN_IN_REMEDY = (
     "its credentials."
 )
 _LOGIN_GUIDANCE_MANAGED_SANDBOX = (
-    "`/login` is not available from the Omnigent web chat. " + MANAGED_SANDBOX_SIGN_IN_REMEDY
+    "`/login` is not available from the Ekai web chat. " + MANAGED_SANDBOX_SIGN_IN_REMEDY
 )
 _MODEL_ENDPOINT_DISABLED_GUIDANCE = (
     "This model endpoint is disabled because its configured rate limit is 0. "

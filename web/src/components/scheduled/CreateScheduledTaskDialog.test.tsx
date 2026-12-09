@@ -3809,7 +3809,7 @@ describe("CreateScheduledTaskDialog session mode", () => {
 
   it("shows nothing about the session for a template automation that hasn't run", () => {
     const prompt =
-      "This automation watches Slack and starts one Omnigent session for each newly created message that matches.";
+      "This automation watches Slack and starts one Ekai session for each newly created message that matches.";
     renderWithSessionModes(scheduledTask({ sessionMode: "continue", prompt }));
     expect(screen.queryByTestId("task-session-mode-field")).toBeNull();
   });
@@ -4750,7 +4750,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       "Older tickets are skipped, even if they are edited to match later.",
     );
     expect(within(triggerDetails).getByTestId("task-trigger-attribution-note")).toHaveTextContent(
-      'Up to 10 matches per run; remaining matches wait for the next run · Posts include "Sent with Omnigent".',
+      'Up to 10 matches per run; remaining matches wait for the next run · Posts include "Sent with Ekai".',
     );
     fireEvent.keyDown(screen.getByRole("button", { name: "More trigger details" }), {
       key: "Escape",
@@ -5193,7 +5193,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
     expect(prompt).toContain('placement "same_host"');
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://host.example.com/embed#/c/CONVERSATION_ID?o=42" on each ticket',
+      'Comment "Ekai session: https://host.example.com/embed#/c/CONVERSATION_ID?o=42" on each ticket',
     );
     expect(prompt).toContain("Instructions for each session:\nTriage it.\n");
   });
@@ -5266,7 +5266,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain(
       'Watch: new Slack messages in #eng-support whose text contains "error"',
     );
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
     expect(prompt).toContain("call sys_session_create");
   });
 
@@ -5333,7 +5333,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(mutateAsync.mock.calls[0][0].templateId).toBe("linear");
     expect(prompt).toContain("Watch: new Linear issues in team ENG that are unassigned");
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each issue',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each issue',
     );
   });
 
@@ -5361,7 +5361,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       'Watch: new PagerDuty incidents on service Checkout API that have urgency "high"',
     );
     expect(prompt).toContain(
-      'Add a note "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to each incident',
+      'Add a note "Ekai session: https://omni.example.com/c/CONVERSATION_ID" to each incident',
     );
   });
 
@@ -5406,7 +5406,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       "Watch: Google Calendar meetings on your primary calendar that have an attendee outside your email domain, once each one ends",
     );
     expect(prompt).toContain(
-      'add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description',
+      'add a line "Ekai session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description',
     );
   });
 
@@ -5499,7 +5499,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
     expect(prompt).toContain('title "GitHub <owner/repo>#<number> review <event id>"');
     expect(prompt).not.toContain("created:>=");
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
   });
 
   it("explains that a Reviewer filter on opened pull requests misses later requests", () => {
@@ -8008,7 +8008,7 @@ describe("CreateScheduledTaskDialog workflow", () => {
         linkBack: true,
       },
       { placement: "same_host", sessionLink: "https://omni.example.com/c/CONVERSATION_ID" },
-    ).replace("and starts one Omnigent session", "and opens one Omnigent session");
+    ).replace("and starts one Ekai session", "and opens one Ekai session");
     render(
       <CreateScheduledTaskDialog
         open
@@ -8072,7 +8072,7 @@ describe("CreateScheduledTaskDialog workflow", () => {
     fireEvent.pointerDown(screen.getByTestId("task-workflow-trigger"), { button: 0 });
     fireEvent.click(screen.getByTestId("workflow-picker-clear"));
     const triggerPrompt =
-      "This automation watches Jira and starts one Omnigent session for each new issue.";
+      "This automation watches Jira and starts one Ekai session for each new issue.";
     fireEvent.change(screen.getByTestId("task-prompt-input"), {
       target: { value: triggerPrompt },
     });

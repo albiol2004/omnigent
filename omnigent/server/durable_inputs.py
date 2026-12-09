@@ -90,14 +90,14 @@ _UNDELIVERED_ERROR_CODES = frozenset(
 ARCHIVED_REASON = "Session was archived and stopped before the message could be delivered."
 DELETED_REASON = "Session was deleted before the message could be delivered."
 REJECTED_REASON = "The agent refused the message before running it."
-UNCONFIRMED_REASON = "Omnigent couldn't confirm whether the agent received this message."
+UNCONFIRMED_REASON = "Ekai couldn't confirm whether the agent received this message."
 
 
 def _idle_reason(max_queued_age_s: float) -> str:
     minutes = max(1, round(max_queued_age_s / 60))
     return (
         f"The session was idle for {minutes} minute{'s' if minutes != 1 else ''} and "
-        "Omnigent couldn't confirm whether the agent received this message."
+        "Ekai couldn't confirm whether the agent received this message."
     )
 
 

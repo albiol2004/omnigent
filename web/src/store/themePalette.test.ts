@@ -5,7 +5,7 @@ import { followThemePaletteChanges, useThemePaletteStore } from "./themePalette"
 afterEach(() => {
   localStorage.clear();
   document.documentElement.removeAttribute("data-theme");
-  useThemePaletteStore.setState({ selection: "omni" });
+  useThemePaletteStore.setState({ selection: "ekai" });
   document.documentElement.style.removeProperty("--custom-dark-background");
 });
 

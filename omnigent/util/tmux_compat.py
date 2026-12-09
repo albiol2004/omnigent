@@ -52,8 +52,8 @@ def tmux_unavailable_reason() -> str | None:
         return (
             "tmux is not installed or not on PATH. Native terminals need tmux "
             f"{MIN_TMUX_VERSION_HINT} or newer: install it (macOS: `brew install tmux`) and "
-            "check that `tmux -V` works in a terminal. If Omnigent still can't find it, "
-            "quit and reopen the Omnigent app, or restart a CLI-started host from a shell "
+            "check that `tmux -V` works in a terminal. If Ekai still can't find it, "
+            "quit and reopen the Ekai app, or restart a CLI-started host from a shell "
             "where `tmux -V` works."
         )
     version = tmux_version(tmux)

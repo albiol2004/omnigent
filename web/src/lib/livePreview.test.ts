@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ThemeSelection } from "./themePalette";
 import { createLivePreview } from "./livePreview";
 
-function setup(committed: ThemeSelection = "omni") {
+function setup(committed: ThemeSelection = "ekai") {
   const frames = new Map<number, () => void>();
   let nextHandle = 1;
   const apply = vi.fn();
@@ -49,7 +49,7 @@ describe("createLivePreview", () => {
   it("skips repainting the palette already shown", () => {
     const { preview, apply, flushFrames } = setup();
     preview.preview(null);
-    preview.preview("omni");
+    preview.preview("ekai");
     flushFrames();
     expect(apply).not.toHaveBeenCalled();
   });

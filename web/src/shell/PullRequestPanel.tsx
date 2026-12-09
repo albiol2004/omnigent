@@ -1889,7 +1889,7 @@ export function PullRequestPanelDetails({
         <PullRequestEmptyState
           icon={DownloadIcon}
           title="Update your host to use the Pull Requests tab"
-          hint="The Pull Requests tab needs the host running Omnigent 0.13.0 or later. Update the host, then reconnect the session."
+          hint="The Pull Requests tab needs the host running Ekai 0.13.0 or later. Update the host, then reconnect the session."
         >
           {emptyStateAction}
         </PullRequestEmptyState>

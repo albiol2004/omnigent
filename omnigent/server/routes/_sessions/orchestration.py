@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -10495,6 +10496,8 @@ async def _dispatch_session_event_to_runner_impl(
 RUNNER_DISCONNECT_GRACE_S: float = float(RUNNER_LIVENESS_TTL_S)
 # Delay between relay stream reconnect attempts inside the grace window.
 _RELAY_RETRY_INTERVAL_S: float = 0.5
+# Outage decisions that follow a deliberate stop/handoff, not a fault.
+_RELAY_DELIBERATE_DECISIONS = frozenset({"intentional_stop", "server_shutdown", "handed_off"})
 # Version marker for the bounded relay recovery event contract. Keep this on
 # every connected/ready row so rollout queries can separate old and new shapes.
 _RELAY_TELEMETRY_SCHEMA = "runner_stream_recovery.v1"
@@ -11159,11 +11162,14 @@ async def _relay_runner_stream(
                 decision = "idle_no_failure"
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
-            _logger.warning(
+            # Deliberate teardowns are expected: log them quietly, no traceback.
+            deliberate = decision in _RELAY_DELIBERATE_DECISIONS
+            _logger.log(
+                logging.INFO if deliberate else logging.WARNING,
                 "Relay: runner transport lost for session=%s (%s)",
                 session_id,
                 decision,
-                exc_info=True,
+                exc_info=None if deliberate else True,
                 extra=debug_event(
                     "runner_stream_disconnected",
                     session_id=session_id,

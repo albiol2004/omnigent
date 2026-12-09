@@ -1267,6 +1267,7 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
 
+    caplog.set_level(logging.INFO)
     sessions_module._runner_relay_tasks.clear()
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)
@@ -1308,6 +1309,9 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
         assert record.attributes["intentional_stop"] is True
         assert record.attributes["cached_session_status"] is None
         assert record.attributes["decision"] == "intentional_stop"
+        # A deliberate stop is routine: no traceback, below WARNING.
+        assert record.exc_info is None
+        assert record.levelno == logging.INFO
 
         # No durable runner_disconnected label persists, so snapshots and
         # child summaries stay clean.

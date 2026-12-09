@@ -658,3 +658,23 @@ code, for example by moving to another harness, without parsing harness text.
 The web UI offers no retry for it, since the limit resets hours or days later.
 Short rate limits ("hit your rate limit", HTTP 429) stay
 `rate_limit_exceeded` and remain retryable.
+
+### Codex turns the forwarder cannot subscribe to
+
+Some Codex app servers refuse a full thread subscribe with "list_turns is not
+supported yet". The forwarder retries a bounded number of times without asking
+for turns. If no subscription is possible, it watches the in-flight turn through
+the Codex rollout file instead:
+
+- When the rollout records that the turn ended, that outcome is posted. A
+  usage-limit ending becomes `budget_exhausted`, as above.
+- A turn is left alone while the forwarder is subscribed or live events for it
+  are arriving.
+- Otherwise, once the rollout has been missing or unchanged for 300 s, the turn
+  is interrupted and ended as failed ("Omnigent lost track of this Codex turn").
+
+Before this, such a turn stayed `running` forever with no error.
+
+Separately, a session with both a harness override and a model override shows
+the model override as its model, since the agent spec's model belongs to the
+other harness.

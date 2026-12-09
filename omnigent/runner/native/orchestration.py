@@ -3266,7 +3266,7 @@ async def _post_pi_native_notice(
 
 
 _CODEX_THREAD_RESET_NOTICE = (
-    "Codex could not load this session's saved transcript, so Omnigent started a fresh "
+    "Codex could not load this session's saved transcript, so Ekai started a fresh "
     "Codex thread instead of failing the turn. The chat history here is intact, but "
     "Codex's own memory of the earlier turns is not restored."
 )
@@ -6847,7 +6847,7 @@ async def _codex_discover_thread_and_forward(
         )
         write_bridge_startup_error(
             bridge_dir,
-            "Codex is not signed in and no Omnigent provider routes the codex "
+            "Codex is not signed in and no Ekai provider routes the codex "
             "harness, so the Codex TUI is parked on its sign-in screen and "
             f"cannot run this turn. Launch routing: {routing_summary}. "
             "Sign in from the session terminal, or configure a provider "
@@ -8999,7 +8999,7 @@ def _native_terminal_start_error_payload(
                 message += f"\n{runtime_name} startup terminal output:\n{output}"
     elif isinstance(exc, ClaudeNativeHookInterpreterMismatchError):
         message = (
-            "Claude Code is Windows-native, but Omnigent is running under WSL. "
+            "Claude Code is Windows-native, but Ekai is running under WSL. "
             "Install @anthropic-ai/claude-code from WSL so a WSL-native `claude` "
             "binary wins PATH resolution, then retry."
         )

@@ -14,6 +14,7 @@
 import { createRoot } from "react-dom/client";
 import { UpdateBanner } from "./components/UpdateBanner";
 import "./index.css";
+import "./ekai-overrides.css";
 
 // Theme: the shell passes `?theme=dark|light` (from nativeTheme). Fall back to
 // the OS preference so the card matches the app in either case.

@@ -179,7 +179,7 @@ export function PermissionsModal({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">Sharing unavailable</DialogTitle>
             <DialogDescription>
-              Sharing has been disabled for this Omnigent server.
+              Sharing has been disabled for this Ekai server.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -323,7 +323,7 @@ export function PermissionsModal({
         {workspaceBlocked && (
           <p id={blockedNoticeId} className="text-sm text-destructive">
             This session&apos;s working directory (a home or root directory) cannot be shared on
-            this Omnigent server.
+            this Ekai server.
           </p>
         )}
 
@@ -656,7 +656,7 @@ function QrCodeDialog({
             Open in mobile app
           </DialogTitle>
           <DialogDescription>
-            Scan with your phone's camera to open this session in the Omnigent app.
+            Scan with your phone's camera to open this session in the Ekai app.
           </DialogDescription>
         </DialogHeader>
         <div className="flex justify-center">
@@ -669,7 +669,7 @@ function QrCodeDialog({
               // mode; the padding also serves as the QR quiet zone.
               bgColor="#ffffff"
               fgColor="#000000"
-              aria-label="QR code to open this session in the Omnigent app"
+              aria-label="QR code to open this session in the Ekai app"
             />
           </div>
         </div>

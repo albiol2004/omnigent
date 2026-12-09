@@ -356,7 +356,7 @@ describe("SettingsPage", () => {
   it("groups General settings into titled outlined cards and hides its description on mobile", () => {
     renderPage("/settings/general");
 
-    expect(screen.getByText("Configure general Omnigent behavior.")).toHaveClass("max-md:hidden");
+    expect(screen.getByText("Configure general Ekai behavior.")).toHaveClass("max-md:hidden");
 
     for (const testId of [
       "settings-group-composer",
@@ -535,7 +535,7 @@ describe("SettingsPage", () => {
     expect(
       screen.getByText("Set text across the interface. Icons and spacing stay fixed."),
     ).toHaveClass("max-md:hidden");
-    expect(screen.getByText("Choose how Omnigent looks on this device.")).toHaveClass(
+    expect(screen.getByText("Choose how Ekai looks on this device.")).toHaveClass(
       "max-md:hidden",
     );
     for (const testId of [
@@ -799,14 +799,14 @@ describe("SettingsPage", () => {
     });
   });
 
-  it("renders the color theme dropdown, defaults to Omnigent, and applies a palette on change", () => {
+  it("renders the color theme dropdown, defaults to Ekai, and applies a palette on change", () => {
     localStorage.clear();
     renderPage("/settings/appearance");
 
     const select = screen.getByTestId("color-theme-select") as HTMLSelectElement;
     // Nothing stored → the default (Omnigent) palette is selected and no
     // data-theme override is applied to the document.
-    expect(select.value).toBe("omni");
+    expect(select.value).toBe("ekai");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
 
     // Choosing a palette applies it live to <html> and persists it.
@@ -1098,7 +1098,7 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:code-font-weight")).toBeNull();
 
     // Color theme is back to Omnigent.
-    expect((screen.getByTestId("color-theme-select") as HTMLSelectElement).value).toBe("omni");
+    expect((screen.getByTestId("color-theme-select") as HTMLSelectElement).value).toBe("ekai");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
 
     // Terminal theme, transcript view, workspace defaults, and harness visibility are restored.

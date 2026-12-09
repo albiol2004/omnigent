@@ -2563,7 +2563,7 @@ async def test_codex_shell_requires_authorization_for_each_delivery(
                     await asyncio.wait_for(adapter.run_turn(request, turn_ctx), timeout=3)
                 assert raised.value.code == "codex_shell_authorization_required"
                 assert raised.value.undelivered is True
-                assert "Update the Omnigent server and runner" in (raised.value.remediation or "")
+                assert "Update the Ekai server and runner" in (raised.value.remediation or "")
                 assert adapter._executor is executor
                 assert adapter._abandoned_executor_cleanup is None
         assert native_shell_command_is_authorized(command)
@@ -3535,7 +3535,7 @@ async def test_ask_question_handler_denies_without_an_active_turn() -> None:
     out = await adapter._stable_ask_question_handler(
         {"questions": [{"question": "Q", "options": ["a", "b"]}]}
     )
-    assert out == "AskUserQuestion is unavailable outside an active Omnigent turn."
+    assert out == "AskUserQuestion is unavailable outside an active Ekai turn."
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,7 @@
 
 import type { ReactNode } from "react";
 import { ArrowRight, Check, XIcon } from "lucide-react";
-import omnigentLogo from "@/assets/omnigent-starfish-icon.png";
+import omnigentLogo from "@/assets/ekai-mark.svg";
 import BlobGraphic from "@/components/onboarding/BlobGraphic";
 import {
   BRAND_HARNESSES,

@@ -2042,7 +2042,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     const note = screen.getByTestId("task-trigger-attribution-note");
     expect(note).toHaveTextContent("Link-back posts to Jira with your account.");
     expect(note).toHaveTextContent(
-      'Anything posted with your account ends with "Sent with Omnigent".',
+      'Anything posted with your account ends with "Sent with Ekai".',
     );
     // Runs can only search where the agent has the service's tools.
     expect(screen.getByTestId("task-trigger-tools-note")).toHaveTextContent(
@@ -2050,7 +2050,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
     pick("task-trigger-then", "task-trigger-then-none");
     expect(note).not.toHaveTextContent("Link-back posts");
-    expect(note).toHaveTextContent("Sent with Omnigent");
+    expect(note).toHaveTextContent("Sent with Ekai");
   });
 
   it("keeps submit disabled until the scope, every condition and the instructions are filled", () => {
@@ -2112,7 +2112,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
     expect(prompt).toContain('placement "same_host"');
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://host.example.com/embed#/c/CONVERSATION_ID?o=42" on each ticket',
+      'Comment "Ekai session: https://host.example.com/embed#/c/CONVERSATION_ID?o=42" on each ticket',
     );
     expect(prompt).toContain("Instructions for each session:\nTriage it.\n");
   });
@@ -2162,7 +2162,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain(
       'Watch: new Slack messages in #eng-support whose text contains "error"',
     );
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
   });
 
   it("hands the rendered prompt to the plain Prompt field on Edit as prompt", () => {

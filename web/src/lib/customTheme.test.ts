@@ -136,14 +136,14 @@ describe("customTheme", () => {
     }
   });
 
-  it("keeps Omnigent's selection tint after contrast changes", () => {
+  it("keeps Ekai's selection tint after contrast changes", () => {
     const theme = createCustomThemeFromPalette(PALETTES[0]);
     const variants = deriveCustomTheme({ ...theme, contrast: 53 });
 
-    expect(variants.light.selectionBackground).toBe("rgba(223, 60, 133, 0.1)");
-    expect(variants.light.selectionForeground).toBe("#651249");
-    expect(variants.dark.selectionBackground).toBe("rgba(223, 60, 133, 0.15)");
-    expect(variants.dark.selectionForeground).toBe("#f9a8d4");
+    expect(variants.light.selectionBackground).toBe("rgba(230, 57, 70, 0.1)");
+    expect(variants.light.selectionForeground).toBe("#7f1d1d");
+    expect(variants.dark.selectionBackground).toBe("rgba(230, 57, 70, 0.18)");
+    expect(variants.dark.selectionForeground).toBe("#fecaca");
   });
 
   it("tints the text selection with a custom accent, like the sidebar's active row", () => {
@@ -151,12 +151,12 @@ describe("customTheme", () => {
     const variants = deriveCustomTheme({ ...theme, accent: "#2563eb", darkAccent: "#f59e0b" });
 
     expect(variants.light.selectionBackground).toBe("rgba(37, 99, 235, 0.1)");
-    expect(variants.dark.selectionBackground).toBe("rgba(245, 158, 11, 0.15)");
+    expect(variants.dark.selectionBackground).toBe("rgba(245, 158, 11, 0.18)");
     expect(variants.light.selectionForeground).toBe(variants.light.foreground);
     expect(variants.dark.selectionForeground).toBe(variants.dark.foreground);
   });
 
-  it("keeps Omnigent's selected-session colors after contrast changes", () => {
+  it("keeps Ekai's selected-session colors after contrast changes", () => {
     const theme = createCustomThemeFromPalette(PALETTES[0]);
     const variants = deriveCustomTheme({ ...theme, contrast: 53 });
 
@@ -189,7 +189,7 @@ describe("customTheme", () => {
   });
 
   it("shows explicitly customized accents in the preview", () => {
-    const palette = PALETTES.find((candidate) => candidate.id === "omni")!;
+    const palette = PALETTES.find((candidate) => candidate.id === "ekai")!;
     const theme = createCustomThemeFromPalette(palette);
     const swatches = customThemeSwatches({
       ...theme,
@@ -203,7 +203,7 @@ describe("customTheme", () => {
 
   it("derives readable light and dark variants from the same configuration", () => {
     const variants = deriveCustomTheme({
-      basePalette: "omni",
+      basePalette: "ekai",
       accent: "#2563eb",
       darkAccent: "#2563eb",
       tint: "#dbeafe",
@@ -279,7 +279,7 @@ describe("customTheme", () => {
 
   it("applies both mode variants as document-level custom properties", () => {
     applyCustomTheme({
-      basePalette: "omni",
+      basePalette: "ekai",
       accent: "#2563eb",
       darkAccent: "#2563eb",
       tint: "#dbeafe",
@@ -305,7 +305,7 @@ describe("customTheme", () => {
     setEmbedScopeRoot(scope);
     setEmbedRoot(inner);
     applyCustomTheme({
-      basePalette: "omni",
+      basePalette: "ekai",
       accent: "#2563eb",
       darkAccent: "#2563eb",
       tint: "#dbeafe",

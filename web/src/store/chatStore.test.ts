@@ -6570,7 +6570,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(errorCards()).toEqual([]);
   });
 
-  it("marks the draft server-refused when the POST is answered with an Omnigent error", async () => {
+  it("marks the draft server-refused when the POST is answered with an Ekai error", async () => {
     useChatStore.setState({
       conversationId: "conv_existing",
       abortController: new AbortController(),

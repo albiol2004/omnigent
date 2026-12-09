@@ -2552,7 +2552,7 @@ async def _resolve_native_delivery(
         meta = data.get("_meta")
         if not isinstance(meta, dict) or not meta.get("native_delivery_attempt"):
             raise OmnigentError(
-                "This client cannot retry delivery. Update Omnigent or answer in the terminal.",
+                "This client cannot retry delivery. Update Ekai or answer in the terminal.",
                 code=ErrorCode.INVALID_INPUT,
             )
         if meta.get("native_delivery_attempt") != delivery.get("attempt") or data.get(

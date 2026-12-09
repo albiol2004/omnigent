@@ -345,7 +345,7 @@ export function ServerSelectStep({
                     {check === "checking"
                       ? "Checking…"
                       : check === "ok"
-                        ? "Omnigent server"
+                        ? "Ekai server"
                         : check === "reachable"
                           ? "Reachable"
                           : isLocalInstall(url)
@@ -438,7 +438,7 @@ export function ServerSelectStep({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") addServer();
                 }}
-                placeholder="Enter Omnigent server URL"
+                placeholder="Enter Ekai server URL"
                 className="border-0 px-0 shadow-none focus-visible:ring-0"
                 aria-label="Server URL"
               />

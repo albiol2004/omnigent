@@ -76,7 +76,7 @@ afterEach(() => {
 describe("themePalette", () => {
   it("returns the default palette when nothing is stored", () => {
     expect(readThemePalette()).toBe(DEFAULT_PALETTE);
-    expect(DEFAULT_PALETTE).toBe("omni");
+    expect(DEFAULT_PALETTE).toBe("ekai");
   });
 
   it("round-trips a valid palette", () => {
@@ -113,7 +113,7 @@ describe("themePalette", () => {
 
   it("guards known vs unknown palette ids", () => {
     expect(isThemePalette("github")).toBe(true);
-    expect(isThemePalette("omni")).toBe(true);
+    expect(isThemePalette("ekai")).toBe(true);
     expect(isThemePalette("nord")).toBe(true);
     expect(isThemePalette("solarized")).toBe(true);
     expect(isThemePalette("nope")).toBe(false);
@@ -183,19 +183,19 @@ describe("themePalette", () => {
     for (const palette of PALETTES) {
       expect(palette.tokens.dark.shellBackground, palette.label).toBe("var(--background)");
     }
-    expect(PALETTES[0].tokens.dark.background).toBe("#0e0b19");
-    expect(PALETTES[0].tokens.dark.sidebar).toBe("#0e0b19");
+    expect(PALETTES[0].tokens.dark.background).toBe("#0a0a0a");
+    expect(PALETTES[0].tokens.dark.sidebar).toBe("#0a0a0a");
   });
 
-  it("uses white as the base for Omnigent dark form controls", () => {
-    const omni = PALETTES.find((palette) => palette.id === "omni")!;
-    expect(omni.tokens.dark.input).toBe("rgb(255 255 255 / 15%)");
+  it("uses white as the base for Ekai dark form controls", () => {
+    const omni = PALETTES.find((palette) => palette.id === "ekai")!;
+    expect(omni.tokens.dark.input).toBe("rgb(255 255 255 / 14%)");
   });
 
-  it("uses the Omnigent brand pink as the primary accent in both modes", () => {
-    const omni = PALETTES.find((palette) => palette.id === "omni")!;
-    expect(omni.tokens.light.primary).toBe("#df3c85");
-    expect(omni.tokens.dark.primary).toBe("#df3c85");
+  it("uses the Ekai brand red as the primary accent in both modes", () => {
+    const omni = PALETTES.find((palette) => palette.id === "ekai")!;
+    expect(omni.tokens.light.primary).toBe("#E63946");
+    expect(omni.tokens.dark.primary).toBe("#E63946");
   });
 
   it.each(PALETTES)("keeps $label links readable on page and table surfaces", (palette) => {

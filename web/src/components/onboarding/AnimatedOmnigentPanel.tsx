@@ -10,7 +10,7 @@
 
 import type { CSSProperties, ReactNode } from "react";
 import BlobGraphic from "./BlobGraphic";
-import omnigentLogo from "@/assets/omnigent-starfish-icon.png";
+import omnigentLogo from "@/assets/ekai-mark.svg";
 import "./AnimatedOmnigentPanel.css";
 
 // Fixed card width + logo size — the flow only varies height/panelHeight per
@@ -54,7 +54,7 @@ export function AnimatedOmnigentPanel({
     <section
       className={`omnigent-card${autoHeight ? " omnigent-card--auto" : ""}`}
       style={{ width: CARD_WIDTH, ...(autoHeight ? {} : { height }) }}
-      aria-label="Omnigent onboarding"
+      aria-label="Ekai onboarding"
     >
       <div className="omnigent-animated-panel" style={{ height: panelHeight, ...maskStyle }}>
         <BlobGraphic />
@@ -64,7 +64,7 @@ export function AnimatedOmnigentPanel({
         ) : (
           <img
             src={omnigentLogo}
-            alt="Omnigent"
+            alt="Ekai"
             className={`omnigent-panel-logo${centeredLogo ? " omnigent-panel-logo--centered" : ""}`}
             style={{ width: LOGO_SIZE, height: LOGO_SIZE }}
           />

@@ -77,12 +77,12 @@ _USER_PROMPT_SUBMIT = "UserPromptSubmit"
 # body). Mirrors the runner-side fail-closed default in
 # ``omnigent.runner.policy_proxy._evaluate_policy_via_omnigent``.
 _EVAL_UNAVAILABLE_REASON = (
-    "Omnigent policy evaluation unavailable (could not reach or authenticate to the "
-    "Omnigent server); failing closed for this tool call."
+    "Ekai policy evaluation unavailable (could not reach or authenticate to the "
+    "Ekai server); failing closed for this tool call."
 )
 _EVAL_UNAVAILABLE_REQUEST_REASON = (
-    "Omnigent policy evaluation unavailable (could not reach or authenticate to the "
-    "Omnigent server); failing closed for this request."
+    "Ekai policy evaluation unavailable (could not reach or authenticate to the "
+    "Ekai server); failing closed for this request."
 )
 
 
@@ -548,8 +548,8 @@ def fail_closed_hook_output(
 
 
 _EVAL_UNAVAILABLE_ASK_REASON = (
-    "Omnigent policy evaluation unavailable (could not reach or authenticate to the "
-    "Omnigent server); please approve or deny this tool call manually."
+    "Ekai policy evaluation unavailable (could not reach or authenticate to the "
+    "Ekai server); please approve or deny this tool call manually."
 )
 
 

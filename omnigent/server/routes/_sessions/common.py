@@ -487,7 +487,7 @@ _BROWSER_ACTION_NO_RENDERER_RESULT: dict[str, Any] = {"error": "no browser rende
 
 
 _BROWSER_ACTION_TIMEOUT_RESULT: dict[str, Any] = {
-    "error": "browser action timed out — is the session open in the Omnigent desktop app?"
+    "error": "browser action timed out — is the session open in the Ekai desktop app?"
 }
 
 

@@ -9,7 +9,7 @@ describe("toolViewFor", () => {
     expect(toolViewFor("manage_todo_list", views)).toBe(plan);
   });
 
-  it("resolves Omnigent's MCP-prefixed tools to their bare name", () => {
+  it("resolves Ekai's MCP-prefixed tools to their bare name", () => {
     expect(toolViewFor("mcp__omnigent__manage_todo_list", views)).toBe(plan);
   });
 

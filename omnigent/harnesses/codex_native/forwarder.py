@@ -3127,7 +3127,7 @@ async def _watch_unsubscribed_turn(
         session_id=session_id,
         bridge_dir=bridge_dir,
         turn_id=turn_id,
-        error_message=f"Omnigent lost track of this Codex turn: could not subscribe ({error})",
+        error_message=f"Ekai lost track of this Codex turn: could not subscribe ({error})",
         forwarder_state=forwarder_state,
     )
 
@@ -7365,7 +7365,7 @@ def _codex_tool_call_from_item(item: _JsonObject) -> _CodexToolCall | None:
 # access" preset's ``danger-full-access`` (or a config ``sandbox_mode``) does.
 _CODEX_SANDBOX_NAMESPACE_ERROR_MARKER = "No permissions to create new namespace"
 _CODEX_SANDBOX_BYPASS_GUIDANCE = (
-    "Omnigent: Codex's command sandbox could not start because this container "
+    "Ekai: Codex's command sandbox could not start because this container "
     "disallows unprivileged user namespaces, so the command did not run. To run "
     'shell commands here, start a new Codex session with the "Full access" '
     "approval preset (New chat → permissions dropdown), or set "

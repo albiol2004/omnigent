@@ -143,9 +143,9 @@ def main() -> None:
     if action == "POLICY_ACTION_DENY":
         out: dict[str, str] = {"decision": "block"}
         if reason:
-            out["reason"] = f"Tool '{tool_name}' denied by Omnigent policy: {reason}"
+            out["reason"] = f"Tool '{tool_name}' denied by Ekai policy: {reason}"
         else:
-            out["reason"] = f"Tool '{tool_name}' denied by Omnigent policy"
+            out["reason"] = f"Tool '{tool_name}' denied by Ekai policy"
         json.dump(out, sys.stdout)
     elif action == "POLICY_ACTION_ASK":
         # The server resolves ASK by parking the HTTP request until the

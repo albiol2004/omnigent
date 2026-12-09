@@ -164,7 +164,7 @@ class CodexTransportArgsError(OmnigentError, ValueError):
         super().__init__(
             f"terminal_launch_args may not contain the runner-owned Codex transport "
             f"token {token!r}. Start a new Codex session without that argument; "
-            "Omnigent starts the app-server and attaches the terminal automatically.",
+            "Ekai starts the app-server and attaches the terminal automatically.",
             code=ErrorCode.HARNESS_NOT_CONFIGURED,
         )
 

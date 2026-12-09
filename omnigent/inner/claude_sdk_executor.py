@@ -2530,7 +2530,7 @@ class ClaudeSDKExecutor(Executor):
             if handler is None or not isinstance(payload, dict):
                 # Defensive / can't-happen (exposure is gated on the handler):
                 # deny deterministically rather than fall through to consent.
-                return _deny("AskUserQuestion unavailable via Omnigent")
+                return _deny("AskUserQuestion unavailable via Ekai")
             tool_input = payload.get("tool_input") or {}
             # A raised hook reaches the CLI as "no opinion" and falls back to
             # native handling; deny instead. Cancellation still propagates.
@@ -2541,12 +2541,12 @@ class ClaudeSDKExecutor(Executor):
                 if getattr(policy_result, "behavior", None) == "deny":
                     return _deny(
                         getattr(policy_result, "message", "")
-                        or "Denied by Omnigent TOOL_CALL policy"
+                        or "Denied by Ekai TOOL_CALL policy"
                     )
                 updated_input = await handler(tool_input)
             except Exception:
                 logger.exception("AskUserQuestion hook failed; denying the call")
-                return _deny("AskUserQuestion failed in Omnigent; ask in plain text instead.")
+                return _deny("AskUserQuestion failed in Ekai; ask in plain text instead.")
             if isinstance(updated_input, str):
                 return _deny(updated_input)
             return {
@@ -2614,7 +2614,7 @@ class ClaudeSDKExecutor(Executor):
         allowed = await self._elicitation_handler(tool_name, tool_input)
         if allowed:
             return PermissionResultAllow()
-        return PermissionResultDeny(message="Denied via Omnigent elicitation")
+        return PermissionResultDeny(message="Denied via Ekai elicitation")
 
     async def _evaluate_tool_call_policy(
         self,
@@ -2687,7 +2687,7 @@ class ClaudeSDKExecutor(Executor):
         if _action == "POLICY_ACTION_ASK":
             from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
-            reason = _verdict.reason or "Approval required by Omnigent TOOL_CALL policy"
+            reason = _verdict.reason or "Approval required by Ekai TOOL_CALL policy"
             if self._elicitation_handler is None:
                 logger.warning(
                     "TOOL_CALL policy ASK had no elicitation handler; denying tool=%s reason=%s",
@@ -2702,12 +2702,12 @@ class ClaudeSDKExecutor(Executor):
         if _action == "POLICY_ACTION_DENY":
             from claude_agent_sdk import PermissionResultDeny
 
-            reason = _verdict.reason or "Denied by Omnigent TOOL_CALL policy"
+            reason = _verdict.reason or "Denied by Ekai TOOL_CALL policy"
             logger.info("TOOL_CALL policy denied tool=%s reason=%s", tool_name, reason)
             return PermissionResultDeny(message=reason)
         from claude_agent_sdk import PermissionResultDeny
 
-        reason = f"Unexpected Omnigent TOOL_CALL policy verdict: {_action!r}"
+        reason = f"Unexpected Ekai TOOL_CALL policy verdict: {_action!r}"
         logger.warning("TOOL_CALL policy failed closed tool=%s reason=%s", tool_name, reason)
         return PermissionResultDeny(message=reason)
 

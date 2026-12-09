@@ -1,0 +1,94 @@
+/* Ekai overrides (from the OpenDesign ekai/tokens/ekai-overrides.css, palette vars omitted: they come from themePalettes.generated.css). Loaded after index.css. */
+/* Inter: the ekona.ai face (variable 100-900, latin subset, OFL). */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: block;
+  src: url("./assets/fonts/inter-latin-var.woff2") format("woff2");
+}
+
+:root {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-heading: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --ui-font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Geist Mono Variable", ui-monospace, monospace;
+  /* ekona.ai: --radius .5rem, cards and pills go rounder. */
+  --radius: 0.5rem;
+  /* ekona.ai shadows are neutral, never warm: 0 4px 16px rgba(0,0,0,.06), 0 1px 4px rgba(0,0,0,.04). */
+  --ui-shadow-warm-rgb: 0 0 0;
+  --shadow-card: 0 4px 16px rgb(0 0 0 / 0.06), 0 1px 4px rgb(0 0 0 / 0.04);
+  --shadow-composer: 0 4px 16px rgb(0 0 0 / 0.06), 0 1px 4px rgb(0 0 0 / 0.04);
+  --shadow-composer-focus: 0 6px 24px rgb(0 0 0 / 0.08), 0 0 0 1px rgb(230 57 70 / 0.35);
+  /* Pink utilities used for brand accents -> ekona red. */
+  --color-pink-300: #f7a1a8;
+  --color-pink-400: #f2727c;
+  --color-pink-500: #e63946;
+  --color-pink-600: #c1121f;
+  --primary-cta: #171717;
+  --primary-cta-foreground: #ffffff;
+}
+html.dark {
+  --primary-cta: #fafafa;
+  --primary-cta-foreground: #0a0a0a;
+}
+
+html body {
+  font-family: var(--ui-font-family);
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--selection-background); color: var(--selection-foreground); }
+
+/* ---- Logo ---- */
+img[data-testid="sidebar-wordmark"] { height: 17px; transform: translateY(1px); }
+.omnigent-panel-logo { border-radius: 14px; }
+
+/* ---- Hero polish ---- */
+/* Headings: ekona.ai sets display type light with open tracking. */
+h1[class], h1, .text-3xl { font-weight: 300; letter-spacing: -0.025em; }
+/* Ekai mark on dark surfaces: lift the tile off the canvas. */
+html.dark svg[aria-label="Ekai"] > rect { fill: #1c1c1c; stroke: #333; stroke-width: 8; }
+/* Working indicator (was the starfish): pulse the red dot. */
+svg.otto-working .ekai-mark-dot { animation: ekai-pulse 1.2s ease-in-out infinite; }
+@keyframes ekai-pulse { 50% { opacity: 0.35; } }
+h2 { letter-spacing: -0.005em; }
+
+/* Primary actions: solid ekona red, slightly rounder. */
+[data-slot="button"].bg-primary,
+button.bg-primary { box-shadow: 0 1px 2px rgb(230 57 70 / 0.25); }
+
+/* Composer: neutral card, red focus ring. */
+[data-testid*="composer"] textarea::placeholder,
+textarea::placeholder { color: var(--muted-foreground); }
+
+/* Active sidebar row: red hairline marker, like the ekona.ai nav underline. */
+.conversations-sidebar [aria-current="page"],
+.conversations-sidebar [data-active="true"] {
+  box-shadow: inset 2px 0 0 var(--primary);
+}
+
+/* Approval card: red edge so pending approvals read at a glance. */
+[data-testid*="approval"] { border-color: rgb(230 57 70 / 0.45); }
+
+/* Tool call blocks and code: mono face. */
+code, pre, kbd, .font-mono { font-family: var(--font-mono); }
+
+/* Onboarding band: ekona.ai hero look (neutral-950 field, faint grid, red glow)
+   instead of the pastel blob. Decorative only: drawn as an overlay under the logo. */
+.omnigent-animated-panel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(60% 70% at 50% 58%, rgb(230 57 70 / 0.28), transparent 70%),
+    linear-gradient(rgb(255 255 255 / 0.035) 1px, transparent 1px) 0 0 / 24px 24px,
+    linear-gradient(90deg, rgb(255 255 255 / 0.035) 1px, transparent 1px) 0 0 / 24px 24px,
+    #0a0a0a;
+}
+.omnigent-panel-band-content { color: #fafafa; }
+.omnigent-card { border-radius: 16px; }
+.omnigent-animated-panel svg[aria-label="Ekai"] > rect,
+.omnigent-panel-logo { filter: drop-shadow(0 8px 24px rgb(230 57 70 / 0.35)); }

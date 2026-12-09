@@ -16060,7 +16060,7 @@ async def test_lifecycle_hooks_record_through_the_relay_without_starting_python(
         "PreCompact",
     ]
     assert json.loads(outputs["SessionStart"]) == {
-        "systemMessage": "Open this session in Omnigent: "
+        "systemMessage": "Open this session in Ekai: "
         + conversation_url("http://127.0.0.1:9", "conv_hook_eval")
     }
     assert outputs["UserPromptSubmit"] == outputs["PreCompact"] == ""

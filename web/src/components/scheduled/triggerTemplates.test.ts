@@ -189,7 +189,7 @@ describe("renderTriggerPrompt", () => {
 
     // Only creation fires: an older ticket that's edited or starts matching later doesn't.
     expect(prompt).toContain(
-      "starts one Omnigent session for each newly created ticket that matches.",
+      "starts one Ekai session for each newly created ticket that matches.",
     );
     expect(prompt).toContain(`Watch: new Jira tickets matching this JQL:\n${JQL}`);
     expect(prompt).not.toMatch(/\bupdated\b/);
@@ -205,7 +205,7 @@ describe("renderTriggerPrompt", () => {
       "These sessions share your workspace, so the message also tells the session to make its own git worktree before changing any files.",
     );
     expect(prompt).toContain(
-      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each ticket',
+      'Comment "Ekai session: https://omni.example.com/c/CONVERSATION_ID" on each ticket',
     );
     expect(prompt).toContain(
       "Replace CONVERSATION_ID with the conversation_id that sys_session_create returned",
@@ -233,11 +233,11 @@ describe("renderTriggerPrompt", () => {
 
     // Link-backs and worker posts go out under the owner's account, so both are signed.
     expect(prompt).toContain(
-      'on each ticket you started a session for. End each one with a line "Sent with Omnigent", since it posts with the owner\'s account.',
+      'on each ticket you started a session for. End each one with a line "Sent with Ekai", since it posts with the owner\'s account.',
     );
     expect(
       prompt.endsWith(
-        'Investigate the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Omnigent", since it posts with the owner\'s account.',
+        'Investigate the ticket.\nAnything you post for this, such as a comment, reply, message, issue or pull request, ends with a line "Sent with Ekai", since it posts with the owner\'s account.',
       ),
     ).toBe(true);
     expect(prompt).toContain(
@@ -255,7 +255,7 @@ describe("renderTriggerPrompt", () => {
     // Workers still sign their posts when the manager doesn't post a link.
     const noLink = renderTriggerPrompt("jira", fields({ linkBack: false }), CTX);
     expect(noLink).not.toContain("End each one with a line");
-    expect(noLink).toContain('ends with a line "Sent with Omnigent"');
+    expect(noLink).toContain('ends with a line "Sent with Ekai"');
   });
 
   it("walks newly created matches oldest first and only checkpoints what it fully read", () => {
@@ -360,7 +360,7 @@ describe("renderTriggerPrompt", () => {
   it("numbers the steps without a link-back step when it is off", () => {
     const prompt = renderTriggerPrompt("jira", fields({ linkBack: false }), CTX);
 
-    expect(prompt).not.toContain("Omnigent session:");
+    expect(prompt).not.toContain("Ekai session:");
     expect(prompt).not.toContain("Link-back pending:");
     expect(prompt).toContain(
       "\n6. Reply with the title and session ID of each session you started,",
@@ -434,7 +434,7 @@ describe("renderTriggerPrompt", () => {
     );
     expect(prompt).toContain("Watch: new GitHub issues matching: repo:acme/app is:issue label:bug");
     expect(prompt).toContain(
-      "starts one Omnigent session for each newly created issue that matches.",
+      "starts one Ekai session for each newly created issue that matches.",
     );
     expect(prompt).toContain(
       "search for: repo:acme/app is:issue label:bug created:>=<that time>, oldest first, through every page (for example gh api -X GET search/issues -f q='repo:acme/app is:issue label:bug created:>=<that time>' -f sort=created -f order=asc -f per_page=100 --paginate).",

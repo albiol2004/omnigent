@@ -236,9 +236,9 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
 # A tmux kill run inside the pane acts on Omnigent's private server via $TMUX;
 # ``killall tmux`` run anywhere on the host stops that server too.
 TERMINAL_CLOSED_OUTSIDE_OMNIGENT = FailureDiagnosis(
-    title="Claude Code's terminal was closed outside Omnigent",
+    title="Claude Code's terminal was closed outside Ekai",
     cause=(
-        "Claude Code's tmux session, or the tmux server running it, was ended and Omnigent "
+        "Claude Code's tmux session, or the tmux server running it, was ended and Ekai "
         "did not end it. A tmux command such as `tmux kill-session`, `tmux kill-server` or "
         "`killall tmux`, or another tool on the host, closes it this way."
     ),

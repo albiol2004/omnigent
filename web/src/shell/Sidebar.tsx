@@ -115,7 +115,8 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { SidebarHeaderActions, SidebarSettingsButton } from "./SidebarHeaderActions";
-import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
+import omnigentWordmark from "@/assets/ekai-wordmark.svg";
+import ekaiWordmarkDark from "@/assets/ekai-wordmark-dark.svg";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -1159,12 +1160,20 @@ function SidebarImpl({
                     {branding.app_name}
                   </span>
                 ) : (
-                  <img
-                    src={omnigentWordmark}
-                    alt="Omnigent"
-                    data-testid="sidebar-wordmark"
-                    className="h-[15px] w-auto shrink-0 translate-y-px dark:invert"
-                  />
+                  <>
+                    <img
+                      src={omnigentWordmark}
+                      alt="Ekai"
+                      data-testid="sidebar-wordmark"
+                      className="h-[17px] w-auto shrink-0 translate-y-px dark:hidden"
+                    />
+                    <img
+                      src={ekaiWordmarkDark}
+                      alt="Ekai"
+                      data-testid="sidebar-wordmark-dark"
+                      className="hidden h-[17px] w-auto shrink-0 translate-y-px dark:block"
+                    />
+                  </>
                 )}
               </Link>
               {/* On the macOS shell this copy is hidden and an identical cluster
@@ -4248,7 +4257,7 @@ function ConversationMenuItems({
                 reason when both apply. */}
             <TooltipContent side="left">
               {sharingOff
-                ? "Sharing has been disabled for this Omnigent server."
+                ? "Sharing has been disabled for this Ekai server."
                 : "Only the session owner can share this session"}
             </TooltipContent>
           </Tooltip>

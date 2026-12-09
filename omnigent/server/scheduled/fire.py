@@ -333,7 +333,7 @@ class _NewRunRecorder:
 # the sent message carries it: the task keeps the prompt its owner wrote, so the
 # automation pages never show it.
 UNATTENDED_RUN_NOTE = (
-    "Note: an Omnigent automation sent this message, and no one is watching this run. "
+    "Note: an Ekai automation sent this message, and no one is watching this run. "
     "No one can answer questions, approve requests or give input, so work toward the "
     "goal above on your own. Don't ask questions, wait for confirmation or stop to "
     "request permission. When something is unclear, make a reasonable choice and keep "

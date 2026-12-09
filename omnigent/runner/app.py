@@ -1930,7 +1930,7 @@ def create_runner_app(
                 [
                     "",
                     "Last captured terminal output: unavailable. The process exited before "
-                    "Omnigent captured a pane snapshot.",
+                    "Ekai captured a pane snapshot.",
                 ]
             )
         return "\n".join(parts)
@@ -1949,7 +1949,7 @@ def create_runner_app(
         terminal = _TERMINAL_DISPLAY_NAMES.get(event.terminal_name, event.terminal_name)
         message = (
             f"{terminal} terminal did not become ready before the message delivery timed "
-            "out, so Omnigent closed it and the message was not delivered. Relaunch the "
+            "out, so Ekai closed it and the message was not delivered. Relaunch the "
             "terminal to continue this conversation."
         )
         if event.last_output:

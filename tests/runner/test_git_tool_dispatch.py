@@ -294,3 +294,66 @@ def test_switch_to_main_is_refused(worktree):
     _, ws = worktree
     with pytest.raises(ValueError, match="protected"):
         run_git_tool(ws, {"action": "switch", "name": "main"})
+
+
+def test_gitlink_race_does_not_poison_later_commits(worktree, monkeypatch):
+    """A repository appearing after the scan must not leave a staged gitlink."""
+    _, ws = worktree
+    nested = ws.parent / "nested"
+    nested.mkdir()
+    git(nested, "init")
+    git(nested, "config", "user.name", "Test")
+    git(nested, "config", "user.email", "test@example.com")
+    git(nested, "commit", "--allow-empty", "-m", "initial")
+    original_run = subprocess.run
+
+    def race_run(command, **kwargs):
+        result = original_run(command, **kwargs)
+        if "--others" in command:
+            nested.rename(ws / "nested")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", race_run)
+    with pytest.raises(ValueError, match="gitlinks"):
+        run_git_tool(ws, {"action": "commit", "message": "change", "all": True})
+    assert "160000 " not in git(ws, "ls-files", "--stage")
+    monkeypatch.setattr(subprocess, "run", original_run)
+    (ws / "nested").rename(nested)
+    (ws / "file").write_text("changed")
+    run_git_tool(ws, {"action": "commit", "message": "change", "all": True})
+    assert git(ws, "log", "-1", "--format=%s") == "change"
+
+
+def test_git_timeout_is_reported_as_clear_error(worktree, monkeypatch):
+    """A hung Git process must produce a bounded, understandable failure."""
+    _, ws = worktree
+
+    def timeout(command, **kwargs):
+        assert kwargs["timeout"] == 0.001
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(ValueError, match=r"^git timed out$"):
+        run_git_tool(ws, {"action": "branch_create", "name": "second"}, timeout=0.001)
+
+
+def test_workspace_scan_cap_stops_large_walk(worktree):
+    """A large workspace cannot make the embedded repository scan unbounded."""
+    _, ws = worktree
+    (ws / "extra").write_text("content")
+    (ws / "another").write_text("content")
+    with pytest.raises(ValueError, match="workspace scan limit"):
+        run_git_tool(ws, {"action": "commit", "message": "change", "all": True}, scan_limit=1)
+
+
+def test_ignored_directory_does_not_exhaust_workspace_scan_cap(worktree):
+    """Ignored build artifacts cannot prevent a commit by exhausting the scan cap."""
+    _, ws = worktree
+    (ws / ".gitignore").write_text("target/\n")
+    target = ws / "target"
+    target.mkdir()
+    for number in range(50):
+        (target / str(number)).write_text("artifact")
+    (ws / "file").write_text("changed")
+    run_git_tool(ws, {"action": "commit", "message": "change", "all": True}, scan_limit=10)
+    assert git(ws, "log", "-1", "--format=%s") == "change"

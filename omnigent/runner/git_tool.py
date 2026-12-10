@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from omnigent.runner.git_worktree import _metadata, validate_linked_worktree
 
+DEFAULT_GIT_TIMEOUT = 120
+DEFAULT_SCAN_LIMIT = 200_000
 
-def run_git_tool(workspace: Path, args: dict[str, Any]) -> str:
+
+def run_git_tool(
+    workspace: Path,
+    args: dict[str, Any],
+    *,
+    timeout: float = DEFAULT_GIT_TIMEOUT,
+    scan_limit: int = DEFAULT_SCAN_LIMIT,
+) -> str:
     """Run an allowlisted Git operation after validating its worktree and inputs."""
     workspace, gitdir, _ = validate_linked_worktree(workspace)
     if set(args) - {"action", "message", "all", "paths", "name"}:
@@ -47,9 +55,16 @@ def run_git_tool(workspace: Path, args: dict[str, Any]) -> str:
         "-c",
         f"safe.directory={workspace}",
     ]
+
+    def git_subprocess(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(command, timeout=timeout, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("git timed out") from exc
+
     # Only identity values are imported from the user's trusted global config.
     for key in ("user.name", "user.email"):
-        result = subprocess.run(
+        result = git_subprocess(
             ["/usr/bin/git", "config", "--global", "--get", key],
             cwd="/",
             env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "GIT_CONFIG_NOSYSTEM": "1"},
@@ -62,7 +77,7 @@ def run_git_tool(workspace: Path, args: dict[str, Any]) -> str:
     base = ["/usr/bin/git", *options, f"--git-dir={gitdir}", f"--work-tree={workspace}"]
 
     def run(*command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
+        result = git_subprocess(
             [*base, *command], cwd=workspace, env=env, text=True, capture_output=True, check=False
         )
         if check and result.returncode:
@@ -129,14 +144,26 @@ def run_git_tool(workspace: Path, args: dict[str, Any]) -> str:
             )
         ):
             raise ValueError("invalid path")
-        for root, dirs, files in os.walk(workspace, followlinks=False):
-            if Path(root) != workspace and ".git" in dirs + files:
+        untracked = run(
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--",
+            *(paths if paths is not None else ["."]),
+        ).stdout.split("\0")
+        entries = [entry for entry in untracked if entry]
+        if len(entries) > scan_limit:
+            raise ValueError("workspace scan limit exceeded")
+        for entry in entries:
+            if entry.endswith("/") and (workspace / entry / ".git").exists():
                 raise ValueError("embedded repositories are not allowed")
-            dirs[:] = [d for d in dirs if d != ".git"]
         run("add", "--all", "--", *(paths if paths is not None else ["."]))
         if any(
             line.startswith("160000 ") for line in run("ls-files", "--stage").stdout.splitlines()
         ):
+            run("reset", "-q")
             raise ValueError("gitlinks are not allowed")
         return run("commit", "-m", message).stdout
     if action in {"continue", "abort"} and operation:

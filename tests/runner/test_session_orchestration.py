@@ -5,7 +5,10 @@ import errno
 import json
 import socket
 import struct
+import subprocess
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -24,6 +27,72 @@ from omnigent.tools.builtins.session_message import (
     SESSION_MESSAGE_MAX_CHARS,
 )
 from omnigent.util import http_retry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["linked", "inside", "unrelated", "omitted", "symlink", "relative", "no_creator"]
+)
+@pytest.mark.parametrize("placement", ["child", "same_host"])
+async def test_create_workspace_cannot_escape_creator_repository(case, placement):
+    """Explicit workspaces must be confined to the creator or its linked worktrees."""
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
+        root = Path(root)
+        repo = root / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+        git("init", "-b", "base")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        git("commit", "--allow-empty", "-m", "initial")
+        worktree = root / "worktree"
+        git("worktree", "add", "-b", "feature", str(worktree))
+        inside = repo / "inside"
+        inside.mkdir()
+        unrelated = root / "unrelated"
+        unrelated.mkdir()
+        link = root / "link"
+        link.symlink_to(inside, target_is_directory=True)
+        paths = {"linked": worktree, "inside": inside, "unrelated": unrelated, "symlink": link}
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(
+                    200, json={"workspace": None if case == "no_creator" else str(repo)}
+                )
+            return httpx.Response(201, json={"id": uuid4().hex, "agent_id": "worker"})
+
+        arguments = {"agent_id": "worker", "placement": placement}
+        if case != "omitted":
+            arguments["workspace"] = (
+                "relative"
+                if case == "relative"
+                else str(worktree if case == "no_creator" else paths[case])
+            )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://server"
+        ) as client:
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(arguments),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+        posts = [request for request in requests if request.method == "POST"]
+        if case in {"unrelated", "symlink", "relative", "no_creator"}:
+            assert "error" in result
+            assert posts == []
+        else:
+            assert "error" not in result, result
+            body = json.loads(posts[0].content)
+            assert body.get("workspace") == (str(paths[case]) if case != "omitted" else None)
 
 
 @pytest.mark.parametrize("spec", [AgentSpec(spec_version=1), None])
@@ -276,6 +345,59 @@ async def test_runner_disabled_message_never_contacts_server(monkeypatch):
         "error": "Messaging other sessions is disabled on this runner",
         "delivery": "refused",
     }
+
+
+@pytest.mark.asyncio
+async def test_managed_create_rejects_local_workspace_before_post():
+    """A local path cannot become a workspace in a new managed sandbox."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": "worker", "placement": "managed", "workspace": "/repo"}
+            ),
+            server_client=client,
+            conversation_id="manager",
+        )
+    assert "local workspace" in json.loads(output)["error"]
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_bundle_create_carries_validated_workspace(tmp_path):
+    """An uploaded agent must receive the same explicit workspace as an agent id."""
+    config = tmp_path / "helper.yaml"
+    config.write_text("name: helper\nprompt: help\n")
+    workspace = tmp_path / "child"
+    workspace.mkdir()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"workspace": str(tmp_path)})
+        return httpx.Response(201, json={"session_id": "child", "agent_id": "worker"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"config_path": "helper.yaml", "workspace": str(workspace)}),
+            server_client=client,
+            conversation_id="manager",
+            runner_workspace=tmp_path,
+        )
+    assert "error" not in json.loads(output), output
+    assert b'"workspace": ' + json.dumps(str(workspace)).encode() in requests[-1].content
 
 
 @pytest.mark.asyncio
@@ -1492,7 +1614,7 @@ async def test_explicit_host_create_preserves_worktree_and_project(
     [
         {"placement": "host"},
         {"placement": "same_host", "host_id": "host"},
-        {"workspace": "/repo"},
+        {"placement": "managed", "workspace": "/repo"},
         {"placement": "host", "host_id": "host", "workspace": "/repo", "git": {}},
     ],
 )

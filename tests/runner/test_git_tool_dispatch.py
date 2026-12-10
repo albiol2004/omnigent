@@ -124,6 +124,38 @@ def test_rebase_exec_in_todo_or_done_is_refused(worktree, metadata_name):
 
 
 @pytest.mark.asyncio
+async def test_dispatch_missing_workspace_explains_how_to_start_builder(worktree):
+    """A session without a workspace must explain how to select its worktree."""
+    import json
+
+    import httpx
+
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    _, ws = worktree
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})),
+        base_url="http://server",
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_git",
+            arguments=json.dumps(
+                {"action": "branch_create", "name": "second", "workspace": str(ws)}
+            ),
+            agent_spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(git=True)),
+            conversation_id="session",
+            server_client=client,
+            runner_workspace=ws,
+        )
+    error = json.loads(output)["error"]
+    assert "session has no workspace" in error
+    assert "sys_session_create(..., workspace=<worktree>)" in error
+    assert "omni-role run --workspace <worktree>" in error
+    assert git(ws, "branch", "--show-current") == "feature"
+
+
+@pytest.mark.asyncio
 async def test_dispatch_uses_only_session_record_workspace(worktree):
     """A tool argument cannot redirect a host commit to another repository."""
     import json
@@ -251,18 +283,19 @@ def test_gitlink_in_target_tree_blocks_switch(worktree):
     assert git(ws, "branch", "--show-current") == "feature"
 
 
-def test_temporary_common_directory_is_refused(tmp_path):
+def test_temporary_common_directory_is_refused():
     """Writable temporary metadata cannot be used to authorize host Git."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git(repo, "init", "-b", "base")
-    git(repo, "config", "user.name", "Test")
-    git(repo, "config", "user.email", "test@example.com")
-    git(repo, "commit", "--allow-empty", "-m", "initial")
-    ws = tmp_path / "workspace"
-    git(repo, "worktree", "add", "-b", "feature", str(ws))
-    with pytest.raises(ValueError, match="writable root"):
-        run_git_tool(ws, {"action": "branch_create", "name": "second"})
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        repo = Path(root) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-b", "base")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.com")
+        git(repo, "commit", "--allow-empty", "-m", "initial")
+        ws = Path(root) / "workspace"
+        git(repo, "worktree", "add", "-b", "feature", str(ws))
+        with pytest.raises(ValueError, match="writable root"):
+            run_git_tool(ws, {"action": "branch_create", "name": "second"})
 
 
 def test_promisor_configuration_cannot_launch_a_lazy_fetch(worktree):

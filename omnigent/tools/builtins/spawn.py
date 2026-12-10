@@ -1048,7 +1048,9 @@ class SysSessionCreateTool(Tool):
                         "workspace": {
                             "type": "string",
                             "description": (
-                                "Absolute path on the chosen host; required for placement='host'."
+                                "Absolute path on the chosen host; required for placement='host'. "
+                                "For child or same_host: a directory inside the caller's "
+                                "workspace or a linked worktree of its repository."
                             ),
                         },
                         "git": {

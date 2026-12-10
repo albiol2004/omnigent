@@ -1571,7 +1571,9 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
         assert created_row["user_id"] == "alice"
     created = store.get_conversation(created_id)
     expected_host = hosts[1] if move_before_recheck else hosts[0]
-    expected_workspace = "/moved" if move_before_recheck else "/original"
+    expected_workspace = (
+        ("/moved" if move_before_recheck else "/original") if policy_denied else "/requested"
+    )
     assert checks == 2
     assert created.parent_conversation_id is None
     assert created.labels[CREATED_BY_SESSION_LABEL_KEY] == manager["id"]

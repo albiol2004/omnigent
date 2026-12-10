@@ -3856,6 +3856,46 @@ async def _finalize_created_session(
     return json.dumps(handle)
 
 
+def _validate_child_workspace(candidate: object, creator_workspace: object) -> Path:
+    """Confine an explicit child workspace to the creator's repository."""
+    from omnigent.runner.git_worktree import validate_linked_worktree
+
+    if not isinstance(candidate, str) or not candidate or not Path(candidate).is_absolute():
+        raise ValueError("workspace must be an absolute existing symlink-free directory")
+    path = Path(candidate)
+    if path != path.resolve() or not path.is_dir():
+        raise ValueError("workspace must be an absolute existing symlink-free directory")
+    if not isinstance(creator_workspace, str) or not creator_workspace:
+        raise ValueError("creating session has no workspace")
+    creator = Path(creator_workspace).resolve()
+    if not creator.is_dir():
+        raise ValueError("creating session workspace does not exist")
+    if path.is_relative_to(creator):
+        return path
+    try:
+        _, _, target_common = validate_linked_worktree(path)
+        for directory in (creator, *creator.parents):
+            marker = directory / ".git"
+            if marker.is_dir() and not marker.is_symlink():
+                creator_common = marker.resolve()
+                break
+            if marker.is_file():
+                _, _, creator_common = validate_linked_worktree(directory)
+                break
+        else:
+            raise ValueError("creating session workspace is not in a git repository")
+        if target_common == creator_common:
+            return path
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "workspace must be inside the creating workspace or a linked worktree "
+            "of its repository"
+        ) from exc
+    raise ValueError(
+        "workspace must be inside the creating workspace or a linked worktree of its repository"
+    )
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -3931,9 +3971,10 @@ async def _execute_session_create(
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
     if placement != "child" and has_config_path:
         return json.dumps({"error": "Independent sessions require agent_id"})
-    explicit_placement = {
-        key: args[key] for key in ("host_id", "workspace", "git") if args.get(key) is not None
-    }
+    # ``workspace`` also binds a child or same-host session to a worktree of the
+    # caller's repository; ``host_id`` and ``git`` stay host-placement only.
+    placement_keys = ("host_id", "workspace", "git") if placement == "host" else ("host_id", "git")
+    explicit_placement = {key: args[key] for key in placement_keys if args.get(key) is not None}
     if explicit_placement and placement != "host":
         return json.dumps({"error": "host_id, workspace and git require placement='host'"})
     if placement == "host":
@@ -3957,6 +3998,20 @@ async def _execute_session_create(
     project_error = _project_argument_error(args, placement)
     if project_error is not None:
         return project_error
+    workspace = None
+    if placement != "host" and args.get("workspace") is not None:
+        if placement == "managed":
+            return json.dumps(
+                {"error": "A local workspace cannot be used with placement='managed'"}
+            )
+        try:
+            response = await server_client.get(_session_url(conversation_id), timeout=30.0)
+            response.raise_for_status()
+            workspace = str(
+                _validate_child_workspace(args["workspace"], response.json().get("workspace"))
+            )
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"error": f"invalid workspace: {exc}"})
     message = args.get("message")
     profile_fields = ("sandbox_provider", "sandbox_profile_id", "sandbox_profile_revision")
     selection = {key: args[key] for key in profile_fields if args.get(key) is not None}
@@ -4015,6 +4070,8 @@ async def _execute_session_create(
         return json.dumps({"error": f"invalid reasoning_effort: {exc}"})
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
+    if workspace is not None:
+        body["workspace"] = workspace
     headers: dict[str, str] = {}
     if placement != "child":
         from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -4499,6 +4556,8 @@ async def _upload_config_bundle(
         "parent_session_id": conversation_id,
         **_session_create_fields(args),
     }
+    if args.get("workspace") is not None:
+        metadata["workspace"] = args["workspace"]
     effort = metadata.get("reasoning_effort")
     if isinstance(effort, str):
         try:
@@ -9095,7 +9154,12 @@ async def execute_tool(
                     response.raise_for_status()
                     workspace = response.json().get("workspace")
                     if not isinstance(workspace, str) or not workspace:
-                        raise ValueError("session has no workspace")
+                        raise ValueError(
+                            "session has no workspace (or it is not a linked git worktree); "
+                            "start the builder with its worktree as workspace: "
+                            "sys_session_create(..., workspace=<worktree>) or "
+                            "omni-role run --workspace <worktree>"
+                        )
                     from omnigent.runner.git_tool import run_git_tool
 
                     result = await asyncio.to_thread(run_git_tool, Path(workspace), args)

@@ -2043,7 +2043,8 @@ def register_core_routes(
                     )
                 else:
                     destination_host = placement.host_id
-                    destination_workspace = placement.workspace
+                    # The runner validates an explicit workspace before asking.
+                    destination_workspace = body.workspace or placement.workspace
                 inherited_project = body.project_id
                 explicit_project = "project_id" in body.model_fields_set
                 try:

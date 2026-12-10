@@ -10,7 +10,7 @@ from omnigent.harness_aliases import (
     is_native_harness,
     native_terminal_name,
 )
-from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
+from omnigent.spec._omnigent_compat import OMNIGENT_HARNESS_ALIASES, OMNIGENT_HARNESSES
 
 
 @pytest.mark.parametrize(
@@ -28,7 +28,7 @@ from omnigent.spec._omnigent_compat import OMNIGENT_HARNESSES
         # Canonical cursor id passes through unchanged (no alias).
         ("cursor", "cursor"),
         # Antigravity SDK harness: user-facing spellings → canonical id.
-        ("agy", "antigravity"),
+        ("agy", "antigravity-native"),
         ("google-antigravity", "antigravity"),
         ("antigravity", "antigravity"),
         # Antigravity native harness aliases.
@@ -93,7 +93,7 @@ def test_harness_account_key(harness: str | None, expected: str | None) -> None:
         ("codex", False),
         ("kiro", False),
         ("antigravity", False),
-        ("agy", False),
+        ("agy", True),
         # The "claude" shorthand canonicalizes to claude-sdk (not native).
         ("claude", False),
         # cursor is a headless ACP harness, not a native CLI bridge.
@@ -131,6 +131,7 @@ def test_kiro_native_is_valid_omnigent_harness_but_plain_kiro_is_not() -> None:
         ("qwen-native", "qwen"),
         ("kimi-native", "kimi"),
         ("pi-native", "pi"),
+        ("agy", "antigravity"),
         ("antigravity-native", "antigravity"),
         ("native-antigravity", "antigravity"),
         ("agy-native", "antigravity"),
@@ -155,3 +156,24 @@ def test_native_terminal_name(harness: str | None, expected: str | None) -> None
     wrong pane or silently skip a harness.
     """
     assert native_terminal_name(harness) == expected
+
+
+def test_agy_aliases_are_allowed_in_agent_specs() -> None:
+    """Native agy spellings must not be rejected before alias resolution."""
+    assert {"agy", "agy-native", "native-agy"} <= OMNIGENT_HARNESS_ALIASES
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [("agy", "antigravity-native"), ("antigravity", "antigravity")],
+)
+def test_spec_agy_resolves_native_but_antigravity_keeps_sdk(tmp_path, harness, expected) -> None:
+    """An agy spec must dispatch to the CLI while the SDK retains its identity."""
+    from omnigent.spec import load
+
+    (tmp_path / "config.yaml").write_text(
+        f"spec_version: 1\nname: agent\nexecutor:\n  type: omnigent\n"
+        f"  config:\n    harness: {harness}\n"
+    )
+    spec = load(tmp_path)
+    assert canonicalize_harness(spec.executor.harness_kind) == expected

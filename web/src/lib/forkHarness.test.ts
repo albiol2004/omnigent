@@ -64,7 +64,7 @@ describe("isNativeHarness", () => {
     ["pi", false],
     // The in-process Antigravity SDK harness is likewise not native.
     ["antigravity", false],
-    ["agy", false],
+    ["agy", true],
     [null, false],
   ])("classifies %s as native=%s", (harness, expected) => {
     expect(isNativeHarness(harness as string | null)).toBe(expected);

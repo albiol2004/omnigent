@@ -214,7 +214,6 @@ const SDK_HARNESSES = new Set([
   "openai-agents-sdk",
   "agents_sdk",
   "antigravity",
-  "agy",
   "google-antigravity",
 ]);
 

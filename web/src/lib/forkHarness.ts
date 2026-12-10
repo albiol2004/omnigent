@@ -37,7 +37,7 @@ export function harnessFamily(
     case "agents_sdk":
       return "openai";
     // Antigravity is Gemini-family: the native CLI (`antigravity-native`, `agy-native`)
-    // and the in-process SDK (`antigravity`, `agy`, plus reversed spellings) all
+    // and the in-process SDK (`antigravity`) all
     // consume Gemini models.
     case "antigravity-native":
     case "native-antigravity":
@@ -78,6 +78,7 @@ export function isNativeHarness(harness: string | null | undefined): boolean {
     harness === "native-pi" ||
     harness === "antigravity-native" ||
     harness === "native-antigravity" ||
+    harness === "agy" ||
     harness === "agy-native" ||
     harness === "native-agy" ||
     harness === "qwen-native" ||

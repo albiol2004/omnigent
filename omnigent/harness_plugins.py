@@ -839,7 +839,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     },
     aliases={
         **{alias: name for name, row in ACP_CLI_HARNESSES.items() for alias in row.aliases},
-        "agy": "antigravity",
+        "agy": "antigravity-native",
         "agy-native": "antigravity-native",
         "claude": "claude-sdk",
         # Both vendor spellings resolve to the native wrap, mirroring
@@ -952,7 +952,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         ),
     },
     harness_labels={
-        "antigravity": "Antigravity",
+        "antigravity": "Antigravity SDK",
+        "antigravity-native": "Antigravity",
         "claude-sdk": "Claude SDK",
         "codex": "Codex",
         "copilot": "Copilot",

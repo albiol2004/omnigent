@@ -139,7 +139,7 @@ gateways and Databricks profiles configured through `omni setup`.
 
 ```yaml
 executor:
-  harness: antigravity         # aliases: agy, google-antigravity (native: antigravity-native, agy-native)
+  harness: antigravity         # SDK alias: google-antigravity; native: antigravity-native, agy, agy-native, native-agy
   model: gemini-3.5-flash
   auth:
     type: api_key

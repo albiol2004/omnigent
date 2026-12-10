@@ -23,7 +23,8 @@ export const BRAIN_HARNESS_LABELS: Record<string, string> = {
   codex: "Codex",
   cursor: "Cursor",
   pi: "Pi",
-  antigravity: "Antigravity",
+  antigravity: "Antigravity SDK",
+  "antigravity-native": "Antigravity",
   copilot: "Copilot",
 };
 

@@ -235,7 +235,7 @@ describe("harnessReadinessOnHost", () => {
     // Every SDK spelling the daemon reports readiness for stays selectable,
     // including the antigravity aliases (specs may use any spelling and the
     // agents API preserves it).
-    for (const harness of ["antigravity", "agy", "google-antigravity", "openai-agents-sdk"]) {
+    for (const harness of ["antigravity", "google-antigravity", "openai-agents-sdk"]) {
       expect(harnessReadinessOnHost(harness, hostWith({ [harness]: "needs-auth" }))).toMatchObject({
         state: "available",
         reason: "needs-auth",
@@ -246,7 +246,7 @@ describe("harnessReadinessOnHost", () => {
     // CLI-backed harnesses keep the blocking setup-required mapping: their
     // launch really is gated on host-side setup. The *native* antigravity
     // spellings wrap the agy CLI and stay blocking too.
-    for (const harness of ["pi", "agy-native", "native-antigravity"]) {
+    for (const harness of ["pi", "agy", "agy-native", "native-antigravity"]) {
       expect(harnessReadinessOnHost(harness, hostWith({ [harness]: "needs-auth" }))).toMatchObject({
         state: "setup-required",
         reason: "needs-auth",

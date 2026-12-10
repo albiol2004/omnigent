@@ -1081,10 +1081,14 @@ def test_antigravity_native_requires_credential(
     monkeypatch.setattr(_ga, "gemini_login_detected", lambda: False)
     assert harness_is_configured("antigravity-native") is False
     assert harness_is_configured("native-antigravity") is False
+    readiness = configured_harness_map()
+    assert readiness["agy"] == readiness["antigravity-native"] is False
     # Stored credential present → ready.
     monkeypatch.setattr(_ga, "gemini_login_detected", lambda: True)
     assert harness_is_configured("antigravity-native") is True
     assert harness_is_configured("native-antigravity") is True
+    readiness = configured_harness_map()
+    assert readiness["agy"] == readiness["antigravity-native"] is True
 
 
 def test_unanswered_version_probe_still_requires_antigravity_credential(

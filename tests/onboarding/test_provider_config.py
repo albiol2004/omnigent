@@ -48,7 +48,7 @@ from omnigent.onboarding.provider_config import (
         ("native-qwen", OPENAI_FAMILY),
         # Antigravity SDK harness and aliases consume OpenAI family.
         ("antigravity", OPENAI_FAMILY),
-        ("agy", OPENAI_FAMILY),
+        ("agy", GEMINI_FAMILY),
         # Antigravity native CLI harness and aliases consume Gemini family.
         ("antigravity-native", GEMINI_FAMILY),
         ("native-antigravity", GEMINI_FAMILY),

@@ -122,6 +122,8 @@ OMNIGENT_HARNESS_ALIASES = frozenset(
         "native-goose",
         "openai-agents-sdk",
         "agy",
+        "agy-native",
+        "native-agy",
         "google-antigravity",
         "kimi-code",
         "qwen-code",

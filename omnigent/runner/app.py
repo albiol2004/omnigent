@@ -6350,6 +6350,7 @@ def create_runner_app(
 
         workflows_enabled = await server_workflows_enabled(server_client)
 
+        spec_resolution_failed = False
         try:
             spec_entry = (
                 effective_spec_entry
@@ -6357,6 +6358,7 @@ def create_runner_app(
                 else await _resolve_session_spec_entry(session_id)
             )
         except OmnigentError:
+            spec_resolution_failed = True
             # Resolution failed; this is not the same as a session that
             # resolves to no spec. A relay already serving the session was
             # built from a real spec, so replacing it with the fallback
@@ -6430,7 +6432,7 @@ def create_runner_app(
         relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
-            build_native_relay_tool_schemas(relay_spec),
+            build_native_relay_tool_schemas(relay_spec, resolution_failed=spec_resolution_failed),
             enabled=workflows_enabled,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools

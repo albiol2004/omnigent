@@ -184,3 +184,63 @@ async def test_disabled_os_group_refuses_host_terminal_through_all_dispatch_path
             assert "not enabled" in await execute_tool(
                 tool_name=name, arguments="{}", agent_spec=spec, mcp_manager=manager
             )
+
+
+def test_failed_spec_lookup_does_not_advertise_relay_mutators() -> None:
+    mutators = {
+        "sys_os_write",
+        "sys_os_edit",
+        "sys_os_shell",
+        "sys_terminal_launch",
+        "sys_terminal_send",
+    }
+    failed = {
+        schema["name"] for schema in build_native_relay_tool_schemas(None, resolution_failed=True)
+    }
+    assert failed
+    assert not failed & mutators
+
+
+@pytest.mark.asyncio
+async def test_relay_startup_does_not_advertise_mutators_after_lookup_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    import httpx
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import app as runner_app
+
+    captured = {}
+    original_register = runner_app.register_resource_routes
+
+    def register(*args: object, **kwargs: object) -> object:
+        captured["ensure"] = kwargs["_ensure_comment_relay_started"]
+        return original_register(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", register)
+    relay = MagicMock()
+    start = MagicMock(return_value=relay)
+    monkeypatch.setattr(bridge, "start_tool_relay", start)
+    monkeypatch.setattr(bridge, "post_tools_changed", lambda *args, **kwargs: None)
+
+    async def resolver(agent_id: str, session_id: str | None) -> None:
+        raise OmnigentError("failed", code=ErrorCode.INTERNAL_ERROR)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"agent_id": "agent"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        runner_app.create_runner_app(server_client=client, spec_resolver=resolver)
+        await captured["ensure"]("conv_relay", explicit_bridge_dir=tmp_path, await_notify=True)
+    names = {schema["name"] for schema in start.call_args.kwargs["tools"]}
+    mutators = {
+        "sys_os_write",
+        "sys_os_edit",
+        "sys_os_shell",
+        "sys_terminal_launch",
+        "sys_terminal_send",
+    }
+    assert not names & mutators

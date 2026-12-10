@@ -665,7 +665,9 @@ def _strip_tool_schemas(
     return kept
 
 
-def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]:
+def build_native_relay_tool_schemas(
+    spec: AgentSpec | None, *, resolution_failed: bool = False
+) -> list[_JsonObject]:
     """Build the flat Omnigent tool surface for native harness bridges.
 
     Returns the same tool set the claude-native / codex-native relay advertises
@@ -763,6 +765,8 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             if function is not None:
                 _append(function)
 
+    if resolution_failed:
+        schemas = [schema for schema in schemas if schema.get("name") not in _OS_MUTATING_TOOLS]
     return schemas
 
 

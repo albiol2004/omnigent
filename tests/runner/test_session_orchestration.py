@@ -79,6 +79,8 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
 
         def handler(request):
             requests.append(request)
+            if request.method == "GET" and request.url.path == "/v1/sessions":
+                return httpx.Response(200, json={"data": [], "has_more": False})
             if request.method == "GET":
                 return httpx.Response(
                     200, json={"workspace": None if case == "no_creator" else str(repo)}
@@ -111,6 +113,65 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
             assert "error" not in result, result
             body = json.loads(posts[0].content)
             assert body.get("workspace") == (str(paths[case]) if case != "omitted" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["other", "descendant", "lookup_failure"])
+async def test_linked_workspace_rejects_other_session_tree(owner, tmp_path):
+    """A different lead's open worktree must not be assigned to this child."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "base")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    worktree = tmp_path / "worktree"
+    git("worktree", "add", "-b", "feature", str(worktree))
+    posts = []
+
+    def handler(request):
+        if request.url.path == "/v1/sessions" and request.method == "GET":
+            if owner == "lookup_failure":
+                return httpx.Response(503)
+            parent = "manager" if owner == "descendant" else "other-lead"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "occupant", "parent_session_id": parent, "workspace": str(worktree)}
+                    ],
+                    "has_more": False,
+                },
+            )
+        if request.method == "GET":
+            return httpx.Response(200, json={"workspace": str(repo)})
+        posts.append(request)
+        return httpx.Response(201, json={"id": "child", "agent_id": "worker"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "worker", "workspace": str(worktree)}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert ("error" not in result) == (owner == "descendant"), result
+    assert bool(posts) == (owner == "descendant")
 
 
 @pytest.mark.parametrize(

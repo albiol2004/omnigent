@@ -3937,6 +3937,53 @@ def _validate_child_workspace(candidate: object, creator_workspace: object) -> P
     )
 
 
+async def _check_linked_workspace_sessions(
+    client: httpx.AsyncClient, workspace: Path, creator_id: str
+) -> None:
+    """Reject worktrees occupied by sessions outside the creator's tree."""
+    rows: list[_JsonObject] = []
+    after: str | None = None
+    seen: set[str] = set()
+    try:
+        while True:
+            params: dict[str, str | int] = {
+                "limit": 1000,
+                "kind": "any",
+                "visibility": "all",
+                "include_archived": "true",
+            }
+            if after is not None:
+                params["after"] = after
+            response = await client.get("/v1/sessions", params=params, timeout=30.0)
+            response.raise_for_status()
+            page = _parse_discovery_page(response.json())
+            if page.failed:
+                raise ValueError("invalid session list")
+            rows.extend(page.rows)
+            if not page.has_more:
+                break
+            if page.next_after is None or page.next_after in seen:
+                raise ValueError("invalid session list cursor")
+            after = page.next_after
+            seen.add(after)
+    except Exception as exc:
+        raise ValueError("could not verify workspace sessions") from exc
+    parents = {row["id"]: row.get("parent_session_id") for row in rows}
+    for row in rows:
+        if row.get("archived") is True or row.get("workspace") != str(workspace):
+            continue
+        current = row["id"]
+        visited: set[str] = set()
+        while isinstance(current, str) and current not in visited and current != creator_id:
+            visited.add(current)
+            current = parents.get(current)
+        if current != creator_id:
+            raise ValueError(
+                f"workspace is used by open session {row['id']} outside this session's tree; "
+                "close it or use another worktree"
+            )
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -4048,9 +4095,11 @@ async def _execute_session_create(
         try:
             response = await server_client.get(_session_url(conversation_id), timeout=30.0)
             response.raise_for_status()
-            workspace = str(
-                _validate_child_workspace(args["workspace"], response.json().get("workspace"))
-            )
+            creator_workspace = response.json().get("workspace")
+            validated = _validate_child_workspace(args["workspace"], creator_workspace)
+            if not validated.is_relative_to(Path(creator_workspace).resolve()):
+                await _check_linked_workspace_sessions(server_client, validated, conversation_id)
+            workspace = str(validated)
         except Exception as exc:  # noqa: BLE001
             return json.dumps({"error": f"invalid workspace: {exc}"})
     message = args.get("message")

@@ -347,7 +347,10 @@ def test_researcher_drops_every_framework_tool_group() -> None:
     from omnigent.tools.manager import ToolManager
 
     researcher = WebFetchTool(parent_spec=_make_parent_spec()).researcher_spec
-    assert not any(dataclasses.asdict(researcher.tool_groups).values())
+    groups = dataclasses.asdict(researcher.tool_groups)
+    # ``os`` gates the mutating sys_os_* tools the researcher is built around.
+    assert groups.pop("os")
+    assert not any(groups.values())
     names = {
         s["function"]["name"]
         for s in ToolManager(researcher, os_env_schema_only=True).get_tool_schemas()

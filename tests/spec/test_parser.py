@@ -3485,6 +3485,7 @@ def test_parse_tool_groups_default_every_group_but_files_on(agent_dir: Path) -> 
     stays registered, so specs authored before the key keep their tool surface.
     """
     spec = parse(agent_dir)
+    assert spec.tool_groups.os is True
     assert spec.tool_groups.browser is True
     assert spec.tool_groups.scheduled_tasks is True
     assert spec.tool_groups.comments is True
@@ -3505,10 +3506,11 @@ def test_parse_tool_groups_false_disables_named_groups_only(tmp_path: Path) -> N
     config = {
         "spec_version": 1,
         "name": "trimmed-agent",
-        "tool_groups": {"browser": False, "scheduled_tasks": False},
+        "tool_groups": {"browser": False, "scheduled_tasks": False, "os": False},
     }
     (tmp_path / "config.yaml").write_text(yaml.dump(config))
     spec = parse(tmp_path)
+    assert spec.tool_groups.os is False
     assert spec.tool_groups.browser is False
     assert spec.tool_groups.scheduled_tasks is False
     assert spec.tool_groups.comments is True
@@ -4784,3 +4786,12 @@ def test_parse_executor_reasoning_effort_absent(tmp_path: Path) -> None:
     spec = parse(tmp_path)
 
     assert spec.executor.reasoning_effort is None
+
+
+def test_parse_tool_groups_os_string_cannot_silently_leave_mutators_enabled(
+    tmp_path: Path,
+) -> None:
+    config = {"spec_version": 1, "name": "stringy-os", "tool_groups": {"os": "no"}}
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    with pytest.raises(OmnigentError, match=r"tool_groups\.os must be a boolean, got str"):
+        parse(tmp_path)

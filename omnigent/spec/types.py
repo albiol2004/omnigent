@@ -915,6 +915,7 @@ class ToolGroupsConfig:
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
     :param worktree_config: ``sys_worktree_config``.
+    :param os: Mutating ``sys_os_*`` tools; read remains available.
     """
 
     browser: bool = True
@@ -930,6 +931,7 @@ class ToolGroupsConfig:
     spaces: bool = True
     worktree_config: bool = True
     git: bool = False
+    os: bool = True
 
 
 @dataclass

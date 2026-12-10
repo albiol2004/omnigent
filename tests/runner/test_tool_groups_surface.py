@@ -7,9 +7,17 @@ from both — not just from ``ToolManager``.
 
 from __future__ import annotations
 
+import asyncio
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.runner.tool_dispatch import (
     _ungranted_tool_reason,
     build_native_relay_tool_schemas,
+    execute_tool,
 )
 from omnigent.spec.types import MEMORY_TOOL_NAMES, AgentSpec, ToolGroupsConfig
 from omnigent.tools.manager import ToolManager
@@ -109,3 +117,35 @@ def test_git_tool_requires_explicit_opt_in() -> None:
     assert _ungranted_tool_reason("sys_git", disabled) is not None
     assert "sys_git" in _relay_names(enabled)
     assert _ungranted_tool_reason("sys_git", enabled) is None
+
+
+@pytest.mark.asyncio
+async def test_os_group_cannot_expose_or_dispatch_host_mutators() -> None:
+    """Disabled host mutators must not escape through relay, direct or async dispatch."""
+    all_os = {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"}
+    disabled = _spec(ToolGroupsConfig(os=False))
+    assert not _relay_names(disabled) & all_os
+    for manager in (None, MagicMock()):
+        kwargs = {
+            "agent_spec": disabled,
+            "effective_harness": "claude-sdk",
+            "mcp_manager": manager,
+        }
+        direct = await execute_tool(tool_name="sys_os_shell", arguments="{}", **kwargs)
+        assert "not enabled" in direct
+        result = await execute_tool(
+            tool_name="sys_call_async",
+            arguments=json.dumps({"tool": "sys_os_shell", "args": "{}"}),
+            session_inbox=asyncio.Queue(),
+            session_async_tasks={},
+            **kwargs,
+        )
+        assert "not enabled" in result
+
+
+def test_os_group_does_not_register_non_native_mutators() -> None:
+    spec = AgentSpec(spec_version=1, os_env=OSEnvSpec(), tool_groups=ToolGroupsConfig(os=False))
+    names = set(ToolManager(spec, os_env_schema_only=True).get_tool_names())
+    assert names & {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"} == {
+        "sys_os_read"
+    }

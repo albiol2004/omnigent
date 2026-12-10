@@ -772,6 +772,8 @@ class ToolManager:
             self._os_env = os_env
             tools = build_os_env_tools(os_env)
         for tool in tools:
+            if not self._spec.tool_groups.os and tool.name() != "sys_os_read":
+                continue
             if tool.name() in self._tools:
                 raise ValueError(
                     f"sys_os_* tool {tool.name()!r} collides with an "

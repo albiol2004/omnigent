@@ -327,6 +327,7 @@ class _SubagentInboxEvaluation:
 
 # Priority 5a: OS env tools — runner-local OSEnvironment-backed execution.
 _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
+_OS_MUTATING_TOOLS = _OS_ENV_TOOLS - {"sys_os_read"}
 
 # Priority 5b: REST-backed tools — runner calls server REST APIs.
 # (sys_call_async / sys_cancel_async moved to _ASYNC_INBOX_TOOLS)
@@ -1289,6 +1290,8 @@ def _ungranted_tool_reason(
         )
     if not isinstance(agent_spec, _AgentSpec):
         return None
+    if not agent_spec.tool_groups.os and tool_name in _OS_MUTATING_TOOLS:
+        return f"tool {tool_name!r} is not enabled for this agent (tool_groups.os is false)"
     try:
         granted = _granted_tool_names(
             agent_spec, _effective_harness_name(agent_spec, effective_harness)
@@ -8992,9 +8995,18 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    async_target = args.get("tool")
+    if (
+        tool_name == "sys_call_async"
+        and isinstance(async_target, str)
+        and async_target in _OS_MUTATING_TOOLS
+    ):
+        refusal = _ungranted_tool_reason(async_target, agent_spec, effective_harness)
+        if refusal is not None:
+            return f"Error: sys_call_async refused: {refusal}"
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
-    if mcp_manager is None:
+    if mcp_manager is None or tool_name in _OS_MUTATING_TOOLS:
         refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
         if refusal is not None:
             return json.dumps({"error": refusal})
@@ -11194,7 +11206,7 @@ def _spawn_async_tool(
         return "Error: sys_call_async cannot dispatch itself"
     if session_inbox is None or session_async_tasks is None:
         return "Error: async inbox not initialized for this session"
-    if mcp_manager is None:
+    if mcp_manager is None or target_tool in _OS_MUTATING_TOOLS:
         refusal = _ungranted_tool_reason(target_tool, agent_spec, effective_harness)
         if refusal is not None:
             return f"Error: sys_call_async refused: {refusal}"

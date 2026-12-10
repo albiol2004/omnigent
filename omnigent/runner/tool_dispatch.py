@@ -3863,20 +3863,17 @@ def _validate_child_workspace(candidate: object, creator_workspace: object) -> P
     if not isinstance(candidate, str) or not candidate or not Path(candidate).is_absolute():
         raise ValueError("workspace must be an absolute existing symlink-free directory")
     path = Path(candidate)
-    if path != path.resolve() or not path.is_dir():
+    if path != path.resolve() or not path.is_dir() or ".git" in path.parts:
         raise ValueError("workspace must be an absolute existing symlink-free directory")
     if not isinstance(creator_workspace, str) or not creator_workspace:
         raise ValueError("creating session has no workspace")
     creator = Path(creator_workspace).resolve()
     if not creator.is_dir():
         raise ValueError("creating session workspace does not exist")
-    if path.is_relative_to(creator):
-        return path
     try:
-        _, _, target_common = validate_linked_worktree(path)
         for directory in (creator, *creator.parents):
             marker = directory / ".git"
-            if marker.is_dir() and not marker.is_symlink():
+            if marker.is_dir() and not marker.is_symlink() and (marker / "HEAD").is_file():
                 creator_common = marker.resolve()
                 break
             if marker.is_file():
@@ -3884,6 +3881,9 @@ def _validate_child_workspace(candidate: object, creator_workspace: object) -> P
                 break
         else:
             raise ValueError("creating session workspace is not in a git repository")
+        if path.is_relative_to(creator) and path.is_relative_to(directory):
+            return path
+        _, _, target_common = validate_linked_worktree(path)
         if target_common == creator_common:
             return path
     except (OSError, ValueError) as exc:

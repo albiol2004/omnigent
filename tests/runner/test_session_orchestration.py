@@ -31,7 +31,18 @@ from omnigent.util import http_retry
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["linked", "inside", "unrelated", "omitted", "symlink", "relative", "no_creator"]
+    "case",
+    [
+        "linked",
+        "inside",
+        "unrelated",
+        "omitted",
+        "symlink",
+        "relative",
+        "no_creator",
+        "git_dir",
+        "git_worktrees",
+    ],
 )
 @pytest.mark.parametrize("placement", ["child", "same_host"])
 async def test_create_workspace_cannot_escape_creator_repository(case, placement):
@@ -56,7 +67,14 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
         unrelated.mkdir()
         link = root / "link"
         link.symlink_to(inside, target_is_directory=True)
-        paths = {"linked": worktree, "inside": inside, "unrelated": unrelated, "symlink": link}
+        paths = {
+            "linked": worktree,
+            "inside": inside,
+            "unrelated": unrelated,
+            "symlink": link,
+            "git_dir": repo / ".git",
+            "git_worktrees": repo / ".git" / "worktrees" / "worktree",
+        }
         requests = []
 
         def handler(request):
@@ -86,13 +104,23 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
                 )
             )
         posts = [request for request in requests if request.method == "POST"]
-        if case in {"unrelated", "symlink", "relative", "no_creator"}:
+        if case in {"unrelated", "symlink", "relative", "no_creator", "git_dir", "git_worktrees"}:
             assert "error" in result
             assert posts == []
         else:
             assert "error" not in result, result
             body = json.loads(posts[0].content)
             assert body.get("workspace") == (str(paths[case]) if case != "omitted" else None)
+
+
+def test_non_repo_creator_cannot_admit_plain_descendant():
+    from omnigent.runner.tool_dispatch import _validate_child_workspace
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        child = Path(root) / "child"
+        child.mkdir()
+        with pytest.raises(ValueError):
+            _validate_child_workspace(str(child), root)
 
 
 @pytest.mark.parametrize("spec", [AgentSpec(spec_version=1), None])
@@ -375,6 +403,7 @@ async def test_managed_create_rejects_local_workspace_before_post():
 async def test_bundle_create_carries_validated_workspace(tmp_path):
     """An uploaded agent must receive the same explicit workspace as an agent id."""
     config = tmp_path / "helper.yaml"
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
     config.write_text("name: helper\nprompt: help\n")
     workspace = tmp_path / "child"
     workspace.mkdir()

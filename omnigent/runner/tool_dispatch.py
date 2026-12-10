@@ -3918,7 +3918,11 @@ def _validate_child_workspace(candidate: object, creator_workspace: object) -> P
     try:
         creator_top, creator_common = repository(creator)
         target_top, target_common = repository(path)
-        if target_top == creator_top:
+        if (
+            target_top == creator_top
+            and target_common == creator_common
+            and path.is_relative_to(creator)
+        ):
             return path
         _, _, validated_common = validate_linked_worktree(path)
         if target_common == creator_common == validated_common:

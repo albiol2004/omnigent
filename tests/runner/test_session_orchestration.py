@@ -177,6 +177,43 @@ def test_child_workspace_rejects_other_git_repositories(case, admitted, tmp_path
             _validate_child_workspace(str(candidates[case]), str(creator))
 
 
+@pytest.mark.parametrize("linked, sibling", [(False, True), (True, True), (False, False)])
+def test_child_workspace_stays_within_creator_subdirectory(linked, sibling, tmp_path):
+    """A creator subdirectory must not grant access to sibling directories."""
+    from omnigent.runner.tool_dispatch import _validate_child_workspace
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "base")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    checkout = repo
+    if linked:
+        checkout = tmp_path / "worktree"
+        git("worktree", "add", "-b", "feature", str(checkout))
+    creator = checkout / "inside"
+    creator.mkdir()
+    candidate = (checkout if sibling else creator) / "child"
+    candidate.mkdir()
+    if sibling:
+        with pytest.raises(ValueError):
+            _validate_child_workspace(str(candidate), str(creator))
+    else:
+        assert _validate_child_workspace(str(candidate), str(creator)) == candidate
+
+
 def test_non_repo_creator_cannot_admit_plain_descendant():
     from omnigent.runner.tool_dispatch import _validate_child_workspace
 

@@ -22,6 +22,12 @@ tool_groups:
 This registers the tool and, in `codex-native` sessions, pre-approves it, so
 calls raise no approval prompt.
 
+Start a builder with its worktree as the session workspace:
+`omni-role run --workspace <worktree>` or
+`sys_session_create(..., workspace=<worktree>)`. The workspace must be inside the
+creating session's workspace (same git work tree) or a linked worktree of its
+repository; anything else is refused before the session is created.
+
 ## Actions
 
 | `action` | Arguments | Effect |

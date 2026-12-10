@@ -1388,7 +1388,7 @@ tool_groups:
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
-  os: false              # disable sys_os_write / _edit / _shell and host shell terminals; sys_os_read stays
+  os: false              # disable sys_os_write / _edit / _shell and host shell terminals; sys_os_read stays; applies at session launch
   git: true              # sys_git, opt-in (see sys-git.md)
 ```
 

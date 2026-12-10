@@ -51,6 +51,7 @@ import contextlib
 import copy
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
@@ -5695,10 +5696,9 @@ async def test_created_pr_is_recorded_once_across_transcript_replay(
     [
         ("gh pr create", 1, "CORTEX_STEP_STATUS_DONE"),
         ("gh pr create", 0, "CORTEX_STEP_STATUS_ERROR"),
-        ("echo hello", 0, "CORTEX_STEP_STATUS_DONE"),
     ],
 )
-async def test_failed_or_non_pr_command_does_not_observe_pr(
+async def test_failed_command_does_not_observe_pr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
@@ -5706,7 +5706,7 @@ async def test_failed_or_non_pr_command_does_not_observe_pr(
     exit_code: int,
     status: str,
 ) -> None:
-    """Failed commands and unrelated output must not trigger PR observation."""
+    """Failed commands must not trigger PR observation."""
     from omnigent.runner import pr_observer
 
     calls: list[object] = []
@@ -5721,8 +5721,63 @@ async def test_failed_or_non_pr_command_does_not_observe_pr(
     await _run(
         bridge_dir=_bridge_dir(tmp_path),
         sink=_PostSink(),
-        steps=_StepScript([[step]]),
+        steps=_StepScript([[step], [step]]),
         monkeypatch=monkeypatch,
-        iterations=1,
+        iterations=2,
     )
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["gh pr create && gh pr view 41", "echo hello"])
+async def test_successful_commands_reach_pr_observer_without_creation_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None, command: str
+) -> None:
+    """Lookup and unrelated commands must reach the shared observer for classification."""
+    from omnigent.runner import pr_observer
+
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        pr_observer, "observe_tool_completion", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    step = _load("stream_run_command_done")
+    step["runCommand"].update(commandLine=command, combinedOutput={"full": ""})
+    await _run(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=_PostSink(),
+        steps=_StepScript([[step], [step]]),
+        monkeypatch=monkeypatch,
+        iterations=2,
+    )
+    assert len(calls) == 1
+    assert calls[0]["arguments"] == {"command": command}
+
+
+@pytest.mark.asyncio
+async def test_pr_observer_does_not_block_reader_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None
+) -> None:
+    """Registry writes must run outside the reader event loop thread."""
+    from omnigent.runner import pr_observer
+
+    loop_thread = threading.get_ident()
+    observer_threads: list[int] = []
+    monkeypatch.setattr(
+        pr_observer,
+        "observe_tool_completion",
+        lambda *args, **kwargs: observer_threads.append(threading.get_ident()),
+    )
+    step = _load("stream_run_command_done")
+    step["runCommand"].update(
+        commandLine="gh pr create",
+        combinedOutput={"full": "https://github.com/example/repo/pull/42"},
+    )
+    await _run(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=_PostSink(),
+        steps=_StepScript([[step], [step]]),
+        monkeypatch=monkeypatch,
+        iterations=2,
+    )
+    assert len(observer_threads) == 1
+    assert observer_threads[0] != loop_thread

@@ -107,6 +107,12 @@ export function pullRequestStatusPresentation(
   return PRESENTATION[status];
 }
 
+/** Drop a stored record's check counts: they may be stale, so they don't drive the shown status. */
+export function withoutStoredChecks<T extends object>(pr: T): Omit<T, "checks"> {
+  const { checks: _checks, ...rest } = pr as T & { checks?: unknown };
+  return rest;
+}
+
 export function getPullRequestStatus(
   pr: PullRequestStatusSummary | null | undefined,
 ): PullRequestStatus {

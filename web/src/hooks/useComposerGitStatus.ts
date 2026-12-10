@@ -20,6 +20,7 @@ import {
   getPullRequestStatus,
   hasNewerPullRequestLifecycle,
   sortPullRequestsByStatus,
+  withoutStoredChecks,
   type PullRequestStatus,
   type PullRequestStatusSummary,
 } from "@/lib/pullRequestStatus";
@@ -95,7 +96,9 @@ export function linkedPullRequests(
   stored: StoredPullRequests | undefined,
 ): PullRequestAssociation[] {
   const fromStored = storedListToShow(stored, !!info);
-  if (fromStored && (!info || info.tracking_available === true)) return fromStored;
+  if (fromStored && (!info || info.tracking_available === true)) {
+    return fromStored.map(withoutStoredChecks);
+  }
   if (info?.prs) return info.prs;
   if (!info?.pr) return [];
   // Hosts that predate PR tracking expose only the branch's single PR.

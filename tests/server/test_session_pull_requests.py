@@ -158,8 +158,10 @@ def test_fetched_check_counts_reach_the_list_summary(store: SessionPullRequestSt
     [
         {"checks": {"passing": 0, "failing": 0, "pending": 0}, "checks_supported": False},
         {},
+        {"checks": {"passing": True, "failing": 0, "pending": 0}, "checks_supported": True},
+        {"checks": {"passing": 1, "failing": -1, "pending": 0}, "checks_supported": True},
     ],
-    ids=["unsupported", "not-reported"],
+    ids=["unsupported", "not-reported", "boolean", "negative"],
 )
 def test_unknown_checks_are_null_rather_than_zero(fields: dict[str, Any]) -> None:
     """Catches a badge showing "0 checks" for a PR whose checks the host couldn't read."""

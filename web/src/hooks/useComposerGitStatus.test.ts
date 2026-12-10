@@ -338,6 +338,25 @@ describe("useComposerGitStatus", () => {
     },
   );
 
+  it("ignores stored check counts while the host is offline", () => {
+    setWorktrees(undefined);
+    setGithub(undefined, { isEnabled: false });
+    useSessionPullRequestsMock.mockReturnValue({
+      data: {
+        synced: true,
+        prs: [
+          {
+            url: "first",
+            number: 1,
+            state: "open",
+            checks: { passing: 0, failing: 0, pending: 3 },
+          },
+        ],
+      },
+    });
+    expect(run().result.current).toMatchObject({ prNumber: 1, prStatus: "open" });
+  });
+
   it("ignores a detail response for a different requested PR URL", () => {
     setWorktrees(undefined);
     setGithub({

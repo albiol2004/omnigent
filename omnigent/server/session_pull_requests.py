@@ -138,7 +138,9 @@ def _check_counts(pr: Mapping[str, Any]) -> CheckCounts | None:
     if pr.get("checks_supported") is not True or not isinstance(checks, Mapping):
         return None
     passing, failing, pending = (checks.get(key) for key in ("passing", "failing", "pending"))
-    if not (isinstance(passing, int) and isinstance(failing, int) and isinstance(pending, int)):
+    if not (type(passing) is int and type(failing) is int and type(pending) is int):
+        return None
+    if min(passing, failing, pending) < 0:
         return None
     return CheckCounts(passing=passing, failing=failing, pending=pending)
 

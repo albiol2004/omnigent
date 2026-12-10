@@ -411,6 +411,7 @@ import { nativeCodingAgentForSession } from "@/lib/nativeCodingAgents";
 import { usePullRequestInfo } from "@/hooks/usePullRequests";
 import {
   getPullRequestStatus,
+  withoutStoredChecks,
   hasNewerPullRequestLifecycle,
   pullRequestStatusPresentation,
   type PullRequestStatusSummary,
@@ -6575,7 +6576,8 @@ function SessionTooltipDetails({
     stored.url === pr.url &&
     hasNewerPullRequestLifecycle(stored, pr, githubInfo.dataUpdatedAt ?? 0);
   const fromStored = storedIsNewer || (!pr && !association && !!stored?.state);
-  let statusSource: PullRequestStatusSummary | null = fromStored ? stored : pr;
+  let statusSource: PullRequestStatusSummary | null =
+    fromStored && stored ? withoutStoredChecks(stored) : pr;
   if (pr && !fromStored && (githubInfo.isError || githubInfo.isEnabled === false)) {
     statusSource = { state: pr.state, is_draft: pr.is_draft };
   }

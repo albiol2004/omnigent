@@ -21,7 +21,6 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from omnigent.debug_logging import runner_primary_session_id
-from omnigent.errors import OmnigentError
 from omnigent.llms.summarize import (
     build_summarization_input,
     build_summarization_prompt,
@@ -326,13 +325,27 @@ def register_mcp_routes(
                 spec_entry = _session_spec_cache.get(session_id)
                 spec_workdir = _resolved_workdir_for_spec(spec_entry, runner_workspace)
                 spec = _unwrap_resolved_spec(spec_entry)
+                resolution_failed = False
                 if spec is None and spec_resolver is not None:
                     try:
                         resolved_entry = await _resolve_session_spec_entry(session_id)
                         spec_workdir = _resolved_workdir_for_spec(resolved_entry, runner_workspace)
                         spec = _unwrap_resolved_spec(resolved_entry)
-                    except (OmnigentError, httpx.HTTPError, RuntimeError):
-                        pass
+                    except Exception:  # noqa: BLE001
+                        resolution_failed = True
+                from omnigent.runner.tool_dispatch import _os_tool_refusal
+
+                target = arguments.get("tool") if tool_name == "sys_call_async" else tool_name
+                refusal = (
+                    _os_tool_refusal(target, spec, resolution_failed=resolution_failed)
+                    if isinstance(target, str)
+                    else None
+                )
+                if refusal:
+                    return JSONResponse(
+                        status_code=200,
+                        content={"result": {"output": _json.dumps({"error": refusal})}},
+                    )
                 _agent_id_local = _session_agent_ids.get(session_id)
                 try:
                     dispatch_workspace = await _session_runtime_cwd(session_id)

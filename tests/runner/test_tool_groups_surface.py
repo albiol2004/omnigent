@@ -149,3 +149,38 @@ def test_os_group_does_not_register_non_native_mutators() -> None:
     assert names & {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"} == {
         "sys_os_read"
     }
+
+
+def test_failed_spec_resolution_refuses_host_mutators_but_none_keeps_defaults() -> None:
+    from omnigent.runner.tool_dispatch import _os_tool_refusal
+
+    for name in (
+        "sys_os_write",
+        "sys_os_edit",
+        "sys_os_shell",
+        "sys_terminal_launch",
+        "sys_terminal_send",
+    ):
+        assert _ungranted_tool_reason(name, None, resolution_failed=True)
+        assert _ungranted_tool_reason(name, None) is None
+    assert _os_tool_refusal("sys_os_read", None, resolution_failed=True) is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_os_group_refuses_host_terminal_through_all_dispatch_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner.datamodel import TerminalEnvSpec
+
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: MagicMock())
+    spec = AgentSpec(
+        spec_version=1,
+        terminals={"bash": TerminalEnvSpec(command="bash")},
+        tool_groups=ToolGroupsConfig(os=False),
+    )
+    assert not {"sys_terminal_launch", "sys_terminal_send"} & _relay_names(spec)
+    for manager in (None, MagicMock()):
+        for name in ("sys_terminal_launch", "sys_terminal_send"):
+            assert "not enabled" in await execute_tool(
+                tool_name=name, arguments="{}", agent_spec=spec, mcp_manager=manager
+            )

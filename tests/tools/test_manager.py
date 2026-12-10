@@ -1909,3 +1909,19 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
         "sys_session_rename",
         "sys_cancel_task",
     } <= names
+
+
+def test_disabled_os_group_does_not_register_host_terminal_mutators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner.datamodel import TerminalEnvSpec
+
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: None)
+    spec = AgentSpec(
+        spec_version=1,
+        terminals={"bash": TerminalEnvSpec(command="bash")},
+        tool_groups=ToolGroupsConfig(os=False),
+    )
+    names = set(ToolManager(spec, os_env_schema_only=True).get_tool_names())
+    assert not {"sys_terminal_launch", "sys_terminal_send"} & names
+    assert {"sys_terminal_read", "sys_terminal_list"} <= names

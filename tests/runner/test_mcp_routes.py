@@ -889,3 +889,17 @@ async def test_elicitation_forward_failure_is_502_with_a_generic_detail() -> Non
     assert status == 502
     assert body["error"] == "elicitation_failed"
     assert "harness.sock" not in body["detail"]
+
+
+async def test_failed_spec_resolution_refuses_host_mutators_at_mcp_route() -> None:
+    h = Harness(spec_resolver=object())
+    h.resolve_error = RuntimeError("resolver failed")
+    for name in (
+        "sys_os_write",
+        "sys_os_edit",
+        "sys_os_shell",
+        "sys_terminal_launch",
+        "sys_terminal_send",
+    ):
+        _, body = await h.execute(_call(name))
+        assert "could not be resolved" in str(body)

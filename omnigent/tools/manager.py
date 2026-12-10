@@ -819,6 +819,11 @@ class ToolManager:
             SysTerminalListTool(registry=registry),
             SysTerminalCloseTool(registry=registry),
         ):
+            if not self._spec.tool_groups.os and tool.name() in {
+                "sys_terminal_launch",
+                "sys_terminal_send",
+            }:
+                continue
             if tool.name() in self._tools:
                 raise ValueError(
                     f"sys_terminal_* tool {tool.name()!r} collides with an "

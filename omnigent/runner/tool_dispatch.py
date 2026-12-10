@@ -327,7 +327,10 @@ class _SubagentInboxEvaluation:
 
 # Priority 5a: OS env tools — runner-local OSEnvironment-backed execution.
 _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
-_OS_MUTATING_TOOLS = _OS_ENV_TOOLS - {"sys_os_read"}
+_OS_MUTATING_TOOLS = (_OS_ENV_TOOLS - {"sys_os_read"}) | {
+    "sys_terminal_launch",
+    "sys_terminal_send",
+}
 
 # Priority 5b: REST-backed tools — runner calls server REST APIs.
 # (sys_call_async / sys_cancel_async moved to _ASYNC_INBOX_TOOLS)
@@ -1261,10 +1264,25 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     return granted
 
 
+def _os_tool_refusal(
+    tool_name: str, agent_spec: AgentSpec | None, *, resolution_failed: bool = False
+) -> str | None:
+    """Deny host mutations when disabled or the agent spec cannot be resolved."""
+    if tool_name not in _OS_MUTATING_TOOLS:
+        return None
+    if resolution_failed:
+        return f"tool {tool_name!r} is not enabled: the agent spec could not be resolved"
+    if agent_spec is not None and not agent_spec.tool_groups.os:
+        return f"tool {tool_name!r} is not enabled for this agent (tool_groups.os is false)"
+    return None
+
+
 def _ungranted_tool_reason(
     tool_name: str,
     agent_spec: AgentSpec | None,
     effective_harness: str | None = None,
+    *,
+    resolution_failed: bool = False,
 ) -> str | None:
     """Return why *tool_name* is refused for *agent_spec*, or ``None`` if allowed.
 
@@ -1288,10 +1306,15 @@ def _ungranted_tool_reason(
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
             "so its tool_groups.files setting can't be checked"
         )
+    refusal = _os_tool_refusal(
+        tool_name,
+        agent_spec if isinstance(agent_spec, _AgentSpec) else None,
+        resolution_failed=resolution_failed,
+    )
+    if refusal is not None:
+        return refusal
     if not isinstance(agent_spec, _AgentSpec):
         return None
-    if not agent_spec.tool_groups.os and tool_name in _OS_MUTATING_TOOLS:
-        return f"tool {tool_name!r} is not enabled for this agent (tool_groups.os is false)"
     try:
         granted = _granted_tool_names(
             agent_spec, _effective_harness_name(agent_spec, effective_harness)

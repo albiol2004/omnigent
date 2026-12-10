@@ -332,6 +332,10 @@ def _build_sys_session_send_schema(
                 "type": "object",
                 "properties": {
                     **named_mode_properties,
+                    "workspace": {
+                        "type": "string",
+                        "description": "Workspace for a newly created child session only.",
+                    },
                     "session_id": {
                         "type": "string",
                         "description": (

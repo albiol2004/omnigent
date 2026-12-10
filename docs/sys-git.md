@@ -24,7 +24,7 @@ calls raise no approval prompt.
 
 Start a builder with its worktree as the session workspace:
 `omni-role run --workspace <worktree>` or
-`sys_session_create(..., workspace=<worktree>)`. The workspace must be inside the
+`sys_session_create(..., workspace=<worktree>)` or `sys_session_send(..., workspace=<worktree>)` when creating a child. The workspace must be inside the
 creating session's workspace (same git work tree) or a linked worktree of its
 repository; anything else is refused before the session is created.
 

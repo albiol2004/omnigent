@@ -2814,6 +2814,10 @@ async def _execute_subagent_tool(
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
     if isinstance(target_session_id, str) and target_session_id:
+        if "workspace" in args:
+            return (
+                "Error: sys_session_send workspace applies only when creating a new child session"
+            )
         # Fail loud on a double-addressed send. The two modes can point at
         # different children, so silently letting session_id win would
         # misroute the message with no signal to the caller.
@@ -2923,6 +2927,10 @@ async def _execute_subagent_tool(
     child_wrapper_label: str | None = None
     work_id = _subagent_work.new_subagent_work_id()
     if existing is not None:
+        if "workspace" in args:
+            return (
+                "Error: sys_session_send workspace applies only when creating a new child session"
+            )
         child_session_id = existing.get("id")
         if not isinstance(child_session_id, str) or not child_session_id:
             return "Error: existing child session is missing id"
@@ -3103,6 +3111,13 @@ async def _execute_subagent_tool(
             "sub_agent_name": sub_agent_name,
             "labels": {_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id},
         }
+        if "workspace" in args:
+            try:
+                create_body["workspace"] = await _validated_session_workspace(
+                    server_client, conversation_id, args["workspace"]
+                )
+            except Exception as exc:  # noqa: BLE001
+                return json.dumps({"error": f"invalid workspace: {exc}"})
         if harness_override_canonical is not None:
             create_body["harness_override"] = harness_override_canonical
         if model is not None:
@@ -3984,6 +3999,18 @@ async def _check_linked_workspace_sessions(
             )
 
 
+async def _validated_session_workspace(
+    client: httpx.AsyncClient, creator_id: str, workspace: object
+) -> str:
+    response = await client.get(_session_url(creator_id), timeout=30.0)
+    response.raise_for_status()
+    creator_workspace = response.json().get("workspace")
+    validated = _validate_child_workspace(workspace, creator_workspace)
+    if not validated.is_relative_to(Path(creator_workspace).resolve()):
+        await _check_linked_workspace_sessions(client, validated, creator_id)
+    return str(validated)
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -4093,13 +4120,9 @@ async def _execute_session_create(
                 {"error": "A local workspace cannot be used with placement='managed'"}
             )
         try:
-            response = await server_client.get(_session_url(conversation_id), timeout=30.0)
-            response.raise_for_status()
-            creator_workspace = response.json().get("workspace")
-            validated = _validate_child_workspace(args["workspace"], creator_workspace)
-            if not validated.is_relative_to(Path(creator_workspace).resolve()):
-                await _check_linked_workspace_sessions(server_client, validated, conversation_id)
-            workspace = str(validated)
+            workspace = await _validated_session_workspace(
+                server_client, conversation_id, args["workspace"]
+            )
         except Exception as exc:  # noqa: BLE001
             return json.dumps({"error": f"invalid workspace: {exc}"})
     message = args.get("message")

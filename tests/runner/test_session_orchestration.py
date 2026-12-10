@@ -174,6 +174,83 @@ async def test_linked_workspace_rejects_other_session_tree(owner, tmp_path):
     assert bool(posts) == (owner == "descendant")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "invalid", "occupied", "existing_id", "existing_name"])
+async def test_send_workspace_only_for_new_valid_child(case, tmp_path, monkeypatch):
+    """Send must confine new workspaces and never change existing children."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import subagent_work
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init", "-b", "base")
+    git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    worktree = tmp_path / "worktree"
+    git("worktree", "add", "-b", "feature", str(worktree))
+    monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _: "parent-agent")
+    posts = []
+
+    def handler(request):
+        if request.method == "POST":
+            posts.append(request)
+            if request.url.path == "/v1/sessions":
+                return httpx.Response(201, json={"id": "child"})
+            return httpx.Response(202, json={"queued": True})
+        if request.url.path.endswith("/child_sessions"):
+            children = [{"id": "child", "title": "worker:task"}] if case == "existing_name" else []
+            return httpx.Response(200, json={"data": children})
+        if request.url.path == "/v1/sessions":
+            rows = (
+                [{"id": "occupant", "parent_session_id": "other", "workspace": str(worktree)}]
+                if case == "occupied"
+                else []
+            )
+            return httpx.Response(200, json={"data": rows, "has_more": False})
+        return httpx.Response(200, json={"workspace": str(repo)})
+
+    arguments = {
+        "agent": "worker",
+        "title": "task",
+        "args": "work",
+        "workspace": str(worktree if case != "invalid" else tmp_path),
+    }
+    if case == "existing_id":
+        arguments = {"session_id": "child", "args": "work", "workspace": str(worktree)}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        try:
+            result = await execute_tool(
+                tool_name="sys_session_send",
+                arguments=json.dumps(arguments),
+                server_client=client,
+                conversation_id="manager",
+                agent_spec=SimpleNamespace(sub_agents=[SimpleNamespace(name="worker")]),
+                session_inbox=asyncio.Queue(),
+            )
+        finally:
+            subagent_work.unregister_subagent_work("child")
+            subagent_work._session_inboxes_ref.pop("manager", None)
+    if case == "valid":
+        assert json.loads(posts[0].content)["workspace"] == str(worktree)
+    else:
+        assert "workspace" in result
+        assert not posts
+
+
 @pytest.mark.parametrize(
     ("case", "admitted"),
     [

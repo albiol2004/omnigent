@@ -11,6 +11,7 @@ import pytest
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server.routes._sessions import helpers
+from omnigent.server.schemas import SessionPullRequestSummary
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import (
     SessionPullRequests,
@@ -130,6 +131,42 @@ def test_ingest_stores_the_states_a_title_refresh_read_for_unselected_prs(
         "https://github.com/example/three/pull/3": (None, None),
     }
     assert stored.get(B).title == "Shipped"  # type: ignore[union-attr]
+
+
+def test_fetched_check_counts_reach_the_list_summary(store: SessionPullRequestStore) -> None:
+    """Catches check counts being dropped between the host payload and the session list."""
+    info = _info(_entry(A, 42))
+    counts = {"passing": 3, "failing": 1, "pending": 2}
+    info["pr"].update(checks={**counts, "skipped": 4, "runs": []}, checks_supported=True)
+    server_prs.ingest_info(store, SESSION, info, requested_at=50.0)
+
+    primary = store.summaries([SESSION])[SESSION].primary
+    assert primary is not None
+    summary = SessionPullRequestSummary(**server_prs.primary_summary(primary))
+    assert summary.checks is not None and summary.checks.model_dump() == counts
+
+    # A title refresh reads no checks, so it must not wipe the stored counts.
+    listed = {"prs": [_entry(A, 42, state="MERGED")]}
+    server_prs.ingest_info(store, SESSION, listed, requested_at=60.0)
+    refreshed = store.summaries([SESSION])[SESSION].primary
+    assert refreshed is not None and refreshed.state == "MERGED"
+    assert refreshed.checks == primary.checks
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"checks": {"passing": 0, "failing": 0, "pending": 0}, "checks_supported": False},
+        {},
+    ],
+    ids=["unsupported", "not-reported"],
+)
+def test_unknown_checks_are_null_rather_than_zero(fields: dict[str, Any]) -> None:
+    """Catches a badge showing "0 checks" for a PR whose checks the host couldn't read."""
+    info = _info(_entry(A, 42))
+    info["pr"].update(fields)
+    fetched = server_prs.fetched_state(info)
+    assert fetched is not None and fetched.checks is None
 
 
 def test_a_branch_pr_the_selection_does_not_name_keeps_no_state(

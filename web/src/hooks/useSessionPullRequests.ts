@@ -28,6 +28,8 @@ export interface SessionPullRequestSummary {
   is_draft?: boolean;
   /** Epoch seconds of the fetch that read `state`; null before one did. */
   state_checked_at?: number | null;
+  /** CI checks as of that fetch; null when unknown, absent on older servers. */
+  checks?: { passing: number; failing: number; pending: number } | null;
 }
 
 /** The session's linked PRs on the server, in display order. */

@@ -103,6 +103,15 @@ class PullRequestReport:
 
 
 @dataclass(frozen=True)
+class CheckCounts:
+    """A PR's CI checks by outcome; cancelled and skipped ones are not counted."""
+
+    passing: int
+    failing: int
+    pending: int
+
+
+@dataclass(frozen=True)
 class StoredPullRequest(PullRequestReport):
     """A linked PR with the last state its host fetched.
 
@@ -114,6 +123,7 @@ class StoredPullRequest(PullRequestReport):
     :ivar run_recorded: Whether the server recorded ``run_id`` when it first stored
         the PR, so ``None`` there means the PR was first seen outside any run.
         False for a PR the user linked and for PRs stored before runs were recorded.
+    :ivar checks: Check counts at that fetch, or ``None`` when unknown.
     """
 
     state: str | None = None
@@ -121,6 +131,7 @@ class StoredPullRequest(PullRequestReport):
     state_checked_at: float | None = None
     run_id: str | None = None
     run_recorded: bool = False
+    checks: CheckCounts | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +144,9 @@ class FetchedState:
     :ivar state: ``"OPEN"``, ``"CLOSED"`` or ``"MERGED"``.
     :ivar is_draft: Whether the PR is a draft.
     :ivar title: The fetched title, or ``None`` to keep the stored one.
+    :ivar checks: The fetched check counts, or ``None`` when the host couldn't read them.
+    :ivar reads_checks: False for a fetch that never looks at checks, which keeps the
+        stored counts.
     """
 
     url: str
@@ -140,6 +154,8 @@ class FetchedState:
     state: str
     is_draft: bool
     title: str | None = None
+    checks: CheckCounts | None = None
+    reads_checks: bool = True
 
 
 @dataclass(frozen=True)
@@ -239,7 +255,7 @@ def _membership(document: _Document) -> _Document:
     return replace(
         document,
         prs=tuple(
-            replace(pr, title=None, state=None, is_draft=False, state_checked_at=None)
+            replace(pr, title=None, state=None, is_draft=False, state_checked_at=None, checks=None)
             for pr in document.prs
         ),
     )
@@ -258,7 +274,9 @@ def _fit(document: _Document) -> _Document:
         if pr.title is not None:
             prs[index] = replace(pr, title=None)
         else:
-            prs[index] = replace(pr, state=None, is_draft=False, state_checked_at=None)
+            prs[index] = replace(
+                pr, state=None, is_draft=False, state_checked_at=None, checks=None
+            )
             index -= 1
     return replace(document, prs=tuple(prs))
 
@@ -362,9 +380,12 @@ def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) 
     def refresh(entry: StoredPullRequest) -> StoredPullRequest:
         if entry.url != fetched.url:
             return entry
-        changed = (entry.state, entry.is_draft) != (fetched.state, fetched.is_draft) or (
-            title is not None and title != entry.title
-        )
+        checks = fetched.checks if fetched.reads_checks else entry.checks
+        changed = (entry.state, entry.is_draft, entry.checks) != (
+            fetched.state,
+            fetched.is_draft,
+            checks,
+        ) or (title is not None and title != entry.title)
         stale = (
             entry.state_checked_at is None
             or checked_at - entry.state_checked_at >= _STATE_REFRESH_S
@@ -377,6 +398,7 @@ def _apply_fetch(document: _Document, fetched: FetchedState, checked_at: float) 
             is_draft=fetched.is_draft,
             state_checked_at=checked_at,
             title=title or entry.title,
+            checks=checks,
         )
 
     return replace(document, prs=tuple(refresh(pr) for pr in document.prs))

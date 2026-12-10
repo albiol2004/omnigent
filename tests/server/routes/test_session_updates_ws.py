@@ -822,6 +822,7 @@ def test_reported_pull_request_reaches_the_session_list_and_stream(
     while the host is offline.
     """
     from omnigent.stores.session_pull_request_store import (
+        CheckCounts,
         FetchedState,
         PullRequestReport,
         SessionPullRequestStore,
@@ -852,7 +853,12 @@ def test_reported_pull_request_reaches_the_session_list_and_stream(
             s1,
             [report],
             fetched=FetchedState(
-                url=url, number=42, state="MERGED", is_draft=False, title="Ship it"
+                url=url,
+                number=42,
+                state="MERGED",
+                is_draft=False,
+                title="Ship it",
+                checks=CheckCounts(passing=2, failing=0, pending=1),
             ),
             requested_at=2.0,
             complete=True,
@@ -877,6 +883,7 @@ def test_reported_pull_request_reaches_the_session_list_and_stream(
             "state": "MERGED",
             "is_draft": False,
             "state_checked_at": 2.0,
+            "checks": {"passing": 2, "failing": 0, "pending": 1},
         }
         assert changed["items"][0]["pull_requests_synced"] is True
     listed = TestClient(app).get("/v1/sessions", headers={"X-Forwarded-Email": ALICE})

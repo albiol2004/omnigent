@@ -3649,6 +3649,20 @@ class ReadStatePutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SessionPullRequestChecks(BaseModel):
+    """
+    A pull request's CI checks by outcome; cancelled and skipped ones are not counted.
+
+    :param passing: Checks that succeeded or ended neutral.
+    :param failing: Checks that failed.
+    :param pending: Checks that have not finished.
+    """
+
+    passing: int
+    failing: int
+    pending: int
+
+
 class SessionPullRequestSummary(BaseModel):
     """
     The first pull request linked to a session, for list surfaces.
@@ -3669,6 +3683,8 @@ class SessionPullRequestSummary(BaseModel):
     :param state_checked_at: Epoch seconds of the request that last fetched the
         PR's state, or ``None`` before one did. Open PRs older than five minutes
         are refreshed when their host is online; clients show older ones as stale.
+    :param checks: Check counts as of that fetch, or ``None`` when unknown:
+        not fetched yet, or the host couldn't read the PR's checks.
     """
 
     url: str
@@ -3680,6 +3696,7 @@ class SessionPullRequestSummary(BaseModel):
     state: str | None = None
     is_draft: bool = False
     state_checked_at: float | None = None
+    checks: SessionPullRequestChecks | None = None
 
 
 class SessionPullRequest(SessionPullRequestSummary):

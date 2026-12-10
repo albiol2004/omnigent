@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import asdict
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
@@ -25,6 +26,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.git_providers import provider_display
 from omnigent.server.schemas import SessionPullRequest, SessionPullRequestList
 from omnigent.stores.session_pull_request_store import (
+    CheckCounts,
     FetchedState,
     PullRequestPage,
     PullRequestReport,
@@ -130,10 +132,21 @@ def parse_reports(entries: object) -> list[PullRequestReport]:
     return reports
 
 
-def fetched_state(info: Mapping[str, Any]) -> FetchedState | None:
-    """Read the selected PR's state, draft flag and title from a host payload.
+def _check_counts(pr: Mapping[str, Any]) -> CheckCounts | None:
+    """Return the payload's check counts, or ``None`` unless the host could read them."""
+    checks = pr.get("checks")
+    if pr.get("checks_supported") is not True or not isinstance(checks, Mapping):
+        return None
+    passing, failing, pending = (checks.get(key) for key in ("passing", "failing", "pending"))
+    if not (isinstance(passing, int) and isinstance(failing, int) and isinstance(pending, int)):
+        return None
+    return CheckCounts(passing=passing, failing=failing, pending=pending)
 
-    The body, checks, comments, changed files and diff stay with the host.
+
+def fetched_state(info: Mapping[str, Any]) -> FetchedState | None:
+    """Read the selected PR's state, draft flag, title and check counts from a host payload.
+
+    The body, individual check runs, comments, changed files and diff stay with the host.
 
     :param info: A ``session.github.info`` payload from a runner or host.
     :returns: The fetch, or ``None`` when the payload carries no PR state.
@@ -150,6 +163,7 @@ def fetched_state(info: Mapping[str, Any]) -> FetchedState | None:
         state=state,
         is_draft=pr.get("is_draft") is True,
         title=title if isinstance(title, str) else None,
+        checks=_check_counts(pr),
     )
 
 
@@ -180,6 +194,7 @@ def listed_states(entries: object) -> list[FetchedState]:
                     state=state,
                     is_draft=entry.get("is_draft") is True,
                     title=title if isinstance(title, str) else None,
+                    reads_checks=False,
                 )
             )
     return states
@@ -258,7 +273,12 @@ def entry_payload(entry: StoredPullRequest) -> dict[str, Any]:
         "state": entry.state,
         "is_draft": entry.is_draft,
         "state_checked_at": entry.state_checked_at,
+        "checks": _checks_payload(entry),
     }
+
+
+def _checks_payload(entry: StoredPullRequest) -> dict[str, int] | None:
+    return None if entry.checks is None else asdict(entry.checks)
 
 
 def answer(info: dict[str, Any], stored: SessionPullRequests | None) -> dict[str, Any]:
@@ -309,6 +329,7 @@ def primary_summary(entry: StoredPullRequest) -> dict[str, Any]:
         "state": entry.state,
         "is_draft": entry.is_draft,
         "state_checked_at": entry.state_checked_at,
+        "checks": _checks_payload(entry),
     }
 
 

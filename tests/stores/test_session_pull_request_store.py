@@ -12,6 +12,7 @@ from omnigent.db import compression
 from omnigent.stores import session_pull_request_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import (
+    CheckCounts,
     FetchedState,
     PullRequestReport,
     SessionPullRequestLimitError,
@@ -165,6 +166,17 @@ def test_repeated_reports_and_fetches_do_not_write(
     # Sessions without a metadata row store nothing.
     assert store.apply_report(MISSING, [_report(A)]) is None
     assert store.read(MISSING) is None
+
+
+def test_a_checks_change_alone_is_stored_at_once(store: SessionPullRequestStore) -> None:
+    """Catches CI results waiting out the refresh throttle because the PR state didn't move."""
+    running = CheckCounts(passing=0, failing=0, pending=1)
+    failed = CheckCounts(passing=0, failing=1, pending=0)
+    store.apply_report(SESSION, [_report(A)], fetched=_fetch(A, checks=running), requested_at=1.0)
+    store.apply_report(SESSION, [], fetched=_fetch(A, checks=failed), requested_at=2.0)
+
+    [entry] = store.read(SESSION).entries  # type: ignore[union-attr]
+    assert (entry.checks, entry.state_checked_at) == (failed, 2.0)
 
 
 def test_titles_are_trimmed_capped_and_kept_when_a_lookup_fails(
@@ -339,6 +351,25 @@ def test_relationships_from_newer_servers_read_as_worked_on(
             {"doc": compression.encode(json.dumps(document)), "id": bytes.fromhex(SESSION)},
         )
     assert store.read(SESSION).entries[0].relationship == "worked_on"  # type: ignore[union-attr]
+
+
+def test_documents_stored_without_checks_read_as_unknown(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """Catches rows written before check counts existed becoming unreadable."""
+    store.apply_report(SESSION, [_report(A)], fetched=_fetch(A), requested_at=1.0)
+    document = json.loads(compression.decode(_stored_document(db_uri)) or "{}")
+    del document["prs"][0]["checks"]
+    with sa.create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.text(
+                "UPDATE omnigent_conversation_metadata SET pull_requests = :doc WHERE id = :id"
+            ),
+            {"doc": compression.encode(json.dumps(document)), "id": bytes.fromhex(SESSION)},
+        )
+
+    [entry] = store.read(SESSION).entries  # type: ignore[union-attr]
+    assert (entry.state, entry.checks) == ("OPEN", None)
 
 
 async def test_deleting_the_session_drops_its_pull_requests(

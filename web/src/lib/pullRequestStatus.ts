@@ -19,7 +19,7 @@ export interface PullRequestStatusSummary {
   is_draft?: boolean;
   merge_state_status?: string | null;
   checks_supported?: boolean;
-  checks?: { failing: number; pending: number; partial?: boolean };
+  checks?: { failing: number; pending: number; partial?: boolean } | null;
 }
 
 export interface PullRequestStatusPresentation {

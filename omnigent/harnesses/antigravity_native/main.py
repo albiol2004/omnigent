@@ -1188,9 +1188,16 @@ async def _attach_terminal(
         lifecycle and has nothing to reconnect to).
     :returns: None after the attach exits.
     """
+    from omnigent.runner import pr_reports
+
     reader: asyncio.Task[None] | None = None
     cold_start: asyncio.Task[None] | None = None
+    reporter = None
+    reporter_client = None
     if not prepared.reattached:
+        reporter_client = httpx.AsyncClient(base_url=base_url, headers=headers)
+        reporter = pr_reports.PullRequestReporter(reporter_client.post)
+        pr_reports.install(reporter)
         reader = asyncio.create_task(
             run_reader_with_bridge(
                 base_url=base_url,
@@ -1246,18 +1253,24 @@ async def _attach_terminal(
                 close_attach_on_terminal_gone=True,
             )
     finally:
-        for task in (cold_start, reader):
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        if not prepared.reattached and outcome is not _AttachOutcome.DETACHED:
-            await _close_antigravity_terminal(
-                base_url=base_url,
-                headers=headers,
-                session_id=prepared.session_id,
-                terminal_id=prepared.terminal_id,
-            )
+        try:
+            for task in (cold_start, reader):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            if not prepared.reattached and outcome is not _AttachOutcome.DETACHED:
+                await _close_antigravity_terminal(
+                    base_url=base_url,
+                    headers=headers,
+                    session_id=prepared.session_id,
+                    terminal_id=prepared.terminal_id,
+                )
+        finally:
+            if reporter is not None and reporter_client is not None:
+                pr_reports.install(None)
+                await reporter.aclose()
+                await reporter_client.aclose()
 
 
 # Cold-start port-discovery budget for the CLI fallback. agy's connect-RPC server

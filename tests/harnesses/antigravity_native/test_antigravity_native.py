@@ -1100,6 +1100,68 @@ async def _run_attach_and_capture_reader(
     return reader_starts, cold_start_starts
 
 
+async def test_cli_reader_reports_recorded_pull_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The CLI reader must report PRs instead of leaving them pending locally."""
+    from omnigent.runner import pr_reports
+    from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    url = "https://github.com/example/repo/pull/42"
+    registry = SessionPrRegistry("conv_close")
+    reported = asyncio.Event()
+    events: list[dict[str, object]] = []
+    reporter_type = pr_reports.PullRequestReporter
+
+    class StubReporter(reporter_type):
+        def __init__(self, _post: pr_reports.Post) -> None:
+            async def post(path: str, *, json: dict[str, object]) -> httpx.Response:
+                assert path == "/v1/sessions/conv_close/events"
+                events.append(json)
+                reported.set()
+                return httpx.Response(202, request=httpx.Request("POST", "http://test"))
+
+            super().__init__(post)
+
+    async def reader(**_kwargs: object) -> None:
+        registry.record([PullRequestRef.from_url(url)], relationship="created", source="test")
+        assert pr_reports._reporter is not None
+        pr_reports.notify("conv_close")
+        await asyncio.Event().wait()
+
+    async def attach(_socket: Path, _target: str) -> _mod._AttachOutcome:
+        reader_task = next(
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == "antigravity-native-rpc-reader"
+        )
+        done, _ = await asyncio.wait(
+            [reader_task, asyncio.create_task(reported.wait())],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if reader_task in done:
+            await reader_task
+        return _mod._AttachOutcome.DETACHED
+
+    async def cold_start(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(pr_reports, "PullRequestReporter", StubReporter)
+    monkeypatch.setattr(_mod, "run_reader_with_bridge", reader)
+    monkeypatch.setattr(_mod, "_cold_start_agy_conversation", cold_start)
+    monkeypatch.setattr(_mod, "_can_attach_direct_tmux", lambda _prepared: True)
+    monkeypatch.setattr(_mod, "_attach_direct_tmux", attach)
+    await _mod._attach_terminal(
+        base_url="http://test", headers={}, prepared=_prepared(False), recover=None
+    )
+    assert events[0]["type"] == "external_pull_requests"
+    data = events[0]["data"]
+    assert isinstance(data, dict)
+    assert data["prs"][0]["url"] == url
+    assert pr_reports._reporter is None
+
+
 async def test_attach_terminal_skips_cli_reader_when_reattached(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

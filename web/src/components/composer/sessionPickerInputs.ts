@@ -4,7 +4,7 @@ import { isCostRoutingSession } from "@/components/CostRoutingControl";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { BRAIN_HARNESS_LABELS, useHarnessEffortFamilies } from "@/lib/agentLabels";
-import { canonicalNativeHarness } from "@/lib/canonicalNativeHarness";
+import { canonicalHarness } from "@/lib/canonicalNativeHarness";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import {
@@ -118,10 +118,7 @@ export function composerHarnessLabel(
   if (modelPickerKind === "opencode") return "OpenCode";
   if (modelPickerKind === "devin") return "Devin";
   const display = agentName ? agentDisplayLabel(agentName) : null;
-  const canonicalHarness = sessionHarness === "google-antigravity" ? "antigravity" : sessionHarness;
-  const harness = canonicalHarness
-    ? (harnessLabels[canonicalNativeHarness(canonicalHarness)] ?? null)
-    : null;
+  const harness = sessionHarness ? (harnessLabels[canonicalHarness(sessionHarness)] ?? null) : null;
   if (display && harness) return `${display} (${harness})`;
   return display ?? harness;
 }

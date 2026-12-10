@@ -246,7 +246,8 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
     codex: "Codex",
     cursor: "Cursor",
     pi: "Pi",
-    antigravity: "Antigravity",
+    antigravity: "Antigravity SDK",
+    "antigravity-native": "Antigravity",
     copilot: "Copilot",
   }),
   // Stub so the setup dialog's hook doesn't fire its own /v1/harnesses fetch
@@ -3769,6 +3770,51 @@ describe("NewChatLandingScreen create flow", () => {
     // turn, so there is no later surface to apply it.
     expect(body.harness_override).toBe("pi");
     expect(body.agent_id).toBe("ag_polly");
+  });
+
+  it("SDK picker excludes native Antigravity and submits the Antigravity SDK", async () => {
+    setAgents([
+      agent({ id: "ag_polly", name: "polly", display_name: "Polly", harness: "claude-sdk" }),
+    ]);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding();
+    await waitForWorkspaceSeed();
+    openAgentConfig("ag_polly");
+    openSelect("new-chat-landing-config-harness");
+    expect(screen.queryByTestId("new-chat-landing-harness-antigravity-native")).toBeNull();
+    fireEvent.click(screen.getByText("Antigravity SDK"));
+    closeAgentConfig();
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string).harness_override).toBe("antigravity");
+  });
+
+  it("shows SDK settings and label for a google-antigravity bundle", async () => {
+    setAgents([
+      agent({
+        id: "ag_polly",
+        name: "polly",
+        display_name: "Polly",
+        harness: "google-antigravity",
+      }),
+    ]);
+    renderLanding();
+    await waitForWorkspaceSeed();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.getByTestId("new-chat-landing-agent-ag_polly").textContent).toContain(
+      "Antigravity SDK",
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    openAgentConfig("ag_polly");
+    expect(screen.getByTestId("new-chat-landing-config-harness")).toBeTruthy();
+    expect(screen.getByTestId("new-chat-landing-config-harness").textContent).toContain(
+      "Antigravity SDK",
+    );
   });
 
   it("omits harness_override and shows the spec default when no harness is picked", async () => {

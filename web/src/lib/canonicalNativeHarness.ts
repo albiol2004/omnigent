@@ -18,3 +18,7 @@ const NATIVE_HARNESS_ALIASES: Record<string, string> = {
 export function canonicalNativeHarness(harness: string): string {
   return NATIVE_HARNESS_ALIASES[harness] ?? harness;
 }
+
+export function canonicalHarness(harness: string): string {
+  return canonicalNativeHarness(harness === "google-antigravity" ? "antigravity" : harness);
+}

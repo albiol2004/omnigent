@@ -309,6 +309,8 @@ import {
   selectableSessionAgents,
 } from "@/lib/agentGrouping";
 import { cn } from "@/lib/utils";
+import { canonicalHarness } from "@/lib/canonicalNativeHarness";
+import { isNativeHarness } from "@/lib/forkHarness";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import {
@@ -316,6 +318,7 @@ import {
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
   nativeCodingAgentForAvailableAgent,
+  nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
 } from "@/lib/nativeCodingAgents";
 import {
@@ -1211,7 +1214,7 @@ function agentHasAdvancedSettings(
 ): boolean {
   return (
     agent?.harness != null &&
-    agent.harness in brainHarnessLabels &&
+    canonicalHarness(agent.harness) in brainHarnessLabels &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
@@ -4075,7 +4078,7 @@ function NewChatLandingContent({
     smartRoutingHarnessSelected ||
     (pickedHarness === AUTO_HARNESS_ID &&
       selectedAgent?.harness != null &&
-      selectedAgent.harness in brainHarnessLabelsAll);
+      canonicalHarness(selectedAgent.harness) in brainHarnessLabelsAll);
   const configSummary = useMemo((): { label: string; value: string }[] => {
     const sourceRows = (options: readonly NativeModelOption[]) => {
       if (routingOn) return [];
@@ -4199,8 +4202,11 @@ function NewChatLandingContent({
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
-    if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
-      const active = pickedHarness ?? selectedAgent.harness;
+    if (
+      selectedAgent?.harness != null &&
+      canonicalHarness(selectedAgent.harness) in brainHarnessLabelsAll
+    ) {
+      const active = canonicalHarness(pickedHarness ?? selectedAgent.harness);
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
     }
     return routingRow;
@@ -4494,14 +4500,16 @@ function NewChatLandingContent({
     [effectiveAgentId],
   );
   const activeSdk = selectedAgentHasAdvancedSettings
-    ? (pickedHarness ?? selectedAgent?.harness ?? null)
+    ? (pickedHarness ?? (selectedAgent?.harness ? canonicalHarness(selectedAgent.harness) : null))
     : null;
   const sdkEntries = selectedAgentHasAdvancedSettings
     ? Object.entries(brainHarnessLabels).filter(
         ([id]) =>
-          id === activeSdk ||
-          !hideUnconfiguredHarnesses ||
-          !harnessUnconfiguredOnHost(id, harnessWarningHost),
+          !isNativeHarness(id) &&
+          !nativeCodingAgentForHarness(id) &&
+          (id === activeSdk ||
+            !hideUnconfiguredHarnesses ||
+            !harnessUnconfiguredOnHost(id, harnessWarningHost)),
       )
     : [];
   // Devin Fusion: the composed `fusion-…` variant id IS the model, so it lands
@@ -4695,7 +4703,7 @@ function NewChatLandingContent({
                     checked: id === activeSdk,
                     onSelect: () =>
                       handleSetPickedHarness(
-                        id === selectedAgent.harness ? null : id,
+                        id === canonicalHarness(selectedAgent.harness ?? "") ? null : id,
                         selectedAgent.id,
                       ),
                     testId: `new-chat-landing-harness-${id}`,
@@ -4721,7 +4729,10 @@ function NewChatLandingContent({
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
         const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
-        return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
+        return [
+          agent.id,
+          brainHarnessLabelsAll[canonicalHarness(harness ?? agent.harness ?? "")] ?? "Default",
+        ];
       }
       const saved = readRememberedHarnessOptions(native.harness);
       if (saved.routing === "on") return [agent.id, SMART_ROUTING_LABEL];

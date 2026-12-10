@@ -1352,6 +1352,20 @@ alias a shared `sandbox:` block so `sys_os_*` and the terminal enforce the same
 policy. Keep `allow_sandbox_override: false` unless you intend to let the
 launcher weaken the sandbox at launch time.
 
+### User shells for unsandboxed agents
+
+An agent with `os_env.type: caller_process`, `sandbox.type: none`, and no
+`terminals:` block offers the host's interactive shells to the user as **New
+shell**, as the built-in `*-native-ui` agents do. Such an agent already runs
+unsandboxed as the same Unix user, so the shell adds no reach.
+
+- Only the session owner can create one; editors get 403.
+- Sandboxed agents get none; a create request gets 400.
+- The agent itself gains no `sys_terminal_*` tools.
+- The shell starts in the session workspace by default. A `command`, `args`, or
+  `env` in the create request is ignored.
+- For a sub-agent session, the sub-agent's own sandbox decides.
+
 ## Tool groups
 
 Several framework-owned tool groups register on every agent without any

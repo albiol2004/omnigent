@@ -15,7 +15,10 @@ reattach when the session moves to another host.
   (Resume offered after recovery fails or when the host is offline), connected.
   Automatic recovery runs once when opening Terminal. Leaving it open does not
   revive an idle-reaped pane. Failed recovery stays manual across view switches.
-- `user-shell`: open a shell, type into it, and close it.
+- `user-shell`: open a shell, type into it, and close it. Agents with
+  `sandbox: none` and no declared `terminals:` offer the host's shells to the
+  session owner only; see
+  [user shells](../docs/AGENT_YAML_SPEC.md#user-shells-for-unsandboxed-agents).
 - `sandboxed-claude-inference`: in a sandboxed Claude SDK session, a terminal
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
@@ -118,7 +121,8 @@ with their own terminal retain the switcher.
 **User shells:**
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
-  on a phone.
+  on a phone. For an unsandboxed agent without `terminals:`, only the session
+  owner can create one (editors get 403).
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.

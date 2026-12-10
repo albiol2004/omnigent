@@ -119,10 +119,20 @@ list (400 otherwise) and forwards it with `server_tracked`; with no selection it
 sends its first request as `default_pr_url`. The runner or host then serves that
 request even if its own registry never recorded it, and the server's list
 replaces `prs` in the response. Each entry keeps the request's title, state,
-and draft flag with when the server requested that fetch; an older fetch never
-overwrites a newer one, including one that changed nothing and skipped its
-write. The description, checks, comments, changed files, and diff stay on the
-host.
+draft flag, and check counts with when the server requested that fetch; an older
+fetch never overwrites a newer one, including one that changed nothing and
+skipped its write. The description, individual check runs, comments, changed
+files, and diff stay on the host.
+
+**Check counts.** Session list rows and session updates carry them as
+`pull_request.checks`: `{passing, failing, pending}`, or unknown (absent in
+REST, `null` on the updates WebSocket) before a fetch or when the host couldn't
+read the checks. They come from the same host fetch as the state, with no extra
+forge request; neutral checks count as passing, and cancelled and skipped ones
+are not counted. The web's composer and sidebar PR status deliberately ignore
+stored counts, which may be stale while the host is offline. For the open
+session's live counts, read `pr.checks` from
+`GET /v1/sessions/{id}/resources/github`.
 
 **Freshness.** Summaries carry `state_checked_at`. A listed session whose first
 request is open (or unknown) and older than five minutes is refreshed in the

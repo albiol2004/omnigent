@@ -751,6 +751,19 @@ sessions, `sub_agent` returns only sub-agent child sessions, and
 `any` returns both. `any` powers the new-session agent picker's
 discovery of agents that are only bound to sub-agent sessions.
 
+A list item's `pull_request` summarizes the session's first linked pull
+request, and is also sent on `WS /v1/sessions/updates`:
+
+  pull_request.checks (object | null)
+    `{passing: int, failing: int, pending: int}`: CI checks as of the
+    fetch dated by `state_checked_at`. Neutral checks count as passing;
+    cancelled and skipped checks are not counted. Unknown counts (not
+    fetched yet, or the host couldn't read the checks) are absent from
+    `GET /v1/sessions` rows and `null` on the updates WebSocket. Stored
+    counts may be stale; for live counts on an open session read
+    `pr.checks` from `GET /v1/sessions/{id}/resources/github`. See
+    [Pull request providers](../../docs/git-pull-requests.md#server-storage).
+
 When liveness is wired, each list item includes two orthogonal signals
 (matching `GET /health` for the same session id and the
 `WS /v1/sessions/updates` list item fields):

@@ -203,6 +203,11 @@ implements them separately, so a fix for one harness does not reach the others.
   terminal.
 - `codex-plan-mode`: Codex starts in, or switches to, its own Plan mode from the
   composer's Plan row; see `plan-mode` in [composer.md](./composer.md).
+- `codex-git`: with `tool_groups.git: true`, a sandboxed Codex session in a
+  linked worktree commits, creates or switches branches and continues or aborts
+  an operation through `sys_git` without an approval prompt; unsafe repositories
+  and `main`/`master` are refused with an error. See
+  [`sys_git`](../docs/sys-git.md).
 - `cleanup`: stopping, cancelling, or idling a session reaps the harness's
   helper processes and per-session files.
 - `claude-rewind`: Claude Code native `/rewind` from the web composer (see
@@ -260,6 +265,10 @@ implements them separately, so a fix for one harness does not reach the others.
 **Web:** start a new session, choose the harness in the harness picker, open its
 configuration for model and effort, and send. Approval cards and the Terminal
 view appear in the session.
+
+**Codex git (`codex-git`):** start a Codex native session on an agent with
+`tool_groups.git: true` and a linked git worktree as its workspace, then ask it
+to commit its change, from Chat or the agent terminal.
 
 **Gateway attribution:** start a fresh Claude Code or Codex session from the
 desktop app, browser, iOS/Android app, and CLI. The session keeps that creating
@@ -544,6 +553,15 @@ doctor`) and the built web UI. Only Claude and Codex are configured with the
 mock model there. For any other harness, install its CLI, sign in with a test
 account, and run its tests with plain `uv run pytest` instead, or follow its dev
 skill when one is linked above.
+
+`codex-git`: the git actions, refusals and session-record workspace are covered
+by `tests/runner/test_git_tool_dispatch.py::test_commit_never_runs_worktree_hooks`,
+`tests/runner/test_git_tool_dispatch.py::test_dispatch_uses_only_session_record_workspace`
+and `tests/runner/test_git_tool_dispatch.py::test_conflicted_operations_can_continue_or_abort`.
+For a manual check, ask a sandboxed Codex session with the group enabled to
+create a branch, edit a file and commit it with `sys_git`: no approval card
+appears and `git log` in the worktree shows the commit. Asking it to switch to
+`main` returns an error. No browser or live-CLI test covers this entry point.
 
 Claude Code also reads machine-wide managed settings outside `CLAUDE_CONFIG_DIR`.
 Native Claude mock fixtures reject a managed `ANTHROPIC_BASE_URL` pointing away

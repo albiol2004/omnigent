@@ -50,7 +50,7 @@ of the agent YAML.
 | `async` | Optional | Whether async work tools are exposed. Defaults to `true`. |
 | `cancellable` | Optional | Whether the session can be cancelled. Defaults to `true`. |
 | `timers` | Optional | Whether timer tools are exposed. Defaults to `true`; set `false` to turn them off. |
-| `tool_groups` | Optional | Opt out of framework-owned tool groups the agent cannot use. Every group defaults to `true`. |
+| `tool_groups` | Optional | Opt out of framework-owned tool groups the agent cannot use, or opt in to `files` and `git`. Every other group defaults to `true`. |
 
 ## Executor
 
@@ -1388,11 +1388,14 @@ tool_groups:
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
+  git: true              # sys_git, opt-in (see sys-git.md)
 ```
 
-Every group except `files` defaults to `true`, so omitting the block changes
-nothing; `files` defaults to `false`, so an agent that shares files with the
-user sets `files: true`. Values
+Every group except `files` and `git` defaults to `true`, so omitting the block
+changes nothing; an agent that shares files with the user sets `files: true`.
+`git: true` adds [`sys_git`](sys-git.md), host-side commits and branch operations
+for sandboxed Codex sessions in linked worktrees, and pre-approves it in Codex.
+Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
 requires the server's `workflows` feature flag, which defaults on. To disable

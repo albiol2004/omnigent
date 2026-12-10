@@ -48,19 +48,7 @@ export function harnessFamily(
   }
 }
 
-/**
- * Whether a harness is a native CLI harness that carries fork/switch history
- * (Claude Code / Codex / Cursor / Pi / Antigravity / Qwen Code). These are the
- * native harnesses whose history the runner rebuilds or replays on a fork — the
- * subset of Python `NATIVE_HARNESSES` (`omnigent/harness_aliases.py`) that the
- * server gates in `_FORK_HISTORY_NATIVE_HARNESSES` /
- * `_CURSOR_FORK_HISTORY_HARNESSES` (`server/routes/sessions.py`). A native
- * harness that always starts fresh (e.g. goose-native) is intentionally absent
- * so the picker doesn't promise history it would drop. All native-antigravity
- * spellings are included (the in-process `antigravity` SDK harness is NOT
- * native); qwen-native rebuilds qwen's on-disk chat recording from the copied
- * Omnigent items (see `write_qwen_session_recording`).
- */
+/** Whether a harness is a native CLI recognized by fork/switch controls. */
 export function isNativeHarness(harness: string | null | undefined): boolean {
   return (
     harness === "claude-native" ||
@@ -123,23 +111,17 @@ const PREAMBLE_FORK_HARNESSES: ReadonlySet<string> = new Set([
  * replays the transcript as context). Conservatively false for an
  * unclassifiable harness (the catalog can report harness=null when the bundle
  * failed to load) and for native harnesses with no carry path
- * (kiro/kimi/goose).
- *
- * NOTE: the SDK branch is `harnessFamily(h) !== null`, which also matches the
- * one native harness that has a single family today — antigravity-native
- * (gemini). That preserves Antigravity's prior presence in the pickers, but a
- * native Antigravity fork is in NEITHER server carry-set, so whether it truly
- * carries is unverified. TODO(fork-switch): confirm, then move it to a carry
- * set or drop it rather than leaning on this proxy.
+ * (kiro/kimi/goose/antigravity-native).
  *
  * @param targetHarness - The harness the fork would bind.
  */
 export function forkTargetCarriesHistory(targetHarness: string | null | undefined): boolean {
   if (!targetHarness) return false;
+  const canonical = canonicalNativeHarness(targetHarness);
   return (
-    NATIVE_REBUILD_HARNESSES.has(targetHarness) ||
-    PREAMBLE_FORK_HARNESSES.has(targetHarness) ||
-    harnessFamily(targetHarness) !== null
+    NATIVE_REBUILD_HARNESSES.has(canonical) ||
+    PREAMBLE_FORK_HARNESSES.has(canonical) ||
+    (!isNativeHarness(canonical) && harnessFamily(canonical) !== null)
   );
 }
 

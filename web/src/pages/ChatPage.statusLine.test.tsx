@@ -509,6 +509,13 @@ describe("Composer status line (branch + context ring)", () => {
 });
 
 describe("composerHarnessLabel", () => {
+  it("labels native agy and the Google Antigravity SDK alias correctly", () => {
+    expect(composerHarnessLabel(null, "polly", "agy")).toBe("Polly (Antigravity)");
+    expect(composerHarnessLabel(null, "polly", "google-antigravity")).toBe(
+      "Polly (Antigravity SDK)",
+    );
+  });
+
   it("reads native wrappers as the bare vendor name", () => {
     expect(composerHarnessLabel("claude", null, "claude-native")).toBe("Claude");
     expect(composerHarnessLabel("codex", null, "codex-native")).toBe("Codex");

@@ -88,7 +88,7 @@ describe("forkTargetCarriesHistory", () => {
     ["agents_sdk"],
     // antigravity is the Gemini-family SDK target.
     ["antigravity"],
-    ["agy"],
+    ["google-antigravity"],
   ])("SDK target %s carries history", (target) => {
     expect(forkTargetCarriesHistory(target)).toBe(true);
   });
@@ -119,10 +119,6 @@ describe("forkTargetCarriesHistory", () => {
     // still be offered, or the fork picker silently drops it.
     ["pi-native"],
     ["native-pi"],
-    ["antigravity-native"],
-    ["native-antigravity"],
-    ["agy-native"],
-    ["native-agy"],
     // qwen-native rebuilds qwen's on-disk recording from the copied items.
     ["qwen-native"],
     ["native-qwen"],
@@ -136,6 +132,13 @@ describe("forkTargetCarriesHistory", () => {
   // it rebuilds from items — so it is intentionally absent here.)
   it.each([["kiro-native"], ["kimi-native"], ["goose-native"]])(
     "native target %s without a carry path does NOT carry on fork",
+    (target) => {
+      expect(forkTargetCarriesHistory(target)).toBe(false);
+    },
+  );
+
+  it.each(["agy", "antigravity-native", "native-antigravity", "agy-native", "native-agy"])(
+    "does not promise SDK to %s fork history when native Antigravity has no carry path",
     (target) => {
       expect(forkTargetCarriesHistory(target)).toBe(false);
     },

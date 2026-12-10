@@ -2529,6 +2529,30 @@ async def _emit_step(
         event.data["source_id"] = "agy:" + hashlib.sha256(identity.encode()).hexdigest()
         await _post_event(client, session_id, event)
 
+    if step.get("type") == "CORTEX_STEP_TYPE_RUN_COMMAND" and step.get("status") == _STATUS_DONE:
+        body = step.get("runCommand")
+        if isinstance(body, dict) and body.get("exitCode", 0) in (0, "0"):
+            command = body.get("commandLine")
+            combined = body.get("combinedOutput")
+            output = combined.get("full") if isinstance(combined, dict) else None
+            if isinstance(command, str) and isinstance(output, str):
+                try:
+                    from omnigent.runner.pr_observer import extract_prs, observe_tool_completion
+
+                    arguments: dict[str, object] = {"command": command}
+                    references, created = extract_prs("run_command", arguments, output)
+                    if created and references:
+                        observe_tool_completion(
+                            session_id,
+                            tool_name="run_command",
+                            arguments=arguments,
+                            result=output,
+                            call_id=_tool_call_id(step, cascade_id),
+                            source="agy_native",
+                        )
+                except Exception:
+                    _logger.warning("Failed to observe agy PR creation", exc_info=True)
+
     if turn_active and _is_turn_close_step(step, close_on_reply=close_on_reply):
         turn_active = False
         # An ERROR planner closes the turn as FAILED, not a clean idle: a model /

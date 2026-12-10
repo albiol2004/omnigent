@@ -5647,3 +5647,82 @@ async def test_subagent_idle_check_failure_keeps_mirroring(
 
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _raise)
     assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is False
+
+
+@pytest.mark.asyncio
+async def test_created_pr_is_recorded_once_across_transcript_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None
+) -> None:
+    """A completed agy PR creation must survive replay without a duplicate association."""
+    from omnigent.runner import pr_observer, session_prs
+
+    monkeypatch.setattr(session_prs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(pr_observer.pr_reports, "notify", lambda _session: None)
+    calls: list[tuple[str, dict[str, object]]] = []
+    original = pr_observer.observe_tool_completion
+
+    def observe(session_id: str, **kwargs: Any) -> None:
+        calls.append((session_id, kwargs))
+        original(session_id, **kwargs)
+
+    monkeypatch.setattr(pr_observer, "observe_tool_completion", observe)
+    step = _load("stream_run_command_done")
+    step["runCommand"].update(
+        commandLine="gh pr create --title test --body test",
+        combinedOutput={"full": "https://github.com/example/repo/pull/42\n"},
+    )
+    bridge_dir = _bridge_dir(tmp_path)
+    for _ in range(2):
+        await _run(
+            bridge_dir=bridge_dir,
+            sink=_PostSink(),
+            steps=_StepScript([[step], [step]]),
+            monkeypatch=monkeypatch,
+            iterations=2,
+        )
+    assert len(calls) == 2  # one per reader run; the registry deduplicates replay
+    assert calls[0][0] == _SESSION_ID
+    prs = session_prs.SessionPrRegistry(_SESSION_ID).list()
+    assert [(pr.url, pr.relationship) for pr in prs] == [
+        ("https://github.com/example/repo/pull/42", "created")
+    ]
+    assert session_prs.SessionPrRegistry(_SESSION_ID)._read().revision == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,exit_code,status",
+    [
+        ("gh pr create", 1, "CORTEX_STEP_STATUS_DONE"),
+        ("gh pr create", 0, "CORTEX_STEP_STATUS_ERROR"),
+        ("echo hello", 0, "CORTEX_STEP_STATUS_DONE"),
+    ],
+)
+async def test_failed_or_non_pr_command_does_not_observe_pr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    command: str,
+    exit_code: int,
+    status: str,
+) -> None:
+    """Failed commands and unrelated output must not trigger PR observation."""
+    from omnigent.runner import pr_observer
+
+    calls: list[object] = []
+    monkeypatch.setattr(pr_observer, "observe_tool_completion", lambda *a, **kw: calls.append(a))
+    step = _load("stream_run_command_done")
+    step["status"] = status
+    step["runCommand"].update(
+        commandLine=command,
+        exitCode=exit_code,
+        combinedOutput={"full": "https://github.com/example/repo/pull/42"},
+    )
+    await _run(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=_PostSink(),
+        steps=_StepScript([[step]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert calls == []

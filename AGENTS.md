@@ -101,6 +101,7 @@ share the clone's `.git`, so one install covers them all.
 
 - Never pass `--no-verify`. A hook failure is a finding to fix, not a gate to
   skip; the push hook will fail on the same commits anyway.
+- `sys_git` (sandboxed Codex sessions, see docs/sys-git.md) commits on the host with hooks off, but the agent runs `pre-commit run --files <changed>` inside its sandbox first, so it is not a `--no-verify` bypass.
 - Files written through shell heredocs or scripts are unformatted until a hook
   or `just lint` touches them. Let the required formatting hooks validate them;
   a duplicate standalone Prettier run is not required before pushing. If a

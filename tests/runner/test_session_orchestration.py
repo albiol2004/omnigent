@@ -113,6 +113,70 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
             assert body.get("workspace") == (str(paths[case]) if case != "omitted" else None)
 
 
+@pytest.mark.parametrize(
+    ("case", "admitted"),
+    [
+        ("nested_bare_objects", False),
+        ("nested_repo_root", False),
+        ("submodule_root", False),
+        ("submodule_creator_subdirectory", True),
+        ("linked_worktree", True),
+        ("creator_subdirectory", True),
+        ("uppercase_git_directory", False),
+    ],
+)
+def test_child_workspace_rejects_other_git_repositories(case, admitted, tmp_path):
+    """Git administrative directories and nested repositories cannot escape confinement."""
+    from omnigent.runner.tool_dispatch import _validate_child_workspace
+
+    def git(directory, *args):
+        subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "base")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    )
+    nested = repo / "nested"
+    git(repo, "init", str(nested))
+    bare = repo / "bare"
+    git(repo, "init", "--bare", str(bare))
+    submodule = repo / "submodule"
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(repo), str(submodule))
+    subdirectory = submodule / "child"
+    subdirectory.mkdir()
+    worktree = tmp_path / "worktree"
+    git(repo, "worktree", "add", "-b", "feature", str(worktree))
+    inside = repo / "inside"
+    inside.mkdir()
+    uppercase = repo / ".GIT"
+    uppercase.mkdir()
+    candidates = {
+        "nested_bare_objects": bare / "objects",
+        "nested_repo_root": nested,
+        "submodule_root": submodule,
+        "submodule_creator_subdirectory": subdirectory,
+        "linked_worktree": worktree,
+        "creator_subdirectory": inside,
+        "uppercase_git_directory": uppercase,
+    }
+    creator = submodule if case == "submodule_creator_subdirectory" else repo
+    if admitted:
+        assert _validate_child_workspace(str(candidates[case]), str(creator)) == candidates[case]
+    else:
+        with pytest.raises(ValueError):
+            _validate_child_workspace(str(candidates[case]), str(creator))
+
+
 def test_non_repo_creator_cannot_admit_plain_descendant():
     from omnigent.runner.tool_dispatch import _validate_child_workspace
 

@@ -3858,35 +3858,72 @@ async def _finalize_created_session(
 
 def _validate_child_workspace(candidate: object, creator_workspace: object) -> Path:
     """Confine an explicit child workspace to the creator's repository."""
+    import subprocess
+
+    from omnigent.runner.git_tool import DEFAULT_GIT_TIMEOUT
     from omnigent.runner.git_worktree import validate_linked_worktree
 
     if not isinstance(candidate, str) or not candidate or not Path(candidate).is_absolute():
         raise ValueError("workspace must be an absolute existing symlink-free directory")
     path = Path(candidate)
-    if path != path.resolve() or not path.is_dir() or ".git" in path.parts:
+    if (
+        path != path.resolve()
+        or not path.is_dir()
+        or any(part.lower() == ".git" for part in path.parts)
+    ):
         raise ValueError("workspace must be an absolute existing symlink-free directory")
     if not isinstance(creator_workspace, str) or not creator_workspace:
         raise ValueError("creating session has no workspace")
     creator = Path(creator_workspace).resolve()
     if not creator.is_dir():
         raise ValueError("creating session workspace does not exist")
+
+    def repository(directory: Path) -> tuple[Path, Path]:
+        result = subprocess.run(
+            [
+                "/usr/bin/git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                f"safe.directory={directory}",
+                "-C",
+                str(directory),
+                "rev-parse",
+                "--path-format=absolute",
+                "--is-inside-work-tree",
+                "--is-inside-git-dir",
+                "--is-bare-repository",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(Path.home()),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "LC_ALL": "C",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=DEFAULT_GIT_TIMEOUT,
+        )
+        lines = result.stdout.splitlines()
+        if result.returncode or len(lines) != 5 or lines[:3] != ["true", "false", "false"]:
+            raise ValueError("not inside a git work tree")
+        return Path(lines[3]).resolve(), Path(lines[4]).resolve()
+
     try:
-        for directory in (creator, *creator.parents):
-            marker = directory / ".git"
-            if marker.is_dir() and not marker.is_symlink() and (marker / "HEAD").is_file():
-                creator_common = marker.resolve()
-                break
-            if marker.is_file():
-                _, _, creator_common = validate_linked_worktree(directory)
-                break
-        else:
-            raise ValueError("creating session workspace is not in a git repository")
-        if path.is_relative_to(creator) and path.is_relative_to(directory):
+        creator_top, creator_common = repository(creator)
+        target_top, target_common = repository(path)
+        if target_top == creator_top:
             return path
-        _, _, target_common = validate_linked_worktree(path)
-        if target_common == creator_common:
+        _, _, validated_common = validate_linked_worktree(path)
+        if target_common == creator_common == validated_common:
             return path
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         raise ValueError(
             "workspace must be inside the creating workspace or a linked worktree "
             "of its repository"

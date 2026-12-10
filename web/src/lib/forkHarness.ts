@@ -1,3 +1,5 @@
+import { canonicalNativeHarness } from "@/lib/canonicalNativeHarness";
+
 // Pure helpers for the "fork / switch agent" flows: decide which target
 // harnesses preserve the source's conversation history (and so should appear
 // in each picker). Three carry mechanisms, all keyed off the TARGET harness —
@@ -23,7 +25,7 @@ export function harnessFamily(
   harness: string | null | undefined,
 ): "anthropic" | "openai" | "gemini" | null {
   if (!harness) return null;
-  switch (harness) {
+  switch (canonicalNativeHarness(harness)) {
     case "claude-native":
     case "native-claude":
     case "claude-sdk":
@@ -35,16 +37,11 @@ export function harnessFamily(
     case "openai-agents":
     case "openai-agents-sdk":
     case "agents_sdk":
-      return "openai";
-    // Antigravity is Gemini-family: the native CLI (`antigravity-native`, `agy-native`)
-    // and the in-process SDK (`antigravity`) all
-    // consume Gemini models.
-    case "antigravity-native":
-    case "native-antigravity":
-    case "agy-native":
-    case "native-agy":
     case "antigravity":
-    case "agy":
+    case "google-antigravity":
+      return "openai";
+    // The native CLI uses Gemini credentials; the SDK uses OpenAI-compatible routing.
+    case "antigravity-native":
       return "gemini";
     default:
       return null;
@@ -76,11 +73,7 @@ export function isNativeHarness(harness: string | null | undefined): boolean {
     harness === "native-devin" ||
     harness === "pi-native" ||
     harness === "native-pi" ||
-    harness === "antigravity-native" ||
-    harness === "native-antigravity" ||
-    harness === "agy" ||
-    harness === "agy-native" ||
-    harness === "native-agy" ||
+    (harness != null && canonicalNativeHarness(harness) === "antigravity-native") ||
     harness === "qwen-native" ||
     harness === "native-qwen"
   );

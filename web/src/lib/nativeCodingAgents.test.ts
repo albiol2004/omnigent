@@ -76,6 +76,12 @@ describe("nativeCodingAgentForHarness", () => {
     expect(nativeCodingAgentForHarness("native-agy")).toBe(canonical);
   });
 
+  it("recognizes raw agy for the native picker", () => {
+    expect(nativeCodingAgentForHarness("agy")).toBe(
+      nativeCodingAgentForHarness("antigravity-native"),
+    );
+  });
+
   // agy's only pre-emptive control is the all-or-nothing bypass, so it must
   // declare `skipPermissions` and NOT Claude's graded `permissionMode` — the
   // latter would emit `--permission-mode <mode>`, a flag agy does not accept.

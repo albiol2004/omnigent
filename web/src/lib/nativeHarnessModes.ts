@@ -6,6 +6,10 @@
 // native CLI; a mode whose `args` are empty sends no flags (the CLI keeps its
 // own configured default). Keep in sync with each CLI's `--help`.
 
+import { canonicalNativeHarness } from "@/lib/canonicalNativeHarness";
+
+export { canonicalNativeHarness } from "@/lib/canonicalNativeHarness";
+
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
@@ -51,20 +55,6 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     skip: "full-access",
   },
 };
-
-const NATIVE_HARNESS_ALIASES: Record<string, string> = {
-  "native-claude": "claude-native",
-  "native-codex": "codex-native",
-  "native-pi": "pi-native",
-  "native-cursor": "cursor-native",
-  "native-antigravity": "antigravity-native",
-  "agy-native": "antigravity-native",
-  "native-agy": "antigravity-native",
-};
-
-export function canonicalNativeHarness(harness: string): string {
-  return NATIVE_HARNESS_ALIASES[harness] ?? harness;
-}
 
 /** Canonical key used by host account metadata and login/logout routes. */
 export function harnessAccountKey(harness: string): string {

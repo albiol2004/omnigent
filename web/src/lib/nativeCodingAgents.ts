@@ -1,4 +1,5 @@
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
+import { canonicalNativeHarness } from "@/lib/canonicalNativeHarness";
 
 export const WRAPPER_LABEL_KEY = "omnigent.wrapper";
 export const UI_MODE_LABEL_KEY = "omnigent.ui";
@@ -291,24 +292,6 @@ const BY_SUBAGENT_WRAPPER = new Map<string, NativeCodingAgentSpec>(
   ),
 );
 
-// Reversed harness spellings that fold to a canonical native `harness`.
-// Mirrors omnigent.harness_aliases.NATIVE_HARNESSES on the server, which
-// accepts both the canonical and reversed native spellings (claude/codex
-// only use the canonical form, so they need no reversed entry here).
-const HARNESS_ALIASES: Record<string, string> = {
-  "native-pi": "pi-native",
-  "native-cursor": "cursor-native",
-  "native-kiro": "kiro-native",
-  "native-antigravity": "antigravity-native",
-  "agy-native": "antigravity-native",
-  "native-agy": "antigravity-native",
-  "native-goose": "goose-native",
-  "native-qwen": "qwen-native",
-  "native-kimi": "kimi-native",
-  "native-hermes": "hermes-native",
-  "native-opencode": "opencode-native",
-};
-
 // Vendors whose elicitation wire prefix differs from their registry `key`:
 // Antigravity's bridge stamps `agy_native_*`.
 const POLICY_NAME_VENDORS: Record<string, string> = { antigravity: "agy" };
@@ -392,7 +375,7 @@ export function nativeCodingAgentForHarness(
   harness: string | null | undefined,
 ): NativeCodingAgentSpec | undefined {
   if (harness == null) return undefined;
-  return BY_HARNESS.get(HARNESS_ALIASES[harness] ?? harness);
+  return BY_HARNESS.get(canonicalNativeHarness(harness));
 }
 
 export function nativeCodingAgentForWrapper(

@@ -22,10 +22,15 @@ describe("harnessFamily", () => {
     ["native-antigravity", "gemini"],
     ["agy-native", "gemini"],
     ["native-agy", "gemini"],
-    ["antigravity", "gemini"],
+    ["antigravity", "openai"],
+    ["google-antigravity", "openai"],
     ["agy", "gemini"],
   ])("maps %s → %s", (harness, family) => {
     expect(harnessFamily(harness)).toBe(family);
+  });
+
+  it("does not carry models between Antigravity SDK and native families", () => {
+    expect(harnessFamily("antigravity")).not.toBe(harnessFamily("antigravity-native"));
   });
 
   it.each([["mystery"], [null], [undefined], [""]])(

@@ -54,6 +54,11 @@ describe("permissionModeConcept", () => {
     expect(permissionModeConcept("native-agy", "skip")).toBe("full-access");
   });
 
+  it("maps raw agy permission modes to native concepts", () => {
+    expect(permissionModeConcept("agy", "skip")).toBe("full-access");
+    expect(harnessAccountKey("agy")).toBe("antigravity");
+  });
+
   it("canonicalizes reversed native harness aliases", () => {
     expect(canonicalNativeHarness("native-claude")).toBe("claude-native");
     expect(canonicalNativeHarness("native-codex")).toBe("codex-native");

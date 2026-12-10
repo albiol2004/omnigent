@@ -357,7 +357,7 @@ _ROUTED_SPAWN_APPROVED_TOOLS: tuple[str, ...] = (
 )
 
 
-def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
+def framework_approved_tools(*, routed_spawns: bool, git: bool = False) -> tuple[str, ...]:
     """
     Name the Omnigent tools this session pre-approves in codex.
 
@@ -365,9 +365,12 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
         which also needs the cross-harness redirect toolkit.
     :returns: Tool names, in the order their approval tables are written.
     """
-    if not routed_spawns:
-        return _FRAMEWORK_APPROVED_TOOLS
-    return (*_FRAMEWORK_APPROVED_TOOLS, *_ROUTED_SPAWN_APPROVED_TOOLS)
+    approved = _FRAMEWORK_APPROVED_TOOLS
+    if routed_spawns:
+        approved = (*approved, *_ROUTED_SPAWN_APPROVED_TOOLS)
+    if git:
+        approved = (*approved, "sys_git")
+    return approved
 
 
 def _codex_mcp_server_config_section(
@@ -375,6 +378,7 @@ def _codex_mcp_server_config_section(
     python_executable: str | None = None,
     *,
     routed_spawns: bool = False,
+    git: bool = False,
 ) -> str:
     """
     Build the generated Codex MCP server TOML section.
@@ -401,7 +405,7 @@ def _codex_mcp_server_config_section(
     args_toml = ", ".join(json.dumps(a) for a in args)
     approvals = "\n".join(
         f'[mcp_servers.omnigent.tools.{tool}]\napproval_mode = "approve"\n'
-        for tool in framework_approved_tools(routed_spawns=routed_spawns)
+        for tool in framework_approved_tools(routed_spawns=routed_spawns, git=git)
     )
     relay_data_dir = native_bridge_common.native_bridge_data_dir()
     return (
@@ -1011,6 +1015,7 @@ def _inject_mcp_server_config(
     *,
     mcp_servers: _JsonObject,
     routed_spawns: bool = False,
+    git: bool = False,
 ) -> None:
     """
     Refresh user MCPs and inject Omnigent's relay into the private config.
@@ -1044,7 +1049,7 @@ def _inject_mcp_server_config(
         document["mcp_servers"] = servers
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
-        bridge_dir, python_executable, routed_spawns=routed_spawns
+        bridge_dir, python_executable, routed_spawns=routed_spawns, git=git
     )
     rendered = f"{updated}\n\n{section}" if updated else section
     _write_private_config(config_path, rendered)
@@ -2634,6 +2639,7 @@ class CodexNativeAppServer:
     config_profile: str | None = None
     session_id: str | None = None
     writable_roots: tuple[str, ...] = ()
+    git_enabled: bool = False
     app_server_command: tuple[str, ...] = ()
     active_harnesses: Collection[str] | None = None
     stderr_capture_error_type: str | None = field(default=None, init=False)
@@ -2852,6 +2858,7 @@ class CodexNativeAppServer:
             self.python_executable,
             mcp_servers=mcp_servers,
             routed_spawns=routed_spawns,
+            git=self.git_enabled,
         )
         if self.pinned_model:
             _pin_codex_config_model(self.codex_home, self.pinned_model)
@@ -4391,6 +4398,7 @@ def build_codex_native_server(
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    git_enabled: bool = False,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -4525,6 +4533,7 @@ def build_codex_native_server(
         trust_all_hooks=trust_all_hooks,
         reconcile_process_registry=reconcile_process_registry,
         writable_roots=tuple(codex_workspace_roots(terminal_launch_args, cwd)[1]),
+        git_enabled=git_enabled,
         app_server_command=_configured_app_server_command(),
     )
 

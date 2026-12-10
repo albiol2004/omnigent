@@ -6408,6 +6408,7 @@ async def _auto_create_codex_terminal(
     app_server = await asyncio.to_thread(
         build_codex_native_server,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        git_enabled=bool(agent_spec and agent_spec.tool_groups.git),
         session_id=session_id,
         socket_path=socket_path,
         codex_home=codex_home,

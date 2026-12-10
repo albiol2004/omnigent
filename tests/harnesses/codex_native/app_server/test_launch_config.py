@@ -1165,3 +1165,11 @@ async def test_codex_native_launch_config_reads_reasoning_effort(
         config = await _codex_native_launch_config(session_id="conv_abc", server_client=client)
 
     assert config.reasoning_effort == expected
+
+
+def test_git_approval_requires_git_opt_in() -> None:
+    """An agent without git authority must not get a git pre-approval."""
+    from omnigent.harnesses.codex_native.app_server import framework_approved_tools
+
+    assert "sys_git" not in framework_approved_tools(routed_spawns=False)
+    assert "sys_git" in framework_approved_tools(routed_spawns=False, git=True)

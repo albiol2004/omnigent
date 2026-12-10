@@ -593,6 +593,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _AGENT_TOOLS
     | _POLICY_TOOLS
     | _WORKTREE_CONFIG_TOOLS
+    | {"sys_git"}
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
@@ -9083,6 +9084,24 @@ async def execute_tool(
                 conversation_id=conversation_id,
                 server_client=server_client,
             )
+        elif tool_name == "sys_git":
+            if agent_spec is None or not getattr(agent_spec.tool_groups, "git", False):
+                output = json.dumps({"error": "sys_git is not enabled"})
+            elif server_client is None or conversation_id is None:
+                output = json.dumps({"error": "sys_git requires a server session"})
+            else:
+                try:
+                    response = await server_client.get(_session_url(conversation_id), timeout=30.0)
+                    response.raise_for_status()
+                    workspace = response.json().get("workspace")
+                    if not isinstance(workspace, str) or not workspace:
+                        raise ValueError("session has no workspace")
+                    from omnigent.runner.git_tool import run_git_tool
+
+                    result = await asyncio.to_thread(run_git_tool, Path(workspace), args)
+                    output = json.dumps({"output": result})
+                except Exception as exc:  # noqa: BLE001
+                    output = json.dumps({"error": f"sys_git failed: {exc}"})
         elif tool_name in _WORKTREE_CONFIG_TOOLS:
             output = await _execute_worktree_config_tool(
                 args,

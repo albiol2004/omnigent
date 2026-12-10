@@ -99,3 +99,13 @@ def test_spec_less_relay_and_dispatch_leave_the_file_tools_off() -> None:
         reason = _ungranted_tool_reason(name, None)
         assert reason is not None and "is not enabled" in reason, name
     assert _ungranted_tool_reason("sys_session_get_info", None) is None
+
+
+def test_git_tool_requires_explicit_opt_in() -> None:
+    """A session without git authority must not advertise or dispatch sys_git."""
+    disabled = _spec(ToolGroupsConfig())
+    enabled = _spec(ToolGroupsConfig(git=True))
+    assert "sys_git" not in _relay_names(disabled)
+    assert _ungranted_tool_reason("sys_git", disabled) is not None
+    assert "sys_git" in _relay_names(enabled)
+    assert _ungranted_tool_reason("sys_git", enabled) is None

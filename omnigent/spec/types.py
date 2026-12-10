@@ -929,6 +929,7 @@ class ToolGroupsConfig:
     files: bool = False
     spaces: bool = True
     worktree_config: bool = True
+    git: bool = False
 
 
 @dataclass

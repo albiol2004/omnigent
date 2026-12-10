@@ -199,6 +199,10 @@ class ToolManager:
         self._register_file_tools()
         self._register_policy_tools()
         self._register_worktree_config_tool()
+        if self._spec.tool_groups.git:
+            from omnigent.tools.builtins.git import SysGitTool
+
+            self._tools[SysGitTool.name()] = SysGitTool()
         self._register_scheduled_task_tools()
         self._register_journal_tools()
         self._register_user_inbox_tools()

@@ -5337,6 +5337,47 @@ async def test_host_shell_inventory_miss_returns_wrong_replica(
     assert custom_response.json()["terminals"] == ["zsh"]
 
 
+@pytest.mark.parametrize(
+    ("sandbox_type", "expected"),
+    [("none", ["zsh", "bash"]), ("linux_bwrap", [])],
+)
+async def test_session_agent_offers_host_shells_only_to_unsandboxed_agents(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+    sandbox_type: str,
+    expected: list[str],
+) -> None:
+    """Catches: no "New shell" for role agents, or one offered to a sandboxed agent."""
+    host_id = "8b9c07bfb42f687d53af44f018adebee"
+    HostStore(db_uri).upsert_on_connect(host_id, "shell-host", "owner@example.com")
+    app.state.host_registry.register(
+        host_id,
+        AsyncMock(),
+        HostHelloFrame(
+            version="0.1.0-test",
+            frame_protocol_version=1,
+            name="shell-host",
+            interactive_shells=["zsh", "bash"],
+        ),
+        owner="owner@example.com",
+    )
+    agent = await create_test_agent(
+        client,
+        name="role-agent",
+        os_env={"type": "caller_process", "cwd": ".", "sandbox": {"type": sandbox_type}},
+    )
+    session = await _create_session(client, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        session["id"], host_id=host_id, workspace="/tmp/role"
+    )
+
+    response = await client.get(f"/v1/sessions/{session['id']}/agent")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["terminals"] == expected
+
+
 async def test_claude_native_session_discoverable_with_terminal_metadata(
     client: httpx.AsyncClient,
 ) -> None:

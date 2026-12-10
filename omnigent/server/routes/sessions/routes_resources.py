@@ -47,6 +47,8 @@ from omnigent.host.workspace_tokens import mint_token
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
+    session_user_shells,
+    unsandboxed_user_shell_spec,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
@@ -1856,7 +1858,9 @@ def register_resources_routes(
 
         User-initiated creates are gated on the agent's terminal
         access: the requested ``terminal`` must be one of the names
-        declared in the agent spec's ``terminals:`` block. Native
+        declared in the agent spec's ``terminals:`` block, or a user
+        shell of an agent with ``os_env.sandbox: none`` and no such
+        block (owner access required). Native
         harness bootstrap requests (marked ``ensure_native_terminal``
         or ``bridge_inject_dir`` — the ``omnigent claude`` / ``codex``
         wrappers launching the session's own CLI terminal) are exempt:
@@ -1887,20 +1891,24 @@ def register_resources_routes(
         )
         if not is_native_bootstrap:
             spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
-            declared = list(spec.terminals or {}) if spec is not None else []
+            host_shells = None
             if (
                 spec is not None
                 and conv.host_id is not None
                 and host_registry is not None
-                and native_coding_agent_for_agent_name(spec.name) is not None
+                and (
+                    native_coding_agent_for_agent_name(spec.name) is not None
+                    or unsandboxed_user_shell_spec(spec, conv.sub_agent_name) is not None
+                )
             ):
-                reported = host_interactive_shells_for_request(
+                host_shells = host_interactive_shells_for_request(
                     conv.host_id,
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
                 )
-                if reported:
-                    declared = reported
+            declared, owner_only = session_user_shells(
+                spec, sub_agent_name=conv.sub_agent_name, host_shells=host_shells
+            )
             if body.get("terminal") not in declared:
                 raise OmnigentError(
                     (
@@ -1910,6 +1918,9 @@ def register_resources_routes(
                     ),
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if owner_only:
+                # An unsandboxed shell runs as the owner with no agent policy in front.
+                await _validate_session(session_id, request, LEVEL_OWNER)
         timings.mark("authorize")
         # A session whose runner merely went to sleep (host still up, or a
         # resumable managed sandbox) is transparently reconnected here, so

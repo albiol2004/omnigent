@@ -2137,6 +2137,84 @@ async def test_terminal_transfer_requires_session_and_host_ownership(
         assert target.git_branch is None
 
 
+def _role_agent_spec(sandbox_type: str, sub_agent_sandbox: str | None = None) -> Any:
+    """An agent declaring no terminals, optionally with a ``worker`` sub-agent."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.spec.types import AgentSpec
+
+    def os_env(kind: str) -> OSEnvSpec:
+        return OSEnvSpec(type="caller_process", cwd=".", sandbox=OSEnvSandboxSpec(type=kind))
+
+    sub_agents = (
+        [AgentSpec(spec_version=1, name="worker", os_env=os_env(sub_agent_sandbox))]
+        if sub_agent_sandbox
+        else []
+    )
+    return AgentSpec(
+        spec_version=1, name="omni-builder", os_env=os_env(sandbox_type), sub_agents=sub_agents
+    )
+
+
+@pytest.mark.parametrize(
+    ("sandbox_type", "sub_agent_sandbox", "level", "expected_status"),
+    [
+        ("none", None, LEVEL_OWNER, 200),
+        # An editor must not get an unsandboxed shell on the owner's machine.
+        ("none", None, LEVEL_EDIT, 403),
+        ("linux_bwrap", None, LEVEL_OWNER, 400),
+        # A sandboxed sub-agent must not borrow its unsandboxed parent's grant.
+        ("none", "linux_bwrap", LEVEL_OWNER, 400),
+        ("none", "none", LEVEL_EDIT, 403),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unsandboxed_agent_shell_is_owner_only(
+    runner_globals_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox_type: str,
+    sub_agent_sandbox: str | None,
+    level: int,
+    expected_status: int,
+) -> None:
+    """Catches: shells opened by non-owners, or for agents that are sandboxed."""
+    del runner_globals_reset
+    from omnigent.server.routes import sessions as sessions_module
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    conversations = _ConversationStore()
+    if sub_agent_sandbox:
+        conversations._conversations[session_id].sub_agent_name = "worker"
+    spec = _role_agent_spec(sandbox_type, sub_agent_sandbox)
+    monkeypatch.setattr(
+        sessions_module, "_load_agent_spec_for_session", lambda conv, agent_store: spec
+    )
+    monkeypatch.setattr("omnigent._platform.installed_interactive_shells", lambda: ["bash"])
+    monkeypatch.setattr(
+        "omnigent.native.native_coding_agents.installed_interactive_shells", lambda: ["bash"]
+    )
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, level)
+    application = _sessions_app(
+        conversations,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    runner = _FakeRunnerClient(payload={"id": "terminal_bash_s1", "type": "terminal"})
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://server"
+    ) as client:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={"terminal": "bash", "session_key": "s1"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert response.status_code == expected_status, response.text
+    assert bool(runner.calls) == (expected_status == 200)
+
+
 @pytest.mark.asyncio
 async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     client: httpx.AsyncClient,

@@ -124,7 +124,11 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Custom agent terminals remain authored while native fallbacks change."""
+    """Custom agent terminals remain authored while native fallbacks change.
+
+    An unsandboxed custom agent must stay terminal-less: filling its spec
+    would hand the agent ``sys_terminal_*`` tools.
+    """
     from types import SimpleNamespace
 
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
@@ -134,13 +138,21 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     custom_terminal = object()
     custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
 
+    unsandboxed = SimpleNamespace(
+        name="omni-builder",
+        terminals=None,
+        os_env=SimpleNamespace(type="caller_process", sandbox=SimpleNamespace(type="none")),
+    )
+
     _apply_host_interactive_shells(native)
     _apply_host_interactive_shells(custom)
+    _apply_host_interactive_shells(unsandboxed)
 
     assert list(native.terminals) == ["zsh", "bash"]
     assert native.terminals["zsh"].command is not None
     assert native.terminals["zsh"].command.endswith("zsh")
     assert custom.terminals == {"project": custom_terminal}
+    assert unsandboxed.terminals is None
 
 
 def test_apply_host_sandbox_grants_extends_every_declared_sandbox(

@@ -1572,6 +1572,70 @@ async def test_create_terminal_rejects_unavailable_native_shell(
 
 
 @pytest.mark.asyncio
+async def test_create_terminal_launches_user_shell_for_unsandboxed_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches: the user shell running a client-picked command or outside the
+    workspace, or the launch handing the agent ``sys_terminal_*`` tools.
+    """
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
+    from omnigent.runner.identity import RUNNER_INTERACTIVE_SHELLS_ENV_VAR
+    from omnigent.spec.types import AgentSpec
+    from omnigent.tools.manager import ToolManager
+
+    monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["bash"]')
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent = AgentSpec(
+        spec_version=1,
+        name="omni-builder",
+        os_env=OSEnvSpec(type="caller_process", cwd=".", sandbox=OSEnvSandboxSpec(type="none")),
+    )
+
+    async def _session_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_role"})
+
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
+        return agent
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_session_handler),
+        base_url="http://server",
+    )
+    resource_registry = _CapturingResourceRegistry(tmp_path, runner_workspace=workspace)
+    app = create_runner_app(
+        resource_registry=resource_registry,
+        server_client=server_client,
+        spec_resolver=_resolver,
+    )
+    async with (
+        server_client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client,
+    ):
+        created = await client.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={"terminal": "bash", "session_key": "s1", "spec": {"command": "evil"}},
+        )
+        unavailable = await client.post(
+            "/v1/sessions/conv_test/resources/terminals",
+            json={"terminal": "zsh", "session_key": "s2"},
+        )
+
+    assert created.status_code == 200, created.text
+    assert unavailable.status_code == 400
+    [launch] = resource_registry.launches
+    assert Path(launch.command).name == "bash"
+    assert isinstance(launch.os_env, OSEnvSpec)
+    assert launch.os_env.cwd == str(workspace)
+    assert agent.terminals is None
+    tool_names = ToolManager(agent).get_tool_names()
+    assert not [name for name in tool_names if name.startswith("sys_terminal")]
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_resolves_declared_placeholder_cwd_to_workspace(
     tmp_path: Path,
 ) -> None:

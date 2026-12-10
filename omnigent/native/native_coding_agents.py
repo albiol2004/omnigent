@@ -26,6 +26,7 @@ from omnigent.harness_plugins import (
 
 if TYPE_CHECKING:
     from omnigent.inner.datamodel import TerminalEnvSpec
+    from omnigent.spec.types import AgentSpec
 
 NATIVE_CODING_AGENTS = _registry_native_agents()
 
@@ -150,3 +151,86 @@ def native_shell_terminal_specs(
         )
         for shell in shells
     }
+
+
+def _is_unsandboxed_without_terminals(spec: AgentSpec | None) -> bool:
+    """Whether *spec* declares no terminals and explicitly runs with ``sandbox: none``."""
+    if spec is None or getattr(spec, "terminals", None):
+        return False
+    if native_coding_agent_for_agent_name(getattr(spec, "name", None)) is not None:
+        return False
+    os_env = getattr(spec, "os_env", None)
+    sandbox = getattr(os_env, "sandbox", None)
+    if sandbox is None or getattr(os_env, "type", None) != "caller_process":
+        return False
+    return sandbox.type == "none"
+
+
+def unsandboxed_user_shell_spec(
+    root_spec: AgentSpec | None,
+    sub_agent_name: str | None = None,
+) -> AgentSpec | None:
+    """Return the session's own spec if it gets user shells for being unsandboxed.
+
+    These shells are owner-only and never join ``spec.terminals``, so the agent
+    gains no ``sys_terminal_*`` tools. Native wrappers and agents declaring
+    terminals keep their own rules and return ``None``.
+
+    :param root_spec: The bound agent's root spec.
+    :param sub_agent_name: Set for a sub-agent session, whose own sandbox
+        decides; an unresolvable name gets nothing.
+    """
+    if root_spec is None or getattr(root_spec, "terminals", None):
+        return None
+    if native_coding_agent_for_agent_name(getattr(root_spec, "name", None)) is not None:
+        return None
+    spec = root_spec
+    if sub_agent_name:
+        from omnigent.runtime.workflow import _find_spec_by_name
+
+        spec = _find_spec_by_name(root_spec, sub_agent_name)
+    return spec if _is_unsandboxed_without_terminals(spec) else None
+
+
+def effective_user_shells(
+    spec: AgentSpec | None,
+    *,
+    host_shells: list[str] | None = None,
+) -> dict[str, TerminalEnvSpec]:
+    """Return the terminals a *user* may open for an agent.
+
+    Declared terminals, with a native wrapper's replaced by its host's shell
+    inventory; an unsandboxed agent declaring none gets that inventory too.
+
+    :param spec: The session's agent spec.
+    :param host_shells: Selected host's ordered shell inventory, if known.
+    """
+    if spec is None:
+        return {}
+    if host_shells and native_coding_agent_for_agent_name(getattr(spec, "name", None)):
+        return native_shell_terminal_specs(host_shells)
+    if _is_unsandboxed_without_terminals(spec):
+        return native_shell_terminal_specs(host_shells or installed_interactive_shells())
+    return dict(getattr(spec, "terminals", None) or {})
+
+
+def session_user_shells(
+    root_spec: AgentSpec | None,
+    *,
+    sub_agent_name: str | None = None,
+    host_shells: list[str] | None = None,
+) -> tuple[list[str], bool]:
+    """Return a session's user-openable terminal names and whether they are owner-only.
+
+    The server-side view of :func:`effective_user_shells`, shared by the agent
+    GET and the create gate so the UI offers exactly what the server accepts.
+    """
+    if root_spec is None:
+        return [], False
+    shell_spec = unsandboxed_user_shell_spec(root_spec, sub_agent_name)
+    if shell_spec is not None:
+        return list(effective_user_shells(shell_spec, host_shells=host_shells)), True
+    if native_coding_agent_for_agent_name(root_spec.name) is not None:
+        return list(effective_user_shells(root_spec, host_shells=host_shells)), False
+    # Not effective_user_shells: a sandboxed sub-agent must not inherit the root's grant.
+    return list(root_spec.terminals or {}), False

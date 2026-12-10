@@ -38,8 +38,10 @@ from omnigent.entities.session_resources import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
 from omnigent.native.native_coding_agents import (
+    effective_user_shells,
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
+    unsandboxed_user_shell_spec,
 )
 from omnigent.runner.app_support import (
     _BodyRequest,
@@ -572,15 +574,24 @@ def register_resource_routes(
         agent_spec = await _resolve_session_agent_spec(session_id)
         agent_os_env = getattr(agent_spec, "os_env", None) if agent_spec is not None else None
 
-        declared_terminal = None
-        terminals_map = {}
-        if agent_spec is not None:
-            terminals_map = getattr(agent_spec, "terminals", None) or {}
-            declared_terminal = terminals_map.get(terminal_name)
+        # An unsandboxed agent's user shells are launched from here without
+        # joining ``spec.terminals``, which would give the agent terminal tools.
+        from omnigent.runner._entry import _host_interactive_shells_from_env
+
+        shell_spec = unsandboxed_user_shell_spec(agent_spec)
+        terminals_map = effective_user_shells(
+            agent_spec,
+            host_shells=(_host_interactive_shells_from_env() if shell_spec is not None else None),
+        )
+        declared_terminal = terminals_map.get(terminal_name)
 
         if (
             declared_terminal is None
-            and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is not None
+            and (
+                shell_spec is not None
+                or native_coding_agent_for_agent_name(getattr(agent_spec, "name", None))
+                is not None
+            )
             and normalize_interactive_shells([terminal_name])
         ):
             return JSONResponse(

@@ -24,7 +24,7 @@ from omnigent.automations_availability import (
     SPACES_HEADER,
     USER_INBOX_HEADER,
 )
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
@@ -35,7 +35,10 @@ from omnigent.mcp_selection import (
     selected_mcp_spec,
 )
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.native_coding_agents import (
+    native_coding_agent_for_agent_name,
+    unsandboxed_user_shell_spec,
+)
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.routing import RunnerRouter
@@ -134,6 +137,22 @@ async def _factory_tools_on(
         return False
 
 
+def _offers_unsandboxed_shells(
+    agent: Agent, agent_cache: AgentCache | None, sub_agent_name: str | None
+) -> bool:
+    """Whether this session's agent gets user shells for being unsandboxed."""
+    if agent_cache is None:
+        return False
+    try:
+        spec = agent_cache.load(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        ).spec
+    except Exception:  # the agent GET must not fail because one spec can't be read
+        _logger.debug("Failed to load spec for agent %s", agent.id, exc_info=True)
+        return False
+    return unsandboxed_user_shell_spec(spec, sub_agent_name) is not None
+
+
 def register_agent_routes(
     router: APIRouter,
     *,
@@ -199,7 +218,12 @@ def register_agent_routes(
         if (
             conv.host_id is not None
             and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
+            and (
+                native_coding_agent_for_agent_name(agent.name) is not None
+                or await asyncio.to_thread(
+                    _offers_unsandboxed_shells, agent, agent_cache, conv.sub_agent_name
+                )
+            )
         ):
             normalized = host_interactive_shells_for_request(
                 conv.host_id,
@@ -213,6 +237,7 @@ def register_agent_routes(
             terminals_override=terminals_override,
             mcp_servers_editable=mcp_servers_editable,
             mcp_selection=conv.labels,
+            sub_agent_name=conv.sub_agent_name,
         )
         result.mcp_registry_editable = not conv.sub_agent_name and (
             mcp_servers_editable
@@ -560,6 +585,7 @@ def register_agent_routes(
                 mcp_servers_editable=True,
                 mcp_selection=conv.labels,
                 mcp_registry_editable=not conv.sub_agent_name,
+                sub_agent_name=conv.sub_agent_name,
             )
 
         if artifact_store is None:
@@ -593,6 +619,7 @@ def register_agent_routes(
             mcp_servers_editable=True,
             mcp_selection=conv.labels,
             mcp_registry_editable=not conv.sub_agent_name,
+            sub_agent_name=conv.sub_agent_name,
         )
 
     # ── POST /sessions/{session_id}/mcp ──────────────────────────────────

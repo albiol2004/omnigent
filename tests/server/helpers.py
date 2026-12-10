@@ -1068,6 +1068,7 @@ async def create_test_agent(
     terminals: dict[str, Any] | None = None,
     include_llm: bool = True,
     sub_agents: list[dict[str, Any]] | None = None,
+    os_env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Create an agent via multipart session create and return the agent JSON.
@@ -1102,6 +1103,7 @@ async def create_test_agent(
         ``[{"name": "worker"}]``. Required for tests that create a child
         session with a ``sub_agent_name`` — the create route rejects an
         undeclared name.
+    :param os_env: Optional ``os_env:`` block written verbatim into the spec.
     :returns: Parsed agent response body from the session agent
         endpoint, with an extra ``_session_id`` key for the owning
         session.
@@ -1116,6 +1118,7 @@ async def create_test_agent(
         terminals=terminals,
         include_llm=include_llm,
         sub_agents=sub_agents,
+        os_env=os_env,
     )
     metadata: dict[str, Any] = {}
     headers: dict[str, str] = {}

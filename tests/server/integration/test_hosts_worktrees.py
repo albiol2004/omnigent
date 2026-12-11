@@ -209,7 +209,10 @@ async def test_list_worktrees_returns_data(
     branches = [w["branch"] for w in payload["data"]]
     assert branches == ["main", "feature/x"]
     assert payload["data"][1]["is_main"] is False
-    assert payload["data"] == replies["/Users/corey/repo"]["worktrees"]
+    assert payload["data"] == [
+        {**tree, "status_state": "not_requested"}
+        for tree in replies["/Users/corey/repo"]["worktrees"]
+    ]
     assert [worktree["updated_at"] for worktree in payload["data"]] == [
         1_700_000_000,
         1_700_000_100,
@@ -237,7 +240,10 @@ async def test_list_worktrees_passes_through_legacy_entries_without_metadata(
             params={"path": "/Users/corey/legacy", "status": "1"},
         )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["data"] == replies["/Users/corey/legacy"]["worktrees"]
+    assert resp.json()["data"] == [
+        {**tree, "status_state": "unsupported"}
+        for tree in replies["/Users/corey/legacy"]["worktrees"]
+    ]
     assert replies["/Users/corey/legacy"]["requested_status"] is True
 
 
@@ -260,15 +266,19 @@ async def test_list_worktrees_status_flag_reaches_host_and_preserves_fields(
         response = await client.get(
             f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/repo", "status": "0"}
         )
-        assert response.json()["data"] == [entry]
+        assert response.json()["data"] == [{**entry, "status_state": "not_requested"}]
         assert replies["/repo"]["requested_status"] is False
-        replies["/repo"]["worktrees"] = [{**entry, **status}]
+        replies["/repo"]["worktrees"] = [
+            {**entry, **status, "status_state": "ready"},
+            {**entry, "path": "/clean", "dirty": 0, "status_state": "ready"},
+            {**entry, "path": "/failed", "status_state": "error", "status_error": "git failed"},
+        ]
         response = await client.get(
             f"/v1/hosts/{_HOST_ID}/worktrees", params={"path": "/repo", "status": "1"}
         )
     assert response.status_code == 200
     assert replies["/repo"]["requested_status"] is True
-    assert response.json()["data"] == [{**entry, **status}]
+    assert response.json()["data"] == replies["/repo"]["worktrees"]
 
 
 async def test_list_worktrees_non_git_path_400(

@@ -5314,6 +5314,7 @@ class HostProcess:
                             "upstream_kind": wt.upstream_kind,
                             "dirty": wt.dirty,
                             "last_commit_subject": wt.last_commit_subject,
+                            "status_state": wt.status_state,
                         }
                         if frame.with_status
                         else {}

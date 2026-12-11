@@ -357,4 +357,12 @@ async def list_worktrees_on_host(
     worktrees = result.get("worktrees")
     if not isinstance(worktrees, list):
         raise WorktreeProxyError("host returned an incomplete worktree list")
-    return worktrees
+    return [
+        {
+            **tree,
+            "status_state": (
+                tree.get("status_state", "unsupported") if with_status else "not_requested"
+            ),
+        }
+        for tree in worktrees
+    ]

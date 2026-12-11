@@ -346,6 +346,7 @@ class WorktreeInfo:
     upstream_kind: str | None = None
     dirty: int | None = None
     last_commit_subject: str | None = None
+    status_state: str = "not_requested"
 
 
 def _is_registered_checkout(tree: WorktreeInfo, rev_parse_output: str, common_dir: str) -> bool:
@@ -424,6 +425,7 @@ def _populate_worktree_status(
         subject = run(["log", "-1", "--format=%s"])
         if subject.returncode == 0:
             result_tree.last_commit_subject = subject.stdout.rstrip("\n")
+        result_tree.status_state = "ready"
         return result_tree
     except Exception:
         _logger.debug("Could not collect worktree status for %s", tree.path, exc_info=True)
@@ -549,6 +551,8 @@ def list_worktrees(
         )
     ]
     if with_status:
+        for tree in trees:
+            tree.status_state = "error"
         _add_worktree_statuses(trees, repo_root=repo_root, deadline=deadline)
     return trees
 

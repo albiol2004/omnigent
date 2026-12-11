@@ -101,7 +101,7 @@ from omnigent.server.routes._workspace_validation import (
     _is_windows_absolute_path,
     restore_host_filesystem_url_path,
 )
-from omnigent.server.schemas import SessionGitOptions
+from omnigent.server.schemas import HostWorktreeListResponse, SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -2669,7 +2669,7 @@ def create_hosts_router(
             "credentials": result.get("credentials") or [],
         }
 
-    @router.get("/hosts/{host_id}/worktrees")
+    @router.get("/hosts/{host_id}/worktrees", responses={200: {"model": HostWorktreeListResponse}})
     async def list_host_worktrees(
         request: Request,
         host_id: str,
@@ -2691,7 +2691,9 @@ def create_hosts_router(
             worktrees for, e.g. ``"/Users/alice/myrepo"``.
         :param status: Include per-worktree git status when supported by the host.
         :returns: ``{"object": "list", "data": [{path, branch,
-            is_main, detached, updated_at?}, ...]}`` (main first).
+            is_main, detached, updated_at?, status_state, status_error?}, ...]}``
+            (main first). Status state is ``not_requested``, ``ready``, ``error``,
+            or ``unsupported`` for an older host.
         :raises HTTPException: 404 if host not found, 403 if not owned
             by caller, 409 if host is offline/unresponsive, 400 on path
             validation or a non-git path.

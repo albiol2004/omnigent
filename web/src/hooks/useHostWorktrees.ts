@@ -30,6 +30,8 @@ export interface HostWorktree {
   detached: boolean;
   /** Unix epoch seconds of the worktree HEAD commit. Missing on older hosts. */
   updated_at?: number | null;
+  status_state?: "not_requested" | "ready" | "error" | "unsupported";
+  status_error?: string;
 }
 
 /**

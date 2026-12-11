@@ -541,6 +541,8 @@ def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
 
     trees = {tree.path: tree for tree in list_worktrees(repo_path=str(git_repo), with_status=True)}
     status = trees[str(linked)]
+    assert status.status_state == "ready"
+    assert trees[str(git_repo)].status_state == "ready"
     assert (status.ahead, status.behind, status.upstream, status.upstream_kind) == (
         2,
         1,
@@ -549,6 +551,7 @@ def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
     )
     assert (status.dirty, status.last_commit_subject) == (2, "feature 1")
     failed = trees[missing.worktree_path]
+    assert failed.status_state == "error"
     assert (failed.ahead, failed.behind, failed.dirty, failed.last_commit_subject) == (
         None,
         None,

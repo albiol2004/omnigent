@@ -1172,6 +1172,26 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class HostWorktreeRow(BaseModel):
+    """A worktree and the outcome of its optional status collection."""
+
+    model_config = ConfigDict(extra="allow")
+
+    path: str
+    branch: str | None
+    is_main: bool
+    detached: bool
+    status_state: Literal["not_requested", "ready", "error", "unsupported"]
+    status_error: str | None = None
+
+
+class HostWorktreeListResponse(BaseModel):
+    """Worktrees listed on a host."""
+
+    object: Literal["list"]
+    data: list[HostWorktreeRow]
+
+
 class IncompleteDetails(BaseModel):
     """
     Details explaining why a response is incomplete.

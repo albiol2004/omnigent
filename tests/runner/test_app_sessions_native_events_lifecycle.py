@@ -3656,16 +3656,17 @@ async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_he
     assert turn.done()
     assert conv_id not in app.state.interrupted_sessions
     # With no Codex turn, nothing else closes the turn's ``running`` edge, so the runner does.
+    # A stop_session kills the pane and app-server, so it always settles idle.
+    hard_stop = stop_event == "stop_session"
     statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
-    assert statuses == ([] if accepted_in_flight else ["idle"]), events
+    assert statuses == ([] if accepted_in_flight and not hard_stop else ["idle"]), events
     if codex_state == "mcp-starting":
         # The MCP startup is still stopped: its servers cancelled and the startup interrupt sent.
         assert codex_native_bridge.read_mcp_startup(bridge_dir) == {
             "storage-console": {"status": "cancelled", "error": None}
         }
-        assert app_server.requests == [
-            ("turn/interrupt", {"threadId": "thread_codex_started", "turnId": ""})
-        ]
+        startup_interrupt = ("turn/interrupt", {"threadId": "thread_codex_started", "turnId": ""})
+        assert app_server.requests == ([] if hard_stop else [startup_interrupt])
     else:
         assert app_server.requests == []
 

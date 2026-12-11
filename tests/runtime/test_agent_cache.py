@@ -1155,7 +1155,7 @@ def test_disk_hit_rejects_unregistered_handler_without_repairing_entry(
     def fail_on_repair(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("policy rejection must not start cache repair")
 
-    monkeypatch.setattr(fresh_cache, "_recover_disk_entry", fail_on_repair)
+    monkeypatch.setattr(artifact_store, "get", fail_on_repair)
 
     with pytest.raises(OmnigentError, match="not a registered policy handler"):
         fresh_cache.load("handler-disk", loc, expand_env=False)

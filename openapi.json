@@ -19396,6 +19396,17 @@
             "description": "Wall time of the script, in seconds.",
             "title": "Setup Duration S"
           },
+          "setup_output_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Setup Output Note"
+          },
           "setup_output_tail": {
             "anyOf": [
               {

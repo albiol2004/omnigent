@@ -4348,7 +4348,7 @@ class ClaudeSDKExecutor(Executor):
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
-            cwd=self._cwd,
+            cwd=self._start_dir or self._cwd,
             # The SDK starts the CLI with this process's environment plus *env*.
             env={**os.environ, **env},
             setting_sources=(
@@ -4411,7 +4411,7 @@ class ClaudeSDKExecutor(Executor):
         if plugin_dir is not None and (plugin_dir / "skills").is_dir():
             bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
         if resolved.setting_sources == [] and not self._gateway and not brokered:
-            env = {**_claude_user_settings_env(self._cwd), **env}
+            env = {**_claude_user_settings_env(self._start_dir or self._cwd), **env}
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)

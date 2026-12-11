@@ -8955,6 +8955,28 @@ async def test_disabled_mcp_settings_launch_hook(
         assert options.settings is original
 
 
+async def test_disabled_mcp_settings_use_start_dir_as_project_dir(tmp_path):
+    """Project MCP settings come from where Claude runs, not the wider workspace.
+
+    Bug caught: a relative os_env.cwd start dir read the workspace's project settings.
+    """
+    from omnigent.inner.claude_sdk_executor import PreparedClaudeCli
+
+    start = tmp_path / "sub"
+    start.mkdir()
+    executor = _default_executor(cwd=str(tmp_path))
+    executor._start_dir = str(start)
+    with (
+        patch(
+            "omnigent.inner.claude_sdk_executor.prepare_tight_cli_process",
+            side_effect=lambda cli_path, **_kwargs: PreparedClaudeCli(cli_path, False),
+        ),
+        patch("omnigent.mcp_disabled_servers.apply_claude_settings") as hook,
+    ):
+        await _turn_options(executor)
+    assert hook.call_args.kwargs["cwd"] == str(start)
+
+
 @pytest.mark.parametrize(
     "data,expected",
     [

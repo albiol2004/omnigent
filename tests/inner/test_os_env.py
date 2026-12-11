@@ -690,6 +690,21 @@ def test_start_dir_moves_shell_cwd_but_grants_stay_at_workspace(
     assert (tmp_path / "c" / "f").exists()
 
 
+def test_fork_rejects_start_dir_outside_workspace(tmp_path: Path) -> None:
+    """A fork refuses a start dir outside the copied workspace.
+
+    Bug caught: the start dir silently stayed at the original path outside the fork copy.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ValueError, match="outside"):
+        create_os_environment(
+            OSEnvSpec(type="caller_process", cwd=str(workspace), start_dir=str(outside), fork=True)
+        )
+
+
 @pytest.mark.parametrize("declares_stability", [False, True])
 def test_reused_helper_requires_declared_launch_stability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declares_stability: bool

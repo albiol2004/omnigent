@@ -855,6 +855,10 @@ class OSEnvSpec:
     :param start_dir: Absolute directory inside :attr:`cwd` where the helper
         and its shells start, set by the runner from a relative ``os_env.cwd``.
         Grants, binds and the workspace boundary stay rooted at :attr:`cwd`.
+        Fork change: with a selected session workspace a relative ``os_env.cwd``
+        only sets this start directory; the claude-sdk native-tool sandbox root
+        is the workspace (a named relative cwd at the runner root used to narrow
+        it). A missing or escaping start directory is an error.
         ``None`` starts in :attr:`cwd`. Not read from agent specs.
     """
 

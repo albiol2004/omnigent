@@ -826,13 +826,11 @@ worker itself, there is no supported inner-harness migration yet. Retain the
 restriction and treat the configuration as unsupported.
 
 Relative `os_env.cwd` does not override a workspace selected by the runner.
-Claude SDK additionally resolves a named relative directory such as `./project`
-against the runner base when that base is still the selected workspace; `.`
-continues to use the selected workspace. Other adapters retain the selected
-workspace rather than applying that Claude-specific directory selection.
-Claude's CLI-preparation callbacks already resolve named relative directories;
-the SDK uses that prepared cwd for settings, credentials, execution, and transcript
-lookup so the process runs in the directory its sandbox protects.
+With a selected session workspace, a relative `os_env.cwd` (other than `.`) now
+only sets the start directory inside it; grants, binds and the sandbox root for
+Claude SDK native tools stay at the workspace (previously a named relative cwd
+at the runner root narrowed the Claude SDK sandbox root to that subdirectory).
+A missing or escaping start directory is an error. Fork change.
 An absolute `os_env.cwd` must contain the selected session workspace; conflicting
 absolute boundaries refuse launch. Codex skips optional provider discovery when
 the worker policy blocks its loopback transport; configured providers still apply.

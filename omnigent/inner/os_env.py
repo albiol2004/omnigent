@@ -1584,7 +1584,11 @@ def create_os_environment(
         fork_dir = Path(tempfile.mkdtemp(prefix="omnigent-fork-"))
         effective_cwd = fork_dir / "root"
         _copy_tree(cwd, effective_cwd)
-        if start_dir is not None and start_dir.is_relative_to(cwd):
+        if start_dir is not None:
+            if not start_dir.is_relative_to(cwd):
+                raise ValueError(
+                    f"os_env start directory {str(start_dir)!r} is outside {str(cwd)!r}"
+                )
             start_dir = effective_cwd / start_dir.relative_to(cwd)
         cwd = effective_cwd
     sandbox = replace(sandbox_policy) if sandbox_policy is not None else resolve_sandbox(spec, cwd)

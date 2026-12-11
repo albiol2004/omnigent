@@ -109,3 +109,9 @@ describe("supportsEffortControl with a declared effort family", () => {
     expect(supportsEffortControl(null, "anthropic")).toBe(false);
   });
 });
+
+it("enables effort control for antigravity native sessions", () => {
+  expect(supportsEffortControl({ labels: { "omnigent.wrapper": "antigravity-native-ui" } })).toBe(
+    true,
+  );
+});

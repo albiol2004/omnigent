@@ -451,10 +451,10 @@ def test_agy_catalog_groups_efforts_and_excludes_claude() -> None:
 @pytest.mark.parametrize(
     ("model", "effort", "expected"),
     [
-        ("gemini-4-neon", "high", "gemini-4-neon-high"),
-        ("gemini-4-neon-low", "high", "gemini-4-neon-high"),
-        (None, "low", "gemini-4-neon-low"),
-        ("gemini-4-neon", None, "gemini-4-neon-medium"),
+        ("gemini-4-neon", "high", "gemini-4-neon"),
+        ("gemini-4-neon-low", "high", "gemini-4-neon"),
+        (None, "low", "gemini-4-neon"),
+        ("gemini-4-neon", None, "gemini-4-neon"),
         (None, None, None),
     ],
 )
@@ -480,6 +480,7 @@ def test_agy_launch_preserves_model_and_effort(
         conversation_id=None, model=model, reasoning_effort=effort, resume=False
     )
     assert (argv[argv.index("--model") + 1] if "--model" in argv else None) == expected
+    assert (argv[argv.index("--effort") + 1] if "--effort" in argv else None) == effort
 
 
 def test_agy_launch_rejects_effort_missing_from_family(
@@ -514,8 +515,8 @@ def test_stored_suffixed_model_does_not_require_discovery(
 @pytest.mark.parametrize(
     ("model", "effort", "expected"),
     [
-        ("gemini-4-carbon", "high", "gemini-4-carbon-high"),
-        ("gemini-4-carbon-low", "high", "gemini-4-carbon-high"),
+        ("gemini-4-carbon", "high", "gemini-4-carbon"),
+        ("gemini-4-carbon-low", "high", "gemini-4-carbon"),
         (None, "high", None),
         ("gemini-4-carbon", None, "gemini-4-carbon"),
     ],
@@ -538,6 +539,7 @@ def test_catalog_failure_does_not_block_agy_launch(
         conversation_id=None, model=model, reasoning_effort=effort, resume=False
     )
     assert (argv[argv.index("--model") + 1] if "--model" in argv else None) == expected
+    assert (argv[argv.index("--effort") + 1] if "--effort" in argv else None) == effort
     assert "catalog unavailable" in caplog.text
 
 

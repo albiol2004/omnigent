@@ -263,7 +263,7 @@ def build_agy_launch(
     """
     from omnigent.harnesses.antigravity_native.models import resolve_agy_launch_model
 
-    model = resolve_agy_launch_model(model, reasoning_effort)
+    model, reasoning_effort = resolve_agy_launch_model(model, reasoning_effort)
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
     argv: list[str] = [agy_binary_path()]
@@ -277,6 +277,8 @@ def build_agy_launch(
         argv.extend(["--conversation", conversation_id])
     if model is not None:
         argv.extend(["--model", model])
+    if reasoning_effort:
+        argv.extend(["--effort", reasoning_effort])
     # Append the coarse bypass flag iff permission mode / headless calls for it,
     # and only when the caller's pass-through args have not already added it
     # (a user can pass it explicitly; avoid a confusing duplicate).

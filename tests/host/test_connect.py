@@ -13946,14 +13946,12 @@ async def test_agy_model_options_are_available_for_aliases(
 
     rows = models.parse_agy_models("gemini-4-neon-medium\tGemini 4 Neon (Medium)")
     monkeypatch.setattr(models, "list_agy_cli_model_options", lambda: rows)
-    monkeypatch.setattr(
-        "omnigent.host.connect._model_configuration_source_for_harness", lambda harness: None
-    )
     result = await _make_host_process()._handle_model_options(
         HostModelOptionsFrame(request_id="agy", harness=harness)
     )
     assert result.status == "ok"
-    assert result.models == rows
+    assert [row["id"] for row in result.models] == [row["id"] for row in rows]
+    assert all(row.get("source", {}).get("name") != "codex" for row in result.models)
 
 
 async def test_stat_checks_workspace_containment(tmp_path: Path) -> None:

@@ -398,7 +398,10 @@ def register_model_option_routes(
                         ),
                     },
                 )
-            return JSONResponse(status_code=200, content={"models": models})
+            return JSONResponse(
+                status_code=200,
+                content={"models": _with_model_configuration_source(session_id, models)},
+            )
         return JSONResponse(status_code=200, content={"models": []})
 
     @app.post("/v1/sessions/{session_id}/skills/resolve")

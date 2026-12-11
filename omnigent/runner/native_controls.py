@@ -302,6 +302,12 @@ class _HandleOpencodeNativeCostPopupFn(Protocol):
 class NativeControls:
     """Native-harness control handlers the runner app's event dispatch calls."""
 
+    handle_antigravity_native_model_change: Callable[
+        [str, str | None], Coroutine[Any, Any, Response]
+    ]
+    handle_antigravity_native_effort_change: Callable[
+        [str, str | None], Coroutine[Any, Any, Response]
+    ]
     codex_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
     handle_claude_native_btw_dismiss: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1722,6 +1728,53 @@ def build_native_controls(
             },
         )
 
+    async def _handle_antigravity_native_control(
+        conv_id: str, kind: str, value: str | None
+    ) -> Response:
+        from omnigent.harnesses.antigravity_native.bridge import (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            AgyControlRejected,
+            bridge_dir_for_bridge_id,
+            inject_effort_command,
+            inject_model_command,
+        )
+        from omnigent.runner.native.orchestration import _session_labels_for_runner_spawn
+
+        if value is None or not value.strip():
+            return Response(status_code=204)
+        try:
+            labels = await _session_labels_for_runner_spawn(
+                server_client=server_client, session_id=conv_id
+            )
+            bridge_dir = bridge_dir_for_bridge_id(
+                labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+            )
+            if kind == "model":
+                await asyncio.to_thread(
+                    inject_model_command, bridge_dir, model=value.strip(), timeout_s=1.0
+                )
+            else:
+                await asyncio.to_thread(
+                    inject_effort_command, bridge_dir, effort=value.strip(), timeout_s=1.0
+                )
+        except (RuntimeError, ValueError, OSError) as exc:
+            detail = _client_safe_error_detail(exc, context=f"antigravity-native {kind} change")
+            if isinstance(exc, AgyControlRejected):
+                detail = str(exc)
+            return JSONResponse(
+                status_code=503,
+                content={"error": f"antigravity_native_{kind}_failed", "detail": detail},
+            )
+        return Response(status_code=204)
+
+    async def _handle_antigravity_native_model_change(conv_id: str, model: str | None) -> Response:
+        return await _handle_antigravity_native_control(conv_id, "model", model)
+
+    async def _handle_antigravity_native_effort_change(
+        conv_id: str, effort: str | None
+    ) -> Response:
+        return await _handle_antigravity_native_control(conv_id, "effort", effort)
+
     async def _handle_cursor_native_model_change(
         conv_id: str,
         model: str | None,
@@ -2738,6 +2791,8 @@ def build_native_controls(
         handle_claude_native_clear=_handle_claude_native_clear,
         handle_claude_native_compact=_handle_claude_native_compact,
         handle_claude_native_cost_popup=_handle_claude_native_cost_popup,
+        handle_antigravity_native_model_change=_handle_antigravity_native_model_change,
+        handle_antigravity_native_effort_change=_handle_antigravity_native_effort_change,
         handle_claude_native_effort_change=_handle_claude_native_effort_change,
         handle_claude_native_model_change=_handle_claude_native_model_change,
         handle_claude_native_permission_mode_change=_handle_claude_native_permission_mode_change,

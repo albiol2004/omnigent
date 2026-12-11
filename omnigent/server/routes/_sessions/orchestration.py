@@ -16258,11 +16258,16 @@ async def _fetch_model_options(
         # session's host — the same pre-launch source the new-session
         # picker uses — so fill it from there in the background.
         if (
-            wrapper == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+            wrapper in (_CLAUDE_NATIVE_WRAPPER_LABEL_VALUE, "antigravity-native-ui")
             and conv.host_id is not None
             and session_id not in _model_options_inflight
         ):
-            task = asyncio.create_task(_load_model_options_from_host(session_id, conv.host_id))
+            host_harness = (
+                "antigravity-native" if wrapper == "antigravity-native-ui" else "claude-native"
+            )
+            task = asyncio.create_task(
+                _load_model_options_from_host(session_id, conv.host_id, host_harness)
+            )
             _model_options_inflight[session_id] = task
 
             def _clear_host_options_inflight(_task: asyncio.Task[None]) -> None:

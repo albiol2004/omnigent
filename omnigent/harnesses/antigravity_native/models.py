@@ -68,29 +68,29 @@ def list_agy_cli_model_options() -> list[dict[str, Any]]:
         return rows
 
 
-def resolve_agy_launch_model(model: str | None, effort: str | None) -> str | None:
+def resolve_agy_launch_model(
+    model: str | None, effort: str | None
+) -> tuple[str | None, str | None]:
+    """Resolve a picker family and effort for agy's separate launch flags."""
     if not model and not effort:
-        return None
+        return None, None
     suffix = _SUFFIX.search(model) if model else None
     if suffix and not effort:
-        return model
+        return model, None
     family = model[: suffix.start()] if model and suffix else model
     try:
         rows = list_agy_cli_model_options()
     except Exception as exc:
         _logger.warning("agy model discovery unavailable; using requested model: %s", exc)
-        if effort and family:
-            return f"{family}-{effort}"
-        return model
+        return family, effort
     row = (
         next((item for item in rows if item["id"] == family), None)
         if family
-        else next(item for item in rows if item["isDefault"])
+        else next((item for item in rows if item["isDefault"]), None)
     )
     if row is None:
         raise ValueError(f"Unknown agy model: {model}")
     efforts = [item["reasoningEffort"] for item in row["supportedReasoningEfforts"]]
     if effort and effort not in efforts:
         raise ValueError(f"Unsupported agy effort {effort!r} for model {row['id']!r}")
-    selected = effort or row.get("defaultReasoningEffort")
-    return f"{row['id']}-{selected}" if selected else row["id"]
+    return row["id"], effort

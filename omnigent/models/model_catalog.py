@@ -305,7 +305,10 @@ def model_configuration_source(
 
     source: dict[str, str] = {"kind": provider.kind}
     if provider.kind == SUBSCRIPTION_KIND:
-        source.update(label="Subscription", name=provider.cli or "CLI login")
+        cli_name = provider.cli or "CLI login"
+        if canonicalize_harness(harness) == "antigravity-native" and cli_name == "codex":
+            cli_name = "antigravity"
+        source.update(label="Subscription", name=cli_name)
     elif provider.kind == DATABRICKS_KIND:
         source.update(label="Workspace", name=provider.profile or "DEFAULT")
     elif provider.kind in {"gateway", "local"}:

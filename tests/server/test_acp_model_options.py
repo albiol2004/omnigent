@@ -420,3 +420,20 @@ def test_load_agent_spec_for_session_reuses_only_the_bound_agent(
     assert spec is cache.load.return_value.spec
     assert store.get.call_count == store_reads
     assert cache.load.call_args.args[:2] == ("agent_1", "b://acp")
+
+
+@pytest.mark.asyncio
+async def test_agy_session_fetches_runner_model_options() -> None:
+    """An agy wrapper must fetch its model catalog instead of returning empty."""
+    session_id = "conv_acp"
+    conv = _conv(labels={"omnigent.wrapper": "antigravity-native-ui"})
+    rows = [{"id": "gemini-test", "displayName": "Gemini", "isDefault": True}]
+
+    async def load(*args: object, **kwargs: object) -> None:
+        orch._model_options_cache[session_id] = rows
+
+    with patch.object(orch, "_load_model_options", side_effect=load) as fetch:
+        assert await orch._fetch_model_options(MagicMock(), session_id, conv) == []
+        await orch._model_options_inflight[session_id]
+        assert await orch._fetch_model_options(MagicMock(), session_id, conv) == rows
+        assert fetch.call_args.args[2] == f"/v1/sessions/{session_id}/model-options"

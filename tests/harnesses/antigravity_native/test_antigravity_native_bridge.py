@@ -3455,3 +3455,73 @@ def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() ->
     assert all(needle not in region for needle in needles)
     assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
     assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+
+
+@pytest.mark.parametrize(
+    ("kind", "value", "reply"),
+    [
+        ("model", "gemini-test", "Model set to gemini-test"),
+        ("effort", "high", "Effort set to high"),
+    ],
+)
+def test_agy_control_commands_are_submitted_and_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, value: str, reply: str
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        bridge,
+        "_wait_for_tmux_info",
+        lambda *a, **k: {"socket_path": "sock", "tmux_target": "pane"},
+    )
+    monkeypatch.setattr(bridge, "_session_alive", lambda *a: True)
+    monkeypatch.setattr(bridge, "_wait_for_agy_prompt_ready", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_paste_and_submit", lambda *a, **k: sent.append(k["content"]))
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: reply if sent else "? for shortcuts")
+    getattr(bridge, f"inject_{kind}_command")(tmp_path, **{kind: value}, timeout_s=1)
+    assert sent == [f"/{kind} {value}"]
+
+
+def test_agy_model_command_reports_invalid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        bridge,
+        "_wait_for_tmux_info",
+        lambda *a, **k: {"socket_path": "sock", "tmux_target": "pane"},
+    )
+    monkeypatch.setattr(bridge, "_session_alive", lambda *a: True)
+    monkeypatch.setattr(bridge, "_wait_for_agy_prompt_ready", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_paste_and_submit", lambda *a, **k: sent.append(k["content"]))
+    monkeypatch.setattr(
+        bridge,
+        "_capture_pane",
+        lambda *a: (
+            'Invalid model "bad" (valid choices: gemini-test)' if sent else "? for shortcuts"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="valid choices"):
+        bridge.inject_model_command(tmp_path, model="bad", timeout_s=1)
+
+
+def test_agy_model_command_is_queued_during_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        bridge,
+        "_wait_for_tmux_info",
+        lambda *a, **k: {"socket_path": "sock", "tmux_target": "pane"},
+    )
+    monkeypatch.setattr(bridge, "_session_alive", lambda *a: True)
+    monkeypatch.setattr(bridge, "_wait_for_agy_prompt_ready", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_paste_and_submit", lambda *a, **k: sent.append(k["content"]))
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: "esc to cancel")
+    bridge.inject_model_command(tmp_path, model="gemini-test", timeout_s=1)
+    assert sent == ["/model gemini-test"]

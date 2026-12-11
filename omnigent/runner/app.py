@@ -9333,7 +9333,9 @@ def create_runner_app(
                 _session_reasoning_effort[conversation_id] = effort
             else:
                 _session_reasoning_effort.pop(conversation_id, None)
-            if harness in ("claude-native", "pi-native", "devin-native"):
+            if harness in ("claude-native", "pi-native", "devin-native", "antigravity-native"):
+                if harness == "antigravity-native":
+                    return await _handle_antigravity_native_effort_change(conversation_id, effort)
                 if harness == "pi-native":
                     return await _handle_pi_native_effort_change(
                         conversation_id,
@@ -9355,6 +9357,7 @@ def create_runner_app(
             if harness in (
                 "claude-native",
                 "codex-native",
+                "antigravity-native",
                 "cursor-native",
                 "opencode-native",
                 "kiro-native",
@@ -9388,6 +9391,8 @@ def create_runner_app(
                     if "effort" in settings and 200 <= response.status_code < 300:
                         return JSONResponse({"codex_settings_applied": True})
                     return response
+                if harness == "antigravity-native":
+                    return await _handle_antigravity_native_model_change(conversation_id, model)
                 if harness == "cursor-native":
                     return await _handle_cursor_native_model_change(
                         conversation_id,
@@ -9924,6 +9929,12 @@ def create_runner_app(
     _handle_codex_native_cost_popup = _native_controls.handle_codex_native_cost_popup
     _handle_codex_native_plan_mode_change = _native_controls.handle_codex_native_plan_mode_change
     _handle_codex_native_settings_update = _native_controls.handle_codex_native_settings_update
+    _handle_antigravity_native_model_change = (
+        _native_controls.handle_antigravity_native_model_change
+    )
+    _handle_antigravity_native_effort_change = (
+        _native_controls.handle_antigravity_native_effort_change
+    )
     _handle_cursor_native_compact = _native_controls.handle_cursor_native_compact
     _handle_cursor_native_input_fence = _native_controls.handle_cursor_native_input_fence
     _handle_cursor_native_model_change = _native_controls.handle_cursor_native_model_change

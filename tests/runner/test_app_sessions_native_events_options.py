@@ -4731,3 +4731,53 @@ async def test_events_compact_on_codex_native_409_while_outcome_unknown(
     assert "unknown" in body["detail"]
     assert _codex_compact_env["client"].requests == []
     assert tracker.get("thread_codex") is retained
+
+
+@pytest.mark.parametrize(("kind", "value"), [("model", "gemini-test"), ("effort", "high")])
+async def test_agy_settings_event_injects_command(
+    monkeypatch: pytest.MonkeyPatch, kind: str, value: str
+) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    sent: list[str] = []
+
+    def inject(_path: Path, **kwargs: Any) -> None:
+        sent.append(f"/{kind} {kwargs[kind]}")
+
+    monkeypatch.setattr(bridge, f"inject_{kind}_command", inject)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        session_id = "57c7c1acc5eeec3978c5e62043da51a4"
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": f"{kind}_change", kind: value}
+        )
+    assert response.status_code == 204
+    assert sent == [f"/{kind} {value}"]
+
+
+async def test_agy_model_event_reports_invalid_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    def inject(*args: Any, **kwargs: Any) -> None:
+        raise bridge.AgyControlRejected("Invalid model bad (valid choices: gemini-test)")
+
+    monkeypatch.setattr(bridge, "inject_model_command", inject)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        session_id = "57c7c1acc5eeec3978c5e62043da51a4"
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "model_change", "model": "bad"}
+        )
+    assert response.status_code == 503
+    assert response.json()["error"] == "antigravity_native_model_failed"
+    assert "valid choices" in response.json()["detail"]

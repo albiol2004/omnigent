@@ -1734,7 +1734,9 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         if "↑/↓ Navigate" in pane and (
-            "Choose your color scheme" in pane or "Terms of Service & Data Use" in pane
+            "Choose your color scheme" in pane
+            or "Terms of Service & Data Use" in pane
+            or "Select login method:" in pane
         ):
             raise RuntimeError(
                 "agy is showing its first-run setup; run `agy` once on the host, finish setup, "
@@ -2030,6 +2032,64 @@ def inject_user_message_via_tui(
             _VERIFY_RETRY_INTERVAL_S,
         )
         time.sleep(_VERIFY_RETRY_INTERVAL_S)
+
+
+class AgyControlRejected(RuntimeError):
+    """Agy rejected a control command with a sanitized diagnostic."""
+
+
+def _inject_control_command(bridge_dir: Path, *, kind: str, value: str, timeout_s: float) -> None:
+    if not value or any(char in value for char in "\r\n"):
+        raise ValueError("Invalid agy control value")
+    deadline = time.monotonic() + timeout_s
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    socket_path, target = info["socket_path"], info["tmux_target"]
+    if not _session_alive(socket_path, target):
+        raise RuntimeError("the agy terminal is no longer running")
+    _wait_for_agy_prompt_ready(
+        socket_path, target, timeout_s=max(0.0, deadline - time.monotonic())
+    )
+    baseline = _capture_pane(socket_path, target)
+    active = _AGY_ACTIVE_MARKER in baseline
+    _paste_and_submit(bridge_dir, socket_path, target, content=f"/{kind} {value}")
+    # Agy queues controls submitted during a turn and applies them at the next prompt.
+    if active:
+        return
+    deadline = time.monotonic() + max(timeout_s, 1.0)
+    while time.monotonic() < deadline:
+        pane = _capture_pane(socket_path, target)
+        # Reject old acknowledgements in scrollback.
+        lines = pane.splitlines()
+        old = baseline.splitlines()
+        for line in lines:
+            if lines.count(line) <= old.count(line):
+                continue
+            lower = line.lower()
+            if (
+                "invalid model" in lower
+                or "valid choices:" in lower
+                or "available models:" in lower
+            ):
+                safe = re.sub(r"[^a-zA-Z0-9 ,.:_()\-\"']", "", line.strip())
+                raise AgyControlRejected(safe[:500])
+            if kind == "model" and ("model set to " in lower or "model already set to " in lower):
+                return
+            if kind == "effort" and "effort set to " in lower:
+                return
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+    raise RuntimeError(f"agy did not confirm the {kind} change")
+
+
+def inject_model_command(
+    bridge_dir: Path, *, model: str, timeout_s: float = _TMUX_READY_TIMEOUT_S
+) -> None:
+    _inject_control_command(bridge_dir, kind="model", value=model.strip(), timeout_s=timeout_s)
+
+
+def inject_effort_command(
+    bridge_dir: Path, *, effort: str, timeout_s: float = _TMUX_READY_TIMEOUT_S
+) -> None:
+    _inject_control_command(bridge_dir, kind="effort", value=effort.strip(), timeout_s=timeout_s)
 
 
 def send_interaction_keys_via_tui(

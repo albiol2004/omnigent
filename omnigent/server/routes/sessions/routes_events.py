@@ -156,7 +156,6 @@ from omnigent.server.routes._sessions.common import (
     _CLEAR_TYPE,
     _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     _COMPACT_TYPE,
-    _ROTATE_CLAUDE_ACCOUNT_TYPE,
     _EXTERNAL_ACP_SUBAGENT_START_TYPE,
     _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
@@ -193,6 +192,7 @@ from omnigent.server.routes._sessions.common import (
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
+    _ROTATE_CLAUDE_ACCOUNT_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -532,7 +532,9 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
-        raise OmnigentError(f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT)
+        raise OmnigentError(
+            f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT
+        )
     raise OmnigentError(
         f"Claude account rotation failed: runner returned {runner_result.status_code}{suffix}",
         code=ErrorCode.INTERNAL_ERROR,
@@ -2786,7 +2788,9 @@ def register_events_routes(
                 timeout_s=50.0,
             )
             if runner_result is not None and runner_result.status_code != 204:
-                return _rotate_claude_account_runner_ack(runner_result)
+                return cast(
+                    "dict[str, bool | str]", _rotate_claude_account_runner_ack(runner_result)
+                )
             if runner_result is None and _is_native_terminal_session(conv):
                 conv, woke_client = await _wake_bound_runner_for_control(conv)
                 if woke_client is not None:
@@ -2797,7 +2801,10 @@ def register_events_routes(
                         timeout_s=50.0,
                     )
                     if runner_result is not None and runner_result.status_code != 204:
-                        return _rotate_claude_account_runner_ack(runner_result)
+                        return cast(
+                            "dict[str, bool | str]",
+                            _rotate_claude_account_runner_ack(runner_result),
+                        )
                 raise OmnigentError(
                     "Can't rotate Claude account while this session's runner is offline.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,

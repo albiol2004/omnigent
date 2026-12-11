@@ -1365,6 +1365,18 @@
             "description": "Levels below the queried session, `1` for a direct child. Set only by `?descendants=true`, so a client can tell the server returned the whole subtree; `None` otherwise.",
             "title": "Depth"
           },
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical harness the child runs, e.g. `\"claude-native\"`; same resolution and semantics as `SessionListItem.harness`.",
+            "title": "Harness"
+          },
           "id": {
             "description": "Child conversation/session identifier, e.g. `\"conv_child123\"`.",
             "title": "Id",
@@ -1410,6 +1422,30 @@
             ],
             "description": "Error details from the child's most recent failed run, e.g. `{\"code\": \"required_terminal_exited\", \"message\": \"...\"}`. `None` when the child has no durable failure detail. This is the typed projection of runner-owned failure labels; clients should not parse those labels directly.",
             "title": "Last Task Error"
+          },
+          "llm_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model the child is actually on; same precedence as `SessionListItem.llm_model` (harness report, inference binding, then spec model).",
+            "title": "Llm Model"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The child's pinned model, same as `SessionListItem.model_override`.",
+            "title": "Model Override"
           },
           "object": {
             "default": "child_session",
@@ -4537,6 +4573,121 @@
         "title": "HostModelOptionsResponse",
         "type": "object"
       },
+      "HostWorktreeListResponse": {
+        "description": "Worktrees listed on a host.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/HostWorktreeRow"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "object": {
+            "const": "list",
+            "title": "Object",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "data"
+        ],
+        "title": "HostWorktreeListResponse",
+        "type": "object"
+      },
+      "HostWorktreeRemovalResponse": {
+        "description": "Outcome of removing a host worktree that has no session.",
+        "properties": {
+          "branch_deleted": {
+            "description": "`True` when `delete_branch` was set and the branch was deleted.",
+            "title": "Branch Deleted",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the branch was kept after the worktree was removed, when it was.",
+            "title": "Reason"
+          },
+          "removed": {
+            "description": "`True` once the worktree directory is gone.",
+            "title": "Removed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed",
+          "branch_deleted"
+        ],
+        "title": "HostWorktreeRemovalResponse",
+        "type": "object"
+      },
+      "HostWorktreeRow": {
+        "additionalProperties": true,
+        "description": "A worktree and the outcome of its optional status collection.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "detached": {
+            "title": "Detached",
+            "type": "boolean"
+          },
+          "is_main": {
+            "title": "Is Main",
+            "type": "boolean"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Error"
+          },
+          "status_state": {
+            "enum": [
+              "not_requested",
+              "ready",
+              "error",
+              "unsupported"
+            ],
+            "title": "Status State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "branch",
+          "is_main",
+          "detached",
+          "status_state"
+        ],
+        "title": "HostWorktreeRow",
+        "type": "object"
+      },
       "ImportFailureRef": {
         "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
         "properties": {
@@ -5935,7 +6086,7 @@
         "type": "object"
       },
       "MessageData": {
-        "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
+        "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.\n- `client_stable_id` \u2014 The web client's `stable_id` for the send this user message delivered; serialized to clients as `stable_id`.",
         "properties": {
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
@@ -6001,6 +6152,17 @@
             ],
             "title": "Role",
             "type": "string"
+          },
+          "stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stable Id"
           },
           "startup_options": {
             "anyOf": [
@@ -7120,6 +7282,13 @@
             "default": null,
             "title": "Agent Id"
           },
+          "copy": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Copy",
+            "type": "array"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -7131,6 +7300,13 @@
             ],
             "default": null,
             "title": "Cost Control Mode Override"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Env",
+            "type": "object"
           },
           "git": {
             "anyOf": [
@@ -7154,6 +7330,21 @@
             ],
             "default": null,
             "title": "Harness Override"
+          },
+          "hooks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SessionHook"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Hooks"
           },
           "host_id": {
             "anyOf": [
@@ -7335,6 +7526,31 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
+          },
+          "setup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Setup"
+          },
+          "setup_timeout_s": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Setup Timeout S"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -7731,6 +7947,69 @@
           "name"
         ],
         "title": "ReconnectLiveMCPServerRequest",
+        "type": "object"
+      },
+      "RepoCloneBody": {
+        "description": "Body of `POST /v1/hosts/{host_id}/repo-clone`.",
+        "properties": {
+          "destination": {
+            "description": "Absolute path on the host for the checkout.",
+            "maxLength": 4096,
+            "title": "Destination",
+            "type": "string"
+          },
+          "repo_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When given, the repository key `url` must have.",
+            "title": "Repo Key"
+          },
+          "url": {
+            "description": "Credential-free network git URL.",
+            "maxLength": 2048,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "destination"
+        ],
+        "title": "RepoCloneBody",
+        "type": "object"
+      },
+      "RepoConfigWriteBody": {
+        "description": "Body of `PUT /v1/hosts/{host_id}/repo-config`.",
+        "properties": {
+          "content": {
+            "description": "New `.suite/worktree.toml` text. The character cap is a cheap guard; the host enforces the 64 KiB byte limit.",
+            "maxLength": 65536,
+            "title": "Content",
+            "type": "string"
+          },
+          "if_match": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "sha256 of the content being replaced, or `None` when the file must not exist yet.",
+            "title": "If Match"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "title": "RepoConfigWriteBody",
         "type": "object"
       },
       "ResetSessionModelOverrideRequest": {
@@ -9220,6 +9499,7 @@
             "session.agent_changed": "#/components/schemas/SessionAgentChangedEvent",
             "session.background_tasks": "#/components/schemas/SessionBackgroundTasksEvent",
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
+            "session.caught_up": "#/components/schemas/SessionCaughtUpEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
@@ -9237,6 +9517,7 @@
             "session.reasoning_effort": "#/components/schemas/SessionReasoningEffortEvent",
             "session.resource.created": "#/components/schemas/SessionResourceCreatedEvent",
             "session.resource.deleted": "#/components/schemas/SessionResourceDeletedEvent",
+            "session.resync": "#/components/schemas/SessionResyncEvent",
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
@@ -9316,6 +9597,12 @@
           },
           {
             "$ref": "#/components/schemas/SessionPresenceEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionResyncEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCaughtUpEvent"
           },
           {
             "$ref": "#/components/schemas/SessionResourceCreatedEvent"
@@ -9578,6 +9865,39 @@
           "answer"
         ],
         "title": "SessionBtwSidechatEvent",
+        "type": "object"
+      },
+      "SessionCaughtUpEvent": {
+        "description": "Marks the end of the initial replay and snapshot batch.",
+        "properties": {
+          "head": {
+            "title": "Head",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.caught_up",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "head"
+        ],
+        "title": "SessionCaughtUpEvent",
         "type": "object"
       },
       "SessionChangedFilesInvalidatedEvent": {
@@ -10196,6 +10516,13 @@
             "title": "Agent Id",
             "type": "string"
           },
+          "copy": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Copy",
+            "type": "array"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -10207,6 +10534,13 @@
             ],
             "default": null,
             "title": "Cost Control Mode Override"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Env",
+            "type": "object"
           },
           "git": {
             "anyOf": [
@@ -10230,6 +10564,21 @@
             ],
             "default": null,
             "title": "Harness Override"
+          },
+          "hooks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SessionHook"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Hooks"
           },
           "host_id": {
             "anyOf": [
@@ -10411,6 +10760,31 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
+          },
+          "setup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Setup"
+          },
+          "setup_timeout_s": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Setup Timeout S"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -11232,6 +11606,19 @@
       "SessionHeartbeatEvent": {
         "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Replay boundary on the initial ready heartbeat, in epoch:seq form.",
+            "title": "Head"
+          },
           "sequence_number": {
             "anyOf": [
               {
@@ -11269,6 +11656,65 @@
           "type"
         ],
         "title": "SessionHeartbeatEvent",
+        "type": "object"
+      },
+      "SessionHook": {
+        "description": "One agent hook a session's owner adds for the session's harness.\n\nAppended after Omnigent's own hooks in the session's private hook config\n(Claude Code `--settings` file, Codex private `CODEX_HOME/hooks.json`,\nCursor per-session `--plugin-dir` plugin, which a Cursor native session\nwith hooks always uses); it never replaces them and the repository's own\nhook files are never written. Hooks for a harness other than the session's\nare accepted and ignored; hooks for the session's own family on a harness\nthat cannot apply them (Claude SDK, Codex SDK, Cursor SDK) are refused\nwith 400. The Cursor SDK only reads the workspace's shared\n`.cursor/hooks.json`, which every Cursor process there runs, so it has\nno private place for them.\n\nLimits:\n\n- A relaunch on another host the caller controls runs the stored commands\n  on that host, as it does with the session's env.\n- A `PreToolUse` hook that allows a call skips Omnigent's approval\n  prompt when Omnigent's policy hook defers; a deny from any hook still wins.\n  For Codex, deny precedence over Omnigent's own hook is not yet verified\n  against codex-cli.\n- The commands are not in the agent's environment, but they are written\n  to the session's private config files, which any process running as the\n  same user can read.\n- Sub-agents and side chats that run in this session's runner apply its\n  hooks too.\n- With harness `auto` (Smart Routing), hooks apply only when a turn lands\n  on a harness that applies them (Claude native, Codex native, Cursor\n  native); otherwise they are skipped.",
+        "properties": {
+          "command": {
+            "description": "Shell command the CLI runs with the hook payload on stdin, e.g. `\"./scripts/guard.sh\"`; it runs in the session's environment. At most 8 KiB.",
+            "title": "Command",
+            "type": "string"
+          },
+          "event": {
+            "description": "The CLI's hook event name: PascalCase for Claude Code and Codex (e.g. `\"PreToolUse\"`, `\"Stop\"`), camelCase for Cursor (e.g. `\"preToolUse\"`, `\"beforeShellExecution\"`). Unknown names are refused with 400.",
+            "title": "Event",
+            "type": "string"
+          },
+          "harness": {
+            "description": "Harness the hook is for: `\"claude\"`, `\"codex\"` or `\"cursor\"`.",
+            "enum": [
+              "claude",
+              "codex",
+              "cursor"
+            ],
+            "title": "Harness",
+            "type": "string"
+          },
+          "matcher": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional tool matcher (a regex), e.g. `\"Bash|Edit\"`. `None` matches every tool.",
+            "title": "Matcher"
+          },
+          "timeout_s": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Seconds the CLI lets the command run, 1 to 600; `None` keeps the CLI default.",
+            "title": "Timeout S"
+          }
+        },
+        "required": [
+          "harness",
+          "event",
+          "command"
+        ],
+        "title": "SessionHook",
         "type": "object"
       },
       "SessionInputConsumedEvent": {
@@ -11345,6 +11791,19 @@
             "title": "Item Id",
             "type": "string"
           },
+          "stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The sender's client `stable_id` when this item is the delivered copy of that send, as `GET /items` shows it; else `None`.",
+            "title": "Stable Id"
+          },
           "type": {
             "description": "The item type discriminator \u2014 `\"message\"` for user messages, `\"function_call_output\"` for tool results, etc. Mirrors `omnigent.server.schemas.SessionEventInput`'s `type` field.",
             "title": "Type",
@@ -11357,6 +11816,52 @@
           "data"
         ],
         "title": "SessionInputConsumedPayload",
+        "type": "object"
+      },
+      "SessionInputStatus": {
+        "description": "Delivery status of a native-terminal message sent under a client `stable_id`.\n\n`queued` moves once to `delivered`, `undelivered` (proven not\ndelivered, e.g. the session was deleted or the agent refused it) or\n`unconfirmed` (delivery cannot be proven either way). Either of the last\ntwo may later become `delivered` once, when the transcript proves it.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A short sentence for people; present only when the status is `undelivered` or `unconfirmed`.",
+            "title": "Reason"
+          },
+          "stable_id": {
+            "description": "The client's 32-hex message id.",
+            "title": "Stable Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "`\"queued\"`, `\"delivered\"`, `\"undelivered\"` or `\"unconfirmed\"`.",
+            "enum": [
+              "queued",
+              "delivered",
+              "undelivered",
+              "unconfirmed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "Epoch seconds of the last status change.",
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stable_id",
+          "status",
+          "updated_at"
+        ],
+        "title": "SessionInputStatus",
         "type": "object"
       },
       "SessionInterruptedEvent": {
@@ -12072,6 +12577,30 @@
             "description": "Session-scoped guardrails labels.",
             "title": "Labels",
             "type": "object"
+          },
+          "llm_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model this session is actually on, resolved exactly as `SessionResponse.llm_model` (harness report, else the spec model), e.g. `\"claude-opus-4-8[1m]\"`.",
+            "title": "Llm Model"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-session requested model, as stored; same as `SessionResponse.model_override`.",
+            "title": "Model Override"
           },
           "owner": {
             "anyOf": [
@@ -12894,6 +13423,16 @@
       "SessionPullRequest": {
         "description": "A pull request linked to a session, as `GET /v1/sessions/{id}/pull-requests` lists it.",
         "properties": {
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestChecks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "first_seen_at": {
             "description": "Epoch seconds the session first saw the PR.",
             "format": "double",
@@ -13006,6 +13545,36 @@
         "title": "SessionPullRequest",
         "type": "object"
       },
+      "SessionPullRequestChecks": {
+        "description": "A pull request's CI checks by outcome; cancelled and skipped ones are not counted.",
+        "properties": {
+          "failing": {
+            "description": "Checks that failed.",
+            "format": "int64",
+            "title": "Failing",
+            "type": "integer"
+          },
+          "passing": {
+            "description": "Checks that succeeded or ended neutral.",
+            "format": "int64",
+            "title": "Passing",
+            "type": "integer"
+          },
+          "pending": {
+            "description": "Checks that have not finished.",
+            "format": "int64",
+            "title": "Pending",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "passing",
+          "failing",
+          "pending"
+        ],
+        "title": "SessionPullRequestChecks",
+        "type": "object"
+      },
       "SessionPullRequestList": {
         "description": "A page of a session's linked pull requests in display order, keyed by URL.",
         "properties": {
@@ -13062,6 +13631,17 @@
       "SessionPullRequestSummary": {
         "description": "The first pull request linked to a session, for list surfaces.\n\nStored on the server from what the session's host last reported, so it\nis available while the host is offline.",
         "properties": {
+          "checks": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionPullRequestChecks"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Check counts as of that fetch, or `None` when unknown: not fetched yet, or the host couldn't read the PR's checks."
+          },
           "is_draft": {
             "default": false,
             "description": "Whether the PR was a draft when last fetched.",
@@ -13744,6 +14324,32 @@
             "title": "Created At",
             "type": "integer"
           },
+          "env_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env Keys"
+          },
+          "event_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Session-stream position read before the rest of the snapshot, e.g. `\"3f9c2a7b1d4e5f60:42\"`. Open `GET /v1/sessions/{id}/stream?after=<event_cursor>` to receive every event published after this read. Set only by `GET /v1/sessions/{id}`.",
+            "title": "Event Cursor"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -13798,6 +14404,18 @@
             ],
             "description": "The bound agent's canonical harness, e.g. `\"claude-sdk\"` or `\"openai-agents\"`. Lets the client render the active credential for the correct provider family instead of inferring it from the model string (which is wrong when the agent declares no model). `None` when the agent cannot be looked up.",
             "title": "Harness"
+          },
+          "hook_count": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hook Count"
           },
           "host_id": {
             "anyOf": [
@@ -14259,6 +14877,16 @@
             ],
             "description": "Absolute path on disk where the runner cd's, e.g. `\"/Users/corey/universe/src/foo\"`. Set when the session was bound to a host workspace at create-time, or when the CLI captured `os.getcwd()` at session-create. Always `None` when not yet validated against a host. When a git worktree was created for the session, this is the worktree directory path.",
             "title": "Workspace"
+          },
+          "worktree_setup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorktreeSetupReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -14268,6 +14896,54 @@
           "created_at"
         ],
         "title": "SessionResponse",
+        "type": "object"
+      },
+      "SessionResyncEvent": {
+        "description": "Tells a resuming `GET /v1/sessions/{id}/stream` client to re-snapshot.\n\nSent once, right after the ready heartbeat, when the requested\n`Last-Event-ID` / `?after=` cursor cannot be replayed exactly. The\nclient reloads `GET /v1/sessions/{id}` and its items, then continues\nfrom this frame's `event_cursor`; live events follow on the same stream.",
+        "properties": {
+          "event_cursor": {
+            "description": "Current stream head, e.g. `\"3f9c2a7b1d4e5f60:42\"`.",
+            "title": "Event Cursor",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why replay was refused: `\"epoch_changed\"` (server restart, replica move or expired stream state), `\"too_old\"` (cursor fell out of the replay ring), `\"ahead\"` (cursor beyond the head), `\"not_retained\"` (the gap held an event the ring does not keep, e.g. a reasoning delta or a `response.output_item.done` over the size cap) or `\"invalid\"` (malformed cursor).",
+            "enum": [
+              "epoch_changed",
+              "too_old",
+              "ahead",
+              "not_retained",
+              "invalid"
+            ],
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.resync",
+            "description": "Always `\"session.resync\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "reason",
+          "event_cursor"
+        ],
+        "title": "SessionResyncEvent",
         "type": "object"
       },
       "SessionRewindAttachment": {
@@ -17202,6 +17878,31 @@
             "description": "Codex-native approval mode to switch a running session to, one of `\"ask-for-approval\"`, `\"approve-for-me\"`, `\"full-access\"`, `\"read-only\"` \u2014 Codex's own `/permissions` presets (the set is codex-version-dependent, so an older build may not offer every one). Only valid for sessions stamped with the codex-native wrapper label. The runner applies it by driving Codex's `/permissions` popup and confirms the switch echoed before returning, so a failure to reach the mode surfaces as an error. The confirmed mode is stored on the read-back label only (Codex owns the durable approval state), so it is not written to `terminal_launch_args`. Omitted leaves unchanged.",
             "title": "Approval Mode"
           },
+          "archive_script": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `archived=True`, a shell script the host runs in the session's worktree root after the Undo grace, once the runner has stopped and before any worktree removal, with the session env plus `OMNIGENT_ROOT_PATH`, `OMNIGENT_WORKTREE_PATH`, `OMNIGENT_BRANCH` and `OMNIGENT_BASE_BRANCH`. A failure never blocks the archive. The outcome lands in the `omnigent.worktree.archive_script*` labels. Max 64 KiB; rejected (400) without `archived=True`. An Undo after the script has started does not interrupt it. Session env values shorter than 4 characters are not masked in the reported output tail.",
+            "title": "Archive Script"
+          },
+          "archive_timeout_s": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Seconds `archive_script` may run, 1 to 1800; default 300. Requires `archive_script`.",
+            "title": "Archive Timeout S"
+          },
           "archived": {
             "anyOf": [
               {
@@ -17238,9 +17939,15 @@
             "description": "Per-session cost-control switch: `\"on\"` activates the spec's configured cost-control mode, `\"off\"` disables cost control for this session. Explicit JSON `null` clears the override back to the spec default; omitting the field leaves it unchanged (`\"off\"` is a real value here, so the field's *presence* \u2014 not a clear alias \u2014 is the clear signal, unlike `model_override`).",
             "title": "Cost Control Mode Override"
           },
+          "delete_branch": {
+            "default": false,
+            "description": "Delete the worktree branch after removing the directory. Requires `delete_worktree=True`.",
+            "title": "Delete Branch",
+            "type": "boolean"
+          },
           "delete_worktree": {
             "default": false,
-            "description": "With `archived=True`, also remove the session's server-created git worktree directory once the archive teardown runs (after the Undo grace). The branch is kept. Ignored for sessions with no worktree; rejected (400) without `archived=True`.",
+            "description": "With `archived=True`, also remove the session's server-created git worktree after the Undo grace. Ignored for sessions with no worktree; rejected (400) without `archived=True`.",
             "title": "Delete Worktree",
             "type": "boolean"
           },
@@ -17266,6 +17973,12 @@
               }
             ],
             "title": "Family Pinned"
+          },
+          "force": {
+            "default": false,
+            "description": "Permit removal when safety cannot be verified or work is unsaved. Requires `delete_worktree=True`.",
+            "title": "Force",
+            "type": "boolean"
           },
           "labels": {
             "anyOf": [
@@ -18462,6 +19175,248 @@
         ],
         "title": "WorkflowSummary",
         "type": "object"
+      },
+      "WorktreeConfigProposalBody": {
+        "description": "A proposed change. Host and repository always come from the session.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "ops": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ops",
+            "type": "array"
+          },
+          "scope": {
+            "enum": [
+              "shared",
+              "personal"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "ops"
+        ],
+        "title": "WorktreeConfigProposalBody",
+        "type": "object"
+      },
+      "WorktreeConfigResolveBody": {
+        "description": "The owner's decision on a pending proposal.",
+        "properties": {
+          "result_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Sha"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "dismissed",
+              "stale"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "WorktreeConfigResolveBody",
+        "type": "object"
+      },
+      "WorktreeConflictDetail": {
+        "description": "Reason a worktree operation could not safely proceed.",
+        "properties": {
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Branch"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dirty"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "unpushed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unpushed"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "WorktreeConflictDetail",
+        "type": "object"
+      },
+      "WorktreeConflictResponse": {
+        "description": "Worktree conflict in FastAPI's error envelope.",
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/WorktreeConflictDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "WorktreeConflictResponse",
+        "type": "object"
+      },
+      "WorktreeNotFoundDetail": {
+        "description": "Identifies the worktree path a host has no linked worktree for.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "path"
+        ],
+        "title": "WorktreeNotFoundDetail",
+        "type": "object"
+      },
+      "WorktreeNotFoundResponse": {
+        "description": "404 for a worktree route in FastAPI's error envelope.",
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorktreeNotFoundDetail"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "`WORKTREE_NOT_FOUND` detail, or `\"host not found\"` for an unknown host.",
+            "title": "Detail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "WorktreeNotFoundResponse",
+        "type": "object"
+      },
+      "WorktreeSetupReport": {
+        "description": "Outcome of the `copy` / `setup` steps of a worktree create.",
+        "properties": {
+          "copied": {
+            "description": "Repository-relative paths copied into the worktree.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Copied",
+            "type": "array"
+          },
+          "setup_duration_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Wall time of the script, in seconds.",
+            "title": "Setup Duration S"
+          },
+          "setup_output_tail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last 64 KiB of the script's combined output.",
+            "title": "Setup Output Tail"
+          },
+          "setup_ran": {
+            "default": false,
+            "description": "Whether a `setup` script ran (and exited 0).",
+            "title": "Setup Ran",
+            "type": "boolean"
+          }
+        },
+        "title": "WorktreeSetupReport",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -18716,6 +19671,44 @@
       "post": {
         "description": "Install (or reinstall) the caller's user agent from a bundle.\n\nMultipart form with one `bundle` part: a gzipped tarball, the same\nshape multipart `POST /v1/sessions` accepts. The bundle is validated\nlike any tenant upload and never executed here.\n\n**Returns:** The installed agent as an `AgentObject`.",
         "operationId": "install_agent_v1_agents_post",
+        "parameters": [
+          {
+            "description": "One strong configuration ETag; wildcard is unsupported.",
+            "in": "header",
+            "name": "if-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "One strong configuration ETag; wildcard is unsupported.",
+              "title": "If-Match"
+            }
+          },
+          {
+            "description": "Use * to create only when the agent does not exist.",
+            "in": "header",
+            "name": "if-none-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Use * to create only when the agent does not exist.",
+              "title": "If-None-Match"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -18725,7 +19718,55 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or conflicting If-Match or If-None-Match header"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "If-Match or If-None-Match precondition failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Missing multipart bundle"
+          },
+          "501": {
+            "description": "Agent configuration editing unavailable"
           }
         },
         "summary": "Install Agent",
@@ -19366,6 +20407,75 @@
           }
         },
         "summary": "Get Host",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/branches": {
+      "get": {
+        "description": "List a repository's local and remote branches for the base-branch picker.\n\n**Returns:** `{repo_root, default_base, local, remote, truncated}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline, 400 non-git path.",
+        "operationId": "list_host_branches_v1_hosts__host_id__branches_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Max branches (local + remote), newest tip first.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Host Branches V1 Hosts  Host Id  Branches Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Host Branches",
         "tags": [
           "hosts"
         ]
@@ -20554,6 +21664,294 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/repo-clone": {
+      "post": {
+        "description": "Clone a repository onto a host with the host's own git credentials.\n\n**Parameters**\n\n- `body` \u2014 Clone URL, destination and optional expected `repo_key`.\n\n**Returns:** `{path, remote_url, remote_key}`; `remote_url` is credential-free.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 400 unusable URL or destination (`invalid_clone_url`, `repo_key_mismatch`, `invalid_destination`, `destination_not_allowed`), 409 offline or older host or `destination_not_empty`, 422 `clone_failed`.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "operationId": "clone_host_repo_v1_hosts__host_id__repo_clone_post",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoCloneBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Clone Host Repo V1 Hosts  Host Id  Repo Clone Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clone Host Repo",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-config": {
+      "get": {
+        "description": "Read the repo's shared `.suite/worktree.toml`.\n\n**Returns:** `{repo_root, exists, content, sha256, size}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline, 400 non-git path or unsafe target.",
+        "operationId": "get_host_repo_config_v1_hosts__host_id__repo_config_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Config V1 Hosts  Host Id  Repo Config Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Config",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "put": {
+        "description": "Write the repo's shared `.suite/worktree.toml` with optimistic concurrency.\n\nThe file path is fixed on the host; nothing is ever staged or committed.\n\n**Parameters**\n\n- `body` \u2014 New content and the sha256 it replaces (`null` = new file).\n\n**Returns:** `{repo_root, sha256, size}` of the written file.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or stale `if_match`, 422 invalid or oversized TOML, 400 non-git path or unsafe target.\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "operationId": "put_host_repo_config_v1_hosts__host_id__repo_config_put",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoConfigWriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Put Host Repo Config V1 Hosts  Host Id  Repo Config Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Host Repo Config",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-native-hooks": {
+      "get": {
+        "description": "List the hooks the repo commits for Claude Code, Codex and Cursor.\n\nRead-only. Covers `.claude/settings{,.local}.json`, `.codex/hooks.json`,\n`.codex/config.toml` and `.cursor/hooks.json` of the path's work tree;\nentries Omnigent writes itself carry `omnigent_managed: true`.\n\n**Returns:** `{repo_root, files: [{path, harness, sha256, size, hooks, skipped, error}]}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
+        "operationId": "get_host_repo_native_hooks_v1_hosts__host_id__repo_native_hooks_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo or worktree on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Native Hooks V1 Hosts  Host Id  Repo Native Hooks Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Native Hooks",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/repo-remote": {
+      "get": {
+        "description": "Read the repo's `remote.origin.url` with credentials and userinfo removed.\n\n**Returns:** `{repo_root, remote_url, remote_key}`; `remote_url` is `null` without an origin, `remote_key` is the canonical `host/path` or `null`.\n\n**Raises**\n\n- `HTTPException` \u2014 404/403 host lookup, 409 offline or older host, 400 non-git path.",
+        "operationId": "get_host_repo_remote_v1_hosts__host_id__repo_remote_get",
+        "parameters": [
+          {
+            "description": "Host identifier.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Any directory inside the repo on the host.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Repo Remote V1 Hosts  Host Id  Repo Remote Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Repo Remote",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/repositories/clone": {
       "post": {
         "description": "Clone a git repository into a new directory on a host.\n\nUsed by the New project dialog to check out the project's repository\nbefore the project is saved. Owner-scoped like the directory routes.\nThe host refuses to clone into an existing path.\n\n**Parameters**\n\n- `body` \u2014 The clone URL, optional branch, and destination path.\n\n**Returns:** `{\"object\": \"repository\", \"path\": \"<checkout abs path>\"}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by the caller, 400 on invalid input, 409 when the destination exists or the host predates clone support, 504 on clone timeout, 502 on clone failure or lost contact.",
@@ -20667,8 +22065,102 @@
       }
     },
     "/v1/hosts/{host_id}/worktrees": {
+      "delete": {
+        "description": "Remove a linked git worktree on a host that no live session uses.\n\nUses the same guarded removal as session archive/delete: unsaved\nwork (changed files, commits on no remote ref) is refused unless\n`force`. Owner-scoped like the worktree listing route.\n\n**Returns:** `{removed, branch_deleted, reason?}`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 host or worktree not found, 403 not owned, 400 bad path; 409 with `code` `HOST_OFFLINE`, `WORKTREE_HAS_UNSAVED_WORK`, `WORKTREE_IS_MAIN_CHECKOUT`, `WORKTREE_IN_USE` or `WORKTREE_REMOVE_FAILED`.",
+        "operationId": "delete_host_worktree_v1_hosts__host_id__worktrees_delete",
+        "parameters": [
+          {
+            "description": "Host identifier, e.g. `\"host_a1b2c3d4...\"`.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Absolute worktree directory, e.g. `\"/Users/alice/myrepo-worktrees/feature-login\"`.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Remove even with unsaved work.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Also delete the worktree's branch.",
+            "in": "query",
+            "name": "delete_branch",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Delete Branch",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostWorktreeRemovalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeNotFoundResponse"
+                }
+              }
+            },
+            "description": "Host not found, or WORKTREE_NOT_FOUND for the path."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Host Worktree",
+        "tags": [
+          "hosts"
+        ]
+      },
       "get": {
-        "description": "List the git worktrees of a repository on a host.\n\nUsed by the Web UI's new-session worktree picker to show the\nworktrees a session can start in directly. Owner-scoped exactly\nlike the filesystem browse endpoints; NOT scoped to a session.\nA path that is not a git repository is reported as 400 so the\npicker can quietly fall back to \"no worktrees\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [{path, branch, is_main, detached, updated_at?}, ...]}` (main first).\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller, 409 if host is offline/unresponsive, 400 on path validation or a non-git path.",
+        "description": "List the git worktrees of a repository on a host.\n\nUsed by the Web UI's new-session worktree picker to show the\nworktrees a session can start in directly. Owner-scoped exactly\nlike the filesystem browse endpoints; NOT scoped to a session.\nA path that is not a git repository is reported as 400 so the\npicker can quietly fall back to \"no worktrees\".\n\n**Returns:** `{\"object\": \"list\", \"data\": [{path, branch, is_main, detached, updated_at?, status_state, status_error?}, ...]}` (main first). Status state is `not_requested`, `ready`, `error`, or `unsupported` for an older host.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller, 409 if host is offline/unresponsive, 400 on path validation or a non-git path.",
         "operationId": "list_host_worktrees_v1_hosts__host_id__worktrees_get",
         "parameters": [
           {
@@ -20708,6 +22200,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "$ref": "#/components/schemas/HostWorktreeListResponse",
                   "additionalProperties": true,
                   "title": "Response List Host Worktrees V1 Hosts  Host Id  Worktrees Get",
                   "type": "object"
@@ -23506,6 +24999,30 @@
         ]
       }
     },
+    "/v1/session-hooks/limits": {
+      "get": {
+        "description": "Return the hook events per harness and the caps session creates enforce.\n\n**Returns:** See `omnigent.session_hooks.session_hook_limits`.",
+        "operationId": "get_session_hook_limits_v1_session_hooks_limits_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Hook Limits V1 Session Hooks Limits Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Session Hook Limits",
+        "tags": [
+          "harnesses"
+        ]
+      }
+    },
     "/v1/sessions": {
       "get": {
         "description": "List sessions with cursor-based pagination.\n\nSessions are conversations with a non-`None` `agent_id`\n\u2014 i.e. those created via `POST /v1/sessions`.\nConversations without an agent binding are excluded.\n\n**Returns:** A `PaginatedList` of `SessionListItem`.",
@@ -23997,7 +25514,7 @@
             }
           },
           {
-            "description": "Opt-in git cleanup, as a query param (`?delete_branch=true`). When `True` and the session has a server-created worktree (`git_branch` set), the host removes the worktree directory and deletes its branch (`git worktree remove --force` then `git branch -D`). Ignored for sessions with no worktree. If the host tunnel is down (typically `runner_online: false`), the delete is rejected with 409 so the caller can retry without cleanup rather than receiving a misleading 404. A host-reported git failure is still logged and does not block the delete. Defaults to `False` (worktree and branch left untouched). See designs/SESSION_GIT_WORKTREE.md.",
+            "description": "Opt-in git cleanup, as a query param (`?delete_branch=true`). When `True` and the session has a server-created worktree (`git_branch` set), the host removes the worktree directory and deletes its branch. Unsaved work and unsafe host errors reject the delete unless `force` is set. Ignored for sessions with no worktree. Defaults to `False` (worktree and branch left untouched).",
             "in": "query",
             "name": "delete_branch",
             "required": false,
@@ -24017,6 +25534,17 @@
               "title": "Capture Logs",
               "type": "boolean"
             }
+          },
+          {
+            "description": "Allow removal of worktrees containing unsaved work.",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Force",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -24029,6 +25557,24 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/WorktreeConflictResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  ],
+                  "title": "Response 409 Delete Session V1 Sessions  Session Id  Delete"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -24047,7 +25593,7 @@
         ]
       },
       "get": {
-        "description": "Return a session snapshot: identity, status, and committed\nitems.\n\n**Returns:** The matching `SessionResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return a session snapshot: identity, status, and committed\nitems.\n\n**Returns:** The matching `SessionResponse`, with `event_cursor` read before any snapshot data.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
         "operationId": "get_session_v1_sessions__session_id__get",
         "parameters": [
           {
@@ -24189,6 +25735,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeConflictResponse"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "422": {
             "content": {
@@ -25492,6 +27048,60 @@
           }
         },
         "summary": "Get Session Context Breakdown",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/inputs/{stable_id}": {
+      "get": {
+        "description": "Report the delivery status of a message sent under a client `stable_id`.\n\nLets a sender whose POST acknowledgement was lost settle the send.\n\n**Returns:** The input's `SessionInputStatus`; `reason` only when `undelivered` or `unconfirmed`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 without READ on the session; 404 when the session or the id is unknown, the send was refused before reaching the agent, or its settled row was pruned after retention.",
+        "operationId": "get_session_input_status_v1_sessions__session_id__inputs__stable_id__get",
+        "parameters": [
+          {
+            "description": "Session the message was sent to.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The client's 32-hex message id.",
+            "in": "path",
+            "name": "stable_id",
+            "required": true,
+            "schema": {
+              "title": "Stable Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInputStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Input Status",
         "tags": [
           "sessions"
         ]
@@ -29395,7 +31005,7 @@
         ]
       },
       "post": {
-        "description": "Launch or return an existing terminal resource.\n\nPreserves `sys_terminal_launch` idempotency: an\nalready-running `(terminal, session_key)` returns the\nexisting resource.\n\nUser-initiated creates are gated on the agent's terminal\naccess: the requested `terminal` must be one of the names\ndeclared in the agent spec's `terminals:` block. Native\nharness bootstrap requests (marked `ensure_native_terminal`\nor `bridge_inject_dir` \u2014 the `omnigent claude` / `codex`\nwrappers launching the session's own CLI terminal) are exempt:\nthey launch undeclared names via the runner's\nsynthesize-from-body path and predate the gate. The markers\nare client-controlled, so the exemption is narrowed to the\nexact shape those wrappers send \u2014 a registered native terminal\nname with `session_key` `\"main\"` from a session owner.\nOther callers still pass the declared-name gate, because the\nbootstrap path may synthesize a terminal from the request body.\n\n**Returns:** The terminal resource object.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 when the requested terminal is not declared by the agent spec (or the agent has no `terminals:` block at all).",
+        "description": "Launch or return an existing terminal resource.\n\nPreserves `sys_terminal_launch` idempotency: an\nalready-running `(terminal, session_key)` returns the\nexisting resource.\n\nUser-initiated creates are gated on the agent's terminal\naccess: the requested `terminal` must be one of the names\ndeclared in the agent spec's `terminals:` block, or a user\nshell of an agent with `os_env.sandbox: none` and no such\nblock (owner access required). Native\nharness bootstrap requests (marked `ensure_native_terminal`\nor `bridge_inject_dir` \u2014 the `omnigent claude` / `codex`\nwrappers launching the session's own CLI terminal) are exempt:\nthey launch undeclared names via the runner's\nsynthesize-from-body path and predate the gate. The markers\nare client-controlled, so the exemption is narrowed to the\nexact shape those wrappers send \u2014 a registered native terminal\nname with `session_key` `\"main\"` from a session owner.\nOther callers still pass the declared-name gate, because the\nbootstrap path may synthesize a terminal from the request body.\n\n**Returns:** The terminal resource object.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 when the requested terminal is not declared by the agent spec (or the agent has no `terminals:` block at all).",
         "operationId": "create_session_terminal_v1_sessions__session_id__resources_terminals_post",
         "parameters": [
           {
@@ -29900,7 +31510,7 @@
     },
     "/v1/sessions/{session_id}/stream": {
       "get": {
-        "description": "Subscribe to the session's live SSE event stream.\n\nDoes NOT replay history; clients reconcile via the snapshot\nendpoint. The generator emits `[DONE]` on normal completion\nand uses `finally` only for presence cleanup \u2014 see\n`_stream_live_events`.\n\nHolding this stream open registers the caller as a session\n*viewer* (presence): co-viewers' streams receive\n`session.presence` events on join/leave/idle edges, and\nthis stream's snapshot-on-connect includes the current\nviewer list. Presence is scoped to the session tree's root\nconversation, so viewers of different agents/sub-agents in\none session see each other. See\n`omnigent/server/presence.py`.\n\n**Returns:** An SSE `StreamingResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Subscribe to the session's live SSE event stream.\n\nEvery frame carries an SSE `id`. A reconnect with\n`Last-Event-ID` (or `?after=`) replays the retained events after\nthat id, or sends one `session.resync` so the client re-snapshots.\nThe generator emits `[DONE]` on normal completion\nand uses `finally` only for presence cleanup \u2014 see\n`_stream_live_events`.\n\nHolding this stream open registers the caller as a session\n*viewer* (presence): co-viewers' streams receive\n`session.presence` events on join/leave/idle edges, and\nthis stream's snapshot-on-connect includes the current\nviewer list. Presence is scoped to the session tree's root\nconversation, so viewers of different agents/sub-agents in\none session see each other. See\n`omnigent/server/presence.py`.\n\n**Parameters**\n\n- `last_event_id` \u2014 The SSE reconnect header. Wins over *after*, because an `EventSource` reconnect resends the original URL.\n\n**Returns:** An SSE `StreamingResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
         "operationId": "stream_session_v1_sessions__session_id__stream_get",
         "parameters": [
           {
@@ -29922,6 +31532,39 @@
               "default": false,
               "title": "Idle",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Resume cursor, e.g. `\"3f9c2a7b1d4e5f60:42\"`, from a prior frame id or the snapshot's `event_cursor`.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
             }
           }
         ],
@@ -29951,6 +31594,86 @@
           }
         },
         "summary": "Stream Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/terminal-command/live": {
+      "get": {
+        "description": "Read live terminal command output from the session's runner.",
+        "operationId": "get_live_terminal_command_v1_sessions__session_id__terminal_command_live_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "max_bytes",
+            "required": false,
+            "schema": {
+              "default": 65536,
+              "maximum": 262144,
+              "minimum": 1,
+              "title": "Max Bytes",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "command_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Command Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Live Terminal Command",
         "tags": [
           "sessions"
         ]
@@ -30106,6 +31829,160 @@
         "summary": "Call Workspace Api",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/worktree-config": {
+      "get": {
+        "description": "Read the session repo's shared config, committed hooks and proposals.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 unknown session, 400 no repository, 409 host offline.",
+        "operationId": "get_session_worktree_config_v1_sessions__session_id__worktree_config_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Worktree Config V1 Sessions  Session Id  Worktree Config Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Worktree Config",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/worktree-config/proposals": {
+      "post": {
+        "description": "Store a pending change for the owner to confirm; nothing is written to the repo.\n\n`via_agent` comes from the agent request headers; a headerless caller\ncounts as the user.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 invalid ops or too many pending, 404 unknown session, 409 host offline.",
+        "operationId": "create_worktree_config_proposal_v1_sessions__session_id__worktree_config_proposals_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorktreeConfigProposalBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Worktree Config Proposal V1 Sessions  Session Id  Worktree Config Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/worktree-config/proposals/{proposal_id}": {
+      "get": {
+        "description": "Read one proposal made in this session's tree.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 unknown session or proposal.",
+        "operationId": "get_session_worktree_config_proposal_v1_sessions__session_id__worktree_config_proposals__proposal_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Worktree Config Proposal V1 Sessions  Session Id  Worktree Config Proposals  Proposal Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
         ]
       }
     },
@@ -33004,6 +34881,151 @@
         "summary": "List Workflow Run Descendants",
         "tags": [
           "workflows"
+        ]
+      }
+    },
+    "/v1/worktree-config/proposals": {
+      "get": {
+        "description": "List proposals of sessions the caller owns, newest first (at most 200).\n\n**Raises**\n\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner.",
+        "operationId": "list_worktree_config_proposals_v1_worktree_config_proposals_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pending",
+                    "confirmed",
+                    "dismissed",
+                    "stale"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "repo_root",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repo Root"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Worktree Config Proposals V1 Worktree Config Proposals Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Worktree Config Proposals",
+        "tags": [
+          "worktree_config"
+        ]
+      }
+    },
+    "/v1/worktree-config/proposals/{proposal_id}/resolve": {
+      "post": {
+        "description": "Record the owner's decision on a pending proposal.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 `approval_requires_user` for an agent or runner, 404 unknown or another user's proposal, 409 already resolved.",
+        "operationId": "resolve_worktree_config_proposal_v1_worktree_config_proposals__proposal_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorktreeConfigResolveBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Resolve Worktree Config Proposal V1 Worktree Config Proposals  Proposal Id  Resolve Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Worktree Config Proposal",
+        "tags": [
+          "worktree_config"
         ]
       }
     }

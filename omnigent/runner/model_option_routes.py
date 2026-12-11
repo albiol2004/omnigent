@@ -383,6 +383,22 @@ def register_model_option_routes(
             return await get_session_kiro_model_options(session_id)
         if harness == "devin-native":
             return await get_session_devin_model_options(session_id)
+        if harness == "antigravity-native":
+            from omnigent.harnesses.antigravity_native.models import list_agy_cli_model_options
+
+            try:
+                models = await asyncio.to_thread(list_agy_cli_model_options)
+            except Exception as exc:  # noqa: BLE001
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_model_options_failed",
+                        "detail": _client_safe_error_detail(
+                            exc, context="antigravity-native model options"
+                        ),
+                    },
+                )
+            return JSONResponse(status_code=200, content={"models": models})
         return JSONResponse(status_code=200, content={"models": []})
 
     @app.post("/v1/sessions/{session_id}/skills/resolve")

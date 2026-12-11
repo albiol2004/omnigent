@@ -197,6 +197,7 @@ def build_agy_launch(
     conversation_id: str | None,
     model: str | None,
     resume: bool,
+    reasoning_effort: str | None = None,
     permission_mode: str | None = None,
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
@@ -260,6 +261,9 @@ def build_agy_launch(
     :raises OmnigentError: When saved credentials need repair through setup.
     :raises RuntimeError: When the agy executable cannot be found.
     """
+    from omnigent.harnesses.antigravity_native.models import resolve_agy_launch_model
+
+    model = resolve_agy_launch_model(model, reasoning_effort)
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
     argv: list[str] = [agy_binary_path()]

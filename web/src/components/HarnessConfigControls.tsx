@@ -183,7 +183,8 @@ export function nativeEffortOptions(
 ): { value: string; label: string }[] | null {
   if (harness === "claude-native") return CLAUDE_NATIVE_EFFORTS;
   if (harness === "pi-native") return PI_NATIVE_EFFORTS;
-  if (harness !== "codex-native" && harness !== "devin-native") return null;
+  if (harness !== "codex-native" && harness !== "devin-native" && harness !== "antigravity-native")
+    return null;
   const effortModel = model || modelOptions.find((option) => option.isDefault)?.id;
   return codexEffortLevelsForModel(modelOptions, effortModel).map((value) => ({
     value,

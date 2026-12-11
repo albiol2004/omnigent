@@ -1105,6 +1105,46 @@ describe("NewChatLandingScreen project prefill", () => {
     );
   }
 
+  it("sends Antigravity project model and effort from its host catalog", async () => {
+    const agyId = "ag_agy";
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        agent(),
+        agent({
+          id: agyId,
+          name: "antigravity-native-ui",
+          display_name: "Antigravity",
+          harness: "antigravity-native",
+        }),
+      ],
+    } as ReturnType<typeof useAvailableAgents>);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [
+        {
+          id: "gemini-4-neon",
+          displayName: "Gemini 4 Neon",
+          isDefault: true,
+          supportedReasoningEfforts: ladder("low", "medium", "high", "xhigh"),
+        },
+      ],
+    } as ReturnType<typeof useHostModelOptions>);
+    setProjectConfig({
+      host_id: "host_1",
+      agent_id: agyId,
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        /Antigravity/,
+      ),
+    );
+    const body = await submitAndReadBody();
+    expect(body.model_override).toBe("gemini-4-neon");
+    expect(body.reasoning_effort).toBe("xhigh");
+  });
+
   it("seeds reasoning_effort from the project default, outranking the remembered effort", async () => {
     setClaudeAgentAndModels();
     localStorage.setItem(

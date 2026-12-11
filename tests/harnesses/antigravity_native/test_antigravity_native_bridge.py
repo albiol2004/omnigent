@@ -894,6 +894,23 @@ def test_inject_user_message_via_tui_happy_path(
     assert submit == ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"]
 
 
+def test_inject_user_message_rejects_onboarding_wizard_without_pasting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first-run wizard must not receive the user's message."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    monkeypatch.setattr(_mod, "_session_alive", lambda *_args: True)
+    monkeypatch.setattr(
+        _mod, "_capture_pane", lambda *_args: "tokyo night\n[Next] ↑/↓ Navigate · enter Confirm"
+    )
+    pasted: list[bool] = []
+    monkeypatch.setattr(_mod, "_paste_and_submit", lambda *_args, **_kwargs: pasted.append(True))
+    with pytest.raises(RuntimeError, match="agy is showing its first-run setup"):
+        inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=1)
+    assert not pasted
+
+
 def test_inject_user_message_via_tui_resends_enter_when_coalesced(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2184,7 +2201,7 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_state: dict[str, object]
 ) -> None:
-    """A real marker with any completed flow is copied byte for byte over the synthetic default.
+    """A real marker retains its other state while all completion flags are set.
 
     The real marker carries auth-flow state the synthetic one lacks
     (``enterpriseOnboardingComplete``, ``previousAuthMethod``); without it an
@@ -2203,7 +2220,13 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     seed_isolated_agy_home(bridge_dir)
 
     iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
-    assert iso_marker.read_bytes() == real_content.encode()
+    assert json.loads(iso_marker.read_text(encoding="utf-8")) == {
+        **real_state,
+        "consumerOnboardingComplete": True,
+        "enterpriseOnboardingComplete": True,
+        "onboardingComplete": True,
+    }
+    assert real_marker.read_text(encoding="utf-8") == real_content
 
 
 @pytest.mark.parametrize(

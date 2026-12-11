@@ -156,6 +156,10 @@ class TestResolveNativeAntigravityLaunch:
 def fake_agy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     """Monkeypatch agy_binary_path to a deterministic fake path."""
     fake = str(tmp_path / "agy")
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.models.list_agy_cli_model_options",
+        lambda: [{"id": "gemini-2.5-pro", "isDefault": True, "supportedReasoningEfforts": []}],
+    )
     monkeypatch.setattr(_mod, "agy_binary_path", lambda: fake)
     return fake
 
@@ -413,3 +417,134 @@ class TestShouldSkipPermissions:
     def test_none_mode_headless_true(self) -> None:
         """``None`` mode + headless skips (headless wins regardless of mode)."""
         assert should_skip_permissions(permission_mode=None, headless=True) is True
+
+
+def test_agy_catalog_groups_efforts_and_excludes_claude() -> None:
+    from omnigent.harnesses.antigravity_native.models import parse_agy_models
+
+    rows = parse_agy_models("""Fetching available models...
+ gemini-4-neon-low\tGemini 4 Neon (Low)
+ gemini-4-neon-medium\tGemini 4 Neon (Medium)
+ gemini-4-neon-high\tGemini 4 Neon (High)
+ gemini-4-neon-xhigh\tGemini 4 Neon (Xhigh)
+ gemini-4-carbon-low\tGemini 4 Carbon (Low)
+ gemini-pro-orchestrator\tGemini Pro Orchestrator
+ claude-opus-high\tClaude Opus (High)
+""")
+    assert [row["id"] for row in rows] == [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-pro-orchestrator",
+    ]
+    assert [e["reasoningEffort"] for e in rows[0]["supportedReasoningEfforts"]] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert rows[0]["defaultReasoningEffort"] == "medium"
+    assert rows[1]["supportedReasoningEfforts"] == [{"reasoningEffort": "low"}]
+    assert rows[2]["supportedReasoningEfforts"] == []
+    assert [row["id"] for row in rows if row["isDefault"]] == ["gemini-4-neon"]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        ("gemini-4-neon", "high", "gemini-4-neon-high"),
+        ("gemini-4-neon-low", "high", "gemini-4-neon-high"),
+        (None, "low", "gemini-4-neon-low"),
+        ("gemini-4-neon", None, "gemini-4-neon-medium"),
+        (None, None, None),
+    ],
+)
+def test_agy_launch_preserves_model_and_effort(
+    fake_agy: str,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
+    effort: str | None,
+    expected: str | None,
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    monkeypatch.setattr(
+        models,
+        "list_agy_cli_model_options",
+        lambda: models.parse_agy_models(
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)"
+        ),
+    )
+    argv, _ = build_agy_launch(
+        conversation_id=None, model=model, reasoning_effort=effort, resume=False
+    )
+    assert (argv[argv.index("--model") + 1] if "--model" in argv else None) == expected
+
+
+def test_agy_launch_rejects_effort_missing_from_family(
+    fake_agy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    monkeypatch.setattr(
+        models,
+        "list_agy_cli_model_options",
+        lambda: models.parse_agy_models("gemini-4-carbon-low\tGemini 4 Carbon (Low)"),
+    )
+    with pytest.raises(ValueError, match="effort"):
+        build_agy_launch(
+            conversation_id=None, model="gemini-4-carbon", reasoning_effort="xhigh", resume=False
+        )
+
+
+def test_stored_suffixed_model_does_not_require_discovery(
+    fake_agy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    def unavailable() -> list:
+        raise AssertionError("discovery must not run")
+
+    monkeypatch.setattr(models, "list_agy_cli_model_options", unavailable)
+    argv, _ = build_agy_launch(conversation_id=None, model="gemini-4-neon-high", resume=False)
+    assert argv[argv.index("--model") + 1] == "gemini-4-neon-high"
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        ("gemini-4-carbon", "high", "gemini-4-carbon-high"),
+        ("gemini-4-carbon-low", "high", "gemini-4-carbon-high"),
+        (None, "high", None),
+        ("gemini-4-carbon", None, "gemini-4-carbon"),
+    ],
+)
+def test_catalog_failure_does_not_block_agy_launch(
+    fake_agy: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    model: str | None,
+    effort: str | None,
+    expected: str | None,
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    def unavailable() -> list:
+        raise RuntimeError("catalog unavailable")
+
+    monkeypatch.setattr(models, "list_agy_cli_model_options", unavailable)
+    argv, _ = build_agy_launch(
+        conversation_id=None, model=model, reasoning_effort=effort, resume=False
+    )
+    assert (argv[argv.index("--model") + 1] if "--model" in argv else None) == expected
+    assert "catalog unavailable" in caplog.text
+
+
+def test_agy_default_follows_catalog_order() -> None:
+    from omnigent.harnesses.antigravity_native.models import parse_agy_models
+
+    rows = parse_agy_models(
+        "gemini-4-carbon-low\tGemini 4 Carbon (Low)\ngemini-4-neon-low\tGemini 4 Neon (Low)"
+    )
+    assert [row["id"] for row in rows if row["isDefault"]] == ["gemini-4-carbon"]

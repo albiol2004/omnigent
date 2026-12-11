@@ -7713,11 +7713,13 @@ async def _auto_create_antigravity_terminal(
     # ``--gemini_dir``; seeding the real ``~/.gemini`` marker as well would write
     # the user's tree for a file this launch never reads.
 
+    reasoning_effort = snapshot.get("reasoning_effort")
     argv, env_overrides = await asyncio.to_thread(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
         resume=resume,
+        reasoning_effort=reasoning_effort if isinstance(reasoning_effort, str) else None,
         # Web-attended: a web client drives agy's request-review prompt over the
         # tunnel, so this is NOT headless. Bypass comes only via the pass-through
         # args below (see docstring). permission_mode is left unset for the same

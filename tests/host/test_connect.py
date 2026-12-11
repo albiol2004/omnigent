@@ -13910,3 +13910,23 @@ async def test_cancelled_archive_script_keeps_orphan_reaper_paused(
     await worker
     await asyncio.sleep(0)
     assert host._owned_subprocess_ops == 0
+
+
+@pytest.mark.parametrize(
+    "harness", ["antigravity-native", "agy", "agy-native", "native-agy", "native-antigravity"]
+)
+async def test_agy_model_options_are_available_for_aliases(
+    monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    rows = models.parse_agy_models("gemini-4-neon-medium\tGemini 4 Neon (Medium)")
+    monkeypatch.setattr(models, "list_agy_cli_model_options", lambda: rows)
+    monkeypatch.setattr(
+        "omnigent.host.connect._model_configuration_source_for_harness", lambda harness: None
+    )
+    result = await _make_host_process()._handle_model_options(
+        HostModelOptionsFrame(request_id="agy", harness=harness)
+    )
+    assert result.status == "ok"
+    assert result.models == rows

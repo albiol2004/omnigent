@@ -29,7 +29,7 @@ CODEX_EFFORTS = OPENAI_EFFORTS
 # supported ``max``/``ultra`` settings survive harness-level validation.
 CODEX_NATIVE_EFFORTS = EFFORT_VALUES
 OPENAI_AGENTS_EFFORTS = OPENAI_EFFORTS
-GEMINI_EFFORTS = frozenset({"low", "medium", "high"})
+GEMINI_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 ANTIGRAVITY_EFFORTS = GEMINI_EFFORTS
 # The GitHub Copilot SDK's ``create_session(reasoning_effort=...)`` accepts
 # exactly these levels (``copilot.session.ReasoningEffort`` literal); per-model

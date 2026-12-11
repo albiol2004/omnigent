@@ -815,26 +815,7 @@ _AGY_ONBOARDING_COMPLETION_FLAGS = (
 
 
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
-    """Seed the onboarding-complete marker so the first-run wizard never blocks.
-
-    The user's real marker is preferred when it records a completed onboarding
-    flow: it carries auth-flow state the synthetic default lacks
-    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), without which an
-    enterprise/GCP login re-enters the first-run wizard and blocks TUI
-    injection. The marker is intentionally re-written on every seed (unlike the
-    guarded settings copy): it is a regenerable, non-secret wizard gate that agy
-    does not meaningfully edit per-session, so the freshest real-home state wins.
-
-    Otherwise every completion flag is set over the real marker's other keys.
-    agy writes an all-false marker whenever it runs authenticated before the
-    wizard is finished (for example ``agy models`` with an API key), and
-    copying that verbatim would show the wizard on every session. Marking BOTH
-    flows complete is required: ``enterpriseOnboardingComplete: false``
-    verifiably re-triggers the wizard for enterprise/GCP accounts.
-
-    :param real_home: The user's real home directory.
-    :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
-    """
+    """Preserve host auth state and complete onboarding in the isolated copy."""
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
     try:
@@ -843,9 +824,8 @@ def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> N
     except (OSError, ValueError, RecursionError):
         raw, loaded = b"", None
     existing = loaded if isinstance(loaded, dict) else {}
-    if not any(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
-        completed = {**existing, **dict.fromkeys(_AGY_ONBOARDING_COMPLETION_FLAGS, True)}
-        raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
+    completed = {**existing, **dict.fromkeys(_AGY_ONBOARDING_COMPLETION_FLAGS, True)}
+    raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
     with contextlib.suppress(OSError):
         onboarding.write_bytes(raw)
 
@@ -1753,6 +1733,10 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        if "↑/↓ Navigate" in pane and "enter Confirm" in pane and "tokyo night" in pane.lower():
+            raise RuntimeError(
+                "agy is showing its first-run setup; run `agy` once on the host and finish setup"
+            )
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)

@@ -3897,6 +3897,17 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
+  const {
+    data: hostAgyModelOptions,
+    isLoading: hostAgyModelsLoading,
+    error: hostAgyModelsError,
+  } = useHostModelOptions(
+    selectedHostId,
+    "antigravity-native",
+    canLoadHostModels("antigravity-native"),
+    { poll: selectedNativeHarness === "antigravity-native" },
+  );
+  const agyModelOptions = useMemo(() => hostAgyModelOptions ?? [], [hostAgyModelOptions]);
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
@@ -4194,7 +4205,17 @@ function NewChatLandingContent({
     if (supportsAgySkipPermissions) {
       const skipValue =
         AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.label ?? agySkipMode;
-      return [{ label: "Permission mode", value: skipValue }, ...routingRow];
+      return [
+        {
+          label: "Model",
+          value:
+            agyModelOptions.find((m) => m.id === pickedModel)?.displayName ??
+            defaultModelLabel(agyModelOptions),
+        },
+        ...(pickedEffort ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }] : []),
+        { label: "Permission mode", value: skipValue },
+        ...routingRow,
+      ];
     }
     if (supportsDevinPermission) {
       const devinValue =
@@ -4228,6 +4249,7 @@ function NewChatLandingContent({
     pickedModel,
     claudeModelOptions,
     codexModelOptions,
+    agyModelOptions,
     piModelOptions,
     pickedEffort,
     permissionMode,
@@ -4252,13 +4274,15 @@ function NewChatLandingContent({
     ? (sandboxCatalog ?? [])
     : supportsPermissionMode
       ? claudeModelOptions
-      : selectedNativeHarness === "devin-native"
-        ? devinModelOptions
-        : selectedNativeHarness === "pi-native"
-          ? piModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+      : selectedNativeHarness === "antigravity-native"
+        ? agyModelOptions
+        : selectedNativeHarness === "devin-native"
+          ? devinModelOptions
+          : selectedNativeHarness === "pi-native"
+            ? piModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4269,9 +4293,11 @@ function NewChatLandingContent({
           ? hostCodexModelsLoading
           : selectedNativeHarness === "pi-native"
             ? hostPiModelsLoading
-            : selectedNativeHarness === "devin-native"
-              ? hostDevinModelsLoading
-              : false));
+            : selectedNativeHarness === "antigravity-native"
+              ? hostAgyModelsLoading
+              : selectedNativeHarness === "devin-native"
+                ? hostDevinModelsLoading
+                : false));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4280,9 +4306,11 @@ function NewChatLandingContent({
       ? hostClaudeModelsError
       : selectedNativeHarness === "codex-native"
         ? hostCodexModelsError
-        : selectedNativeHarness === "devin-native"
-          ? hostDevinModelsError
-          : null;
+        : selectedNativeHarness === "antigravity-native"
+          ? hostAgyModelsError
+          : selectedNativeHarness === "devin-native"
+            ? hostDevinModelsError
+            : null;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
@@ -4456,15 +4484,19 @@ function NewChatLandingContent({
     }
     const picked = model === MODEL_SELECT_DEFAULT ? "" : model;
     // Gateway catalogs carry no default row, so Default keeps no effort.
+    const effortCatalog =
+      selectedNativeHarness === "antigravity-native" ? agyModelOptions : codexModelOptions;
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
-      : picked || codexModelOptions.find((option) => option.isDefault)?.id;
+      : picked || effortCatalog.find((option) => option.isDefault)?.id;
     const effort =
-      (sandboxDefaultModelsEnabled || selectedNativeHarness === "codex-native") &&
+      (sandboxDefaultModelsEnabled ||
+        selectedNativeHarness === "codex-native" ||
+        selectedNativeHarness === "antigravity-native") &&
       !(
         sandboxDefaultModelsEnabled
           ? sandboxEffortLevels(pickerModelOptions, effortModel)
-          : codexEffortLevelsForModel(codexModelOptions, effortModel)
+          : codexEffortLevelsForModel(effortCatalog, effortModel)
       ).includes(pickedEffort)
         ? ""
         : pickedEffort;
@@ -4539,6 +4571,7 @@ function NewChatLandingContent({
     supportsModelPicker ||
     supportsPermissionMode ||
     supportsDevinMode ||
+    selectedNativeHarness === "antigravity-native" ||
     selectedNativeHarness === "codex-native"
       ? {
           testId: "new-chat-landing-agent-models",
@@ -4723,6 +4756,7 @@ function NewChatLandingContent({
     "codex-native": availableCodexModels,
     "pi-native": availablePiModels,
     "devin-native": hostDevinModelOptions,
+    "antigravity-native": hostAgyModelOptions,
   };
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
@@ -4850,11 +4884,13 @@ function NewChatLandingContent({
       ? piModelOptions
       : selectedNativeHarness === "claude-native"
         ? claudeModelOptions
-        : selectedNativeHarness === "devin-native"
-          ? devinModelOptions
-          : selectedNativeHarness === "codex-native"
-            ? codexModelOptions
-            : [];
+        : selectedNativeHarness === "antigravity-native"
+          ? agyModelOptions
+          : selectedNativeHarness === "devin-native"
+            ? devinModelOptions
+            : selectedNativeHarness === "codex-native"
+              ? codexModelOptions
+              : [];
   const projectDefaultModelValid =
     projectDefaultModel != null && projectModelVocab.some((m) => m.id === projectDefaultModel)
       ? projectDefaultModel
@@ -5009,6 +5045,20 @@ function NewChatLandingContent({
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
     } else if (supportsAgySkipPermissions) {
       setAgySkipMode(resolve(AGY_NATIVE_SKIP_MODES, AGY_NATIVE_DEFAULT_SKIP_MODE));
+      const seededModel =
+        projectSeed(agyModelOptions) ??
+        (stored.model && agyModelOptions.some((m) => m.id === stored.model) ? stored.model : "");
+      setPickedModel(seededModel);
+      seedEffort(
+        projectEffortSeed(agyModelOptions, seededModel),
+        stored.effort &&
+          codexEffortLevelsForModel(
+            agyModelOptions,
+            seededModel || agyModelOptions.find((m) => m.isDefault)?.id,
+          ).includes(stored.effort)
+          ? stored.effort
+          : "",
+      );
     } else if (supportsDevinPermission) {
       setDevinPermissionMode(
         resolve(DEVIN_NATIVE_PERMISSION_MODES, DEVIN_NATIVE_DEFAULT_PERMISSION_MODE),
@@ -5022,6 +5072,7 @@ function NewChatLandingContent({
     selectedNativeHarness,
     claudeModelOptions,
     codexModelOptions,
+    agyModelOptions,
     piModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
@@ -6528,7 +6579,8 @@ function NewChatLandingContent({
         (sandboxHasModelCatalog ||
           agentSupportsModelPicker ||
           nativeAgent?.harness === "codex-native" ||
-          nativeAgent?.harness === "devin-native") &&
+          nativeAgent?.harness === "devin-native" ||
+          nativeAgent?.harness === "antigravity-native") &&
         submittedModel
           ? submittedModel
           : null;
@@ -6539,7 +6591,8 @@ function NewChatLandingContent({
           agentSupportsPermissionMode ||
           selectedNativeHarness === "pi-native" ||
           nativeAgent?.harness === "codex-native" ||
-          nativeAgent?.harness === "devin-native") &&
+          nativeAgent?.harness === "devin-native" ||
+          nativeAgent?.harness === "antigravity-native") &&
         pickedEffort
           ? pickedEffort
           : null;
@@ -6971,9 +7024,14 @@ function NewChatLandingContent({
           supportsApprovalMode: agentSupportsApprovalMode,
           supportsCursorMode: agentSupportsCursorMode,
           supportsAgySkipPermissions: agentSupportsAgySkip,
-          supportsModelPicker: agentSupportsModelPicker || nativeAgent?.harness === "codex-native",
+          supportsModelPicker:
+            agentSupportsModelPicker ||
+            nativeAgent?.harness === "codex-native" ||
+            nativeAgent?.harness === "antigravity-native",
           supportsEffortPicker:
-            selectedNativeHarness === "pi-native" || selectedNativeHarness === "codex-native",
+            selectedNativeHarness === "pi-native" ||
+            selectedNativeHarness === "codex-native" ||
+            selectedNativeHarness === "antigravity-native",
           permissionMode,
           approvalMode,
           bypassSandbox,

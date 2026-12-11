@@ -4791,6 +4791,19 @@ class HostProcess:
                 models=with_source(pi_models),
             )
 
+        if harness == "antigravity-native" or frame.harness == "agy":
+            try:
+                from omnigent.harnesses.antigravity_native.models import list_agy_cli_model_options
+
+                models = await asyncio.to_thread(list_agy_cli_model_options)
+            except Exception as exc:  # noqa: BLE001
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id, status="failed", error=str(exc)
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id, status="ok", models=with_source(models)
+            )
+
         if harness == "devin-native":
             # devin authenticates through its own CLI login; the host shells
             # ``devin models list`` (list_devin_cli_model_options) to preview the

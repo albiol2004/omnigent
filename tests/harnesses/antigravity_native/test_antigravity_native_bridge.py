@@ -1956,7 +1956,14 @@ def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
     isolated_settings = iso_gemini / "antigravity-cli" / "settings.json"
     isolated_settings.parent.mkdir(parents=True)
     isolated_settings.write_text(
-        json.dumps({"colorScheme": "solarized dark", "trustedWorkspaces": ["/existing"]}),
+        json.dumps(
+            {
+                "colorScheme": "solarized dark",
+                "trustedWorkspaces": ["/existing"],
+                "queuedMessages": "queue",
+                "permissions": {"allow": ["mcp(omnigent/*)"]},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -1964,6 +1971,7 @@ def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
 
     isolated = json.loads(isolated_settings.read_text(encoding="utf-8"))
     assert isolated["colorScheme"] == "solarized dark"
+    assert isolated["queuedMessages"] == "send-immediately"
     assert isolated["trustedWorkspaces"] == ["/existing", str(workspace.resolve())]
     # The user's real agy settings are never modified by this bridge-scoped seed.
     assert json.loads(real_settings.read_text(encoding="utf-8")) == {
@@ -2170,7 +2178,12 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
     iso_settings.parent.mkdir(parents=True)
     iso_settings.write_text(raw_content, encoding="utf-8")
 
-    seed_isolated_agy_home(bridge_dir)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    if raw_content in ("{not valid json", "[]"):
+        seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
+    else:
+        seed_isolated_agy_home(bridge_dir)
 
     assert iso_settings.read_text(encoding="utf-8") == raw_content
 

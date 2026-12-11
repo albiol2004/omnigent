@@ -711,8 +711,8 @@ def _seed_isolated_agy_settings(real_home: Path, iso_gemini: Path) -> None:
 def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the Omnigent relay.
 
-    Merges :data:`_AGY_MCP_ALLOW_RULE` without disturbing existing permission
-    rules or other keys. Malformed or non-object files are left untouched.
+    Merges :data:`_AGY_MCP_ALLOW_RULE` and immediate message delivery without
+    disturbing other keys. Malformed or non-object files are left untouched.
 
     :param bridge_dir: The session-owned bridge directory.
     """
@@ -778,11 +778,14 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
         )
         return
 
-    if _AGY_MCP_ALLOW_RULE in allow:
+    if _AGY_MCP_ALLOW_RULE in allow and data.get("queuedMessages") == "send-immediately":
         return
-    allow.append(_AGY_MCP_ALLOW_RULE)
+    if _AGY_MCP_ALLOW_RULE not in allow:
+        allow.append(_AGY_MCP_ALLOW_RULE)
     perms["allow"] = allow
     data["permissions"] = perms
+    # Omnigent's mid-turn delivery requires this even if the user chose queueing.
+    data["queuedMessages"] = "send-immediately"
 
     try:
         settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1062,9 +1065,10 @@ def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> Non
         try:
             loaded = json.loads(settings_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            loaded = None
-        if isinstance(loaded, dict):
-            data = loaded
+            return
+        if not isinstance(loaded, dict):
+            return
+        data = loaded
     workspace_key = str(workspace.resolve())
     existing = data.get("trustedWorkspaces")
     trusted = list(existing) if isinstance(existing, list) else []

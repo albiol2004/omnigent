@@ -2548,6 +2548,59 @@ async def test_retry_policy_reaches_cli_options() -> None:
     assert "ANTHROPIC_REQUEST_TIMEOUT_SECONDS" not in options.env
 
 
+@pytest.mark.parametrize("skills_filter", ["none", "all"], ids=["hermetic", "user-settings"])
+async def test_turn_keeps_host_account_mcp_connectors_out(
+    skills_filter: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches host claude.ai connectors (e.g. Notion) leaking into agent sessions.
+
+    Neither the inherited env nor the user settings.json env may re-enable them,
+    and only the MCP servers Omnigent passes may load.
+    """
+    config_dir = tmp_path / "claude-config"
+    config_dir.mkdir()
+    (config_dir / "settings.json").write_text(
+        json.dumps({"env": {"ENABLE_CLAUDEAI_MCP_SERVERS": "true"}})
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("ENABLE_CLAUDEAI_MCP_SERVERS", "true")
+    agent_tool = {"name": "notes_lookup", "description": "Agent MCP tool", "parameters": {}}
+
+    captured = {}
+
+    async def capture_options(sdk, *, session_key, options, model):
+        captured["options"] = options
+        raise RuntimeError("stop after options built")
+
+    executor = _default_executor(skills_filter=skills_filter)
+    with patch.object(executor, "_get_or_create_client", side_effect=capture_options):
+        with pytest.raises(RuntimeError, match="stop after options built"):
+            async for _ in executor.run_turn(
+                [{"role": "user", "content": "hi"}], [agent_tool], "", None
+            ):
+                pass
+    options = captured["options"]
+
+    assert options.env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert json.loads(options.settings)["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert "strict-mcp-config" in options.extra_args
+    assert list(options.mcp_servers) == ["omnigent"]
+
+
+async def test_allow_host_mcp_servers_restores_host_mcp_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches the operator opt-out being ignored, leaving host MCP servers blocked."""
+    monkeypatch.setenv("ENABLE_CLAUDEAI_MCP_SERVERS", "true")
+
+    options = await _turn_options(_default_executor(allow_host_mcp_servers=True))
+
+    assert "ENABLE_CLAUDEAI_MCP_SERVERS" not in options.env
+    assert options.settings is None
+    assert "strict-mcp-config" not in options.extra_args
+    assert "no-session-persistence" in options.extra_args
+
+
 async def test_turn_without_output_cap_keeps_cli_defaults() -> None:
     options = await _turn_options(_default_executor())
 
@@ -2678,7 +2731,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # which the spec's ``skills:`` field is the proper knob for.
             self.assertEqual(
                 query_calls[0]["extra_args"],
-                {"no-session-persistence": None},
+                {"no-session-persistence": None, "strict-mcp-config": None},
             )
             # Skill remains available for configured skills; ToolSearch
             # keeps large MCP definitions deferred until they are needed.

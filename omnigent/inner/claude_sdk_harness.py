@@ -77,6 +77,13 @@ Env vars read at startup:
   surface as agent-bundled skills (regardless of
   ``skills_filter``). Unset for agents without a bundled-skills
   directory.
+- ``HARNESS_CLAUDE_SDK_ALLOW_HOST_MCP_SERVERS``: Operator opt-out
+  (``1``/``true``/``yes``; default off). By default the Claude CLI
+  runs with ``--strict-mcp-config`` and
+  ``ENABLE_CLAUDEAI_MCP_SERVERS=false``, so only Omnigent's MCP
+  server loads and the host's claude.ai account connectors,
+  ``~/.claude.json`` and project ``.mcp.json`` servers stay out.
+  Setting it restores the CLI's host MCP discovery.
 - ``HARNESS_CLAUDE_SDK_AGENT_NAME``: Agent display name. Used
   when ``HARNESS_CLAUDE_SDK_BUNDLE_DIR`` is set to write the
   bundle's ``.claude-plugin/plugin.json`` manifest with a
@@ -118,6 +125,7 @@ _ENV_RETRY_POLICY = "HARNESS_CLAUDE_SDK_RETRY_POLICY"
 _ENV_SKILLS_FILTER = "HARNESS_CLAUDE_SDK_SKILLS_FILTER"
 _ENV_BUNDLE_DIR = "HARNESS_CLAUDE_SDK_BUNDLE_DIR"
 _ENV_AGENT_NAME = "HARNESS_CLAUDE_SDK_AGENT_NAME"
+_ENV_ALLOW_HOST_MCP_SERVERS = "HARNESS_CLAUDE_SDK_ALLOW_HOST_MCP_SERVERS"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
@@ -301,6 +309,8 @@ def _build_claude_sdk_executor() -> Executor:
         agent_name=agent_name,
         skills_filter=_resolve_skills_filter(),
         api_key_helper=os.environ.get(_ENV_API_KEY_HELPER) or None,
+        allow_host_mcp_servers=os.environ.get(_ENV_ALLOW_HOST_MCP_SERVERS, "").strip().lower()
+        in ("1", "true", "yes"),
     )
 
 

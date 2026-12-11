@@ -80,6 +80,7 @@ def test_executor_factory_reads_env_vars(
     monkeypatch.setenv("HARNESS_CLAUDE_SDK_CWD", "/tmp/test-cwd")
     monkeypatch.setenv("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "acceptEdits")
     monkeypatch.setenv("HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET", "claude_code")
+    monkeypatch.setenv("HARNESS_CLAUDE_SDK_ALLOW_HOST_MCP_SERVERS", "true")
 
     captured: dict[str, Any] = {}
 
@@ -97,8 +98,10 @@ def test_executor_factory_reads_env_vars(
         base_url_override: str | None,
         gateway_auth_command: str | None,
         gateway_auth_refresh_interval_ms: str | None,
+        allow_host_mcp_servers: bool,
         **_kwargs: Any,
     ) -> None:
+        captured["allow_host_mcp_servers"] = allow_host_mcp_servers
         captured["cwd"] = cwd
         captured["os_env"] = os_env
         captured["model"] = model
@@ -128,6 +131,7 @@ def test_executor_factory_reads_env_vars(
     assert captured["gateway_auth_refresh_interval_ms"] == "900000"
     assert captured["cwd"] == "/tmp/test-cwd"
     assert captured["permission_mode"] == "acceptEdits"
+    assert captured["allow_host_mcp_servers"] is True
     assert captured["system_prompt_preset"] == "claude_code"
     # When ``HARNESS_CLAUDE_SDK_OS_ENV`` is unset (this test
     # doesn't set it), the wrap defaults to ``caller_process +

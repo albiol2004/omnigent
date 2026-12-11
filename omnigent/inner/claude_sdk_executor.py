@@ -1229,12 +1229,16 @@ def _gateway_model_vocabulary(base_url: str, auth_command: str | None) -> _Gatew
 
 
 def _claude_settings_payload(
-    api_key_helper: str | None, model_overrides: dict[str, str]
+    api_key_helper: str | None,
+    model_overrides: dict[str, str],
+    env: dict[str, str] | None = None,
 ) -> str | None:
     """Serialize the invocation-local settings Claude Code launches with.
 
     :param api_key_helper: The gateway ``apiKeyHelper`` command, or ``None``.
     :param model_overrides: Canonical-to-served model id rewrites.
+    :param env: Settings ``env`` entries that must beat the user's
+        ``settings.json`` ``env``, e.g. ``{"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}``.
     :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
         when there is nothing to configure.
     """
@@ -1243,7 +1247,13 @@ def _claude_settings_payload(
         settings["apiKeyHelper"] = api_key_helper
     if model_overrides:
         settings["modelOverrides"] = model_overrides
+    if env:
+        settings["env"] = env
     return json.dumps(settings, separators=(",", ":")) if settings else None
+
+
+# Keeps the host's claude.ai account connectors (e.g. Notion) out of agent sessions.
+_CLAUDEAI_MCP_SERVERS_ENV: dict[str, str] = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 
 def _claude_user_settings_env(cwd: str | None = None) -> dict[str, str]:
@@ -1730,6 +1740,7 @@ class ClaudeSDKExecutor(Executor):
         skills_filter: str | list[str] = "all",
         api_key_helper: str | None = None,
         system_prompt_preset: str | None = None,
+        allow_host_mcp_servers: bool = False,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -1805,6 +1816,12 @@ class ClaudeSDKExecutor(Executor):
                 Injected into ``_extra_env`` as
                 :data:`_CLAUDE_API_KEY_HELPER_ENV_KEY` so it reaches
                 the SDK's ``settings.apiKeyHelper`` option at turn time.
+            allow_host_mcp_servers: Operator opt-out, default ``False``. By
+                default every launched CLI gets ``--strict-mcp-config`` and
+                ``ENABLE_CLAUDEAI_MCP_SERVERS=false``, so it loads only the
+                MCP servers Omnigent passes (never ``~/.claude.json``,
+                project ``.mcp.json`` or the host's claude.ai account
+                connectors). ``True`` restores the CLI's host MCP discovery.
         """
         # Fail loud: a Databricks model requires the gateway transport.
         if not gateway and model is not None and is_databricks_model_id(model):
@@ -1834,6 +1851,7 @@ class ClaudeSDKExecutor(Executor):
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
+        self._allow_host_mcp_servers = allow_host_mcp_servers
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
@@ -2882,7 +2900,12 @@ class ClaudeSDKExecutor(Executor):
         # for the canonical ids the CLI names itself (the refusal-fallback).
         # No-op off the gateway transport.
         model_overrides = await self._apply_gateway_model_vocabulary(env, api_key_helper)
-        settings_payload = _claude_settings_payload(api_key_helper, model_overrides)
+        # Also set in ``--settings``: it outranks the user settings.json ``env``
+        # the CLI applies when it loads user settings.
+        mcp_isolation_env = {} if self._allow_host_mcp_servers else _CLAUDEAI_MCP_SERVERS_ENV
+        settings_payload = _claude_settings_payload(
+            api_key_helper, model_overrides, mcp_isolation_env
+        )
 
         # Capture stderr from the CLI subprocess for diagnostics
         stderr_lines: list[str] = []
@@ -2947,6 +2970,14 @@ class ClaudeSDKExecutor(Executor):
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
+        # Applied last so neither os.environ nor user settings env can re-enable it.
+        env.update(mcp_isolation_env)
+        extra_args: dict[str, str | None] = {"no-session-persistence": None}
+        if not self._allow_host_mcp_servers:
+            # Only ``mcp_servers`` below load: no ~/.claude.json, .mcp.json or
+            # account connectors. Via extra_args so older SDKs without
+            # ``strict_mcp_config`` support it too.
+            extra_args["strict-mcp-config"] = None
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
             "system_prompt": system_prompt or None,
@@ -2961,7 +2992,7 @@ class ClaudeSDKExecutor(Executor):
             "include_hook_events": True,
             "skills": resolved.skills,
             "plugins": bundle_plugins,
-            "extra_args": {"no-session-persistence": None},
+            "extra_args": extra_args,
             "max_buffer_size": 10 * 1024 * 1024,
         }
         if self._system_prompt_preset == "claude_code":

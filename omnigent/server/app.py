@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import httpx
 import yaml
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
@@ -222,6 +221,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.validation_errors import validation_error_details
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -3981,16 +3981,15 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(
-        request: Request,
+        _request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
-        """Attribute schema-validation rejections, then return the stock 422 body.
+        """Attribute schema-validation rejections and return safe diagnostics.
 
         A schema/transport-invalid request is caller-side input (category=user),
         and it rejects one request without harming the session (impact=benign).
         Attribution rides the per-request audit row rather than a dedicated
-        ERROR/WARN line; the response is delegated to FastAPI's default handler
-        so the 422 shape is unchanged.
+        ERROR/WARN line; the response excludes submitted values.
         """
         # Attribute on the per-request audit row, not the ERROR stream: a schema
         # rejection is expected, low-signal caller input, so it should be
@@ -4002,7 +4001,9 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
-        return await request_validation_exception_handler(request, exc)
+        return JSONResponse(
+            status_code=422, content={"detail": validation_error_details(exc.errors())}
+        )
 
     @app.exception_handler(ConversationNotFoundError)
     async def _handle_conversation_not_found(

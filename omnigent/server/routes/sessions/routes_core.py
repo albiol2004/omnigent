@@ -316,7 +316,8 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
-from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE, redact_env_in_errors
+from omnigent.server.validation_errors import validation_error_details
+from omnigent.session_env import UNSUPPORTED_HOST_MESSAGE
 from omnigent.session_hooks import UNSUPPORTED_HOST_MESSAGE as HOOKS_UNSUPPORTED_HOST_MESSAGE
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -1933,14 +1934,9 @@ def register_core_routes(
                 ],
             ) from exc
         except ValidationError as exc:
-            # include_context=False: pydantic v2 puts the RAW exception
-            # object in ctx for validator-raised ValueErrors, which
-            # JSONResponse cannot serialize — every model_validator 422
-            # on this route 500'd as internal_error. The human-readable
-            # message survives in each entry's `msg`.
             raise HTTPException(
                 status_code=422,
-                detail=redact_env_in_errors(exc.errors(include_context=False)),
+                detail=validation_error_details(exc.errors(include_context=False)),
             ) from exc
 
         from omnigent.server.routes._session_create_validation import authorize_role_continuation

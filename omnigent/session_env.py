@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Mapping
 
 MAX_ENV_VARS = 100
 MAX_ENV_VALUE_BYTES = 8 * 1024
@@ -75,38 +74,6 @@ def session_env_errors(env: Mapping[str, str]) -> list[tuple[str | None, str]]:
     if len(json.dumps(dict(env))) > MAX_ENV_TOTAL_BYTES:
         errors.append((None, f"env exceeds {MAX_ENV_TOTAL_BYTES} bytes when JSON-encoded"))
     return errors
-
-
-def redact_env_in_errors(errors: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Mask env values and hook commands that validation errors echo back in ``input``.
-
-    :param errors: ``ValidationError.errors()`` of a session-create body.
-    :returns: The errors, with the same keys.
-    """
-    redacted: list[dict[str, Any]] = []
-    for error in errors:
-        entry = dict(error)
-        if "input" in entry:
-            entry["input"] = (
-                "***"
-                if _SECRET_KEYS.intersection(entry.get("loc", ()))
-                else _mask_env_keys(entry["input"])
-            )
-        redacted.append(entry)
-    return redacted
-
-
-# Create-body fields whose values are secrets: env values and hook commands.
-_SECRET_KEYS = frozenset({"env", "hooks"})
-
-
-def _mask_env_keys(value: Any) -> Any:
-    """Copy ``value`` with everything under an ``env`` or ``hooks`` key replaced."""
-    if isinstance(value, dict):
-        return {k: "***" if k in _SECRET_KEYS else _mask_env_keys(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_mask_env_keys(item) for item in value]
-    return value
 
 
 def usable_session_env(env: Mapping[str, str] | None) -> dict[str, str]:

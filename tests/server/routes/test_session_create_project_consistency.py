@@ -10,7 +10,6 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from pydantic.version import version_short
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import OmnigentError
@@ -67,6 +66,7 @@ def project_create_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastA
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
+        host_store=HostStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
     )
 
@@ -363,12 +363,7 @@ async def test_null_project_id_matches_key_absent_422(
     payload: dict[str, object],
     expected: dict[str, object],
 ) -> None:
-    """A null project_id body keeps the legacy 422 contract identical.
-
-    Only the ``input`` echo may differ between the two responses: a
-    missing-field error echoes the raw request body verbatim, exactly as the
-    legacy shape did for the same body.
-    """
+    """A null project_id body keeps the validation error identical."""
     key_absent = {key: value for key, value in payload.items() if key != "project_id"}
     absent_response = await project_create_client.post(
         "/v1/sessions", json=key_absent, headers=_headers()
@@ -379,16 +374,10 @@ async def test_null_project_id_matches_key_absent_422(
     assert absent_response.status_code == 422
     assert null_response.status_code == 422
 
-    def _without_input(detail: list[dict[str, object]]) -> list[dict[str, object]]:
-        return [{key: value for key, value in error.items() if key != "input"} for error in detail]
-
-    assert _without_input(null_response.json()["detail"]) == _without_input(
-        absent_response.json()["detail"]
-    )
+    assert null_response.json()["detail"] == absent_response.json()["detail"]
     error = null_response.json()["detail"][0]
     assert {key: error[key] for key in ("type", "loc", "msg")} == expected
-    # The missing-field echo carries the raw body, matching the legacy shape.
-    assert error["input"] == (payload if expected["type"] == "missing" else None)
+    assert set(error) == {"type", "loc", "msg"}
 
 
 async def test_null_project_id_with_valid_agent_matches_key_absent_create(
@@ -415,13 +404,12 @@ async def test_null_project_id_with_valid_agent_matches_key_absent_create(
 
 
 @pytest.mark.parametrize(
-    ("raw_body", "input_value"),
-    [("null", None), ("5", 5), ('"project_id"', "project_id")],
+    "raw_body",
+    ["null", "5", '"project_id"'],
 )
-async def test_non_object_json_retains_exact_legacy_422(
+async def test_non_object_json_returns_sanitized_422(
     project_create_client: httpx.AsyncClient,
     raw_body: str,
-    input_value: object,
 ) -> None:
     response = await project_create_client.post(
         "/v1/sessions",
@@ -434,8 +422,6 @@ async def test_non_object_json_retains_exact_legacy_422(
             "type": "model_type",
             "loc": [],
             "msg": "Input should be a valid dictionary or instance of SessionCreateRequest",
-            "input": input_value,
-            "url": f"https://errors.pydantic.dev/{version_short()}/v/model_type",
         }
     ]
 
@@ -1012,3 +998,26 @@ async def test_legacy_string_repository_is_ignored_without_failing_the_create(db
         )
         assert resolved.body.workspaces is None
         assert resolved.body.sandbox_provider == "modal"
+
+
+async def test_validation_errors_do_not_echo_request_values(
+    project_create_client: httpx.AsyncClient,
+) -> None:
+    secret_url = "https://secret-token@example.test/a/b"
+    cases = [
+        ("/v1/hosts/example/repositories/clone", {"url": secret_url}, "path"),
+        (
+            "/v1/hosts/example/repositories/clone",
+            {"url": [secret_url], "path": "/tmp/repo"},
+            "url",
+        ),
+        ("/v1/sessions", {"agent_id": [secret_url]}, "agent_id"),
+    ]
+    for path, body, field in cases:
+        response = await project_create_client.post(path, json=body, headers=_headers())
+        assert response.status_code == 422
+        assert secret_url not in response.text
+        error = response.json()["detail"][0]
+        assert field in error["loc"]
+        assert error["msg"] and error["type"]
+        assert set(error) == {"type", "loc", "msg"}

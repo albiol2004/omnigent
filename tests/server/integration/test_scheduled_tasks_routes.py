@@ -1146,8 +1146,6 @@ async def test_sandbox_repository_create_edit_and_target_switch(
                     "type": "value_error",
                     "loc": ["body"],
                     "msg": "Value error, workspace cannot be null",
-                    "input": {"workspace": None},
-                    "ctx": {"error": {}},
                 }
             ]
         }

@@ -5202,6 +5202,14 @@ def server(
     # connects, else a fresh <data_dir> (first run, or a cleared dir) fails
     # with "unable to open database file".
     _ensure_sqlite_parent_dir(db_uri)
+    from omnigent.db.writer_fence import hold_for_process, verify_or_exit
+
+    switch_token = os.environ.pop("OMG_SWITCH_TOKEN", None)
+    for uri in (db_uri, conv_db_uri):
+        if uri:
+            fence = hold_for_process(uri, write_marker=True, token=switch_token)
+            if fence is not None:
+                verify_or_exit(fence)
 
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -13560,8 +13568,12 @@ def debug_db_upgrade(url: str) -> None:
     from omnigent.db.utils import _run_migrations
 
     _require_existing_sqlite_db(url)
+    from omnigent.db.writer_fence import guard_engine, hold_for_process
+
+    hold_for_process(url)
     click.echo(f"Upgrading {url} ...")
     engine = create_engine(url)
+    guard_engine(engine, url)
     try:
         _run_migrations(engine, url)
     finally:
@@ -13737,9 +13749,12 @@ def debug_migrate_accounts_to_oidc(
     """
     from sqlalchemy import create_engine
 
+    from omnigent.db.writer_fence import guard_engine, hold_for_process
     from omnigent.server.identity_migration import build_domain_mapping, remap_identities
 
+    hold_for_process(url)
     engine = create_engine(url)
+    guard_engine(engine, url)
     try:
         mapping: dict[str, str] = {}
         if domain:

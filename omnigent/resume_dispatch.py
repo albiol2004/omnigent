@@ -308,21 +308,36 @@ def _read_wrapper_label_local(*, conv_id: str) -> str | None:
     :raises click.ClickException: If the conversation id is not found
         in the local persistent store.
     """
+    import sqlite3
+
     from omnigent.chat import _omnigent_persistent_dir
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        SqlAlchemyConversationStore,
-    )
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.util.uuid import uuid_to_bytes
 
     db_path = _omnigent_persistent_dir() / "chat.db"
-    store = SqlAlchemyConversationStore(f"sqlite:///{db_path}")
-    conversation = store.get_conversation(conv_id)
+    uri = db_path.absolute().as_uri() + "?mode=ro"
+    conversation = None
+    label = None
+    try:
+        with sqlite3.connect(uri, uri=True) as connection:
+            conversation = connection.execute(
+                "SELECT 1 FROM conversations WHERE workspace_id = ? AND id IN (?, ?)",
+                (current_workspace_id(), uuid_to_bytes(conv_id), conv_id),
+            ).fetchone()
+            if conversation:
+                label = connection.execute(
+                    "SELECT value FROM conversation_labels WHERE workspace_id = ? "
+                    "AND conversation_id IN (?, ?) AND key = ?",
+                    (current_workspace_id(), uuid_to_bytes(conv_id), conv_id, _WRAPPER_LABEL_KEY),
+                ).fetchone()
+    except sqlite3.OperationalError:
+        pass
     if conversation is None:
         raise click.ClickException(
             f"Conversation {conv_id!r} not found in the local persistent store. "
             "Pass --server if the conversation lives on a remote Omnigent server.",
         )
-    labels = conversation.labels
-    return labels.get(_WRAPPER_LABEL_KEY) if isinstance(labels, dict) else None
+    return label[0] if label else None
 
 
 def _read_wrapper_label_remote(

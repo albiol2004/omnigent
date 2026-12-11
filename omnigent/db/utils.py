@@ -308,6 +308,9 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
     is_sqlite = db_uri.startswith("sqlite")
     is_crdb = db_uri.startswith("cockroachdb+")
     if is_sqlite:
+        from omnigent.db.writer_fence import guard_engine, hold_for_process
+
+        hold_for_process(db_uri)
         # ``check_same_thread=False`` lets SQLAlchemy's pool hand a
         # connection to whichever worker thread asks for it (FastAPI,
         # asyncio.to_thread). The library still serializes access via
@@ -327,6 +330,8 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             # exhaustion without inviting lock contention.
             **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
+
+        guard_engine(engine, db_uri)
 
         # Apply WAL + busy_timeout on every fresh DBAPI connection
         # so AsyncSession instances and any other consumer all
@@ -719,8 +724,8 @@ def run_migrations_with_retry(
     :param backoff_seconds: Base linear backoff; attempt *n* sleeps
         ``backoff_seconds * n`` before attempt *n+1*.
     :param engine_factory: Callable returning an :class:`Engine` for the
-        URI. Defaults to :func:`sqlalchemy.create_engine`. Injectable
-        for tests.
+        URI. Defaults to the fenced factory for SQLite and SQLAlchemy's
+        factory otherwise. Injectable for tests.
     :param sleep: Sleep function, injectable for tests. Defaults to
         :func:`time.sleep`.
     :raises sqlalchemy.exc.OperationalError: If every attempt fails to
@@ -731,7 +736,11 @@ def run_migrations_with_retry(
     if engine_factory is None:
         import sqlalchemy
 
-        engine_factory = sqlalchemy.create_engine
+        engine_factory = (
+            _create_engine
+            if normalize_database_url(db_uri).startswith("sqlite")
+            else sqlalchemy.create_engine
+        )
 
     from sqlalchemy.exc import OperationalError
 

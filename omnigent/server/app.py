@@ -2800,6 +2800,19 @@ def create_app(
 
             async def start_scheduled_tasks() -> None:
                 assert scheduled_task_scheduler is not None
+                engine = getattr(scheduled_task_store, "_engine", None)
+                if (
+                    engine is not None
+                    and engine.dialect.name == "sqlite"
+                    and engine.url.database not in (None, ":memory:")
+                ):
+                    from omnigent.db.writer_fence import fence_for_url, verify_or_exit
+
+                    fence = fence_for_url(engine.url.render_as_string(hide_password=False))
+                    if (fence is None or fence.fd < 0) and os.name != "nt":
+                        raise RuntimeError("scheduled tasks require SQLite writer ownership")
+                    if fence is not None:
+                        verify_or_exit(fence)
                 try:
                     if not automations_v2_enabled and isinstance(
                         scheduled_task_store, ScheduledTaskDispatchStore

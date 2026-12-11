@@ -120,7 +120,7 @@ def test_server_writes_atomic_rollback_marker(paths, monkeypatch):
     assert fence is not None
     stat = db.stat()
     marker = locks / f"omg-{stat.st_dev}-{stat.st_ino}.rs-rollback"
-    assert marker.read_text() == "rs-rollback-1 abc123\n"
+    assert marker.read_text() == "rs-rollback-2 abc123\n"
     assert marker.stat().st_mode & 0o777 == 0o600
     fence.close()
 

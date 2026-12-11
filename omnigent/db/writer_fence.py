@@ -165,7 +165,7 @@ def _write_rollback_marker(fence: WriterFence) -> None:
     fd, temporary = tempfile.mkstemp(prefix=".rs-rollback-", dir=lock_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as marker_file:
-            marker_file.write(f"rs-rollback-1 {sha}\n")
+            marker_file.write(f"rs-rollback-2 {sha}\n")
         os.replace(temporary, marker)
     finally:
         if os.path.exists(temporary):

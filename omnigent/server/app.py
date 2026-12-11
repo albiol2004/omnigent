@@ -6876,31 +6876,39 @@ def create_app(
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
 
-    @app.middleware("http")
-    async def _bind_metrics_route(request: Request, call_next: _FastAPICallNext) -> Response:
-        route_token = None
+    # Pure ASGI: another BaseHTTPMiddleware layer would break the cancelled-request 499.
+    class _BindMetricsRoute:
+        def __init__(self, inner: ASGIApp) -> None:
+            self.inner = inner
 
-        def set_metrics_route() -> None:
-            nonlocal route_token
-            _, route, _ = _resolve_audit_route(request)
-            method = (
-                request.method
-                if request.method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-                else "<other>"
-            )
-            route_token = perf_metrics.request_route.set(f"{method} {route}")
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            route_token = None
 
-        if perf_metrics.metrics.enabled:
-            perf_metrics.safely_record(set_metrics_route)
-        try:
-            return await call_next(request)
-        finally:
-            if route_token is not None:
+            def set_metrics_route() -> None:
+                nonlocal route_token
+                request = Request(scope)
+                _, route, _ = _resolve_audit_route(request)
+                method = (
+                    request.method
+                    if request.method
+                    in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+                    else "<other>"
+                )
+                route_token = perf_metrics.request_route.set(f"{method} {route}")
 
-                def reset_metrics_route() -> None:
-                    perf_metrics.request_route.reset(route_token)
+            if scope["type"] == "http" and perf_metrics.metrics.enabled:
+                perf_metrics.safely_record(set_metrics_route)
+            try:
+                await self.inner(scope, receive, send)
+            finally:
+                if route_token is not None:
 
-                perf_metrics.safely_record(reset_metrics_route)
+                    def reset_metrics_route() -> None:
+                        perf_metrics.request_route.reset(route_token)
+
+                    perf_metrics.safely_record(reset_metrics_route)
+
+    app.add_middleware(_BindMetricsRoute)
 
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before

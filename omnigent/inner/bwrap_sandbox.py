@@ -1143,16 +1143,15 @@ def _socket_mask_args(policy: SandboxPolicy) -> list[str]:
 
 
 def _masked_after(path: Path, bwrap_args: Sequence[str], bind_index: int) -> bool:
-    """Whether a ``--tmpfs`` or ``/dev/null`` mask emitted after the bind hides *path*."""
+    """Whether a ``--tmpfs`` directory mask emitted after the bind hides *path*.
+
+    A ``/dev/null`` file mask does not count: a rename-replace by the host drops it.
+    """
     for index in range(bind_index + 1, len(bwrap_args) - 2):
         argument = bwrap_args[index]
         if argument == "--tmpfs":
             destination = Path(bwrap_args[index + 1])
             if path.is_relative_to(destination) or path.is_relative_to(destination.resolve()):
-                return True
-        elif argument in _BIND_FLAGS and bwrap_args[index + 1] == "/dev/null":
-            destination = Path(bwrap_args[index + 2])
-            if path in (destination, destination.resolve()):
                 return True
     return False
 

@@ -475,8 +475,6 @@ class ClaudeModelAccess:
                         "protected credential paths must stay outside sandbox grants: "
                         f"source {str(path)!r} conflicts with grant {str(grant)!r}"
                     )
-            if not os.path.lexists(path):
-                continue  # nothing to protect yet (e.g. a path of another platform)
             protect_credential_source(
                 CredentialSourceSpec(kind="file", path=str(path)), policy, cwd=cwd
             )
@@ -922,7 +920,7 @@ def resolve_claude_model_access(
         Path.home() / ".claude",
         Path.home() / ".claude/.credentials.json",
         Path.home() / ".claude.json",
-        Path.home() / "Library/Keychains",
+        *((Path.home() / "Library/Keychains",) if sys.platform == "darwin" else ()),
         Path.home() / ".cache/omnigent-egress",
         Path.home() / ".omnigent/config.yaml",
         Path.home() / ".omnigent/secrets.json",

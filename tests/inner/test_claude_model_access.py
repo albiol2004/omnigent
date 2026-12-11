@@ -795,7 +795,8 @@ def test_relative_config_dir_provenance_uses_session_cwd(
     if entrypoint == "sdk_constructor":
         workspace = session_root / "project"
         workspace.mkdir()
-        config = session_root / "auth"
+        # Outside the sandbox root, which is a read grant.
+        config = session_root.parent / "provenance-auth"
         config.mkdir()
         _write_oauth(config / ".credentials.json", "session-only-oauth")
     parent = workspace.parent / "daemon" / "cwd"
@@ -852,7 +853,9 @@ def test_relative_config_dir_provenance_uses_session_cwd(
             executor = claude.ClaudeSDKExecutor(cwd=str(session_root), os_env=spec)
             prepared = executor._prepared_cli
             assert prepared is not None
-            assert executor._cwd == str(workspace)
+            # The sandbox stays rooted at the session; Claude starts in the relative cwd.
+            assert executor._cwd == str(session_root)
+            assert executor._start_dir == str(workspace)
         else:
             env["ANTHROPIC_AUTH_TOKEN"] = "session-only-key"
             prepared = claude.prepare_claude_cli_path(
@@ -867,7 +870,8 @@ def test_relative_config_dir_provenance_uses_session_cwd(
             if entrypoint == "sdk_constructor":
                 assert access.base_url == "https://session.example.test/anthropic"
                 assert config / "settings.json" in access.source_paths
-                assert launch.call_args.kwargs["cwd"] == str(workspace)
+                assert launch.call_args.kwargs["cwd"] == str(session_root)
+                assert launch.call_args.kwargs["start_dir"] == str(workspace)
             else:
                 assert access.response_header_timeout_seconds == 75.5
             assert prepared.sandbox is not None

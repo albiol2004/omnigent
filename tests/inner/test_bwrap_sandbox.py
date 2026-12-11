@@ -864,6 +864,28 @@ def test_launcher_accepts_private_credential_source(tmp_path: Path) -> None:
     assert argv[-3:] == ["/bin/sh", "-c", "true"]
 
 
+def test_home_read_root_hides_credential_directory_but_not_credential_file(
+    tmp_path: Path,
+) -> None:
+    """A file credential must be rejected: a /dev/null file mask is lost on rename-replace."""
+    home = tmp_path.resolve()
+    cwd = home / "workspace"
+    cwd.mkdir()
+    (home / ".profiles" / "x").mkdir(parents=True)
+    policy = _make_policy(cwd)
+    policy.read_roots = [home]
+    policy.cwd_allow_hidden = []
+
+    policy.credential_source_paths = [home / ".profiles" / "x" / "creds"]
+    argv = _make_backend().wrap_launcher_argv(["/bin/sh", "-c", "true"], policy, cwd)
+    assert argv[-3:] == ["/bin/sh", "-c", "true"]
+
+    (home / ".cred.json").write_text("x")
+    policy.credential_source_paths = [home / ".cred.json"]
+    with pytest.raises(ValueError, match="sandbox-visible mounts"):
+        _make_backend().wrap_launcher_argv(["/bin/sh", "-c", "true"], policy, cwd)
+
+
 def test_wrap_launcher_argv_masks_denied_unix_socket_after_write_root(
     tmp_path: Path,
 ) -> None:

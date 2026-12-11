@@ -2217,7 +2217,7 @@ def prepare_claude_cli_path(
             if model_access is None:
                 model_access = resolve_claude_model_access(
                     parent_env,
-                    cwd=resolved_cwd,
+                    cwd=pathlib.Path(start_dir) if start_dir else resolved_cwd,
                     databricks_profile=databricks_profile,
                     source_paths=user_settings_source_paths,
                     source_env_names=frozenset(credential_env_names),
@@ -2857,7 +2857,9 @@ class ClaudeSDKExecutor(Executor):
                     self._os_env_spec.sandbox is None or self._os_env_spec.sandbox.type != "none"
                 ):
                     settings_env, user_settings_source_paths, user_settings_has_api_key_helper = (
-                        _claude_user_settings_env_with_sources(str(effective_cwd))
+                        _claude_user_settings_env_with_sources(
+                            str(self._start_dir or effective_cwd)
+                        )
                     )
                     self._extra_env = {
                         **settings_env,

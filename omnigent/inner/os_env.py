@@ -471,6 +471,7 @@ class _HelperProcessClient:
         shell_path: str,
         sandbox: SandboxPolicy,
         start_in_scratch: bool = False,
+        start_dir: Path | None = None,
         egress_rules: list[str] | None = None,
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
@@ -479,6 +480,8 @@ class _HelperProcessClient:
         self._copy_on_write_environment = copy_on_write_environment
         self._relaunch_when_stale = relaunch_when_stale
         self.cwd = cwd
+        # Where the helper starts; grants and binds stay rooted at ``cwd``.
+        self.start_dir = start_dir
         self.shell_path = shell_path
         self.sandbox = sandbox
         self.start_in_scratch = start_in_scratch
@@ -662,6 +665,7 @@ class _HelperProcessClient:
             try:
                 owner = _HelperProcessClient(
                     cwd=self.cwd,
+                    start_dir=self.start_dir,
                     shell_path=self.shell_path,
                     sandbox=self.sandbox,
                     egress_rules=self._egress_rules,
@@ -879,7 +883,7 @@ class _HelperProcessClient:
             else project_root
         )
 
-        helper_cwd = self.cwd
+        helper_cwd = self.start_dir or self.cwd
         credential_runtime: CredentialProxyRuntime | None = None
         if sandbox.active:
             self._tmpdir = create_private_tmpdir()
@@ -1324,6 +1328,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     shell_path: str
     _fork_dir: Path | None = None
     _start_in_scratch: bool = False
+    _start_dir: Path | None = None
     _egress_rules: list[str] | None = None
     _egress_allow_private_destinations: bool = False
 
@@ -1364,6 +1369,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
             shell_path=self.shell_path,
             sandbox=self.sandbox,
             start_in_scratch=self._start_in_scratch,
+            start_dir=self._start_dir,
             egress_rules=self._egress_rules,
             egress_allow_private_destinations=self._egress_allow_private_destinations,
             copy_on_write_environment=self._copy_on_write_environment,
@@ -1569,6 +1575,7 @@ def create_os_environment(
 
     cwd = Path(spec.cwd or os.getcwd()).resolve(strict=False)
     fork_dir: Path | None = None
+    start_dir = Path(spec.start_dir).resolve(strict=False) if spec.start_dir else None
     if spec.fork:
         if model_access is not None:
             original_policy = sandbox_policy or resolve_sandbox(spec, cwd)
@@ -1577,6 +1584,8 @@ def create_os_environment(
         fork_dir = Path(tempfile.mkdtemp(prefix="omnigent-fork-"))
         effective_cwd = fork_dir / "root"
         _copy_tree(cwd, effective_cwd)
+        if start_dir is not None and start_dir.is_relative_to(cwd):
+            start_dir = effective_cwd / start_dir.relative_to(cwd)
         cwd = effective_cwd
     sandbox = replace(sandbox_policy) if sandbox_policy is not None else resolve_sandbox(spec, cwd)
     if additional_read_roots:
@@ -1603,6 +1612,7 @@ def create_os_environment(
         _copy_on_write_environment=copy_on_write_environment,
         _fork_dir=fork_dir,
         _start_in_scratch=spec.start_in_scratch,
+        _start_dir=start_dir,
         _egress_rules=egress_rules,
         _egress_allow_private_destinations=egress_allow_private,
         _relaunch_when_stale=relaunch_when_stale,

@@ -9688,14 +9688,18 @@ def _effective_runner_os_env_spec(
     :returns: An ``OSEnvSpec`` with a concrete cwd.
     """
     from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.inner.sandbox import resolve_start_dir
 
     configured = getattr(agent_spec, "os_env", None) if agent_spec is not None else None
     if configured is not None:
         spec = _clone_os_env_spec(configured)
         if runner_workspace is not None:
             # Runner workspace is authoritative — overrides whatever
-            # the spec declared (relative or absolute).
+            # the spec declared (relative or absolute). A relative non-placeholder
+            # cwd only moves the start directory inside it; grants stay at the workspace.
+            start_dir = resolve_start_dir(runner_workspace, spec.cwd)
             spec.cwd = str(runner_workspace)
+            spec.start_dir = str(start_dir) if start_dir is not None else None
         elif spec.cwd in _PLACEHOLDER_CWDS:
             # No runner workspace; spec is relative — fall back to
             # the per-conversation tmpdir so multiple sessions

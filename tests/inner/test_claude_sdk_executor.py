@@ -5702,7 +5702,7 @@ def test_resolve_sandbox_cwd_roots_relative_at_runner_workspace(monkeypatch) -> 
         (None, session, session),
         (".", session, session),
         ("repo", session, session),
-        ("./project", workspace, workspace / "project"),
+        ("./project", workspace, workspace),
         ("./project", session, session),
         ("repo", workspace.parent / "session", workspace.parent / "session"),
         (str(workspace), workspace / "project", workspace / "project"),
@@ -5926,6 +5926,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
         "default",
         "default_allow_network",
         "spec_relative",
+        "spec_relative_selected",
         "explicit_conflict",
     ],
 )
@@ -5948,6 +5949,12 @@ def test_prepare_claude_cli_path_probe_passes_target_and_still_wraps(
     elif cwd_source == "spec_relative":
         spec.cwd = "repo"
         expected_cwd = tmp_path / "repo"
+    elif cwd_source == "spec_relative_selected":
+        # Grants stay at the selected workspace; Claude starts in the relative dir.
+        (tmp_path / "repo").mkdir()
+        spec.cwd = "repo"
+        expected_cwd = tmp_path
+        cwd = str(tmp_path)
     else:
         spec.cwd = str(tmp_path / "other")
         expected_cwd = tmp_path / "repo"
@@ -5993,6 +6000,10 @@ def test_prepare_claude_cli_path_probe_passes_target_and_still_wraps(
     )
     assert backend.wrap_launcher_argv.call_args.args[1].allow_network is allow_network
     launcher.assert_called_once()
+    assert launcher.call_args.kwargs["start_dir"] == (
+        str((tmp_path / "repo").resolve()) if cwd_source == "spec_relative_selected" else None
+    )
+    assert prepared.start_dir == launcher.call_args.kwargs["start_dir"]
     assert launcher.call_args.args[0] == "/usr/bin/claude"
     assert launcher.call_args.args[1].allow_network is allow_network
     assert prepared.sandbox is not None
@@ -8986,3 +8997,53 @@ async def test_disabled_mcp_sdk_init_reports_loaded_server(tmp_path, monkeypatch
         finally:
             await executor.close()
     assert ("mcp_disabled_server_not_applied server=fixture" in caplog.text) == bool(active)
+
+
+@pytest.mark.asyncio
+async def test_claude_starts_in_relative_os_env_cwd_inside_session_workspace(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Claude's process cwd (its memory key) is the spec's relative dir, not the workspace.
+
+    Bug caught: start dir ignored, so Claude keys its memory by the whole workspace.
+    """
+    from claude_agent_sdk import HookMatcher as SdkHookMatcher
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    captured_options = {}
+
+    class _ResultMessage:
+        session_id = "start-dir"
+        result = "done"
+
+    class _FakeSDK(_sdk_types(), _SDKTools):
+        ResultMessage = _ResultMessage
+        HookMatcher = SdkHookMatcher
+
+        class ClaudeSDKClient(_SDKClient):
+            def __init__(self, options, transport=None):
+                captured_options["cwd"] = options.cwd
+
+            async def query(self, prompt, session_id="default"):
+                pass
+
+            async def receive_response(self):
+                yield _ResultMessage()
+
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", lambda: _FakeSDK)
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(cwd="a/b", sandbox=OSEnvSandboxSpec(type="none")),
+        cwd=str(tmp_path),
+    )
+    try:
+        async for _ in executor.run_turn(
+            [{"role": "user", "content": "hi", "session_id": "start-dir"}], [], ""
+        ):
+            pass
+        assert captured_options["cwd"] == str((tmp_path / "a" / "b").resolve())
+    finally:
+        await executor.close()

@@ -134,6 +134,7 @@ from .sandbox import (
     get_backend,
     harness_sandbox_preparation,
     resolve_sandbox,
+    resolve_start_dir,
     validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
@@ -1326,6 +1327,8 @@ class PreparedClaudeCli:
     # Policy the wrapper applies; a CLI needing extra grants gets its own launcher from it.
     sandbox: SandboxPolicy | None = None
     cwd: str | None = None
+    # Directory inside ``cwd`` where Claude starts (Claude keys its memory by it).
+    start_dir: str | None = None
     sandboxed: bool = False
     _owned_launcher: pathlib.Path | None = None
     _egress_handle: EgressProxyHandle | None = None
@@ -2105,8 +2108,9 @@ def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = Non
     home dir and disagrees with the tmux terminal, which uses
     ``OMNIGENT_RUNNER_WORKSPACE``. Prefer that workspace as the base so
     the two agree; fall back to the process cwd only when it is unset.
-    A selected session cwd takes precedence. At the runner root, a named
-    relative ``spec_cwd`` selects its subdirectory; ``"."`` keeps the session cwd.
+    A selected session cwd takes precedence and is the root whatever relative
+    ``spec_cwd`` is declared. Without one, a named relative ``spec_cwd`` selects
+    its subdirectory of the runner workspace.
 
     :param spec_cwd: The spec's ``os_env.cwd``, or ``None``.
     :param selected_cwd: The selected session working directory, if any.
@@ -2117,6 +2121,10 @@ def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = Non
     )
     path = pathlib.Path(selected_cwd if selected_cwd is not None else spec_cwd or base)
     resolved = (base / path).resolve(strict=False)
+    if selected_cwd is not None:
+        # A selected workspace stays the sandbox root; a relative spec cwd only
+        # moves the start directory (see resolve_start_dir).
+        return resolved
     if (
         spec_cwd
         and pathlib.Path(spec_cwd) != pathlib.Path(".")
@@ -2125,6 +2133,12 @@ def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = Non
     ):
         return (base / spec_cwd).resolve(strict=False)
     return resolved
+
+
+def _resolve_claude_start_dir(sandbox_root: pathlib.Path, spec_cwd: str | None) -> str | None:
+    """Return where Claude starts inside *sandbox_root*; ``None`` means the root itself."""
+    start_dir = resolve_start_dir(sandbox_root, spec_cwd)
+    return str(start_dir) if start_dir is not None else None
 
 
 def prepare_claude_cli_path(
@@ -2161,6 +2175,7 @@ def prepare_claude_cli_path(
         return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
     with harness_sandbox_preparation():
         resolved_cwd = _resolve_sandbox_cwd(spec.cwd, selected_cwd=cwd)
+        start_dir = _resolve_claude_start_dir(resolved_cwd, spec.cwd) if cwd is not None else None
         validate_harness_sandbox(
             spec,
             "Claude SDK",
@@ -2334,10 +2349,16 @@ def prepare_claude_cli_path(
                 sandbox = with_spawn_env_allowlist(sandbox, names)
             launcher = pathlib.Path(
                 create_exec_launcher(
-                    real_cli_path, sandbox, cwd=str(resolved_cwd), env_overrides=staged_env
+                    real_cli_path,
+                    sandbox,
+                    cwd=str(resolved_cwd),
+                    start_dir=start_dir,
+                    env_overrides=staged_env,
                 )
                 if worker_env is not None
-                else create_exec_launcher(real_cli_path, sandbox, cwd=str(resolved_cwd))
+                else create_exec_launcher(
+                    real_cli_path, sandbox, cwd=str(resolved_cwd), start_dir=start_dir
+                )
             )
             if worker_env is not None:
                 worker_env.clear()
@@ -2345,6 +2366,7 @@ def prepare_claude_cli_path(
             return PreparedClaudeCli(
                 cli_path=str(launcher),
                 cwd=str(resolved_cwd),
+                start_dir=start_dir,
                 enable_native_tools=True,
                 sandbox=sandbox,
                 sandboxed=True,
@@ -2792,6 +2814,15 @@ class ClaudeSDKExecutor(Executor):
             if self._os_env_spec is not None
             else None
         )
+        # Claude's memory is keyed by its start dir; a relative os_env.cwd moves it
+        # inside the selected workspace while grants stay at the workspace.
+        self._start_dir: str | None = (
+            _resolve_claude_start_dir(effective_cwd, self._os_env_spec.cwd)
+            if self._os_env_spec is not None
+            and self._cwd is not None
+            and effective_cwd is not None
+            else None
+        )
         if self._os_env_spec is not None:
             validate_harness_sandbox(
                 self._os_env_spec,
@@ -3164,6 +3195,7 @@ class ClaudeSDKExecutor(Executor):
             self._real_cli_path,
             policy,
             cwd=self._cwd,
+            start_dir=self._start_dir,
             env_overrides=overrides,
         )
 
@@ -4445,8 +4477,8 @@ class ClaudeSDKExecutor(Executor):
             options.cli_path = self._cli_path
         if model:
             options.model = model
-        if self._cwd:
-            options.cwd = self._cwd
+        if self._start_dir or self._cwd:
+            options.cwd = self._start_dir or self._cwd
         # The permission callback only handles calls Claude would prompt for.
         # Bash also needs PreToolUse policy enforcement in every mode.
         if (

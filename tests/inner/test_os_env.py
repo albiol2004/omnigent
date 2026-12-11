@@ -650,6 +650,46 @@ def _helper_env(
     return os_env
 
 
+@pytest.mark.parametrize("backend", _HELPER_BACKENDS)
+def test_start_dir_moves_shell_cwd_but_grants_stay_at_workspace(
+    tmp_path: Path, backend: str
+) -> None:
+    """Shells start in ``start_dir``; ``"."`` read and ``"c"`` write grants stay at the workspace.
+
+    Bug caught: start dir ignored, so Claude's memory key is the whole workspace.
+    """
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "c").mkdir()
+    os_env = create_os_environment(
+        OSEnvSpec(
+            type="caller_process",
+            cwd=str(tmp_path),
+            start_dir=str(tmp_path / "a" / "b"),
+            sandbox=OSEnvSandboxSpec(
+                type=backend,
+                read_paths=[".", str(_project_root())],
+                write_paths=["c"],
+            ),
+        )
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+    try:
+        result = asyncio.run(
+            os_env.shell(
+                f"pwd; ls {shlex.quote(str(tmp_path))}; "
+                f"echo x > {shlex.quote(str(tmp_path / 'c' / 'f'))}"
+            )
+        )
+    finally:
+        os_env.close()
+
+    lines = result["stdout"].split()
+    assert lines[0] == str((tmp_path / "a" / "b").resolve())
+    assert {"a", "c"} <= set(lines[1:])
+    assert result["exit_code"] == 0
+    assert (tmp_path / "c" / "f").exists()
+
+
 @pytest.mark.parametrize("declares_stability", [False, True])
 def test_reused_helper_requires_declared_launch_stability(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declares_stability: bool

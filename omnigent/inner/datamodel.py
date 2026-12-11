@@ -852,6 +852,10 @@ class OSEnvSpec:
         project files via absolute paths. Requires an active
         sandbox (rejected for ``type='none'``). Mutually exclusive
         with :attr:`fork`. Default ``False``.
+    :param start_dir: Absolute directory inside :attr:`cwd` where the helper
+        and its shells start, set by the runner from a relative ``os_env.cwd``.
+        Grants, binds and the workspace boundary stay rooted at :attr:`cwd`.
+        ``None`` starts in :attr:`cwd`. Not read from agent specs.
     """
 
     type: str = "caller_process"
@@ -859,6 +863,7 @@ class OSEnvSpec:
     sandbox: OSEnvSandboxSpec | None = None
     fork: bool = False
     start_in_scratch: bool = False
+    start_dir: str | None = None
 
     def __post_init__(self) -> None:
         if (

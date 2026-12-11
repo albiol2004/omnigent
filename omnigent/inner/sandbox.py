@@ -841,6 +841,34 @@ def _contained_relative_grant(cwd: Path, root: str, expanded: str) -> str:
     return resolved
 
 
+_PLACEHOLDER_SPEC_CWDS = (None, "", ".", "./")
+
+
+def resolve_start_dir(workspace: str | Path, spec_cwd: str | None) -> Path | None:
+    """Return the start directory a relative ``os_env.cwd`` selects inside *workspace*.
+
+    Grants and the workspace boundary stay rooted at *workspace*; only the
+    process start directory moves. Placeholder (``None``, ``""``, ``"."``,
+    ``"./"``), absolute and ``~`` values return ``None`` (start in *workspace*).
+
+    :param workspace: The session workspace, e.g. ``Path("/home/me")``.
+    :param spec_cwd: The spec's ``os_env.cwd``, e.g. ``".local/state/chat/cwd"``.
+    :returns: The real path of ``workspace/spec_cwd``, or ``None`` when it does not apply.
+    :raises ValueError: The directory is missing, not a directory, or escapes *workspace*.
+    """
+    if not spec_cwd or spec_cwd in _PLACEHOLDER_SPEC_CWDS:
+        return None
+    if Path(os.path.expanduser(spec_cwd)).is_absolute():
+        return None
+    base = os.path.realpath(workspace)
+    resolved = contained_realpath(os.path.join(base, spec_cwd), containment_prefix(base))
+    if resolved is None:
+        raise ValueError(f"os_env.cwd {spec_cwd!r} resolves outside the session workspace")
+    if not os.path.isdir(resolved):
+        raise ValueError(f"os_env.cwd {spec_cwd!r} is not an existing directory in the workspace")
+    return Path(resolved)
+
+
 class HarnessSandboxValidationError(ValueError):
     """A policy rejection with fixed client guidance separate from diagnostic details."""
 
@@ -1667,6 +1695,7 @@ def run_launcher(
     argv: list[str],
     *,
     cwd: str | None = None,
+    start_dir: str | None = None,
     target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
     _spawn_wrapped: bool = False,
@@ -1691,6 +1720,8 @@ def run_launcher(
         inside the sandbox, e.g. ``"/usr/bin/python3"``.
     :param argv: Arguments passed to *target_path* (the launcher's own
         ``sys.argv[1:]``).
+    :param start_dir: Optional directory inside *cwd* where the target starts;
+        binds and grants stay rooted at *cwd*.
     :param env_overrides: Complete sanitized launch environment applied after
         pruning. Model credential values must be placeholders.
     :returns: The target process's exit code.
@@ -1781,6 +1812,7 @@ def run_launcher(
                 target_path,
                 sandbox,
                 cwd=cwd,
+                start_dir=start_dir,
                 target_environment_path=target_environment_path,
                 _spawn_wrapped=True,
             )
@@ -1790,6 +1822,7 @@ def run_launcher(
                     launcher_argv,
                     sandbox,
                     Path(cwd or os.getcwd()),
+                    chdir=Path(start_dir) if start_dir else None,
                     target=target_path,
                 )
             )
@@ -1864,7 +1897,7 @@ def run_launcher(
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
         if target_environment_path is None:
-            completed = subprocess.run(target_argv, cwd=cwd)
+            completed = subprocess.run(target_argv, cwd=start_dir or cwd)
         else:
             target_environment = _launcher_target_environment(target_environment_path)
             target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
@@ -1872,7 +1905,7 @@ def run_launcher(
                 target_environment.pop(secret_name, None)
             if sandbox.active:
                 target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
-            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
+            completed = subprocess.run(target_argv, cwd=start_dir or cwd, env=target_environment)
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
@@ -1908,6 +1941,7 @@ def _launcher_inline_source(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    start_dir: str | None = None,
     target_environment_path: str | None = None,
     env_overrides_path: str | None = None,
     _spawn_wrapped: bool = False,
@@ -1934,7 +1968,7 @@ def _launcher_inline_source(
         "logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stderr); "
         "from omnigent.inner.sandbox import run_launcher, _read_launcher_env_overrides; "
         f"raise SystemExit(run_launcher({encoded!r}, {target_path!r}, sys.argv[1:], "
-        f"cwd={cwd!r}, env_overrides={overrides}, "
+        f"cwd={cwd!r}, start_dir={start_dir!r}, env_overrides={overrides}, "
         f"{target_environment_argument}"
         f"_spawn_wrapped={_spawn_wrapped!r}))"
     )
@@ -2346,6 +2380,7 @@ def create_exec_launcher(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    start_dir: str | None = None,
     target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> str:
@@ -2358,6 +2393,8 @@ def create_exec_launcher(
 
     :param target_path: The real binary the launcher ultimately spawns.
     :param sandbox: Policy baked into the launcher and applied before the spawn.
+    :param start_dir: Optional directory inside *cwd* where the target starts;
+        binds and grants stay rooted at *cwd*.
     :param env_overrides: Complete sanitized launch environment snapshot, retained
         in the owner-only script until caller cleanup. Model credential values
         must be placeholders; ordinary paths, flags, and settings are preserved.
@@ -2407,12 +2444,17 @@ def create_exec_launcher(
                     target_path,
                     sandbox,
                     cwd=cwd,
+                    start_dir=start_dir,
                     env_overrides_path=path,
                     target_environment_path=target_environment_path,
                 )
                 if env_overrides is not None
                 else _launcher_inline_source(
-                    target_path, sandbox, cwd=cwd, target_environment_path=target_environment_path
+                    target_path,
+                    sandbox,
+                    cwd=cwd,
+                    start_dir=start_dir,
+                    target_environment_path=target_environment_path,
                 )
             )
             if os.name == "nt":

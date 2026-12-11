@@ -4571,6 +4571,77 @@ def test_effective_runner_os_env_runner_workspace_overrides_absolute_spec_cwd(
     assert Path(os_env.cwd) != spec_cwd.resolve()
 
 
+def _relative_cwd_spec(cwd: str | None):
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.spec.types import AgentSpec
+
+    return AgentSpec(
+        spec_version=1,
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=cwd,
+            sandbox=OSEnvSandboxSpec(type="none", read_paths=["."], write_paths=["c"]),
+        ),
+    )
+
+
+def test_effective_runner_os_env_relative_cwd_sets_start_dir_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    """A relative spec cwd moves only the start dir; the workspace stays the grant root.
+
+    Bug caught: start dir ignored, so Claude's memory key is the whole workspace.
+    """
+    from omnigent.runner.tool_dispatch import _effective_runner_os_env_spec
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    spec = _effective_runner_os_env_spec(
+        _relative_cwd_spec("a/b"), "conv_rel", runner_workspace=tmp_path.resolve()
+    )
+
+    assert Path(spec.cwd) == tmp_path.resolve()
+    assert Path(spec.start_dir) == (tmp_path / "a" / "b").resolve()
+    assert spec.sandbox.read_paths == ["."]
+    assert spec.sandbox.write_paths == ["c"]
+
+
+@pytest.mark.parametrize("escape", ["symlink", "dotdot"])
+def test_effective_runner_os_env_relative_cwd_escaping_workspace_errors(
+    tmp_path: Path, escape: str
+) -> None:
+    """A spec cwd leaving the workspace is an error, never a fallback to the workspace."""
+    from omnigent.runner.tool_dispatch import _effective_runner_os_env_spec
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (tmp_path / "outside").mkdir()
+    if escape == "symlink":
+        (workspace / "link").symlink_to(tmp_path / "outside")
+        cwd = "link"
+    else:
+        cwd = "../outside"
+
+    with pytest.raises(ValueError, match="outside the session workspace"):
+        _effective_runner_os_env_spec(
+            _relative_cwd_spec(cwd), "conv_esc", runner_workspace=workspace.resolve()
+        )
+
+
+@pytest.mark.parametrize("cwd", [".", "./", "", None])
+def test_effective_runner_os_env_placeholder_cwd_starts_in_workspace(
+    tmp_path: Path, cwd: str | None
+) -> None:
+    """Placeholder or absent cwd keeps today's behaviour: the workspace is the start dir."""
+    from omnigent.runner.tool_dispatch import _effective_runner_os_env_spec
+
+    spec = _effective_runner_os_env_spec(
+        _relative_cwd_spec(cwd), "conv_ph", runner_workspace=tmp_path.resolve()
+    )
+
+    assert Path(spec.cwd) == tmp_path.resolve()
+    assert spec.start_dir is None
+
+
 def test_effective_runner_os_env_absolute_spec_cwd_used_without_runner_workspace(
     tmp_path: Path,
 ) -> None:

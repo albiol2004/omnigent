@@ -1175,13 +1175,16 @@ def _build_runner_env(
         or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
         or key in forwarded
     }
-    env.update(usable_session_env(launch_env))
+    stored_session_env = usable_session_env(launch_env)
+    env.update(stored_session_env)
     # Runners start in the session workspace, so resolve a relative override here.
     if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
         env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
     if session_env:
         env.update(session_env)
-        env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    session_env_names = stored_session_env.keys() | (session_env or {}).keys()
+    if session_env_names:
+        env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env_names))
     env.pop(SESSION_HOOKS_ENV_VAR, None)
     hooks = usable_session_hooks(list(session_hooks or ()))
     if hooks:

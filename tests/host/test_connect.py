@@ -6291,6 +6291,30 @@ def test_build_runner_env_applies_session_env_but_never_overrides_runner_wiring(
     assert "bad name" not in env
 
 
+def test_stored_session_env_reaches_opencode_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Stored variables survive the runner-to-OpenCode environment filter."""
+    from omnigent.harnesses.opencode_native.app_server import filtered_server_env
+
+    env = _build_runner_env(
+        {"PATH": "/usr/bin"},
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/w",
+        parent_pid=1,
+        launch_env={"CUSTOM_SESSION_VAR": "stored", "CUSTOM_OVERLAP": "stored", "PATH": "/evil"},
+        session_env={"CUSTOM_OVERLAP": "cli", "OPENCODE_PASSWORD": "unsafe"},
+    )
+    monkeypatch.setattr(os, "environ", env)
+    server_env = filtered_server_env(bridge_dir=tmp_path, auth_secret="generated")
+    assert server_env["CUSTOM_SESSION_VAR"] == "stored"
+    assert server_env["CUSTOM_OVERLAP"] == "cli"
+    assert server_env["OPENCODE_PASSWORD"] == "generated"
+    assert server_env["PATH"] == "/usr/bin"
+
+
 def test_build_runner_env_hands_valid_session_hooks_to_the_runner_only_from_the_frame() -> None:
     """The runner env carries the frame's valid hooks; a session env or host env cannot set them.
 

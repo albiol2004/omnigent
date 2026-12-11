@@ -9276,8 +9276,9 @@ def create_runner_app(
             _harness = _session_harness_name(conversation_id)
             # Killing the pane fails a turn still waiting to deliver into it;
             # mark that turn interrupted first so it ends cancelled, not failed.
+            _stop_turn = _active_turns.get(conversation_id)
             _cancels_turn = _harness in ("claude-native", "codex-native") and isinstance(
-                _active_turns.get(conversation_id), asyncio.Task
+                _stop_turn, asyncio.Task
             )
             if _cancels_turn:
                 _interrupted_sessions.add(conversation_id)
@@ -9285,7 +9286,12 @@ def create_runner_app(
             if _stop_resp is not None:
                 if _cancels_turn:
                     if _stop_resp.status_code == 204:
-                        await _cancel_inprocess_turn(conversation_id)
+                        if _active_turns.get(conversation_id) is _stop_turn:
+                            await _cancel_inprocess_turn(conversation_id)
+                        elif isinstance(_stop_turn, asyncio.Task):
+                            _stop_turn.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await _stop_turn
                     else:
                         _interrupted_sessions.discard(conversation_id)
                 return _stop_resp

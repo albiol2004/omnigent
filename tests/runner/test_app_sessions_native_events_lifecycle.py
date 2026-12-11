@@ -3039,6 +3039,46 @@ async def test_events_resume_codex_side_chat_leaves_parent_turn_running(
 
 
 @pytest.mark.asyncio
+async def test_stop_cancels_original_turn_when_teardown_replaces_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop must not cancel a replacement turn installed during teardown."""
+    from fastapi.responses import Response
+
+    from omnigent.runner.native.interrupt import NativeInterruptRunner
+
+    app, _ = await _build_app_for_spec(_harness_spec("codex-native"))
+    conv_id = "fa87fda193a47e99e6a2599e44032807"
+    release = asyncio.Event()
+    original = asyncio.create_task(release.wait())
+    replacement = asyncio.create_task(release.wait())
+
+    async def stop(_self: Any, _harness: str | None, session_id: str) -> Response:
+        app.state.active_turns[session_id] = replacement
+        return Response(status_code=204)
+
+    monkeypatch.setattr(NativeInterruptRunner, "stop", stop)
+    try:
+        async with _runner_client(app) as client:
+            response = await client.post(
+                "/v1/sessions",
+                json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            assert response.status_code == 201
+            app.state.active_turns[conv_id] = original
+            response = await client.post(
+                f"/v1/sessions/{conv_id}/events", json={"type": "stop_session"}
+            )
+            assert response.status_code == 204
+            assert original.cancelled()
+            assert not replacement.cancelled()
+            assert app.state.active_turns[conv_id] is replacement
+    finally:
+        release.set()
+        await asyncio.gather(original, replacement, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_events_stop_session_on_codex_native_hard_stops_without_marker(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

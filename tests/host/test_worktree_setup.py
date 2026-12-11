@@ -187,7 +187,8 @@ def test_failed_setup_removes_the_worktree_and_reports_exit_code_and_output(
 
     message = failure.value.message
     assert "exit code 3" in message
-    assert "building" in message and "oops" in message
+    assert "withheld" in message.lower()
+    assert "building" not in message and "oops" not in message
     assert _SECRET not in message
     assert not worktree.exists()
     assert "feature/setup" not in _branches(git_repo)
@@ -339,7 +340,8 @@ def test_setup_output_tail_masks_a_value_cut_by_the_tail_boundary(tmp_path: Path
         session_env={"TOKEN": _SECRET},
     )
 
-    assert result.output_tail == "***" + "." * after
+    assert "withheld" in result.output_tail.lower()
+    assert _SECRET not in result.output_tail
 
 
 def test_copy_failure_also_rolls_back(git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,7 +404,8 @@ def test_archive_script_timeout_kills_the_process_group_and_keeps_the_worktree(
         with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
             os.kill(int(pid_file.read_text()), signal.SIGKILL)
     assert report["status"] == "timeout"
-    assert _SECRET not in report["output_tail"] and "***" in report["output_tail"]
+    assert "output_tail" not in report
+    assert _SECRET not in str(report) and "withheld" in report["reason"].lower()
     assert worktree.is_dir()
 
 
@@ -437,3 +440,16 @@ def test_archive_script_runs_only_in_a_linked_worktree_root(
     )
     assert report == {"status": "skipped", "reason": reason}
     assert not marker.exists()
+
+
+def test_script_output_is_withheld_for_short_session_secret(tmp_path: Path) -> None:
+    """Short session secrets must not appear in script results."""
+    result = run_setup_script(
+        'echo "$PIN"',
+        cwd=tmp_path,
+        env={**os.environ, "PIN": "123"},
+        timeout_s=30,
+        session_env={"PIN": "123"},
+    )
+    assert "123" not in result.output_tail
+    assert "withheld" in result.output_tail.lower()

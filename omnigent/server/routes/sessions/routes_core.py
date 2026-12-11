@@ -2039,7 +2039,17 @@ def register_core_routes(
                     )
                 else:
                     destination_host = placement.host_id
-                    # The runner validates an explicit workspace before asking.
+                    if body.workspace is not None:
+                        from omnigent.server.routes._workspace_validation import (
+                            validate_related_workspace,
+                        )
+
+                        await validate_related_workspace(
+                            host_registry=getattr(request.app.state, "host_registry", None),
+                            host_id=placement.host_id,
+                            workspace=body.workspace,
+                            creator_workspace=source.workspace or placement.workspace,
+                        )
                     destination_workspace = body.workspace or placement.workspace
                 inherited_project = body.project_id
                 explicit_project = "project_id" in body.model_fields_set

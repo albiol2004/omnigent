@@ -1401,3 +1401,13 @@ def test_session_response_status_rejects_unknown_value() -> None:
 
     with pytest.raises(ValidationError):
         SessionResponse(id="conv_x", agent_id="ag_x", status="launching", created_at=0)
+
+
+def test_policy_type_validation_message_does_not_echo_input() -> None:
+    """An invalid policy type must not leak into safe validation messages."""
+    from omnigent.server.schemas import CreateDefaultPolicyRequest, CreateSessionPolicyRequest
+
+    for model in (CreateSessionPolicyRequest, CreateDefaultPolicyRequest):
+        with pytest.raises(ValidationError) as error:
+            model(name="test", type="private-marker", handler="test.handler")
+        assert "private-marker" not in error.value.errors()[0]["msg"]

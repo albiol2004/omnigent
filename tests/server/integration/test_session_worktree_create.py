@@ -15,6 +15,8 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -110,6 +112,8 @@ async def register_worktree_host(
         workspace: str | None = None,
         capabilities: list[str] | None = None,
         setup_report: dict[str, Any] | None = None,
+        execute_setup_at: Path | None = None,
+        related_supported: bool = True,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
@@ -135,8 +139,18 @@ async def register_worktree_host(
                 if isinstance(frame, HostStatFrame):
                     fut = conn.pending_stats.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
+                        related = None
+                        if frame.creator_workspace is not None and related_supported:
+                            from omnigent.runner.tool_dispatch import _validate_child_workspace
+
+                            try:
+                                _validate_child_workspace(frame.path, frame.creator_workspace)
+                                related = True
+                            except ValueError:
+                                related = False
                         fut.set_result(
                             {
+                                "workspace_related": related,
                                 "status": "ok",
                                 "exists": True,
                                 "type": "directory",
@@ -150,6 +164,22 @@ async def register_worktree_host(
                     if fut is not None and not fut.done():
                         if create_status == "ok":
                             dirname = frame.branch_name.replace("/", "-")
+                            report = setup_report
+                            if execute_setup_at is not None:
+                                from omnigent.host.worktree_setup import run_setup_script
+
+                                result = run_setup_script(
+                                    frame.setup or "",
+                                    cwd=execute_setup_at,
+                                    env=frame.setup_env or {},
+                                    timeout_s=30,
+                                    session_env=frame.setup_env,
+                                )
+                                report = {
+                                    "copied": [],
+                                    "setup_ran": True,
+                                    "setup_output_note": result.output_tail,
+                                }
                             fut.set_result(
                                 {
                                     "status": "ok",
@@ -157,7 +187,7 @@ async def register_worktree_host(
                                     "workspace": workspace,
                                     "branch": frame.branch_name,
                                     "error": None,
-                                    "setup_report": setup_report,
+                                    "setup_report": report,
                                 }
                             )
                         else:
@@ -1501,3 +1531,115 @@ async def test_hooks_for_the_agents_own_family_on_a_harness_that_skips_them_are_
     assert accepted.status_code == 201, accepted.text
     assert accepted.json()["hook_count"] == 2
     assert len(cap.launches) <= 1
+
+
+async def test_setup_secret_is_withheld_in_create_response(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+) -> None:
+    """A short session secret echoed by setup never appears in the create response."""
+    register_worktree_host(execute_setup_at=tmp_path)
+    agent = await create_test_agent(client, name="private-setup")
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/private"},
+            "setup": 'echo "$PIN"',
+            "env": {"PIN": "123"},
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert "123" not in response.text
+    report = response.json()["worktree_setup"]
+    assert report.get("setup_output_tail") is None
+    assert "withheld" in report["setup_output_note"].lower()
+
+
+@pytest.mark.parametrize("placement", ["child", "same_host"])
+@pytest.mark.parametrize("related", [False, True])
+async def test_explicit_related_workspace_is_checked_on_host(
+    placement: str,
+    related: bool,
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+) -> None:
+    """Both create routes reject unrelated directories and accept a linked worktree."""
+    from omnigent.host.git_worktree import create_worktree
+    from omnigent.server.routes.sessions import routes_core
+    from tests.host.test_git_worktree import _git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "file").write_text("content")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "initial")
+    linked = Path(create_worktree(repo_path=str(repo), branch_name="feature/linked").worktree_path)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    workspace = str(linked if related else unrelated)
+    register_worktree_host()
+    agent = await create_test_agent(client, name="workspace-agent")
+    parent = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": str(repo),
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    headers = {}
+    body = {"agent_id": agent["id"], "workspace": workspace}
+    if placement == "child":
+        body["parent_session_id"] = parent_id
+    else:
+        monkeypatch.setattr(
+            app.state, "feature_flags", SimpleNamespace(enabled=lambda _flag: False)
+        )
+        monkeypatch.setattr(
+            routes_core,
+            "require_orchestration_source",
+            lambda *_: SqlAlchemyConversationStore(db_uri).get_conversation(parent_id),
+        )
+        headers["X-Omnigent-Orchestration-Source"] = parent_id
+        body["host_type"] = "external"
+    route = "/v1/sessions/orchestrated" if placement == "same_host" else "/v1/sessions"
+    response = await client.post(route, headers=headers, json=body)
+    assert response.status_code == (201 if related else 400), response.text
+
+
+async def test_child_workspace_rejects_old_host_without_containment_reply(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """Old hosts cannot silently bypass the workspace containment check."""
+    register_worktree_host(related_supported=False)
+    agent = await create_test_agent(client, name="old-host-workspace")
+    parent = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent.json()["id"],
+            "workspace": _SOURCE_REPO,
+        },
+    )
+    assert response.status_code == 400, response.text

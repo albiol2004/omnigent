@@ -14547,6 +14547,27 @@ async def _create_session_from_existing_agent(
             _require_registry_service(request, service_id, user_id)
         registry_labels = registry_selection_labels(selection_spec, body.mcp_registry_services)
 
+    # Check explicit child placement on the host that owns the parent workspace.
+    if body.workspace is not None and _parent_for_routing is not None:
+        from omnigent.runner.routing import routing_host_session
+        from omnigent.server.routes._workspace_validation import validate_related_workspace
+
+        placement = await asyncio.to_thread(
+            routing_host_session, _parent_for_routing, conversation_store
+        )
+        placement_host = placement.host_id if placement is not None else None
+        if body.host_id is not None and body.host_id != placement_host:
+            raise OmnigentError(
+                "Child workspace must be on the parent host", code=ErrorCode.INVALID_INPUT
+            )
+        await validate_related_workspace(
+            host_registry=getattr(request.app.state, "host_registry", None),
+            host_id=placement_host,
+            workspace=body.workspace,
+            creator_workspace=_parent_for_routing.workspace
+            or (placement.workspace if placement else None),
+        )
+
     # Validate the host workspace before creating a session or worktree.
     canonical_workspace: str | None = body.workspace
     if body.host_id is not None:

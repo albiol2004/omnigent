@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, FastAPI, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -83,6 +84,7 @@ from omnigent.server.schemas import (
     ServerStreamEvent,
     Usage,
 )
+from omnigent.server.validation_errors import validation_error_details
 
 _logger = logging.getLogger(__name__)
 
@@ -1088,6 +1090,13 @@ class HarnessApp:
             be served by ``omnigent.runtime.harnesses._runner``.
         """
         app = FastAPI(title="omnigent-harness", lifespan=self._lifespan)
+
+        @app.exception_handler(RequestValidationError)
+        async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+            return JSONResponse(
+                status_code=422, content={"detail": validation_error_details(exc.errors())}
+            )
+
         # Instrument the harness ASGI app so HTTP calls from the runner
         # (over the per-conversation Unix socket) continue the caller's
         # trace rather than rooting a fresh one.

@@ -111,6 +111,7 @@ async def _ask_host_stat(
     host_registry: HostRegistry,
     host_conn: HostConnection,
     path: str,
+    creator_workspace: str | None = None,
 ) -> dict[str, Any]:
     """
     Send a ``host.stat`` frame and await the result.
@@ -138,7 +139,9 @@ async def _ask_host_stat(
     future: asyncio.Future[dict[str, Any]] = loop.create_future()
     host_conn.pending_stats[request_id] = future
 
-    frame = encode_host_frame(HostStatFrame(request_id=request_id, path=path))
+    frame = encode_host_frame(
+        HostStatFrame(request_id=request_id, path=path, creator_workspace=creator_workspace)
+    )
     try:
         try:
             host_registry.send_text(host_conn, frame)
@@ -351,3 +354,37 @@ async def validate_workspace(
             )
 
     return canonical_workspace
+
+
+async def validate_related_workspace(
+    *,
+    host_registry: HostRegistry | None,
+    host_id: str | None,
+    workspace: str,
+    creator_workspace: str | None,
+) -> None:
+    """Require the destination host to confirm the creator's workspace boundary."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    if not host_registry or not host_id or not creator_workspace:
+        raise OmnigentError(
+            "Creating session needs a connected host and workspace", code=ErrorCode.INVALID_INPUT
+        )
+    host_conn = host_registry.get(host_id)
+    if host_conn is None:
+        raise OmnigentError("Creating session host is offline", code=ErrorCode.INVALID_INPUT)
+    try:
+        result = await _ask_host_stat(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            path=workspace,
+            creator_workspace=creator_workspace,
+        )
+    except WorkspaceValidationError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    if result.get("workspace_related") is not True:
+        raise OmnigentError(
+            "workspace must be inside the creating workspace or a linked worktree "
+            "of its repository",
+            code=ErrorCode.INVALID_INPUT,
+        )

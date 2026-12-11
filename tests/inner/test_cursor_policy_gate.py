@@ -468,3 +468,15 @@ async def test_platform_without_cursor_isolation_has_no_policy_gate(
     executor = CursorExecutor(api_key="test-key")
     with pytest.raises(RuntimeError, match="Linux or macOS"):
         await executor._start_policy_gate(os.getcwd())
+
+
+@pytest.mark.asyncio
+async def test_unsupported_platform_refuses_workspace_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsupported platform must not write authenticated hooks into the workspace."""
+    monkeypatch.setattr("omnigent.inner.cursor_executor._policy_gate_supported", lambda: False)
+    executor = CursorExecutor(cwd=str(tmp_path), api_key="test-key")
+    with pytest.raises(RuntimeError, match="isolation"):
+        await executor._ensure_session(_CursorSessionState(), "auto", [])
+    assert not (tmp_path / ".cursor").exists()

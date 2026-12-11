@@ -43,12 +43,21 @@ from tests.inner.cursor_sdk_fake import install_fake_cursor_sdk as _install_fake
 
 
 @pytest.fixture(autouse=True)
-def _workspace_hook_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run as a platform without Cursor filesystem isolation, which keeps the workspace hook.
+def _isolated_sdk_platform(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Use the isolated launch path with a private fake gate."""
+    monkeypatch.setattr("omnigent.inner.cursor_executor._policy_gate_supported", lambda: True)
 
-    The private-home gate used elsewhere is covered in ``test_cursor_policy_gate.py``.
-    """
-    monkeypatch.setattr("omnigent.inner.cursor_executor._policy_gate_supported", lambda: False)
+    class Gate:
+        home = tmp_path
+
+        async def close(self) -> None:
+            pass
+
+    async def start_gate(self: CursorExecutor, cwd: str) -> Gate:
+        return Gate()
+
+    monkeypatch.setattr(CursorExecutor, "_start_policy_gate", start_gate)
+    monkeypatch.setattr(CursorExecutor, "_bridge_command", lambda self, home, cwd: ["fake"])
 
 
 def _user(content: str, session_id: str = "conv1") -> Message:
@@ -1357,46 +1366,6 @@ def test_sdk_message_to_events_marks_mcp_tool_bridged() -> None:
     assert done[0].metadata["is_bridged"] is True
 
 
-async def test_run_turn_native_tool_denied_by_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A native tool call triggers PHASE_TOOL_CALL. On DENY the run emits
-    ToolCallRequest then ExecutorError and the turn ends."""
-    script = {
-        "messages": [
-            _assistant("Let me run that."),
-            _tool("bash", "t1", "running", args={"cmd": "rm -rf /"}),
-        ],
-        "status": "finished",
-        "result": "",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
-    executor._policy_evaluator = _policy("PHASE_TOOL_CALL")
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    # The ToolCallRequest is emitted so observers see what was attempted.
-    reqs = [e for e in events if isinstance(e, ToolCallRequest)]
-    assert len(reqs) == 1
-    assert reqs[0].name == "bash"
-
-    # Then an ExecutorError with the denial reason.
-    errors = [e for e in events if isinstance(e, ExecutorError)]
-    assert len(errors) == 1
-    assert "bash" in errors[0].message
-    assert "denied" in errors[0].message
-
-    # ToolCallRequest appears before ExecutorError, and nothing follows the error.
-    req_idx = next(i for i, e in enumerate(events) if isinstance(e, ToolCallRequest))
-    err_idx = next(i for i, e in enumerate(events) if isinstance(e, ExecutorError))
-    assert req_idx < err_idx
-    assert err_idx == len(events) - 1  # error is the last event
-
-    # No TurnComplete — the turn was aborted.
-    assert not any(isinstance(e, TurnComplete) for e in events)
-
-
 async def test_run_turn_bridged_tool_skips_tool_call_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1451,323 +1420,9 @@ async def test_run_turn_bridged_tool_skips_tool_call_policy(
     assert not any(isinstance(e, ExecutorError) for e in events)
 
 
-async def test_run_turn_native_tool_allowed_by_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When PHASE_TOOL_CALL returns ALLOW, the turn proceeds normally."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "echo hi"}),
-            _tool("bash", "t1", "completed", result="hi"),
-            _assistant("Done."),
-        ],
-        "status": "finished",
-        "result": "Done.",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
-    executor._policy_evaluator = _policy(None)  # never denies
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    assert any(isinstance(e, TurnComplete) for e in events)
-    assert not any(isinstance(e, ExecutorError) for e in events)
-    # The tool call went through.
-    reqs = [e for e in events if isinstance(e, ToolCallRequest)]
-    assert len(reqs) == 1 and reqs[0].name == "bash"
-
-
-def _policy_ask(ask_phase: str) -> Any:
-    """Build a fake policy evaluator that returns ASK on *ask_phase*, else ALLOW."""
-
-    async def evaluator(phase: str, _data: dict[str, Any]) -> Any:
-        action = "POLICY_ACTION_ASK" if phase == ask_phase else "POLICY_ACTION_ALLOW"
-        return SimpleNamespace(action=action, reason="approval required by test")
-
-    return evaluator
-
-
-async def test_run_turn_native_tool_no_handler_and_no_deny_allows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No elicitation handler and no DENY policy → native tool is allowed (pass-through)."""
-    script = {
-        "messages": [
-            _assistant("Let me check."),
-            _tool("bash", "t1", "running", args={"cmd": "ls"}),
-            _tool("bash", "t1", "completed", result="file.txt"),
-            _assistant("Done."),
-        ],
-        "status": "finished",
-        "result": "Done.",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
-    executor._policy_evaluator = _policy_ask("PHASE_TOOL_CALL")
-    # No _elicitation_handler → falls through to allow.
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    assert any(isinstance(e, TurnComplete) for e in events)
-    assert not any(isinstance(e, ExecutorError) for e in events)
-
-
-async def test_run_turn_native_tool_handler_approves(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Elicitation handler (no policy evaluator) approves → turn continues."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "ls"}),
-            _tool("bash", "t1", "completed", result="file.txt"),
-            _assistant("Done."),
-        ],
-        "status": "finished",
-        "result": "Done.",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    # Interactive mode keeps per-tool elicitation; auto (default) would skip it.
-    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
-    # No policy evaluator — handler alone is sufficient to show the card.
-
-    async def _approve(_name: str, _args: dict[str, Any]) -> bool:
-        return True
-
-    executor._elicitation_handler = _approve
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    assert any(isinstance(e, TurnComplete) for e in events)
-    assert not any(isinstance(e, ExecutorError) for e in events)
-
-
-async def test_run_turn_native_tool_handler_denies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Elicitation handler (no policy evaluator) denies → turn aborted."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "rm -rf /"}),
-        ],
-        "status": "finished",
-        "result": "",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
-
-    async def _deny(_name: str, _args: dict[str, Any]) -> bool:
-        return False
-
-    executor._elicitation_handler = _deny
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    errors = [e for e in events if isinstance(e, ExecutorError)]
-    assert len(errors) == 1
-    assert "elicitation" in errors[0].message
-    assert not any(isinstance(e, TurnComplete) for e in events)
-
-
-async def test_run_turn_native_tool_policy_deny_skips_handler(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Policy DENY blocks immediately without calling the elicitation handler."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "rm -rf /"}),
-        ],
-        "status": "finished",
-        "result": "",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")
-
-    async def _deny_policy(phase: str, _data: dict[str, Any]) -> Any:
-        # Only deny TOOL_CALL; allow LLM phases so the turn reaches the tool.
-        action = "POLICY_ACTION_DENY" if phase == "PHASE_TOOL_CALL" else "POLICY_ACTION_ALLOW"
-        return SimpleNamespace(action=action, reason="admin blocked")
-
-    handler_called = False
-
-    async def _approve(_name: str, _args: dict[str, Any]) -> bool:
-        nonlocal handler_called
-        handler_called = True
-        return True
-
-    executor._policy_evaluator = _deny_policy
-    executor._elicitation_handler = _approve
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    errors = [e for e in events if isinstance(e, ExecutorError)]
-    assert len(errors) == 1
-    assert "admin blocked" in errors[0].message
-    assert not handler_called, "handler must not be called when policy hard-denies"
-    assert not any(isinstance(e, TurnComplete) for e in events)
-
-
-async def test_run_turn_native_tool_ask_user_approves(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Policy ASK + elicitation handler that approves → turn continues."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "ls"}),
-            _tool("bash", "t1", "completed", result="file.txt"),
-            _assistant("Done."),
-        ],
-        "status": "finished",
-        "result": "Done.",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
-    executor._policy_evaluator = _policy_ask("PHASE_TOOL_CALL")
-
-    async def _approve(_name: str, _args: dict[str, Any]) -> bool:
-        return True
-
-    executor._elicitation_handler = _approve
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    assert any(isinstance(e, TurnComplete) for e in events)
-    assert not any(isinstance(e, ExecutorError) for e in events)
-
-
-async def test_run_turn_native_tool_ask_user_denies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Policy ASK + elicitation handler that denies → turn aborted."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "rm -rf /"}),
-        ],
-        "status": "finished",
-        "result": "",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x", permission_mode="default")
-    executor._policy_evaluator = _policy_ask("PHASE_TOOL_CALL")
-
-    async def _deny(_name: str, _args: dict[str, Any]) -> bool:
-        return False
-
-    executor._elicitation_handler = _deny
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    errors = [e for e in events if isinstance(e, ExecutorError)]
-    assert len(errors) == 1
-    assert not any(isinstance(e, TurnComplete) for e in events)
-
-
-async def test_run_turn_native_tool_auto_mode_skips_elicitation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Default ``permission_mode=auto`` skips the web-UI approval card."""
-    script = {
-        "messages": [
-            _assistant("Running."),
-            _tool("bash", "t1", "running", args={"cmd": "ls"}),
-            _tool("bash", "t1", "completed", result="file.txt"),
-            _assistant("Done."),
-        ],
-        "status": "finished",
-        "result": "Done.",
-    }
-    _install_fake_sdk(monkeypatch, [script])
-    executor = CursorExecutor(api_key="crsr_x")  # default permission_mode=auto
-    handler_called = False
-
-    async def _deny(_name: str, _args: dict[str, Any]) -> bool:
-        nonlocal handler_called
-        handler_called = True
-        return False
-
-    executor._elicitation_handler = _deny
-    try:
-        events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    assert not handler_called
-    assert any(isinstance(e, TurnComplete) for e in events)
-    assert not any(isinstance(e, ExecutorError) for e in events)
-
-
 # ---------------------------------------------------------------------------
-# preToolUse hook: .cursor/hooks.json writing and cleanup
+# Bridge launch workspace
 # ---------------------------------------------------------------------------
-
-
-async def test_ensure_session_writes_hooks_json(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
-    """After _ensure_session, .cursor/hooks.json exists in the workspace with the
-    correct preToolUse config pointing at the hook script."""
-    sdk_state = _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
-    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
-    monkeypatch.setattr("sys.argv", ["runner", "--conversation-id", "conv_test123"])
-    cwd = str(tmp_path)
-    executor = CursorExecutor(api_key="crsr_x", cwd=cwd)
-    events = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    assert events  # ensure _ensure_session ran
-
-    # Assert BEFORE close (close cleans up the file).
-    hooks_file = tmp_path / ".cursor" / "hooks.json"
-    assert hooks_file.exists()
-    config = json.loads(hooks_file.read_text())
-    assert "hooks" in config
-    assert "preToolUse" in config["hooks"]
-    hooks = config["hooks"]["preToolUse"]
-    assert len(hooks) == 1
-    assert hooks[0]["timeout"] == 86400
-    cmd = hooks[0]["command"]
-    # The command points to the wrapper shell script, not the Python hook directly.
-    assert "omnigent-hook.sh" in cmd
-
-    # Verify the wrapper script exists and contains the env vars + exec.
-    wrapper = tmp_path / ".cursor" / "omnigent-hook.sh"
-    assert wrapper.exists()
-    wrapper_text = wrapper.read_text()
-    # Values are shlex-quoted (shell-safe URLs/ids need no quotes).
-    assert "_OMNIGENT_SERVER_URL=http://127.0.0.1:6767" in wrapper_text
-    assert "_OMNIGENT_SESSION_ID=conv_test123" in wrapper_text
-    assert "cursor_policy_hook.py" in wrapper_text
-    # The wrapper bakes a one-shot auth + workspace-routing header...
-    assert "_OMNIGENT_AUTH_HEADERS=" in wrapper_text
-    # ...so it must be owner-only (the baked token is never world-readable).
-    assert wrapper.stat().st_mode & 0o777 == 0o700
-
-    # auto_review=True must be passed so cursor's own TUI approval prompts
-    # are bypassed in favour of the executor's native elicitation card.
-    local_opts = sdk_state.get("local_options", [])
-    assert local_opts, "LocalAgentOptions was never constructed"
-    assert local_opts[0].auto_review is True
-
-    await executor.close()
-    # Both files are cleaned up on close.
-    assert not hooks_file.exists()
-    assert not wrapper.exists()
 
 
 async def test_bridge_spawns_in_workspace_cwd(
@@ -1803,49 +1458,6 @@ async def test_bridge_spawns_in_workspace_cwd(
     assert os.path.realpath(sdk_state["launch_cwds"][0]) == os.path.realpath(str(workspace))
     # ...and the process cwd was restored afterwards.
     assert os.getcwd() == original_cwd
-
-
-async def test_hooks_json_not_written_without_server_url(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
-    """Without RUNNER_SERVER_URL in env, no hooks.json is written."""
-    _install_fake_sdk(monkeypatch, [{"messages": [_assistant("ok")], "result": "ok"}])
-    monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
-    cwd = str(tmp_path)
-    executor = CursorExecutor(api_key="crsr_x", cwd=cwd)
-    try:
-        _ = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-    finally:
-        await executor.close()
-
-    hooks_file = tmp_path / ".cursor" / "hooks.json"
-    assert not hooks_file.exists()
-
-
-async def test_hooks_json_cleaned_up_on_close(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
-    """hooks.json is removed when the session is closed."""
-    _install_fake_sdk(
-        monkeypatch,
-        [{"messages": [_assistant("ok")], "result": "ok"}],
-    )
-    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:6767")
-    monkeypatch.setattr("sys.argv", ["runner", "--conversation-id", "conv_cleanup"])
-    cwd = str(tmp_path)
-    executor = CursorExecutor(api_key="crsr_x", cwd=cwd)
-    _ = [e async for e in executor.run_turn([_user("hi")], [], "SYS")]
-
-    hooks_file = tmp_path / ".cursor" / "hooks.json"
-    wrapper = tmp_path / ".cursor" / "omnigent-hook.sh"
-    assert hooks_file.exists()
-    assert wrapper.exists()
-
-    await executor.close()
-    assert not hooks_file.exists()
-    assert not wrapper.exists()
 
 
 # ---------------------------------------------------------------------------

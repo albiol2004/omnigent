@@ -266,7 +266,11 @@ def run_setup_script(
             kill_tree(process)
         _kill_process_group(process)
         process.wait()
-        output_tail = _redacted_tail(output, session_env or {})
+        output_tail = (
+            "Output withheld because the session has secrets."
+            if session_env
+            else _redacted_tail(output, {})
+        )
     return SetupResult(
         exit_code=None if timed_out else process.returncode,
         timed_out=timed_out,
@@ -339,8 +343,11 @@ def _prepare(
     report.update(
         setup_ran=True,
         setup_duration_s=outcome.duration_s,
-        setup_output_tail=outcome.output_tail,
     )
+    if session_env:
+        report["setup_output_note"] = outcome.output_tail
+    else:
+        report["setup_output_tail"] = outcome.output_tail
     return report
 
 
@@ -405,10 +412,12 @@ def run_archive_script(
         timeout_s=frame.timeout_s or DEFAULT_SETUP_TIMEOUT_S,
         session_env=session_env,
     )
-    if outcome.timed_out:
-        return {"status": "timeout", "output_tail": outcome.output_tail}
-    return {
-        "status": "ok" if outcome.exit_code == 0 else "failed",
-        "exit_code": outcome.exit_code,
-        "output_tail": outcome.output_tail,
+    result: dict[str, Any] = {
+        "status": "timeout"
+        if outcome.timed_out
+        else ("ok" if outcome.exit_code == 0 else "failed")
     }
+    if not outcome.timed_out:
+        result["exit_code"] = outcome.exit_code
+    result["reason" if session_env else "output_tail"] = outcome.output_tail
+    return result

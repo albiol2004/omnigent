@@ -696,6 +696,7 @@ class HostStatFrame:
 
     request_id: str
     path: str
+    creator_workspace: str | None = None
 
 
 @dataclass
@@ -734,6 +735,7 @@ class HostStatResultFrame:
     type: str | None = None
     canonical_path: str | None = None
     error: str | None = None
+    workspace_related: bool | None = None
 
 
 @dataclass
@@ -2305,12 +2307,14 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.STAT.value,
                 "request_id": frame.request_id,
                 "path": frame.path,
+                "creator_workspace": frame.creator_workspace,
             }
         )
     if isinstance(frame, HostStatResultFrame):
         return _encode_payload(
             {
                 "kind": HostFrameKind.STAT_RESULT.value,
+                "workspace_related": frame.workspace_related,
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "exists": frame.exists,
@@ -3846,6 +3850,7 @@ def _decode_stat(msg: _JsonObject) -> HostStatFrame:
     return HostStatFrame(
         request_id=_required_str(msg, "request_id"),
         path=_required_str(msg, "path"),
+        creator_workspace=_optional_nullable_str(msg, "creator_workspace"),
     )
 
 
@@ -3862,6 +3867,11 @@ def _decode_stat_result(msg: _JsonObject) -> HostStatResultFrame:
         type=_optional_nullable_str(msg, "type"),
         canonical_path=_optional_nullable_str(msg, "canonical_path"),
         error=_optional_nullable_str(msg, "error"),
+        workspace_related=(
+            _required_bool(msg, "workspace_related")
+            if msg.get("workspace_related") is not None
+            else None
+        ),
     )
 
 

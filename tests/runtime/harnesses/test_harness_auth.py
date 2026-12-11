@@ -63,3 +63,11 @@ def test_health_probe_is_never_gated() -> None:
     app.state.harness_auth_token = "s3cret-token"
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
+
+
+def test_invalid_event_does_not_echo_request_body() -> None:
+    """A validation response must not expose caller-supplied values."""
+    with TestClient(_build_app()) as client:
+        response = client.post(_URL, json={"type": "private-marker"})
+    assert response.status_code == 422
+    assert "private-marker" not in response.text

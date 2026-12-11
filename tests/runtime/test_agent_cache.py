@@ -2263,3 +2263,17 @@ def test_heartbeat_keeps_root_when_hold_appears_after_snapshot(
     root = cache_dir.resolve() / ".versions"
     assert root in agent_cache_module._heartbeat_roots
     assert second._marker(held[0].workdir).stat().st_mtime == now[0] - 3600
+
+
+def test_metadata_cache_hit_checks_handlers(agent_cache, artifact_store, monkeypatch):
+    """A warm metadata entry must still enforce the handler allowlist."""
+    loc = "agent-2/abc123"
+    _store_bundle(artifact_store, loc)
+    agent_cache.load_spec("agent-2", loc)
+
+    def reject(spec, *, expand_env):
+        raise ValueError("handler rejected")
+
+    monkeypatch.setattr(agent_cache, "_check_cached_handlers", reject)
+    with pytest.raises(ValueError, match="handler rejected"):
+        agent_cache.load_spec("agent-2", loc, expand_env=True)

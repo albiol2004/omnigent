@@ -13,10 +13,9 @@ Policy enforcement covers three phases: PHASE_LLM_REQUEST (pre-send),
 PHASE_LLM_RESPONSE (post-response), and PHASE_TOOL_CALL (native tools).
 On Linux and macOS, Cursor's preToolUse hook sends each native tool call to
 this process before it runs; the hook lives in a private home that Cursor's
-sandbox keeps the tools out of. Elsewhere Cursor has no filesystem
-isolation, so the hook stays in the workspace and the executor also cancels
-the run when it observes a denied call. Bridged Omnigent tools (MCP-wrapped)
-are gated by the dispatch bridge and are skipped to avoid double evaluation.
+sandbox keeps the tools out of. Other platforms cannot launch the SDK.
+Bridged Omnigent tools (MCP-wrapped) are gated by the dispatch bridge and are
+skipped to avoid double evaluation.
 
 Crucially, Omnigent's spec-declared tools (``sys_session_send`` et al.) are
 bridged into Cursor **in-process** via the SDK's ``custom_tools``: each
@@ -1205,87 +1204,14 @@ class CursorExecutor(Executor):
         propagating, so a bad ``CURSOR_API_KEY`` / launch error can't orphan a
         bridge subprocess.
 
-        Before agent creation, writes ``.cursor/hooks.json`` to the workspace
-        with a ``preToolUse`` hook pointing at :mod:`cursor_policy_hook` so
-        PHASE_TOOL_CALL policies are enforced on ALL Cursor native tools --
-        including those that execute silently without emitting ``tool_call``
-        SDK messages.
-
-        Where Cursor isolates the filesystem, :meth:`_ensure_isolated_session`
-        keeps the hook in a private home instead.
+        The policy hook lives in an isolated private home.
         """
         if state.agent is not None:
             return
         if _policy_gate_supported():
             await self._ensure_isolated_session(state, model, tools)
             return
-        try:
-            from cursor_sdk import AsyncAgent, AsyncClient, LocalAgentOptions
-        except ImportError as exc:
-            from omnigent.onboarding.cursor_auth import CURSOR_EXTRA
-            from omnigent.onboarding.extra_install import extra_install_display
-
-            raise ImportError(
-                "CursorExecutor requires the 'cursor-sdk' package. "
-                f"Install it with: {extra_install_display(CURSOR_EXTRA)}"
-            ) from exc
-
-        loop = asyncio.get_running_loop()
-        cwd = os.path.abspath(self._cwd or os.getcwd())
-        # Before the bridge spawns: it, Cursor's tools and every hook inherit
-        # this process's env, which must not carry the session's hook commands
-        # (an older runner may still forward them; they are never applied here).
-        from omnigent.session_hooks import capture_session_hooks
-
-        capture_session_hooks()
-
-        # Write .cursor/hooks.json for preToolUse policy enforcement.
-        # RUNNER_SERVER_URL is inherited by the harness subprocess via
-        # _build_harness_spawn_env (process_manager.py).
-        # The conversation_id comes from the --conversation-id CLI arg
-        # passed by the process_manager — NOT from the executor's
-        # session_key (which is an internal UUID without the conv_ prefix).
-        server_url = os.environ.get("RUNNER_SERVER_URL", "")
-        conv_id = _get_conversation_id()
-        if server_url and conv_id:
-            hook_script = str(Path(__file__).with_name("cursor_policy_hook.py"))
-            state.hooks_file = _write_cursor_hooks(cwd, hook_script, server_url, conv_id)
-
-        # Spawn the bridge with the process cwd pointing at the workspace so
-        # Cursor's shell tools execute there, not in the runner daemon's
-        # directory (the SDK spawns the bridge without a cwd=). See
-        # _bridge_spawn_in_cwd.
-        async with _bridge_spawn_in_cwd(cwd):
-            client = await AsyncClient.launch_bridge(workspace=cwd)
-        try:
-            model = await _resolve_model_against_catalog(client, model, self._api_key)
-            local_kwargs: _JsonObject = {
-                "cwd": cwd,
-                "custom_tools": self._make_custom_tools(tools, loop) or None,
-                # Bypass cursor's own TUI approval prompts so native tool calls
-                # reach the executor's event stream and can be gated via the
-                # web-UI elicitation card (see _evaluate_native_tool_policy).
-                # Without this cursor may pause internally for its own approval
-                # before emitting a ToolCallRequest event.
-                "auto_review": True,
-            }
-            # Tell the SDK to read project-level settings (including hooks.json).
-            if state.hooks_file is not None:
-                local_kwargs["setting_sources"] = ["project"]
-            local = LocalAgentOptions(**local_kwargs)
-            agent = await AsyncAgent.create(
-                client=client,
-                model=model,
-                api_key=self._api_key,
-                name=self._agent_name,
-                local=local,
-            )
-        except BaseException:
-            await _safe_close(client)
-            raise
-        state.client = client
-        state.agent = agent
-        state.model = model
+        raise RuntimeError("Cursor SDK requires Linux or macOS sandbox isolation")
 
     async def run_turn(
         self,

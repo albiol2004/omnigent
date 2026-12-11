@@ -13930,3 +13930,21 @@ async def test_agy_model_options_are_available_for_aliases(
     )
     assert result.status == "ok"
     assert result.models == rows
+
+
+async def test_stat_checks_workspace_containment(tmp_path: Path) -> None:
+    """The host evaluates the same containment helper as the runner."""
+    from tests.host.test_git_worktree import _git
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    nested = repo / "nested"
+    nested.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    host = _make_host_process()
+    allowed = host._handle_stat(HostStatFrame("a", str(nested), str(repo)))
+    rejected = host._handle_stat(HostStatFrame("b", str(other), str(repo)))
+    assert allowed.workspace_related is True
+    assert rejected.workspace_related is False

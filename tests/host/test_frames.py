@@ -3446,3 +3446,11 @@ def test_archive_script_frame_round_trip() -> None:
         env={"TOKEN": "secret"},
     )
     assert decode_host_frame(encode_host_frame(frame)) == frame
+
+
+def test_stat_containment_fields_round_trip() -> None:
+    """The host must receive the creator workspace and return its verdict."""
+    request = HostStatFrame(request_id="r", path="/target", creator_workspace="/source")
+    assert decode_host_frame(encode_host_frame(request)) == request
+    result = HostStatResultFrame(request_id="r", status="ok", workspace_related=True)
+    assert decode_host_frame(encode_host_frame(result)) == result

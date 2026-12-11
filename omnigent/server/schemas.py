@@ -572,7 +572,7 @@ class CreateSessionPolicyRequest(BaseModel):
             does not match the expected format for the type.
         """
         if self.type not in ("python", "url"):
-            raise ValueError(f"type must be 'python' or 'url', got '{self.type}'")
+            raise ValueError("type must be 'python' or 'url'")
         if self.type == "url":
             if not self.handler.startswith("https://"):
                 raise ValueError("handler must be an https:// URL for type 'url'")
@@ -681,7 +681,7 @@ class CreateDefaultPolicyRequest(BaseModel):
             does not match the expected format for the type.
         """
         if self.type not in ("python", "url"):
-            raise ValueError(f"type must be 'python' or 'url', got '{self.type}'")
+            raise ValueError("type must be 'python' or 'url'")
         if self.type == "url":
             if not self.handler.startswith("https://"):
                 raise ValueError("handler must be an https:// URL for type 'url'")
@@ -2543,6 +2543,7 @@ class WorktreeSetupReport(BaseModel):
     setup_ran: bool = False
     setup_duration_s: float | None = None
     setup_output_tail: str | None = None
+    setup_output_note: str | None = None
 
 
 class SessionResponse(BaseModel):

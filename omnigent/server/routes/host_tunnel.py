@@ -1078,6 +1078,7 @@ async def _receive_loop(
                         "exists": frame.exists,
                         "type": frame.type,
                         "canonical_path": frame.canonical_path,
+                        "workspace_related": frame.workspace_related,
                         "error": frame.error,
                     }
                 )

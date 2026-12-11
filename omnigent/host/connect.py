@@ -3320,12 +3320,22 @@ class HostProcess:
             entry_type = "file"
         else:
             entry_type = "other"
+        related: bool | None = None
+        if frame.creator_workspace is not None:
+            from omnigent.runner.tool_dispatch import _validate_child_workspace
+
+            try:
+                _validate_child_workspace(frame.path, frame.creator_workspace)
+                related = True
+            except ValueError:
+                related = False
         return HostStatResultFrame(
             request_id=frame.request_id,
             status="ok",
             exists=True,
             type=entry_type,
             canonical_path=canonical,
+            workspace_related=related,
         )
 
     async def _handle_import_local(

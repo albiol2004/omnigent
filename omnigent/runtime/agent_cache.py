@@ -582,6 +582,7 @@ class AgentCache:
         """
         cached = self._specs.get((agent_id, bundle_location))
         if cached is not None:
+            self._check_cached_handlers(cached.spec, expand_env=expand_env)
             return cached.spec
         return self.load(agent_id, bundle_location, expand_env=expand_env).spec
 

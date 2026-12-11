@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import errno
 import io
 import itertools
@@ -5939,6 +5940,8 @@ def test_inject_user_message_pastes_content_then_submits(
         :returns: A fake CompletedProcess with rc=0.
         """
         del kwargs
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -6488,6 +6491,8 @@ def test_inject_user_message_waits_for_claude_prompt_before_typing(
             input-box state; send-keys returns rc=0.
         """
         del kwargs
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             idx = min(capture_calls["n"], len(boot_panes) - 1)
             capture_calls["n"] += 1
@@ -6752,7 +6757,7 @@ def test_inject_user_message_retries_enter_for_a_draft_below_the_prompt_row(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
+    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 24)
 
     assert tui["pane"] == _composer_pane(), "The draft was left unsent in the input box."
     assert tui["enters"] == 2
@@ -6841,13 +6846,13 @@ def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
         )
         with pytest.raises(claude_native_bridge.ClaudeUserPromptPending):
             inject_user_message(
-                bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8
+                bridge_dir, content="Task: ship the paste submit fix and verify\n" * 24
             )
         assert tui["pastes"] == 1
         assert tui["enter_saw_draft"] == []
         assert tui["pane"] == _composer_pane(recovered_draft)
         return
-    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
+    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 24)
 
     assert tui["enter_saw_draft"] == [True], (
         "An Enter was pressed while the composer was not showing the draft: "
@@ -6928,7 +6933,7 @@ def test_inject_user_message_sends_no_extra_enter_after_an_accepted_submit(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 8)
+    inject_user_message(bridge_dir, content="Task: ship the paste submit fix and verify\n" * 24)
 
     assert tui["enters"] == 1, f"Expected one submit Enter, got {tui['enters']}."
 
@@ -13994,8 +13999,7 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     A message taller than the capped input box is submitted once its end shows.
 
     The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
-    read from the visible rows for the paste to be seen, verified and, after a
-    swallowed Enter, resubmitted.
+    read from the visible rows for the paste to be seen and verified.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
     composer = _EditableComposer(
@@ -14010,6 +14014,14 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
         return verified[-1]
 
     monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", record_verification)
+
+    if swallowed_enters:
+        # An overflowing draft gets exactly one Enter, so a swallowed one is reported.
+        with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
+            inject_user_message(bridge_dir, content=content)
+        assert composer.submitted == []
+        assert verified == [False]
+        return
 
     inject_user_message(bridge_dir, content=content)
 
@@ -14043,7 +14055,9 @@ def test_delivery_expands_a_clipped_composer_until_submit_is_verified(
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="120 6 latest\n", stderr=""),
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout="120 6 6 latest\n", stderr=""
+        ),
     )
     sizes: list[str] = []
 
@@ -14062,6 +14076,11 @@ def test_delivery_expands_a_clipped_composer_until_submit_is_verified(
         return verify(*args, **kwargs)
 
     monkeypatch.setattr(claude_native_bridge, "_run_tmux", run_tmux)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_composer_pane_height",
+        lambda *a: 24 if composer._visible_rows is None else 6,
+    )
     monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", verify_at_usable_height)
     bridge_dir = _picker_bridge_dir(tmp_path)
     if slash:
@@ -14096,7 +14115,9 @@ def test_idle_compact_notice_redraw_preserves_delivery_checks(
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="120 40 latest\n", stderr=""),
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout="120 40 40 latest\n", stderr=""
+        ),
     )
     overlay = _IDLE_COMPACT_NOTICE_PANE
     if scenario == "hidden-draft":
@@ -14258,7 +14279,10 @@ def test_composer_recovery_rechecks_the_surface_before_typing(
         "run",
         lambda *args, **kwargs: SimpleNamespace(
             returncode=0,
-            stdout=f"120 {7 if recovery == 'resize' else 40} manual\nmanual\n",
+            stdout=(
+                f"120 {7 if recovery == 'resize' else 40} "
+                f"{7 if recovery == 'resize' else 40} manual\nmanual\n"
+            ),
             stderr="",
         ),
     )
@@ -14279,6 +14303,9 @@ def test_composer_recovery_rechecks_the_surface_before_typing(
             composer._run_tmux(socket_path, *args)
 
     monkeypatch.setattr(claude_native_bridge, "_run_tmux", run_tmux)
+    monkeypatch.setattr(
+        claude_native_bridge, "_composer_pane_height", lambda *a: 24 if resized else 7
+    )
     monkeypatch.setattr(
         claude_native_bridge,
         "_capture_pane",
@@ -15030,6 +15057,8 @@ def test_inject_user_message_restores_an_occupied_input_box_first(
         """
         nonlocal first_capture
         del kwargs
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             if first_capture:
                 first_capture = False
@@ -18572,15 +18601,17 @@ def test_usable_composer_height_restores_size_after_delivery(
     cleanup_fails: bool,
 ) -> None:
     """Success, errors and cancellation release the temporary sizing override."""
-    metadata = f"120 7 {policy}\n" + (f"{policy}\n" if local_override else "")
+    metadata = f"120 7 7 {policy}\n" + (f"{policy}\n" if local_override else "")
     run = Mock(
         side_effect=[
             subprocess.CompletedProcess([], 0, stdout=metadata),
             subprocess.CompletedProcess([], 0),
             OSError("restore failed") if cleanup_fails else subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0),
         ]
     )
     monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 24)
     cancelled = threading.Event()
     with claude_native_bridge.cancellable_injection(cancelled):
         try:
@@ -18618,10 +18649,10 @@ def test_usable_composer_height_restores_size_after_delivery(
 @pytest.mark.parametrize(
     "metadata",
     [
-        subprocess.CompletedProcess([], 0, stdout="120 24 latest\n"),
-        subprocess.CompletedProcess([], 0, stdout="120 40 manual\nmanual\n"),
+        subprocess.CompletedProcess([], 0, stdout="120 24 24 latest\n"),
+        subprocess.CompletedProcess([], 0, stdout="120 40 40 manual\nmanual\n"),
         subprocess.CompletedProcess([], 0, stdout="\n"),
-        subprocess.CompletedProcess([], 1, stdout="120 7 latest\n"),
+        subprocess.CompletedProcess([], 1, stdout="120 7 7 latest\n"),
         subprocess.TimeoutExpired("tmux", timeout=1),
     ],
 )
@@ -18641,7 +18672,7 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 ) -> None:
     run = Mock(
         side_effect=[
-            subprocess.CompletedProcess([], 0, stdout="120 7 latest\n"),
+            subprocess.CompletedProcess([], 0, stdout="120 7 7 latest\n"),
             subprocess.TimeoutExpired("tmux", timeout=1),
             subprocess.CompletedProcess([], 0),
         ]
@@ -19216,3 +19247,874 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
     (tmp_path / "resume_cost_baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert claude_native_bridge.read_resume_cost_baseline(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "top", "visible", "bottom", "owned", "post_transcript"),
+    [
+        (
+            "hidden line\nour distinctive ending",
+            "↑ 1 more",
+            "our distinctive ending",
+            "",
+            True,
+            False,
+        ),
+        (
+            "our distinctive start\nhidden line",
+            "",
+            "our distinctive start",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        (
+            "hidden\nour visible middle\nhidden",
+            "↑ 1 more",
+            "our visible middle",
+            "↓ 1 more",
+            True,
+            False,
+        ),
+        ("hidden\n──────\nour ending", "↑ 1 more", "──────\n  our ending", "", True, False),
+        ("hidden\n你好世界🙂🚀", "↑ 1 more", "你好世界🙂🚀", "", True, False),
+        ("hidden\nwords wrap at space", "↑ 1 more", "words wrap\n  at space", "", True, False),
+        ("hidden\n界🙂", "↑ 1 more", "界🙂", "", True, False),
+        ("hidden\n界\ttext after tab", "↑ 1 more", "界      text after tab", "", True, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "status"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "clipped"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "disappeared"),
+        ("our visible text", "", "❯ our visible text", "", True, "appeared"),
+        ("hello", "", "❯ hello", "", True, False),
+        (
+            "A long opening paragraph that Claude wraps across several rows before the tail "
+            "of the same paragraph ends here for good",
+            "↑ 2 more",
+            "rows before the tail\n  of the same paragraph ends here for good",
+            "",
+            True,
+            False,
+        ),
+        (
+            "intro line\nthe broker freezes, which the update fixes (pushed as fork branch "
+            "live-2026-12-04; the user will update). Keep your cache scout going: Suite should "
+            "still paint cached rows instantly when the broker is slow",
+            "↑ 5 more",
+            "freezes, which the update fixes (pushed as fork branch\n"
+            "  live-2026-12-04; the user will update). Keep your cache scout going: Suite should\n"
+            "  still paint cached rows instantly when the broker is slow",
+            "",
+            True,
+            False,
+        ),
+        (
+            "first paragraph that is long enough to wrap onto more than one row\n\n"
+            "second paragraph that is also long enough to wrap onto more rows\n\n"
+            "third paragraph closes the message with its own wrapped sentence",
+            "↑ 4 more",
+            "is also long enough to wrap onto more rows\n\n  third paragraph closes the message "
+            "with its own wrapped sentence",
+            "",
+            True,
+            False,
+        ),
+        (
+            "A long opening paragraph that Claude wraps across several rows before it ends",
+            "↑ 2 more",
+            "wraps across several rows before it ends but foreign",
+            "",
+            False,
+            False,
+        ),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "foreign our very distinctive and lengthy ending",
+            "",
+            False,
+            False,
+        ),
+        (
+            "our very distinctive and lengthy text",
+            "↑ 1 more",
+            "our very distinctive and lengthy text Human continuation",
+            "",
+            False,
+            False,
+        ),
+        ("our very distinctive and lengthy text", "", "❯ foreign draft", "", True, True),
+        ("our distinctive text", "", "❯ foreign draft", "↓ 1 more", False, False),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            False,
+            "replacement",
+        ),
+        (
+            "hidden\nour very distinctive and lengthy ending",
+            "↑ 1 more",
+            "our very distinctive and lengthy ending",
+            "",
+            True,
+            "stuck",
+        ),
+        ("hidden\nvisible\nlast", "↑ 1 more", "visible", "", False, False),
+        ("hidden\nlongword", "↑ 1 more", "word", "", False, False),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", False, "bullet"),
+        ("hidden\nour visible text", "↑ 1 more", "our visible text", "", True, "literal"),
+        ("our visible text", "↑ 1 more", "foreign", "", False, "transient"),
+        (
+            "our very distinctive and lengthy text",
+            "",
+            "❯ our very distinctive and lengthy text",
+            "",
+            True,
+            True,
+        ),
+    ],
+    ids=[
+        "top",
+        "bottom",
+        "both",
+        "indented-rule",
+        "wide",
+        "wrap-at-space",
+        "wide-short-tail",
+        "wide-tab",
+        "status-footer",
+        "clipped-composer",
+        "overflow-disappeared",
+        "overflow-appeared",
+        "short",
+        "wrapped-paragraph-window",
+        "incident-pane",
+        "wrapped-paragraphs-window",
+        "wrapped-window-foreign-tail",
+        "same-ending",
+        "continuation",
+        "transcript-foreign",
+        "foreign-bottom",
+        "replacement-before-enter",
+        "stuck-overflow",
+        "missing-final-line",
+        "partial-word",
+        "bullet-continuation",
+        "literal-prompt-after-enter",
+        "transient-overflow",
+        "transcript-after-submit",
+    ],
+)
+def test_inject_submits_its_overflowing_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    top: str,
+    visible: str,
+    bottom: str,
+    owned: bool,
+    post_transcript: bool | str,
+) -> None:
+    """Only a complete visible window of our paste may receive Enter."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/example/tmux.sock"), tmux_target="main")
+    pane = {"value": _composer_pane(), "enters": 0, "captures_after_paste": -1}
+    transcript = (
+        (f"─── ↑ 5 more ───────────────────\n  {content}\n─────────────────────────────────\n")
+        if post_transcript is True or post_transcript == "clipped"
+        else ""
+    )
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if pane["captures_after_paste"] >= 0:
+                pane["captures_after_paste"] += 1
+                if post_transcript == "transient" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane("our visible text")
+                if post_transcript == "replacement" and pane["captures_after_paste"] == 2:
+                    pane["value"] = _composer_pane(
+                        "foreign our very distinctive and lengthy ending"
+                    )
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["captures_after_paste"] = 0
+            pane["value"] = (
+                transcript + f"───{f' {top} ' if top else ''}───────────────────\n  {visible}\n"
+                f"───{f' {bottom} ' if bottom else ''}───────────────────\n  ⏵⏵ auto mode on\n"
+            )
+            if post_transcript == "status":
+                pane["value"] += "Session title · Opus\n"
+            elif post_transcript == "clipped":
+                pane["value"] += "❯ ● a human's draft\n"
+            elif post_transcript == "bullet":
+                pane["value"] += "● human continuation\n"
+        if cmd[-1] == "Enter":
+            pane["enters"] += 1
+            if post_transcript == "disappeared":
+                pane["value"] = _composer_pane("our visible text")
+            elif post_transcript == "appeared":
+                pane["value"] = (
+                    "─── ↑ 1 more ───────────────────\n"
+                    "  our visible text\n─────────────────────────────────\n"
+                )
+            elif post_transcript == "literal":
+                pane["value"] = _composer_pane("❯")
+            elif post_transcript != "stuck":
+                pane["value"] = transcript + _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    if post_transcript in {"stuck", "disappeared", "appeared", "literal"}:
+        with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    elif owned:
+        inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 1
+    else:
+        with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+            inject_user_message(bridge_dir, content=content)
+        assert pane["enters"] == 0
+
+
+def _setup_message_readiness_retry(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    tmux = Mock()
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", tmux)
+    monkeypatch.setattr(claude_native_bridge, "_restore_occupied_input", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    monkeypatch.setattr(claude_native_bridge, "has_pending_user_prompt", lambda *a: False)
+    monkeypatch.setattr(
+        claude_native_bridge, "_capture_pane", lambda *a, **k: _composer_pane("hello")
+    )
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    return tmux
+
+
+def test_message_retries_readiness_before_pasting_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt that renders after one timeout receives exactly one paste and Enter."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    claude_native_bridge.inject_user_message(
+        _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+    )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert sum(call.args[-1] == "Enter" for call in tmux.call_args_list) == 1
+
+
+def test_message_does_not_retry_readiness_after_a_paste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout after a paste must not cause another copy to be pasted."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(
+        side_effect=[
+            claude_native_bridge.ClaudePromptTimeout("before paste"),
+            None,
+            claude_native_bridge.ClaudePromptTimeout("after paste"),
+        ]
+    )
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a, **k: "")
+    monkeypatch.setattr(claude_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(_picker_bridge_dir(tmp_path), content="hello")
+
+    assert ready.call_count == 3
+    repaint.assert_called_once()
+    assert sum("paste-buffer" in call.args for call in tmux.call_args_list) == 1
+    assert not any(call.args[-1] == "Enter" for call in tmux.call_args_list)
+
+
+def test_message_readiness_retries_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two readiness timeouts end the delivery without pasting or a retry loop."""
+    tmux = _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=claude_native_bridge.ClaudePromptTimeout("timeout"))
+    repaint = Mock(return_value=1)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", repaint)
+
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        claude_native_bridge.inject_user_message(
+            _picker_bridge_dir(tmp_path), content="hello", timeout_s=3
+        )
+
+    assert ready.call_count == 2
+    assert all(call.kwargs["timeout_s"] == 3 for call in ready.call_args_list)
+    repaint.assert_called_once()
+    tmux.assert_not_called()
+
+
+def test_message_readiness_retry_has_a_30_second_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow-boot retry must not add another 180 seconds before pasting."""
+    _setup_message_readiness_retry(monkeypatch)
+    ready = Mock(side_effect=[claude_native_bridge.ClaudePromptTimeout("timeout"), None])
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_claude_prompt_ready", ready)
+    monkeypatch.setattr(claude_native_bridge, "_request_claude_repaint", Mock())
+
+    inject_user_message(_picker_bridge_dir(tmp_path), content="hello", timeout_s=180)
+
+    assert ready.call_args_list[1].kwargs["timeout_s"] == 30
+    assert ready.call_args_list[1].kwargs["extend_for_slow_boot"] is False
+
+
+@pytest.mark.parametrize("top,bottom", [(True, False), (False, True), (True, True)])
+def test_overflow_without_empty_observation_never_submits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top: bool, bottom: bool
+) -> None:
+    """An occupied pre-paste capture must not authorize overflow retries."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_clear_composer", lambda *a, **k: None)
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    state = {"pane": _composer_pane("human draft"), "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            state["pane"] = (
+                f"───{' ↑ 1 more ' if top else ''}───────────────────\n"
+                f"❯ our visible text\n───{' ↓ 1 more ' if bottom else ''}───────────────────\n"
+            )
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+        inject_user_message(bridge_dir, content="hidden line\nour visible text")
+    assert state["enters"] == 0
+
+
+@pytest.mark.parametrize(
+    ("length", "resize_allowed", "expected_resize", "expected_enters"),
+    [
+        (433, True, True, 1),
+        (500, True, True, 1),
+        (500, False, False, 0),
+        (100, True, False, 1),
+        (900, True, False, 1),
+    ],
+)
+def test_preemptive_resize_prevents_unowned_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    length: int,
+    resize_allowed: bool,
+    expected_resize: bool,
+    expected_enters: int,
+) -> None:
+    """A medium paste must fit before typing, or retain the overflow refusal."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    state = {"height": 24, "enters": 0, "resized": False, "paste_height": 0}
+    content = "x" * length
+    pane = {"value": _composer_pane()}
+    redraw = Mock(wraps=claude_native_bridge._wait_for_composer_redraw)
+    details = Mock(wraps=claude_native_bridge.delivery_diagnostics.record_details)
+    monkeypatch.setattr(claude_native_bridge, "_wait_for_composer_redraw", redraw)
+    monkeypatch.setattr(claude_native_bridge.delivery_diagnostics, "record_details", details)
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd:
+            if "#{pane_height}" in cmd:
+                return SimpleNamespace(returncode=0, stdout=f"{state['height']}\n", stderr="")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"80 {state['height']} {state['height']} "
+                    f"{'latest' if resize_allowed else 'unknown'}\n"
+                ),
+                stderr="",
+            )
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "resize-window" in cmd:
+            if "-x" in cmd:
+                state["height"] = 24
+            else:
+                state["height"] = int(cmd[cmd.index("-y") + 1])
+                state["resized"] = True
+                pane["value"] = "\n" + pane["value"]
+        if "paste-buffer" in cmd:
+            state["paste_height"] = state["height"]
+            if 300 <= length < 800 and state["height"] == 24:
+                pane["value"] = (
+                    "─── ↑ 1 more ───────────────────\n  fragment\n"
+                    "─────────────────────────────────\n"
+                )
+            else:
+                pane["value"] = _composer_pane(
+                    "[Pasted text #1 +2 lines]" if length >= 800 else content
+                )
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+            pane["value"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    if length == 500 and not resize_allowed:
+        with pytest.raises(claude_native_bridge.ClaudePromptTimeout):
+            inject_user_message(bridge_dir, content=content)
+    else:
+        inject_user_message(bridge_dir, content=content)
+    assert state["resized"] is expected_resize
+    assert state["enters"] == expected_enters
+    assert state["height"] == 24
+    assert state["paste_height"] > 24 if expected_resize else state["paste_height"] == 24
+    if length == 433:
+        redraw.assert_called_once()
+        assert any(call.kwargs.get("preemptive_resize") is True for call in details.call_args_list)
+
+
+def test_usable_composer_height_warns_when_metadata_is_malformed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed tmux metadata must not silently disable the clipped-composer retry."""
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, stdout="bad\n")
+    )
+    with claude_native_bridge._usable_composer_height("socket", "pane") as grew:
+        assert not grew
+    assert "pane" in caplog.text
+    assert "metadata" in caplog.text
+
+
+def test_resized_paste_refuses_foreign_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matching prefix must not submit another writer's suffix."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    content = "x" * 433
+    pane = {"value": _composer_pane()}
+    enters: list[list[str]] = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd:
+            return SimpleNamespace(returncode=0, stdout="80 50 50 latest\n", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["value"] = _composer_pane(content + " FOREIGN")
+        if cmd[-1] == "Enter":
+            enters.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(True),
+    )
+    with pytest.raises(
+        claude_native_bridge.ClaudePromptTimeout, match="resized composer holds exactly"
+    ):
+        inject_user_message(bridge_dir, content=content)
+    assert not enters
+
+
+def test_resize_trigger_uses_pasted_bytes_and_line_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Short multiline payloads and escaped slash commands need room."""
+    calls: list[bool] = []
+
+    def resized(*args: object, **kwargs: object) -> contextlib.AbstractContextManager[bool]:
+        calls.append(True)
+        return contextlib.nullcontext(False)
+
+    monkeypatch.setattr(claude_native_bridge, "_usable_composer_height", resized)
+    monkeypatch.setattr(claude_native_bridge, "_paste_and_submit_inner", lambda *a, **k: None)
+    multiline = "\n".join(["x" * 19] * 8)
+    slash = claude_native_bridge._escape_unsupported_slash_command("/help " + "x" * 293)
+    assert len(slash.encode()) >= 300
+    for payload in (multiline, slash):
+        claude_native_bridge._paste_and_submit(
+            tmp_path, "socket", "pane", text=payload, needle="x"
+        )
+    assert len(calls) == 2
+
+
+def test_resize_waits_for_redraw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale overflow frame after resizing must not end the wait early."""
+    clock = _VirtualClock()
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    panes = iter(["─── ↑ 1 more ───\n  old\n────────────────", _composer_pane()])
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a: next(panes))
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 50)
+    claude_native_bridge._wait_for_composer_redraw("socket", "pane", min_height=50)
+    assert clock.monotonic() >= claude_native_bridge._CLAUDE_READY_POLL_INTERVAL_S
+
+
+def test_split_pane_resize_and_restore_retry(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A short split grows its window and retries a failed restore."""
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, stdout="80 50 24 latest\n"),
+            subprocess.CompletedProcess([], 0),
+            OSError("restore failed"),
+            subprocess.CompletedProcess([], 0),
+        ]
+    )
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 34)
+    with claude_native_bridge._usable_composer_height(
+        "socket", "pane", min_height=50, by_pane=True
+    ) as grew:
+        assert not grew
+    assert run.call_args_list[1].args[0][-1] == "60"
+    assert run.call_count == 4
+    assert "pane" in caplog.text
+
+
+def test_medium_retry_refuses_foreign_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A swallowed Enter must not submit text appended before its retry."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    text = "x" * 433
+    monkeypatch.setattr(
+        claude_native_bridge, "_capture_pane", lambda *a: _composer_pane(text + " FOREIGN")
+    )
+    send = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+    assert not claude_native_bridge._verify_submit_accepted(
+        "socket",
+        "pane",
+        needle="x",
+        what="message",
+        submitted_text=text,
+        require_complete_draft=True,
+    )
+    send.assert_not_called()
+
+
+def test_medium_draft_guard_applies_when_pane_already_tall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An already tall pane must still require the complete medium draft."""
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(False),
+    )
+    inner = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_paste_and_submit_inner", inner)
+    claude_native_bridge._paste_and_submit(tmp_path, "socket", "pane", text="x" * 433, needle="x")
+    assert inner.call_args.kwargs["require_complete_draft"] is True
+
+
+def test_medium_draft_uses_encoded_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped BEL must not cause rejection or inflate the resize threshold."""
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(False),
+    )
+    inner = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_paste_and_submit_inner", inner)
+    claude_native_bridge._paste_and_submit(
+        tmp_path, "socket", "pane", text="x" * 432 + "\a", needle="x"
+    )
+    assert inner.call_args.kwargs["text"] == "x" * 432 + "\a"
+    claude_native_bridge._paste_and_submit(
+        tmp_path, "socket", "pane", text="x" * 299 + "\a", needle="x"
+    )
+    assert inner.call_args.kwargs["require_complete_draft"] is False
+
+
+def test_resize_redraw_ignores_empty_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty capture is not evidence that the composer has redrawn."""
+    clock = _VirtualClock()
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    panes = iter(["", _composer_pane()])
+    capture = Mock(side_effect=lambda *a: next(panes))
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 50)
+    claude_native_bridge._wait_for_composer_redraw("socket", "pane", min_height=50)
+    assert capture.call_count == 2
+
+
+def test_capped_resize_reports_unreached_height(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A capped split resize must not claim the pane reached 50 rows."""
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, stdout="80 55 24 latest\n"),
+            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0),
+        ]
+    )
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 29)
+    with claude_native_bridge._usable_composer_height(
+        "socket", "pane", min_height=50, by_pane=True
+    ) as reached:
+        assert reached is False
+
+
+def test_trailing_carriage_return_keeps_original_wire_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trailing CR must coalesce with the delivery's appended LF."""
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(False),
+    )
+    wire = Mock()
+
+    def inner(*args: object, text: str, **kwargs: object) -> None:
+        wire(claude_native_bridge._paste_payload_bytes(text + "\n"))
+
+    monkeypatch.setattr(claude_native_bridge, "_paste_and_submit_inner", inner)
+    claude_native_bridge._paste_and_submit(
+        tmp_path, "socket", "pane", text="x" * 300 + "\r", needle="x"
+    )
+    wire.assert_called_once_with(b"x" * 300 + b"\r")
+
+
+def test_resize_waits_for_changed_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale pre-resize frame must not count as a redraw."""
+    clock = _VirtualClock()
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    old = _composer_pane()
+    panes = iter([old, _composer_pane("redrawn")])
+    capture = Mock(side_effect=lambda *a: next(panes))
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 50)
+    claude_native_bridge._wait_for_composer_redraw(
+        "socket", "pane", min_height=50, before_resize=old
+    )
+    assert capture.call_count == 2
+
+
+def test_default_resize_preserves_sufficient_window_height(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A split pane must not enlarge an already 24-row recovery window."""
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="80 24 12 latest\n"))
+    monkeypatch.setattr("subprocess.run", run)
+    with claude_native_bridge._usable_composer_height("socket", "pane") as grew:
+        assert not grew
+    assert run.call_count == 1
+
+
+def test_complete_submit_polls_past_unframed_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transient unframed repaint must not trigger a duplicate delivery."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    captures = iter(["──────\n❯ pending", _composer_pane()])
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a: next(captures))
+    send = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+    assert claude_native_bridge._verify_submit_accepted(
+        "socket",
+        "pane",
+        needle="pending",
+        what="message",
+        submitted_text="pending",
+        require_complete_draft=True,
+    )
+    send.assert_not_called()
+
+
+def test_resize_wait_rejects_padding_without_redraw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blank tmux padding alone must not count as a composer redraw."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    old = _composer_pane()
+    padded = old.rstrip("\n") + "\n" * (51 - len(old.splitlines()))
+    capture = Mock(side_effect=[padded, _composer_pane("redrawn")])
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture)
+    monkeypatch.setattr(claude_native_bridge, "_composer_pane_height", lambda *a: 50)
+    claude_native_bridge._wait_for_composer_redraw(
+        "socket", "pane", min_height=50, before_resize=old
+    )
+    assert capture.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("pane", "accepted"),
+    [
+        ("──────────────────────────────\n❯ " + "x" * 300 + "\n  FOREIGN", False),
+        # A shell-mode box is read as still holding the draft.
+        (_composer_pane("x" * 300).replace("❯", "!", 1), False),
+    ],
+)
+def test_complete_draft_unframed_or_shell_box_keeps_base_outcome(
+    monkeypatch: pytest.MonkeyPatch, pane: str, accepted: bool
+) -> None:
+    """Incomplete captures preserve the base verification outcome."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", lambda *a: pane)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", Mock())
+    assert (
+        claude_native_bridge._verify_submit_accepted(
+            "socket",
+            "pane",
+            needle="x",
+            what="message",
+            submitted_text="x" * 300,
+            require_complete_draft=True,
+        )
+        is accepted
+    )
+
+
+def test_complete_draft_foreign_replacement_keeps_base_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement without the draft marker retains the base acceptance outcome."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(
+        claude_native_bridge, "_capture_pane", lambda *a: _composer_pane("FOREIGN")
+    )
+    send = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+    assert claude_native_bridge._verify_submit_accepted(
+        "socket",
+        "pane",
+        needle="x",
+        what="message",
+        submitted_text="x" * 300,
+        require_complete_draft=True,
+    )
+    send.assert_not_called()
+
+
+def test_complete_draft_accepts_placeholder_matching_literal_payload() -> None:
+    """A literal placeholder contained in the payload is not foreign."""
+    text = "[Pasted text #1 +2 lines]"
+    assert claude_native_bridge._complete_draft_matches(_composer_pane(text), text)
+
+
+@pytest.mark.parametrize("content", ["123456\n" * 6, "x" * 433])
+def test_resized_submit_accepts_queued_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    """The queued hint after Enter must count as acceptance."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(True),
+    )
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    pane = {"value": _composer_pane()}
+    enters = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["value"] = _composer_pane(content)
+        if cmd[-1] == "Enter":
+            enters.append(cmd)
+            pane["value"] = _composer_pane("Press up to edit queued messages")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    inject_user_message(bridge_dir, content=content)
+    assert len(enters) == 1
+
+
+@pytest.mark.parametrize("content", ["x" * 433 + "\ufeff", "x" * 419 + "[Pasted text"])
+def test_resized_submit_accepts_format_character_and_quoted_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    """Invisible format characters and quoted placeholder prefixes are valid drafts."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(True),
+    )
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    pane = {"value": _composer_pane()}
+    enters = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["value"] = _composer_pane(content.replace("\ufeff", ""))
+        if cmd[-1] == "Enter":
+            enters.append(cmd)
+            pane["value"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    inject_user_message(bridge_dir, content=content)
+    assert len(enters) == 1
+
+
+def test_complete_draft_rejects_foreign_placeholder() -> None:
+    """A collapsed foreign paste cannot establish ownership of a draft."""
+    assert not claude_native_bridge._complete_draft_matches(
+        _composer_pane("[Pasted text #1 +2 lines]"), "x" * 433
+    )
+
+
+@pytest.mark.parametrize("foreign", ["placeholder", "clipped", "suffix"])
+def test_resized_submit_does_not_retry_foreign_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, foreign: str
+) -> None:
+    """A retry must not submit a replacement or altered composer draft."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_usable_composer_height",
+        lambda *a, **k: contextlib.nullcontext(True),
+    )
+    text = "x" * 433
+    replacement = {
+        "placeholder": "[Pasted text #1 +2 lines]",
+        "clipped": text[:100] + " FOREIGN",
+        "suffix": text + " FOREIGN [Pasted text",
+    }[foreign]
+    pane = {"value": _composer_pane()}
+    enters = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=pane["value"], stderr="")
+        if "paste-buffer" in cmd:
+            pane["value"] = _composer_pane(text)
+        if cmd[-1] == "Enter":
+            enters.append(cmd)
+            pane["value"] = (
+                f"──────\n❯ {replacement}" if foreign == "clipped" else _composer_pane(replacement)
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    with pytest.raises(claude_native_bridge.ClaudeMessageNotAccepted):
+        inject_user_message(_picker_bridge_dir(tmp_path), content=text)
+    assert len(enters) == 1

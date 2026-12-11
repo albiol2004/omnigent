@@ -515,3 +515,30 @@ def test_a_held_message_reads_the_input_box_without_typing(
     assert repaints == [tmp_path]
     assert bridge.input_box_reads_clear(tmp_path, repaint=True)
     assert repaints == [tmp_path], "A box that reads clear needs no repaint."
+
+
+def test_complete_draft_accepts_only_new_matching_paste_placeholder() -> None:
+    """A collapsed medium paste must be new, complete, and alone in the composer."""
+    fixtures = Path(__file__).parents[2] / "fixtures" / "claude_native"
+    pane = (fixtures / "80x24-mixed.txt").read_text()
+    payload = (fixtures / "mixed.payload.txt").read_text().removesuffix("\n")
+    assert bridge._complete_draft_matches(pane, payload, before_paste=_READY_PANE)
+    # Trailing line breaks are not pasted, so they do not count in the placeholder.
+    assert bridge._complete_draft_matches(pane, payload + "\n\n", before_paste=_READY_PANE)
+    assert not bridge._complete_draft_matches(
+        pane.replace("+3 lines", "+4 lines"), payload, before_paste=_READY_PANE
+    )
+    assert not bridge._complete_draft_matches(
+        pane, payload, before_paste="[Pasted text #2 +8 lines]\n" + _READY_PANE
+    )
+    assert not bridge._complete_draft_matches(
+        pane.replace("+3 lines]", "+3 lines] extra"), payload, before_paste=_READY_PANE
+    )
+    assert not bridge._complete_draft_matches(
+        pane.replace("+3 lines]", "+3 lines] Press up to edit queued messages"),
+        payload,
+        before_paste=_READY_PANE,
+    )
+    inline = (fixtures / "80x24-long-ascii.txt").read_text()
+    inline_payload = (fixtures / "long-ascii.payload.txt").read_text().removesuffix("\n")
+    assert bridge._complete_draft_matches(inline, inline_payload, before_paste=_READY_PANE)

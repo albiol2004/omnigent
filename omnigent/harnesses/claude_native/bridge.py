@@ -343,6 +343,7 @@ _MAX_CONCURRENT_MCP_REQUESTS = 64
 # ``tmux.json`` after the Claude terminal launches; the harness
 # tails it and shells out to tmux.
 _TMUX_READY_TIMEOUT_S = 30.0
+_PRE_PASTE_RETRY_TIMEOUT_S = 30.0
 # Hard cap on waiting for a slow-booting terminal whose process is still
 # alive.
 _TMUX_READY_SLOW_BOOT_TIMEOUT_S = 180.0
@@ -386,6 +387,8 @@ _MIN_TITLED_RULE_WIDTH = 20
 # Glyphs Claude Code pads a row-filling label with: it keeps a label that is
 # within two columns of the row and fills only the remainder.
 _OVERFLOWED_LABEL_MAX_TRAIL = 2
+# Fewest visible characters a mid-paragraph overflow window needs to count as ours.
+_MIN_WRAPPED_WINDOW_CHARS = 24
 # Footer rows the permission-mode reader falls back to scanning while the
 # input box has not mounted yet and no rule is on screen to anchor on.
 _PROMPT_SCAN_TAIL_LINES = 5
@@ -462,6 +465,10 @@ _UNKNOWN_COMMAND_REJECTION_PREFIX = "Unknown command: "
 # Claude Code collapses large pastes into this placeholder in the
 # input box instead of rendering the text itself.
 _PASTED_PLACEHOLDER_PREFIX = "[Pasted text"
+# Observed in bytes; wide-character behavior is unverified.
+_PASTED_PLACEHOLDER_BYTES = 800
+_COMPOSER_RESIZE_MIN_BYTES = 300
+_COMPOSER_RESIZE_MIN_LINES = 6
 # Hint Claude Code shows in the empty input box while a submitted message is queued.
 _QUEUED_MESSAGE_HINT = "Press up to edit queued messages"
 # How many characters of the draft's first line to use when checking
@@ -5339,12 +5346,26 @@ def inject_user_message(
     # box mounts a few seconds later. Block until the prompt renders so
     # the first message isn't typed into a still-booting TUI and dropped.
     delivery_diagnostics.set_stage("waiting_for_prompt")
-    _wait_for_claude_prompt_ready(
-        info["socket_path"],
-        info["tmux_target"],
-        timeout_s=timeout_s,
-        bridge_dir=bridge_dir,
-    )
+    try:
+        _wait_for_claude_prompt_ready(
+            info["socket_path"],
+            info["tmux_target"],
+            timeout_s=timeout_s,
+            bridge_dir=bridge_dir,
+        )
+    except ClaudeTerminalExited:
+        raise
+    except ClaudePromptTimeout:
+        # This gate precedes all message pastes. Later readiness waits must not retry.
+        _logger.info("claude-native: readiness timeout before paste; retrying attempt 2")
+        _request_claude_repaint(info["socket_path"], info["tmux_target"], bridge_dir)
+        _wait_for_claude_prompt_ready(
+            info["socket_path"],
+            info["tmux_target"],
+            timeout_s=min(timeout_s, _PRE_PASTE_RETRY_TIMEOUT_S),
+            bridge_dir=bridge_dir,
+            extend_for_slow_boot=False,
+        )
     # Escape unsupported slash commands (e.g. ``/help``, ``/exit``) so the
     # Claude Code TUI treats them as user text instead of invoking a state
     # that Omnigent cannot drive. Allowed commands (``/clear``,
@@ -5405,6 +5426,111 @@ def _paste_and_submit(
     text: str,
     needle: str,
 ) -> None:
+    """Make room for a medium-sized paste before modifying the composer."""
+    delivery_diagnostics.start_attempt()
+    payload = _composer_paste_bytes(text).decode("utf-8").replace("\r", "\n")
+    payload_size = len(payload.encode("utf-8"))
+    require_complete_draft = payload_size < _PASTED_PLACEHOLDER_BYTES and (
+        payload_size >= _COMPOSER_RESIZE_MIN_BYTES
+        or len(payload.splitlines()) >= _COMPOSER_RESIZE_MIN_LINES
+    )
+    resized = False
+    before_resize = ""
+    with contextlib.ExitStack() as stack:
+        if require_complete_draft:
+            before_resize = _capture_pane(socket_path, tmux_target)
+            try:
+                resized = stack.enter_context(
+                    _usable_composer_height(socket_path, tmux_target, min_height=50, by_pane=True)
+                )
+            except ClaudeInjectionCancelled:
+                raise
+            except (OSError, RuntimeError):
+                _logger.warning("claude-native: could not resize composer", exc_info=True)
+        delivery_diagnostics.record_details(preemptive_resize=resized)
+        if resized:
+            _wait_for_composer_redraw(
+                socket_path, tmux_target, min_height=50, before_resize=before_resize
+            )
+        _paste_and_submit_inner(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            text=text,
+            needle=needle,
+            require_complete_draft=require_complete_draft,
+        )
+
+
+def _composer_pane_height(socket_path: str, tmux_target: str) -> int:
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{pane_height}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+        return int(result.stdout.strip()) if result.returncode == 0 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def _wait_for_composer_redraw(
+    socket_path: str, tmux_target: str, *, min_height: int, before_resize: str = ""
+) -> None:
+    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+    while True:
+        _check_injection_cancelled()
+        pane_height = _composer_pane_height(socket_path, tmux_target)
+        if pane_height >= min_height:
+            pane = _capture_pane(socket_path, tmux_target)
+            box = _composer_box(pane)
+            old_box = _composer_box(before_resize)
+            lines = pane.splitlines()
+            old_lines = before_resize.splitlines()
+            changed_box = box != old_box or _composer_frame_rule_indices(
+                lines
+            ) != _composer_frame_rule_indices(old_lines)
+            if (
+                box is not None
+                and box.framed
+                and box.rows[0].lstrip().startswith(_CLAUDE_PROMPT_GLYPH)
+                and not _has_live_overflow_border(pane)
+                and (
+                    changed_box
+                    or (
+                        len(lines) == pane_height
+                        and any(line.strip() for line in lines[len(old_lines) :])
+                    )
+                )
+            ):
+                return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+
+
+def _paste_and_submit_inner(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    text: str,
+    needle: str,
+    require_complete_draft: bool = False,
+) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
 
@@ -5429,7 +5555,6 @@ def _paste_and_submit(
         never leaves the input box after repeated submit Enters, or if a
         prompt appears after the submit Enter.
     """
-    delivery_diagnostics.start_attempt()
     delivery_diagnostics.set_stage("checking_pending_prompt")
     if has_pending_user_prompt(bridge_dir):
         raise ClaudeUserPromptPending(
@@ -5437,30 +5562,28 @@ def _paste_and_submit(
             nothing_typed=True,
         )
     delivery_diagnostics.set_stage("encoding")
-    # Trailing line breaks add nothing before the submit Enter, and a third CR
-    # collapses the paste into a placeholder.
-    payload = _paste_payload_bytes(text).rstrip(b"\r")
+    payload = _composer_paste_bytes(text)
     if not payload:
         raise RuntimeError(
             "The message has no text to paste into Claude Code (only line breaks or "
             "control characters). The message was not delivered."
         )
-    if payload.endswith(b"\\"):
-        # Append a CR only when a trailing backslash would consume the submit Enter.
-        payload += b"\r"
     tail_needle = _submit_tail_needle(text) if needle else ""
     delivery_diagnostics.set_stage("pasting")
-    # Clear stale text first, or the paste lands inside the person's draft and
-    # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        payload=payload,
-        needle=needle,
-        tail_needle=tail_needle,
+    empty_before_paste = _empty_live_composer(transcript_before_paste)
+    delivery_diagnostics.record_details(composer_empty_before_paste=empty_before_paste)
+    draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
+        _paste_and_await_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            payload=payload,
+            needle=needle,
+            tail_needle=tail_needle,
+            overflow_text=text if empty_before_paste else None,
+        )
     )
     box = _composer_box(pane)
     # A TUI that submits the paste itself leaves an empty box and a new transcript line.
@@ -5469,6 +5592,7 @@ def _paste_and_submit(
     )
     if (
         not draft_seen
+        and not overflow_seen
         and not submitted_by_paste
         and (box is None or (box.framed and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH))
     ):
@@ -5483,13 +5607,18 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            payload=payload,
-            needle=needle,
-            tail_needle=tail_needle,
+        transcript_before_paste = _capture_pane(socket_path, tmux_target)
+        empty_before_paste = _empty_live_composer(transcript_before_paste)
+        draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
+            _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                payload=payload,
+                needle=needle,
+                tail_needle=tail_needle,
+                overflow_text=text if empty_before_paste else None,
+            )
         )
     delivery_diagnostics.record_draft(
         pane=pane,
@@ -5515,12 +5644,28 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    overflow_delivery = overflow_seen
+    if overflow_delivery:
+        pane = _capture_pane(socket_path, tmux_target)
+        if not (
+            empty_before_paste
+            and draft_seen
+            and _live_overflow_box(pane) is not None
+            and _draft_in_input_box(pane, needle, submitted_text=text)
+        ):
+            raise ClaudePromptTimeout(
+                "Cannot prove ownership of the overflowing composer; message not sent."
+            )
+    if require_complete_draft:
+        pane = _capture_pane(socket_path, tmux_target)
+        if not _complete_draft_matches(pane, text, before_paste=transcript_before_paste):
+            raise ClaudePromptTimeout(
+                "Cannot prove the resized composer holds exactly this message; message not sent."
+            )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
-        # The draft was never observed, so its absence proves nothing —
-        # verification would trivially "pass". Submit blind as before.
         return
     # Verify the submit took: a successful Enter clears the input box.
     # If the draft is still sitting there the Enter was swallowed into
@@ -5539,6 +5684,9 @@ def _paste_and_submit(
             bridge_dir=bridge_dir,
             submit_boundary=submit_boundary,
             submitted_text=text,
+            overflow_delivery=overflow_delivery,
+            require_complete_draft=require_complete_draft,
+            before_paste=transcript_before_paste,
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -5562,7 +5710,8 @@ def _paste_and_await_draft(
     payload: bytes,
     needle: str,
     tail_needle: str = "",
-) -> tuple[bool, str, int, int, float]:
+    overflow_text: str | None = None,
+) -> tuple[bool, str, int, int, float, bool]:
     """
     Paste *payload* into the composer, then poll until its draft shows or the paste budget ends.
 
@@ -5572,7 +5721,9 @@ def _paste_and_await_draft(
     :param payload: Encoded paste bytes, including any backslash-protecting CR.
     :param needle: Draft marker from :func:`_submit_needle`.
     :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`.
-    :returns: ``(draft_seen, last_pane, polls, empty_captures, wait_started)``.
+    :param overflow_text: Full message, passed only when the composer was empty before the
+        paste; an overflowing draft must then match it.
+    :returns: Draft observation, last pane, poll counts, start time and overflow observation.
     :raises RuntimeError: If a ``tmux`` invocation fails.
     """
     # Use a tmux buffer, not ``send-keys`` argv: tmux caps a client→server
@@ -5610,17 +5761,21 @@ def _paste_and_await_draft(
     pane = ""
     polls = 0
     empty_captures = 0
+    overflow_seen = False
     wait_started = time.monotonic()
     deadline = wait_started + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        overflow_seen = overflow_seen or _has_live_overflow_border(pane)
         polls += 1
         empty_captures += not pane.strip()
-        if _draft_in_input_box(pane, needle, tail_needle=tail_needle):
+        if _draft_in_input_box(
+            pane, needle, tail_needle=tail_needle, submitted_text=overflow_text
+        ):
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
-    return draft_seen, pane, polls, empty_captures, wait_started
+    return draft_seen, pane, polls, empty_captures, wait_started, overflow_seen
 
 
 def _verify_submit_accepted(
@@ -5633,6 +5788,10 @@ def _verify_submit_accepted(
     bridge_dir: Path | None = None,
     submit_boundary: SubmitBoundary | None = None,
     submitted_text: str | None = None,
+    overflow_delivery: bool = False,
+    overflow_verification: bool = True,
+    require_complete_draft: bool = False,
+    before_paste: str | None = None,
 ) -> bool:
     """
     Wait for a submitted draft to leave the input box, re-sending Enter.
@@ -5667,6 +5826,7 @@ def _verify_submit_accepted(
     retry_interval = _SUBMIT_RETRY_INTERVAL_S
     warned = False
     retries = 0
+    retry_blocked = False
     polls = 0
     pane = ""
     while time.monotonic() - start < _SUBMIT_VERIFY_TIMEOUT_S:
@@ -5681,7 +5841,9 @@ def _verify_submit_accepted(
             and _fresh_matching_hook_block(bridge_dir, submit_boundary, submitted_text)
         ):
             delivery_diagnostics.record_verification(
-                draft_still_present=_draft_in_input_box(pane, needle, tail_needle=tail_needle),
+                draft_still_present=_draft_in_input_box(
+                    pane, needle, tail_needle=tail_needle, submitted_text=submitted_text
+                ),
                 pane=pane,
                 needle=needle,
                 prompt_glyph=_CLAUDE_PROMPT_GLYPH,
@@ -5698,7 +5860,31 @@ def _verify_submit_accepted(
         # neither that the draft cleared nor that another Enter is safe.
         if not pane.strip():
             continue
-        if not _draft_in_input_box(pane, needle, tail_needle=tail_needle):
+        started_overflowing = (
+            overflow_verification and not overflow_delivery and _has_live_overflow_border(pane)
+        )
+        overflow_delivery = overflow_delivery or started_overflowing
+        if overflow_delivery:
+            overflow_box = _live_overflow_box(pane)
+            box = _composer_box(pane)
+            rows = overflow_box[2] if overflow_box is not None else (box.rows if box else None)
+            if rows is None or (overflow_box is None and (box is None or not box.framed)):
+                continue
+            first = rows[0].lstrip() if rows else ""
+            first = first.removeprefix(_CLAUDE_PROMPT_GLYPH)
+            empty = not (first + "".join(rows[1:])).strip()
+            if started_overflowing and not empty:
+                return False
+            matching = submitted_text is not None and _rows_match_submitted_text(
+                rows, submitted_text, window=overflow_box is not None
+            )
+            if not empty and not matching:
+                return False
+        else:
+            empty = not _draft_in_input_box(
+                pane, needle, tail_needle=tail_needle, submitted_text=submitted_text
+            )
+        if empty:
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
                 pane=pane,
@@ -5720,20 +5906,30 @@ def _verify_submit_accepted(
             warned = True
             _logger.warning(
                 "claude-native: %s not accepted after %.0fs (the draft is "
-                "still in the input box); retrying for up to %.0fs",
+                "still in the input box); %s for up to %.0fs",
                 what,
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
+                "waiting" if overflow_delivery else "retrying",
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        if now - last_enter >= retry_interval:
+        if not overflow_delivery and now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
+            if require_complete_draft:
+                if submitted_text is None or not _complete_draft_matches(
+                    pane, submitted_text, before_paste=before_paste
+                ):
+                    retry_blocked = True
+                if retry_blocked:
+                    continue
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
             delivery_diagnostics.record_details(retries=retries)
             last_enter = now
             retry_interval = min(retry_interval * 2, _SUBMIT_RETRY_MAX_INTERVAL_S)
     delivery_diagnostics.record_verification(
-        draft_still_present=_draft_in_input_box(pane, needle, tail_needle=tail_needle),
+        draft_still_present=_draft_in_input_box(
+            pane, needle, tail_needle=tail_needle, submitted_text=submitted_text
+        ),
         pane=pane,
         needle=needle,
         prompt_glyph=_CLAUDE_PROMPT_GLYPH,
@@ -6883,7 +7079,9 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
 
 @contextlib.contextmanager
-def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool]:
+def _usable_composer_height(
+    socket_path: str, tmux_target: str, *, min_height: int = 24, by_pane: bool = False
+) -> Iterator[bool]:
     """Give a short pane room to render its complete input box during delivery.
 
     Yield whether the pane grew; callers wait for the redraw before typing.
@@ -6902,7 +7100,7 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
                 "-p",
                 "-t",
                 tmux_target,
-                "#{window_width} #{window_height} #{window-size}",
+                "#{window_width} #{window_height} #{pane_height} #{window-size}",
                 ";",
                 "show-options",
                 "-w",
@@ -6917,11 +7115,19 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
         lines = proc.stdout.splitlines()
-        width, height, policy = lines[0].split()
-        needs_resize = proc.returncode == 0 and int(width) > 0 and 0 < int(height) < 24
+        width, height, pane_height_text, policy = lines[0].split()
+        pane_width, pane_height = int(width), int(pane_height_text)
+        window_height = int(height)
     except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        _logger.warning("claude-native: could not read terminal size metadata for %s", tmux_target)
         yield False
         return
+    needs_resize = (
+        proc.returncode == 0
+        and pane_width > 0
+        and 0 < (pane_height if by_pane else window_height) < min_height
+        and (not by_pane or window_height < 60)
+    )
     if not needs_resize or policy not in {"manual", "latest", "largest", "smallest"}:
         yield False
         return
@@ -6932,28 +7138,43 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
         else ("set-option", "-wu", "-t", tmux_target, "window-size")
     )
     try:
-        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-y", "24")
-        yield True
+        _run_tmux(
+            socket_path,
+            "resize-window",
+            "-t",
+            tmux_target,
+            "-y",
+            str(min(60, window_height + min_height - pane_height) if by_pane else min_height),
+        )
+        yield _composer_pane_height(socket_path, tmux_target) >= min_height if by_pane else True
     finally:
         # A cancelled delivery still releases its temporary sizing override.
         token = _INJECTION_CANCEL_EVENT.set(None)
         try:
             # Restore dimensions for detached windows, then let attached clients resize.
-            _run_tmux(
-                socket_path,
-                "resize-window",
-                "-t",
-                tmux_target,
-                "-x",
-                width,
-                "-y",
-                height,
-                ";",
-                *restore_policy,
-                allow_missing_target=True,
-            )
-        except (OSError, RuntimeError):
-            _logger.warning("claude-native: could not restore terminal size", exc_info=True)
+            for attempt in range(2):
+                try:
+                    _run_tmux(
+                        socket_path,
+                        "resize-window",
+                        "-t",
+                        tmux_target,
+                        "-x",
+                        width,
+                        "-y",
+                        height,
+                        ";",
+                        *restore_policy,
+                        allow_missing_target=True,
+                    )
+                    break
+                except (OSError, RuntimeError):
+                    _logger.warning(
+                        "claude-native: could not restore terminal size for %s (attempt %d)",
+                        tmux_target,
+                        attempt + 1,
+                        exc_info=True,
+                    )
         finally:
             _INJECTION_CANCEL_EVENT.reset(token)
 
@@ -7883,6 +8104,18 @@ def _composer_reads_clear(box: _ComposerBox | None) -> bool:
     return box is not None and box.framed and not any(row.strip() for row in box.rows[1:])
 
 
+def _empty_live_composer(pane: str) -> bool:
+    """Require a complete, empty chat composer before modifying its input."""
+    box = _composer_box(pane)
+    return (
+        _claude_prompt_rendered(pane)
+        and box is not None
+        and box.framed
+        and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH
+        and not _has_live_overflow_border(pane)
+    )
+
+
 def _first_non_blank(lines: list[str], start: int, end: int) -> int:
     """Return the index of the first non-blank line in ``lines[start:end]``, else *end*."""
     return next((idx for idx in range(start, end) if lines[idx].strip()), end)
@@ -8248,7 +8481,67 @@ def _submit_tail_needle(content: str) -> str:
     return ""
 
 
-def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> bool:
+def _has_live_overflow_border(pane: str) -> bool:
+    """Check only the last two full-width frame rules for overflow."""
+    rules = [
+        line
+        for line in pane.splitlines()
+        if re.fullmatch(r"─+(?:\s+[↑↓]\s+\d+\s+more\s+─+)?\s*", line)
+    ]
+    return len(rules) >= 2 and ("↑" in rules[-2] or "↓" in rules[-1])
+
+
+def _live_overflow_box(pane: str) -> tuple[str, str, list[str]] | None:
+    """Return the last framed composer when one of its borders shows overflow."""
+    lines = pane.splitlines()
+    rules = [
+        i
+        for i, line in enumerate(lines)
+        if re.fullmatch(r"─+(?:\s+[↑↓]\s+\d+\s+more\s+─+)?\s*", line)
+    ]
+    if len(rules) < 2:
+        return None
+    top, bottom = rules[-2:]
+    if "↑" not in lines[top] and "↓" not in lines[bottom]:
+        return None
+    footer = [line.strip() for line in lines[bottom + 1 :] if line.strip()]
+    if any(
+        line.startswith(("❯", "●"))
+        or not (
+            line.startswith(
+                (
+                    "⏵",
+                    "▸",
+                    "⏸",
+                    "✻",
+                    "✽",
+                    "✢",
+                    "✱",
+                    "⎿",
+                    "○",
+                    "◯",
+                    "↑/↓",
+                    "? for shortcuts",
+                    "auto-update",
+                )
+            )
+            or (" │ " in line and "git:" in line)
+            or re.fullmatch(r".+ · (?:Opus|Sonnet|Haiku)(?:\s.*)?", line)
+        )
+        for line in footer
+    ):
+        return None
+    rows = lines[top + 1 : bottom]
+    if not rows or any(
+        row and not row.startswith("  ") and not row.startswith("❯") for row in rows
+    ):
+        return None
+    return lines[top], lines[bottom], rows
+
+
+def _draft_in_input_box(
+    pane: str, needle: str, *, tail_needle: str = "", submitted_text: str | None = None
+) -> bool:
     """
     Return whether the pasted draft is visible in Claude's input box.
 
@@ -8278,6 +8571,17 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
         well: a draft taller than the box scrolls its first line out of view.
     :returns: ``True`` when the draft is still sitting in the input box.
     """
+    overflow = _live_overflow_box(pane)
+    if submitted_text is not None and _has_live_overflow_border(pane):
+        if overflow is None:
+            return False
+        return _rows_match_submitted_text(
+            overflow[2],
+            submitted_text,
+            window=True,
+            hidden_above="↑" in overflow[0],
+            hidden_below="↓" in overflow[1],
+        )
     rows = _composer_rows(pane)
     first_row = rows[0].strip() if rows else ""
     if rows and _CLAUDE_PROMPT_GLYPH in rows[0]:
@@ -8300,6 +8604,79 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
         target and target in tail
         for target in (_comparable_draft_text(needle), _comparable_draft_text(tail_needle))
     )
+
+
+def _complete_draft_matches(pane: str, text: str, *, before_paste: str | None = None) -> bool:
+    """Require a complete normal-mode composer containing the pasted payload."""
+    box = _composer_box(pane)
+    payload = _composer_paste_bytes(text).decode("utf-8").replace("\r", "\n")
+    payload = "".join(ch for ch in payload if unicodedata.category(ch) != "Cf")
+    rows = (
+        ["".join(ch for ch in row if unicodedata.category(ch) != "Cf") for row in box.rows]
+        if box
+        else []
+    )
+    valid_box = (
+        box is not None
+        and box.framed
+        and box.rows[0].lstrip().startswith(_CLAUDE_PROMPT_GLYPH)
+        and _occupying_surface(pane) is None
+        and not _has_live_overflow_border(pane)
+    )
+    if not valid_box:
+        return False
+    draft = "\n".join(rows).strip().removeprefix(_CLAUDE_PROMPT_GLYPH).strip()
+    placeholder = re.fullmatch(r"\[Pasted text #(\d+) \+(\d+) lines\]", draft)
+    if placeholder and before_paste is not None and _empty_live_composer(before_paste):
+        old_numbers = re.findall(r"\[Pasted text #(\d+) \+\d+ lines\]", before_paste)
+        if (
+            int(placeholder.group(2)) == payload.count("\n")
+            and placeholder.group(1) not in old_numbers
+        ):
+            return True
+    return not any(
+        re.fullmatch(
+            r"\[Pasted text #\d+ \+\d+ lines\]",
+            row.strip().removeprefix(_CLAUDE_PROMPT_GLYPH).strip(),
+        )
+        and row.strip().removeprefix(_CLAUDE_PROMPT_GLYPH).strip() not in payload
+        for row in rows
+    ) and _rows_match_submitted_text(rows, payload, window=False)
+
+
+def _rows_match_submitted_text(
+    rows: list[str],
+    text: str,
+    *,
+    window: bool,
+    hidden_above: bool = True,
+    hidden_below: bool = True,
+) -> bool:
+    """Match composer rows against the submitted text, allowing soft wraps."""
+    rows = [row[2:] if row.startswith("  ") else row for row in rows]
+    if rows and rows[0].startswith(_CLAUDE_PROMPT_GLYPH):
+        rows[0] = rows[0][1:].removeprefix(" ")
+    parts = [" ".join(row.split()) for row in rows if row.strip()]
+    if not parts:
+        return False
+    pattern = r"\s*".join(re.escape(part).replace(r"\ ", r"\s+") for part in parts)
+    lines = text.splitlines()
+    if not window:
+        return re.fullmatch(pattern, " ".join(text.split())) is not None
+    for start in range(len(lines)):
+        if not hidden_above and start != 0:
+            continue
+        for end in range(start + 1, len(lines) + 1):
+            if not hidden_below and end != len(lines):
+                continue
+            if re.fullmatch(pattern, " ".join(" ".join(lines[start:end]).split())):
+                return True
+    # A long paragraph is one logical line that wraps, so a window may start or stop
+    # mid-paragraph; the cut is allowed only at an edge the composer reports as hidden.
+    if sum(len(part) for part in parts) < _MIN_WRAPPED_WINDOW_CHARS:
+        return False
+    anchored = ("" if hidden_above else r"\A") + pattern + ("" if hidden_below else r"\Z")
+    return re.search(anchored, " ".join(text.split())) is not None
 
 
 def _comparable_draft_text(text: str) -> str:
@@ -8785,6 +9162,15 @@ def _unnamed_dialog_hint(pane: str) -> str | None:
         bottom = len(lines) - 1
     region = "\n".join(lines[top : bottom + 1])
     return next((hint for hint in _CONFIRM_DIALOG_HINTS if hint in region), None)
+
+
+def _composer_paste_bytes(text: str) -> bytes:
+    """Return the exact bytes a composer paste of *text* carries; empty if nothing is left."""
+    # Trailing line breaks add nothing before the submit Enter, and a third CR
+    # collapses the paste into a placeholder.
+    payload = _paste_payload_bytes(text).rstrip(b"\r")
+    # Append a CR only when a trailing backslash would consume the submit Enter.
+    return payload + b"\r" if payload.endswith(b"\\") else payload
 
 
 def _paste_payload_bytes(text: str) -> bytes:

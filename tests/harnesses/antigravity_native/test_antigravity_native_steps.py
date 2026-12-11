@@ -113,6 +113,17 @@ class TestUserInputCommitted:
         # A user turn carries no response_id (not an assistant response).
         assert "response_id" not in ev.data
 
+    def test_user_input_hides_fork_history(self) -> None:
+        """Mirroring a fork must not duplicate the prior transcript."""
+        step = {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "userInput": {
+                "userResponse": "<omnigent_fork_history>prior</omnigent_fork_history>\n\nhello"
+            },
+        }
+        events = map_step_to_events(step, conversation_id=_CID)
+        assert events[0].data["item_data"]["content"] == [{"type": "input_text", "text": "hello"}]
+
     def test_user_input_no_delta(self) -> None:
         """USER_INPUT commits a message but emits no streaming delta events."""
         step = _load("user_input")

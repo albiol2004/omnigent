@@ -73,6 +73,11 @@ from omnigent.harnesses.antigravity_native.rpc import (
     cancel_cascade_steps,
     resolve_language_server_port,
 )
+from omnigent.harnesses.cursor_native.bridge import (
+    clear_fork_preamble,
+    read_fork_preamble,
+    wrap_fork_preamble,
+)
 from omnigent.inner.executor import (
     EnqueuedContent,
     Executor,
@@ -286,6 +291,9 @@ class AntigravityNativeExecutor(Executor):
                 return "Antigravity native bridge state is missing"
             if not _session_is_active(state.session_id, self._request_session_id):
                 return "Antigravity native session is no longer active"
+            preamble = read_fork_preamble(self._bridge_dir)
+            if preamble:
+                text = wrap_fork_preamble(preamble, text)
             try:
                 await asyncio.to_thread(
                     inject_user_message_via_tui,
@@ -297,6 +305,8 @@ class AntigravityNativeExecutor(Executor):
                 # started a turn. Surface it so the UI can prompt a restart
                 # rather than reporting a fake success the mirror never fills.
                 return f"Could not deliver the turn to the agy TUI: {exc}"
+            if preamble:
+                clear_fork_preamble(self._bridge_dir)
             _logger.info(
                 "antigravity native delivered turn via TUI injection (session=%s)",
                 state.session_id,

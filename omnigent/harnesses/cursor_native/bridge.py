@@ -232,6 +232,18 @@ FORK_HISTORY_OPEN_TAG = "<omnigent_fork_history>"
 FORK_HISTORY_CLOSE_TAG = "</omnigent_fork_history>"
 
 
+_FORK_HISTORY_RE = re.compile(
+    rf"{re.escape(FORK_HISTORY_OPEN_TAG)}.*?{re.escape(FORK_HISTORY_CLOSE_TAG)}"
+    rf"|{re.escape(FORK_HISTORY_OPEN_TAG)}.*",
+    re.DOTALL,
+)
+
+
+def strip_fork_preamble(text: str) -> str:
+    """Remove a fork history block from mirrored user text."""
+    return _FORK_HISTORY_RE.sub("", text)
+
+
 def write_fork_preamble(bridge_dir: Path, preamble: str) -> None:
     """Persist a fork's prior-conversation preamble for the executor to consume.
 

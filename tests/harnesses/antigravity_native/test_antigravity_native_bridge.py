@@ -894,19 +894,26 @@ def test_inject_user_message_via_tui_happy_path(
     assert submit == ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"]
 
 
+@pytest.mark.parametrize(
+    "pane",
+    [
+        "Choose your color scheme\ntokyo night\n↑/↓ Navigate · enter Confirm",
+        "Terms of Service & Data Use\n↑/↓ Navigate · enter Toggle",
+    ],
+)
 def test_inject_user_message_rejects_onboarding_wizard_without_pasting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pane: str
 ) -> None:
     """The first-run wizard must not receive the user's message."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
     monkeypatch.setattr(_mod, "_session_alive", lambda *_args: True)
-    monkeypatch.setattr(
-        _mod, "_capture_pane", lambda *_args: "tokyo night\n[Next] ↑/↓ Navigate · enter Confirm"
-    )
+    monkeypatch.setattr(_mod, "_capture_pane", lambda *_args: pane)
     pasted: list[bool] = []
     monkeypatch.setattr(_mod, "_paste_and_submit", lambda *_args, **_kwargs: pasted.append(True))
-    with pytest.raises(RuntimeError, match="agy is showing its first-run setup"):
+    with pytest.raises(
+        RuntimeError, match=r"agy is showing its first-run setup.*UNCHECK data sharing"
+    ):
         inject_user_message_via_tui(bridge_dir, content="hello", timeout_s=1)
     assert not pasted
 

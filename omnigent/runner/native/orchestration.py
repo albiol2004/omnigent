@@ -7707,6 +7707,26 @@ async def _auto_create_antigravity_terminal(
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
 
+    from omnigent.harnesses.cursor_native.bridge import write_fork_preamble
+    from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+
+    if isinstance(labels, dict) and labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1" and not resume:
+        try:
+            from omnigent.harnesses.claude_native.main import (
+                _fetch_all_session_items_for_claude_resume,
+            )
+
+            fork_items = await _fetch_all_session_items_for_claude_resume(
+                server_client, session_id
+            )
+            write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
+        except Exception:
+            _logger.warning(
+                "antigravity-native: could not build fork history preamble (session=%s).",
+                session_id,
+                exc_info=True,
+            )
+
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
     # ``seed_isolated_agy_home``, in the isolated dir agy reads under

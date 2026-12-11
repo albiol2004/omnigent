@@ -65,9 +65,8 @@ import httpx
 from omnigent import native_tmux_kill
 from omnigent.harnesses.cursor_native import status as cursor_native_status
 from omnigent.harnesses.cursor_native.bridge import (
-    FORK_HISTORY_CLOSE_TAG,
-    FORK_HISTORY_OPEN_TAG,
     read_tmux_info,
+    strip_fork_preamble,
 )
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native._native_post_delivery import post_may_have_been_delivered
@@ -146,26 +145,6 @@ _USER_QUERY_RE = re.compile(r"<user_query>(.*?)</user_query>", re.DOTALL)
 # from native_attachments) for web-UI attachments before pasting into the TUI;
 # cursor stores them inside the user_query, so strip them from the mirrored bubble.
 _ATTACHMENT_MARKER_RE = re.compile(ATTACHMENT_MARKER_STRIP_PATTERN)
-# On a fork into cursor, the executor prepends the prior conversation to the
-# first user message, fenced in <omnigent_fork_history>…</omnigent_fork_history>
-# (cursor_native_bridge.wrap_fork_preamble). cursor stores it inside the
-# user_query; strip the whole block so the mirrored bubble shows only the user's
-# real text — the copied history already lives in the Omnigent timeline, so
-# echoing it here would duplicate it.
-#
-# The match is non-greedy so it stops at the FIRST close tag: that is always the
-# real one, because wrap_fork_preamble defangs any literal sentinels inside the
-# replayed transcript (so the block holds exactly one real open/close pair), and
-# stopping at the first close preserves a tag in the user's own message that
-# sits after it. The trailing alternative strips an UNTERMINATED open block (a
-# truncated paste with no close tag) to end-of-text, so it degrades gracefully
-# instead of mirroring the whole raw block.
-_FORK_HISTORY_RE = re.compile(
-    rf"{re.escape(FORK_HISTORY_OPEN_TAG)}.*?{re.escape(FORK_HISTORY_CLOSE_TAG)}"
-    rf"|{re.escape(FORK_HISTORY_OPEN_TAG)}.*",
-    re.DOTALL,
-)
-
 # When an in-pane ``/summarize`` finishes, cursor-agent collapses the prior
 # history into a single user blob whose plain-string ``content`` starts with
 # this marker (verified against ``~/.cursor/chats/.../store.db``). Real user
@@ -757,7 +736,7 @@ def _unwrap_user_query(text: str) -> str | None:
     match = _USER_QUERY_RE.search(text)
     if match is None:
         return None
-    inner = _FORK_HISTORY_RE.sub("", _strip_control_chars(match.group(1)))
+    inner = strip_fork_preamble(_strip_control_chars(match.group(1)))
     inner = _ATTACHMENT_MARKER_RE.sub("", inner)
     return inner.strip() or None
 

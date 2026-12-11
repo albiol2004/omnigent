@@ -54,6 +54,8 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict
 from urllib.parse import unquote, urlparse
 
+from omnigent.harnesses.cursor_native.bridge import strip_fork_preamble
+
 _logger = logging.getLogger(__name__)
 
 # Omnigent ``agent`` label stamped on mirrored assistant/function-call items so
@@ -1205,7 +1207,7 @@ def map_step_to_events(
     # (#1155). The reader dedups USER_INPUT by its per-turn ``executionId``, so
     # this emits exactly once per turn.
     if step_type == _TYPE_USER_INPUT:
-        text = _user_input_text(step.get("userInput"))
+        text = strip_fork_preamble(_user_input_text(step.get("userInput"))).strip()
         if not text:
             return []
         return [_user_message_event(text=text)]

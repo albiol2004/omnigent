@@ -649,7 +649,7 @@ def test_init_requires_bridge_dir_env_when_unset(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_run_turn_valid_effort_is_accepted(
     tmp_path: Path, injected: dict[str, object], effort: str
 ) -> None:
@@ -685,7 +685,7 @@ def test_run_turn_valid_effort_is_accepted(
     assert isinstance(events[0], TurnComplete)
 
 
-@pytest.mark.parametrize("bad_effort", ["xhigh", "max", "none", "minimal"])
+@pytest.mark.parametrize("bad_effort", ["none", "minimal"])
 def test_run_turn_unsupported_effort_surfaces_error(
     tmp_path: Path, injected: dict[str, object], bad_effort: str
 ) -> None:
@@ -756,3 +756,23 @@ def test_content_to_text_handles_string_blocks_none_and_other(tmp_path: Path) ->
     assert _content_to_text(None, tmp_path) == ""
     # Defensive fallback for an unexpected shape: encoded, not crashed.
     assert _content_to_text(123, tmp_path) == "123"
+
+
+def test_fork_preamble_survives_failure_and_clears_after_delivery(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    """A failed injection must not discard the fork history before retry."""
+    from omnigent.harnesses.cursor_native.bridge import read_fork_preamble, write_fork_preamble
+
+    _seed_state(tmp_path)
+    write_fork_preamble(tmp_path, "Prior conversation")
+    injected["raise"] = RuntimeError("setup")
+    executor = _executor(tmp_path)
+    assert isinstance(asyncio.run(_run(executor, "hello"))[0], ExecutorError)
+    assert read_fork_preamble(tmp_path) == "Prior conversation"
+    injected["raise"] = None
+    assert isinstance(asyncio.run(_run(executor, "hello"))[0], TurnComplete)
+    content = _injected(injected)[-1]["content"]
+    assert "Prior conversation" in content
+    assert content.endswith("hello")
+    assert read_fork_preamble(tmp_path) is None

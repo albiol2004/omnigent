@@ -1733,9 +1733,12 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        if "↑/↓ Navigate" in pane and "enter Confirm" in pane and "tokyo night" in pane.lower():
+        if "↑/↓ Navigate" in pane and (
+            "Choose your color scheme" in pane or "Terms of Service & Data Use" in pane
+        ):
             raise RuntimeError(
-                "agy is showing its first-run setup; run `agy` once on the host and finish setup"
+                "agy is showing its first-run setup; run `agy` once on the host, finish setup, "
+                "and UNCHECK data sharing (checked by default)"
             )
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return

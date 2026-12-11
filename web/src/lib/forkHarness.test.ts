@@ -119,6 +119,11 @@ describe("forkTargetCarriesHistory", () => {
     // still be offered, or the fork picker silently drops it.
     ["pi-native"],
     ["native-pi"],
+    // Antigravity replays the prior transcript as a preamble.
+    ["antigravity-native"],
+    ["native-antigravity"],
+    ["agy-native"],
+    ["native-agy"],
     // qwen-native rebuilds qwen's on-disk recording from the copied items.
     ["qwen-native"],
     ["native-qwen"],
@@ -138,9 +143,9 @@ describe("forkTargetCarriesHistory", () => {
   );
 
   it.each(["agy", "antigravity-native", "native-antigravity", "agy-native", "native-agy"])(
-    "does not promise SDK to %s fork history when native Antigravity has no carry path",
+    "carries %s fork history as a preamble",
     (target) => {
-      expect(forkTargetCarriesHistory(target)).toBe(false);
+      expect(forkTargetCarriesHistory(target)).toBe(true);
     },
   );
 

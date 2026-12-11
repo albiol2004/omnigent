@@ -95,6 +95,10 @@ const NATIVE_REBUILD_HARNESSES: ReadonlySet<string> = new Set([
 const PREAMBLE_FORK_HARNESSES: ReadonlySet<string> = new Set([
   "cursor-native",
   "native-cursor",
+  "antigravity-native",
+  "native-antigravity",
+  "agy-native",
+  "native-agy",
   // devin's session store is read-only to Omnigent, so a fork replays its prior
   // turns as text on the clone's first message rather than seeding a resumable
   // local transcript. Mirrors Python `ForkHistory.PREAMBLE` for devin-native.
@@ -111,7 +115,7 @@ const PREAMBLE_FORK_HARNESSES: ReadonlySet<string> = new Set([
  * replays the transcript as context). Conservatively false for an
  * unclassifiable harness (the catalog can report harness=null when the bundle
  * failed to load) and for native harnesses with no carry path
- * (kiro/kimi/goose/antigravity-native).
+ * (kiro/kimi/goose).
  *
  * @param targetHarness - The harness the fork would bind.
  */

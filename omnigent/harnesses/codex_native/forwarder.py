@@ -3684,15 +3684,14 @@ async def _subscribe_until_ready(
                 if _LIST_TURNS_UNSUPPORTED_FRAGMENT in str(resume_error):
                     refused_turn_lists += 1
                     if refused_turn_lists < _SUBSCRIBE_ERROR_MAX_ATTEMPTS:
-                        if history_unavailable:
-                            await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
-                        else:
+                        if not history_unavailable:
                             history_unavailable = True
                             _logger.warning(
                                 "Codex cannot list turns for thread %s; subscribing without "
                                 "history. Items before this subscription cannot be replayed.",
                                 thread_id,
                             )
+                        await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
                         continue
                 give_up_error = resume_error
                 break

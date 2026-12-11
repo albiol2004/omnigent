@@ -153,10 +153,17 @@ def acquire(path: Path, *, token: str | None = None) -> WriterFence:
 
 
 def _write_rollback_marker(fence: WriterFence) -> None:
-    from omnigent.update_check import _read_build_info, _read_installed_wheel_info
+    from omnigent.update_check import (
+        _read_build_info,
+        _read_installed_wheel_info,
+        _read_package_checkout_sha,
+    )
 
-    build_info = _read_build_info()
-    sha = build_info[1] if build_info else ""
+    # Editable checkouts: _build_info is stale, so the package's own repo HEAD wins.
+    sha = _read_package_checkout_sha()
+    if not sha:
+        build_info = _read_build_info()
+        sha = build_info[1] if build_info else ""
     if not sha:
         install_info = _read_installed_wheel_info()
         sha = install_info.commit_sha if install_info and install_info.commit_sha else "unknown"

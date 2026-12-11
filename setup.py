@@ -354,15 +354,30 @@ def _git_sha() -> str:
     SHA as "no commit info available" and silently falls back to
     timestamp-only nag logic.
 
+    Git runs in setup.py's own directory, and the SHA is recorded only when
+    that directory is the repo toplevel (not an enclosing unrelated repo).
+
     :returns: 40-character full hex SHA, or ``""`` on any failure.
     """
+    source_dir = Path(__file__).resolve().parent
     try:
+        toplevel = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=source_dir,
+        ).stdout.strip()
+        if not toplevel or Path(toplevel).resolve() != source_dir:
+            return ""
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
             timeout=5,
+            cwd=source_dir,
         )
     except (subprocess.SubprocessError, OSError):
         return ""

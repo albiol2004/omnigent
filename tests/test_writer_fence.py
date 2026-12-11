@@ -114,6 +114,7 @@ def test_server_writes_atomic_rollback_marker(paths, monkeypatch):
     from omnigent import update_check
 
     db, locks = paths
+    monkeypatch.setattr(update_check, "_read_package_checkout_sha", lambda: None)
     monkeypatch.setattr(update_check, "_read_build_info", lambda: (1.0, "abc123"))
     monkeypatch.setattr(writer_fence, "_holders", [])
     fence = writer_fence.hold_for_process(f"sqlite:///{db}", write_marker=True)
@@ -307,3 +308,65 @@ def test_resume_finds_legacy_text_uuid(paths, monkeypatch):
         )
     monkeypatch.setattr(chat, "_omnigent_persistent_dir", lambda: db.parent)
     assert resume_dispatch._read_wrapper_label_local(conv_id=conversation_id) == "legacy"
+
+
+def _git_repo(path):
+    path.mkdir(parents=True)
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", path.name], check=True)
+    return subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _write_marker_text(paths, monkeypatch):
+    db, locks = paths
+    monkeypatch.setattr(writer_fence, "_holders", [])
+    fence = writer_fence.hold_for_process(f"sqlite:///{db}", write_marker=True)
+    assert fence is not None
+    stat = db.stat()
+    text = (locks / f"omg-{stat.st_dev}-{stat.st_ino}.rs-rollback").read_text()
+    fence.close()
+    return text
+
+
+def test_rollback_marker_uses_package_repo_not_cwd_repo(paths, monkeypatch, tmp_path):
+    # Catches a marker recording the HEAD of whatever repo the process cwd is in.
+    from omnigent import update_check
+
+    cwd_head = _git_repo(tmp_path / "other")
+    package_head = _git_repo(tmp_path / "checkout")
+    package_dir = tmp_path / "checkout" / "omnigent"
+    package_dir.mkdir()
+    monkeypatch.chdir(tmp_path / "other")
+    real = update_check._read_package_checkout_sha
+    monkeypatch.setattr(update_check, "_read_package_checkout_sha", lambda: real(package_dir))
+    monkeypatch.setattr(update_check, "_read_build_info", lambda: (1.0, "stale"))
+
+    text = _write_marker_text(paths, monkeypatch)
+
+    assert text == f"rs-rollback-2 {package_head}\n"
+    assert cwd_head != package_head
+
+
+def test_rollback_marker_unknown_without_any_source(paths, monkeypatch):
+    # Catches an empty or cwd-derived sha when no build info exists.
+    from omnigent import update_check
+
+    monkeypatch.setattr(update_check, "_read_package_checkout_sha", lambda: None)
+    monkeypatch.setattr(update_check, "_read_build_info", lambda: None)
+    monkeypatch.setattr(update_check, "_read_installed_wheel_info", lambda: None)
+
+    assert _write_marker_text(paths, monkeypatch) == "rs-rollback-2 unknown\n"
+
+
+def test_package_checkout_sha_ignores_enclosing_repo(tmp_path):
+    # Catches a non-checkout package dir (e.g. site-packages) inside an unrelated repo.
+    from omnigent import update_check
+
+    _git_repo(tmp_path / "enclosing")
+    package_dir = tmp_path / "enclosing" / "venv" / "omnigent"
+    package_dir.mkdir(parents=True)
+
+    assert update_check._read_package_checkout_sha(package_dir) is None

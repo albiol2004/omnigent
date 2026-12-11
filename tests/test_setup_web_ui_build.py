@@ -216,3 +216,19 @@ def test_real_node_floor_matches_pinned_pnpm() -> None:
         else:
             assert pnpm_result.returncode == 0, output
             assert "11.15.1" in pnpm_result.stdout
+
+
+def test_git_sha_ignores_cwd_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Catches a build run from another repo recording that repo's HEAD.
+    module = _load_setup_module()
+    other = tmp_path / "other"
+    other.mkdir()
+    git = ["git", "-C", str(other), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    other_head = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    monkeypatch.chdir(other)
+
+    assert module._git_sha() != other_head

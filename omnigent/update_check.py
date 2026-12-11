@@ -869,6 +869,34 @@ def _get_head_sha(repo_root: Path) -> str | None:
         return None
 
 
+def _read_package_checkout_sha(package_dir: Path | None = None) -> str | None:
+    """Return HEAD of the git checkout that contains the omnigent package.
+
+    Never consults the process cwd: git runs with ``-C <package_dir>`` and the
+    result is used only when that directory's repo toplevel is the package's
+    parent (an editable checkout), so an unrelated enclosing repo is ignored.
+
+    :param package_dir: The ``omnigent`` package directory; defaults to the imported one.
+    :returns: Full SHA, or ``None`` when the package is not at a checkout root.
+    """
+    if package_dir is None:
+        package_dir = Path(__file__).resolve().parent
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(package_dir), "rev-parse", "--show-toplevel"],
+            timeout=_GIT_TIMEOUT_SECONDS,
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    toplevel = result.stdout.strip()
+    if not toplevel or Path(toplevel).resolve() != package_dir.resolve().parent:
+        return None
+    return _get_head_sha(package_dir.resolve().parent)
+
+
 def _local_rev_list_count(repo_root: Path) -> int | None:
     """Count commits HEAD is behind origin/main (or master), locally only.
 

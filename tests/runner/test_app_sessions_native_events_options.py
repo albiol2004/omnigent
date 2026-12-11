@@ -4781,3 +4781,41 @@ async def test_agy_model_event_reports_invalid_name(monkeypatch: pytest.MonkeyPa
     assert response.status_code == 503
     assert response.json()["error"] == "antigravity_native_model_failed"
     assert "valid choices" in response.json()["detail"]
+
+
+async def test_agy_model_event_applies_effort_after_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.harnesses.antigravity_native import bridge
+
+    sent: list[str] = []
+
+    def inject_model(_path: Path, **kwargs: Any) -> None:
+        sent.append(f"/model {kwargs['model']}")
+
+    def inject_effort(_path: Path, **kwargs: Any) -> None:
+        sent.append(f"/effort {kwargs['effort']}")
+
+    monkeypatch.setattr(bridge, "inject_model_command", inject_model)
+    monkeypatch.setattr(bridge, "inject_effort_command", inject_effort)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        session_id = "57c7c1acc5eeec3978c5e62043da51a4"
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201
+        url = f"/v1/sessions/{session_id}/events"
+        invalid = await client.post(
+            url, json={"type": "model_change", "model": "gemini-4-carbon", "effort": 42}
+        )
+        assert invalid.status_code == 400
+        assert invalid.json() == {
+            "error": "invalid_input",
+            "detail": "Body 'effort' must be a string or null",
+        }
+        assert sent == []
+        response = await client.post(
+            url, json={"type": "model_change", "model": "gemini-4-carbon", "effort": "low"}
+        )
+    assert response.status_code == 204
+    assert sent == ["/model gemini-4-carbon", "/effort low"]

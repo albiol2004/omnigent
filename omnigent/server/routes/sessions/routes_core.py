@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 
+from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_WRAPPER_VALUE
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
@@ -5642,10 +5643,19 @@ def register_core_routes(
                 )
         if live_model_change:
             if not combined_model_forward:
+                model_event: dict[str, object] = {
+                    "type": "model_change",
+                    "model": updated.model_override,
+                    **negotiation,
+                }
+                if updated.labels.get(
+                    _CLAUDE_NATIVE_WRAPPER_LABEL_KEY
+                ) == ANTIGRAVITY_NATIVE_WRAPPER_VALUE and (effort is not None or clear_effort):
+                    model_event["effort"] = updated.reasoning_effort
                 _model_forward = await _forward_session_change_to_runner(
                     session_id,
                     runner_router,
-                    {"type": "model_change", "model": updated.model_override, **negotiation},
+                    model_event,
                     timeout_s=settings_forward_timeout,
                 )
             # Append a durable [System: model changed to X] note for sessions

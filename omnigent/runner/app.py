@@ -9392,7 +9392,16 @@ def create_runner_app(
                         return JSONResponse({"codex_settings_applied": True})
                     return response
                 if harness == "antigravity-native":
-                    return await _handle_antigravity_native_model_change(conversation_id, model)
+                    effort = body.get("effort")
+                    if "effort" in body:
+                        if (invalid := _invalid_effort_response(effort)) is not None:
+                            return invalid
+                    response = await _handle_antigravity_native_model_change(
+                        conversation_id, model
+                    )
+                    if not 200 <= response.status_code < 300 or "effort" not in body:
+                        return response
+                    return await _handle_antigravity_native_effort_change(conversation_id, effort)
                 if harness == "cursor-native":
                     return await _handle_cursor_native_model_change(
                         conversation_id,

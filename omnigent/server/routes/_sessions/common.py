@@ -86,6 +86,10 @@ _COMPACT_TYPE: str = "compact"
 _CLEAR_TYPE: str = "clear"
 
 
+# Rotates a claude-native session to another cswap account with a clean transcript.
+_ROTATE_CLAUDE_ACCOUNT_TYPE: str = "rotate_claude_account"
+
+
 _SLASH_COMMAND_TYPE: str = "slash_command"
 
 
@@ -594,6 +598,7 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _MCP_ELICITATION_TYPE,
     _COMPACT_TYPE,
     _CLEAR_TYPE,
+    _ROTATE_CLAUDE_ACCOUNT_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
     # The web posts this when the user closes its /btw side chat.
@@ -1207,6 +1212,7 @@ __all__ = [
     "_CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE",
     "_CODEX_NATIVE_WRAPPER_LABEL_VALUE",
     "_COMPACT_TYPE",
+    "_ROTATE_CLAUDE_ACCOUNT_TYPE",
     "_CURSOR_FORK_HISTORY_HARNESSES",
     "_CURSOR_NATIVE_HARNESS",
     "_CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S",

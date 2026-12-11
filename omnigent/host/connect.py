@@ -712,6 +712,14 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        # Omnigent-managed per-session cswap account pinning and rotation
+        # settings (non-secret policy knobs and backup root path).
+        "CSWAP_DATA_DIR",
+        "OMNIGENT_CLAUDE_CSWAP_ROTATION",
+        "OMNIGENT_CLAUDE_CSWAP_THRESHOLD_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_WEEKLY_THRESHOLD_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_HYSTERESIS_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_POLL_INTERVAL_S",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
         # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",

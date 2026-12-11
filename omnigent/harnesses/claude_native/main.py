@@ -3279,20 +3279,25 @@ def _find_claude_transcript(
     return matches[0]
 
 
-def _claude_projects_dir() -> Path:
+def _claude_projects_dir(config_dir: Path | None = None) -> Path:
     """
     Return the directory Claude Code keeps its project transcripts in.
 
     Mirrors Claude's own resolution: ``$CLAUDE_CONFIG_DIR/projects`` when set,
     otherwise ``~/.claude/projects``.
 
+    :param config_dir: Optional explicit Claude config dir override (e.g. a
+        per-session cswap profile). When ``None`` falls back to
+        ``$CLAUDE_CONFIG_DIR`` / ``~/.claude``.
     :returns: The projects directory (not guaranteed to exist).
     """
+    if config_dir is not None:
+        return config_dir.expanduser() / "projects"
     configured = os.environ.get("CLAUDE_CONFIG_DIR")
     return Path(configured).expanduser() / "projects" if configured else _CLAUDE_PROJECTS_DIR
 
 
-def _claude_project_dir_for_cwd(cwd: Path) -> Path:
+def _claude_project_dir_for_cwd(cwd: Path, *, config_dir: Path | None = None) -> Path:
     """
     Return Claude's project transcript directory for *cwd*.
 
@@ -3301,9 +3306,10 @@ def _claude_project_dir_for_cwd(cwd: Path) -> Path:
     The observed sanitizer replaces non-alphanumeric path characters with ``-``.
 
     :param cwd: Absolute cwd, e.g. ``Path("/home/me/repo")``.
+    :param config_dir: Optional explicit Claude config dir override.
     :returns: Claude project transcript directory.
     """
-    return _claude_projects_dir() / _sanitize_claude_project_name(str(cwd))
+    return _claude_projects_dir(config_dir) / _sanitize_claude_project_name(str(cwd))
 
 
 def _sanitize_claude_project_name(path: str) -> str:
@@ -6153,6 +6159,7 @@ async def _ensure_local_claude_resume_transcript(
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
     reference_boundary: str | None = None,
+    claude_config_dir: Path | None = None,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6209,7 +6216,7 @@ async def _ensure_local_claude_resume_transcript(
             "Could not clear the previous cold-resume cost for %r", session_id, exc_info=True
         )
     current = workspace
-    target_dir = _claude_project_dir_for_cwd(current)
+    target_dir = _claude_project_dir_for_cwd(current, config_dir=claude_config_dir)
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:

@@ -9493,6 +9493,25 @@ def create_runner_app(
         if codex_goal_response is not None:
             return codex_goal_response
 
+        if body_type == "rotate_claude_account":
+            if _session_harness_name(conversation_id) != "claude-native":
+                return Response(status_code=204)
+            from omnigent.runner.native.orchestration import request_claude_cswap_rotation
+
+            raw_slot = body.get("slot") if isinstance(body, dict) else None
+            target_slot = (
+                raw_slot
+                if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot > 0
+                else None
+            )
+            force = bool(body.get("force", False)) if isinstance(body, dict) else False
+            status_code, payload = await request_claude_cswap_rotation(
+                conversation_id,
+                target_slot=target_slot,
+                force=force,
+            )
+            return JSONResponse(status_code=status_code, content=payload)
+
         if body_type == "compact":
             if _session_harness_name(conversation_id) == "claude-native":
                 return await _handle_claude_native_compact(conversation_id)

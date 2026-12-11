@@ -2419,6 +2419,12 @@ class SessionResourceRegistry:
                 return False
 
         reader = getattr(instance, "program_status", None)
+        configured_claude_dir = (getattr(instance, "env", None) or {}).get("CLAUDE_CONFIG_DIR")
+        status_config_dir = (
+            Path(configured_claude_dir).expanduser()
+            if isinstance(configured_claude_dir, str) and configured_claude_dir.strip()
+            else None
+        )
         fallback = SessionStatusPoller(
             on_status=on_status,
             on_replay=on_replay,
@@ -2426,6 +2432,7 @@ class SessionResourceRegistry:
                 (lambda: reader.child_pid) if reader is not None else instance.pane_pid_sync
             ),
             session_id_getter=_session_id_getter,
+            config_dir=status_config_dir,
             omnigent_session_id=session_id,
             on_background=on_background,
             background_agents_after_turn=_background_agents_after_turn,

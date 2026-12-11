@@ -156,6 +156,7 @@ from omnigent.server.routes._sessions.common import (
     _CLEAR_TYPE,
     _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     _COMPACT_TYPE,
+    _ROTATE_CLAUDE_ACCOUNT_TYPE,
     _EXTERNAL_ACP_SUBAGENT_START_TYPE,
     _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
@@ -509,6 +510,33 @@ class _SessionEventBodyLimitRoute(APIRoute):
             return message
 
         await super().handle(scope, receive_bounded, send)
+
+
+def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
+    """Map a runner's non-204 ``rotate_claude_account`` response to an ack.
+
+    :param runner_result: Runner forward result with ``status_code``/``body``.
+    :returns: Acknowledgement dict carrying ``status``, ``slot``, ``email``.
+    :raises OmnigentError: When the runner rejected or failed the rotation.
+    """
+    payload: object = None
+    with contextlib.suppress(ValueError):
+        payload = json.loads(runner_result.body or "null")
+    body = payload if isinstance(payload, dict) else {}
+    if runner_result.status_code == 200:
+        ack: dict[str, object] = {"queued": body.get("status") == "queued"}
+        for key in ("status", "slot", "email", "note"):
+            if key in body:
+                ack[key] = body[key]
+        return ack
+    detail = body.get("detail")
+    suffix = f": {detail}" if isinstance(detail, str) and detail else ""
+    if runner_result.status_code == 409:
+        raise OmnigentError(f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT)
+    raise OmnigentError(
+        f"Claude account rotation failed: runner returned {runner_result.status_code}{suffix}",
+        code=ErrorCode.INTERNAL_ERROR,
+    )
 
 
 def _compact_runner_ack(runner_result: Any) -> dict[str, bool | str]:
@@ -1853,6 +1881,7 @@ def register_events_routes(
             _MCP_ELICITATION_TYPE,
             _COMPACT_TYPE,
             _CLEAR_TYPE,
+            _ROTATE_CLAUDE_ACCOUNT_TYPE,
             _SLASH_COMMAND_TYPE,
             _STOP_SESSION_TYPE,
             _RETRY_SESSION_TYPE,
@@ -2732,6 +2761,51 @@ def register_events_routes(
                 _mcp_elicit_payload,
             )
             return {"queued": False, "elicitation_id": elicit_id}
+        if body.type == _ROTATE_CLAUDE_ACCOUNT_TYPE:
+            raw_data = body.data if isinstance(body.data, dict) else {}
+            raw_slot = raw_data.get("slot")
+            slot_arg: int | None = None
+            if raw_slot is not None:
+                if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot <= 0:
+                    raise OmnigentError(
+                        "slot must be a positive integer.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                slot_arg = raw_slot
+            force_arg = bool(raw_data.get("force", False))
+            forward_payload: dict[str, object] = {
+                "type": _ROTATE_CLAUDE_ACCOUNT_TYPE,
+                "force": force_arg,
+            }
+            if slot_arg is not None:
+                forward_payload["slot"] = slot_arg
+            runner_result = await _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                forward_payload,
+                timeout_s=50.0,
+            )
+            if runner_result is not None and runner_result.status_code != 204:
+                return _rotate_claude_account_runner_ack(runner_result)
+            if runner_result is None and _is_native_terminal_session(conv):
+                conv, woke_client = await _wake_bound_runner_for_control(conv)
+                if woke_client is not None:
+                    runner_result = await _forward_session_change_to_runner(
+                        session_id,
+                        runner_router,
+                        forward_payload,
+                        timeout_s=50.0,
+                    )
+                    if runner_result is not None and runner_result.status_code != 204:
+                        return _rotate_claude_account_runner_ack(runner_result)
+                raise OmnigentError(
+                    "Can't rotate Claude account while this session's runner is offline.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            raise OmnigentError(
+                "Claude account rotation is only supported for claude-native sessions.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         if body.type == _COMPACT_TYPE:
             # Unified control dispatch (designs/CLAUDE_NATIVE.md
             # "Control events dispatch on the runner"): forward /compact

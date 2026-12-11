@@ -1,0 +1,762 @@
+"""Per-session Claude Code account pinning and rotation via ``cswap``.
+
+When ``OMNIGENT_CLAUDE_CSWAP_ROTATION`` is enabled, Omnigent replaces global
+out-of-band ``cswap auto`` credential mutation with per-session isolated
+``CLAUDE_CONFIG_DIR`` profiles:
+
+- Each ``claude-native`` launch picks the best healthy ``cswap`` slot and pins
+  the tmux pane to that slot's isolated config directory (the default profile
+  for ``cswap``'s active slot so refresh tokens are never duplicated, and
+  ``cswap``'s ``SessionManager.setup_session(..., share_history=False)`` profile
+  for every other slot so ``projects/`` transcripts stay isolated per account).
+- When the pinned slot nears its usage limit (or on explicit manual rotation),
+  the runner waits for an idle turn boundary (no active turn, no background
+  subagents), mints a fresh ``external_session_id`` UUID, synthesizes a clean
+  verbatim transcript without ``thinking`` blocks or signatures into the target
+  slot's ``CLAUDE_CONFIG_DIR``, and relaunches Claude Code seamlessly inside the
+  same Omnigent conversation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+_logger = logging.getLogger(__name__)
+
+# Session labels mirrored onto the Omnigent conversation so UI clients
+# (suite-native, web UI) can display which Claude account owns a session.
+CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str = "omnigent.claude_account_slot"
+CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
+CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
+CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
+
+# Environment variables configuring Omnigent-managed cswap rotation.
+CSWAP_ROTATION_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_ROTATION"
+CSWAP_THRESHOLD_PCT_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_THRESHOLD_PCT"
+CSWAP_WEEKLY_THRESHOLD_PCT_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_WEEKLY_THRESHOLD_PCT"
+CSWAP_HYSTERESIS_PCT_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_HYSTERESIS_PCT"
+CSWAP_POLL_INTERVAL_S_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_POLL_INTERVAL_S"
+
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_UNUSABLE_STATUS_TOKENS = (
+    "re-login",
+    "relogin",
+    "expired",
+    "revoked",
+    "invalid",
+    "signed out",
+    "logged out",
+)
+_EXHAUSTED_STATUS_TOKENS = (
+    "rate_limit",
+    "rate-limit",
+    "rate limit",
+    "exhausted",
+    "quota",
+    "429",
+)
+
+# Output sentinel separating any human-readable cswap warnings on stdout from
+# the structured JSON result returned by the setup_session helper subprocess.
+_SETUP_RESULT_PREFIX = "__OMNIGENT_CSWAP_SESSION__:"
+
+_SETUP_SESSION_SCRIPT = """
+import json, sys
+from claude_swap.session import SessionManager
+from claude_swap.switcher import ClaudeAccountSwitcher
+
+slot_id = sys.argv[1]
+switcher = ClaudeAccountSwitcher()
+mgr = SessionManager(switcher)
+session_dir, account_num, email = mgr.setup_session(
+    slot_id, share=True, share_history=False
+)
+print(
+    sys.argv[2]
+    + json.dumps(
+        {
+            "session_dir": str(session_dir),
+            "account_num": str(account_num),
+            "email": str(email),
+        },
+        separators=(",", ":"),
+    ),
+    flush=True,
+)
+""".strip()
+
+
+@dataclass(frozen=True)
+class CswapRotationConfig:
+    """Resolved settings for Omnigent-managed Claude account rotation.
+
+    :param enabled: Whether per-session cswap pinning and rotation is active.
+    :param threshold_5h_pct: 5-hour utilization percentage triggering rotation.
+    :param threshold_7d_pct: 7-day utilization percentage triggering rotation.
+    :param hysteresis_pct: Minimum headroom advantage required when rotating
+        between two accounts that are both near/above threshold.
+    :param poll_interval_s: Seconds between periodic ``cswap list --json`` polls.
+    """
+
+    enabled: bool = False
+    threshold_5h_pct: float = 90.0
+    threshold_7d_pct: float = 95.0
+    hysteresis_pct: float = 10.0
+    poll_interval_s: float = 60.0
+
+
+@dataclass(frozen=True)
+class CswapAccountSlot:
+    """One Claude account slot reported by ``cswap list --json``.
+
+    :param number: 1-based cswap slot number, e.g. ``1``.
+    :param email: Account email or label, e.g. ``"alice@example.com"``.
+    :param organization_uuid: Anthropic organization UUID when known.
+    :param active: Whether this slot is currently cswap's default active login.
+    :param plan: Subscription tier string when known, e.g. ``"max"``.
+    :param usage_status: cswap usage status string, e.g. ``"ok"``.
+    :param five_hour_pct: 5-hour window utilization percentage (0..100).
+    :param seven_day_pct: 7-day window utilization percentage (0..100).
+    :param is_api_key: Whether this slot stores a Console API key (unsupported
+        by ``cswap run`` session profiles).
+    """
+
+    number: int
+    email: str
+    organization_uuid: str | None = None
+    active: bool = False
+    plan: str | None = None
+    usage_status: str | None = None
+    five_hour_pct: float | None = None
+    seven_day_pct: float | None = None
+    is_api_key: bool = False
+
+    def is_usable(self) -> bool:
+        """Return whether this slot can run an isolated Claude Code session.
+
+        :returns: ``True`` when the slot holds a usable OAuth login.
+        """
+        if self.is_api_key:
+            return False
+        status = (self.usage_status or "").strip().lower()
+        return not any(token in status for token in _UNUSABLE_STATUS_TOKENS)
+
+    def is_exhausted_status(self) -> bool:
+        """Return whether ``usage_status`` indicates active rate-limiting.
+
+        :returns: ``True`` when cswap marks this slot rate-limited/exhausted.
+        """
+        status = (self.usage_status or "").strip().lower()
+        return any(token in status for token in _EXHAUSTED_STATUS_TOKENS)
+
+    def effective_utilization_pct(self) -> float:
+        """Return the highest known window utilization percentage.
+
+        :returns: Percentage in ``[0.0, 100.0+]``, defaulting to ``0.0`` when
+            no window reading is present yet.
+        """
+        values = [v for v in (self.five_hour_pct, self.seven_day_pct) if v is not None]
+        if self.is_exhausted_status():
+            values.append(100.0)
+        return max(values) if values else 0.0
+
+    def needs_rotation(
+        self,
+        *,
+        threshold_5h_pct: float = 90.0,
+        threshold_7d_pct: float = 95.0,
+    ) -> bool:
+        """Return whether this slot has crossed the rotation threshold.
+
+        :param threshold_5h_pct: 5-hour utilization threshold.
+        :param threshold_7d_pct: 7-day utilization threshold.
+        :returns: ``True`` when rotation away from this slot is warranted.
+        """
+        if not self.is_usable() or self.is_exhausted_status():
+            return True
+        if self.five_hour_pct is not None and self.five_hour_pct >= threshold_5h_pct:
+            return True
+        if self.seven_day_pct is not None and self.seven_day_pct >= threshold_7d_pct:
+            return True
+        return False
+
+
+@dataclass(frozen=True)
+class CswapInventory:
+    """Snapshot parsed from ``cswap list --json``.
+
+    :param active_account_number: Currently active default slot number, if any.
+    :param accounts: All reported account slots in slot order.
+    """
+
+    active_account_number: int | None
+    accounts: tuple[CswapAccountSlot, ...]
+
+    def slot_by_number(self, number: int) -> CswapAccountSlot | None:
+        """Look up a slot by its 1-based cswap slot number.
+
+        :param number: Slot number, e.g. ``2``.
+        :returns: Matching :class:`CswapAccountSlot`, or ``None``.
+        """
+        for account in self.accounts:
+            if account.number == number:
+                return account
+        return None
+
+
+@dataclass(frozen=True)
+class PreparedCswapProfile:
+    """Isolated ``CLAUDE_CONFIG_DIR`` prepared for a specific cswap slot.
+
+    :param slot: Account slot bound to this config directory.
+    :param config_dir: Resolved directory to pass as ``CLAUDE_CONFIG_DIR``.
+    :param is_default_profile: ``True`` when using the default Claude config
+        directory for cswap's currently active login (avoiding refresh-token
+        duplication).
+    """
+
+    slot: CswapAccountSlot
+    config_dir: Path
+    is_default_profile: bool
+
+
+class CswapError(RuntimeError):
+    """Raised when cswap inventory or session profile preparation fails."""
+
+
+def _parse_float_env(
+    env: Mapping[str, str],
+    name: str,
+    default: float,
+    *,
+    minimum: float,
+    maximum: float,
+) -> float:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        _logger.warning("Ignoring invalid %s=%r; using default %s", name, raw, default)
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def cswap_rotation_config(env: Mapping[str, str] | None = None) -> CswapRotationConfig:
+    """Read Omnigent's cswap rotation configuration from *env*.
+
+    :param env: Environment mapping to inspect (defaults to ``os.environ``).
+    :returns: Parsed :class:`CswapRotationConfig`.
+    """
+    source = os.environ if env is None else env
+    raw_enabled = (source.get(CSWAP_ROTATION_ENV_VAR) or "").strip().lower()
+    enabled = raw_enabled in _TRUTHY_VALUES
+    return CswapRotationConfig(
+        enabled=enabled,
+        threshold_5h_pct=_parse_float_env(
+            source, CSWAP_THRESHOLD_PCT_ENV_VAR, 90.0, minimum=1.0, maximum=100.0
+        ),
+        threshold_7d_pct=_parse_float_env(
+            source, CSWAP_WEEKLY_THRESHOLD_PCT_ENV_VAR, 95.0, minimum=1.0, maximum=100.0
+        ),
+        hysteresis_pct=_parse_float_env(
+            source, CSWAP_HYSTERESIS_PCT_ENV_VAR, 10.0, minimum=0.0, maximum=100.0
+        ),
+        poll_interval_s=_parse_float_env(
+            source, CSWAP_POLL_INTERVAL_S_ENV_VAR, 60.0, minimum=5.0, maximum=3600.0
+        ),
+    )
+
+
+def cswap_rotation_enabled(
+    env: Mapping[str, str] | None = None,
+    *,
+    cswap_bin: str | None = None,
+) -> bool:
+    """Return whether cswap rotation is enabled and the ``cswap`` CLI exists.
+
+    :param env: Optional environment mapping (defaults to ``os.environ``).
+    :param cswap_bin: Explicit path to ``cswap`` executable (tests).
+    :returns: ``True`` when enabled and ``cswap`` is available.
+    """
+    if not cswap_rotation_config(env).enabled:
+        return False
+    return resolve_cswap_binary(cswap_bin) is not None
+
+
+def resolve_cswap_binary(cswap_bin: str | None = None) -> str | None:
+    """Locate the ``cswap`` executable on ``PATH``.
+
+    :param cswap_bin: Explicit binary path override.
+    :returns: Absolute path to ``cswap``, or ``None`` if unavailable.
+    """
+    if cswap_bin:
+        return cswap_bin if Path(cswap_bin).is_file() else None
+    return shutil.which("cswap")
+
+
+def resolve_default_claude_config_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Return the default Claude Code config directory for the active login.
+
+    :param env: Environment mapping (defaults to ``os.environ``).
+    :returns: Resolved ``CLAUDE_CONFIG_DIR`` or ``~/.claude``.
+    """
+    source = os.environ if env is None else env
+    configured = source.get("CLAUDE_CONFIG_DIR")
+    if configured and configured.strip():
+        return Path(configured).expanduser()
+    return Path.home() / ".claude"
+
+
+def _extract_window_pct(window: object) -> float | None:
+    if not isinstance(window, dict):
+        return None
+    for key in ("pct", "utilization"):
+        raw = window.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+    return None
+
+
+def parse_cswap_list_json(raw_json: str) -> CswapInventory:
+    """Parse stdout of ``cswap list --json`` into a :class:`CswapInventory`.
+
+    :param raw_json: JSON string emitted by ``cswap list --json``.
+    :returns: Parsed :class:`CswapInventory`.
+    :raises CswapError: If the payload is not valid cswap JSON.
+    """
+    try:
+        payload = json.loads(raw_json)
+    except ValueError as exc:
+        raise CswapError(f"Invalid JSON from cswap list: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise CswapError("cswap list returned a non-object JSON payload")
+    if "error" in payload and not payload.get("accounts"):
+        err = payload.get("error")
+        detail = err.get("message") if isinstance(err, dict) else str(err)
+        raise CswapError(f"cswap list reported error: {detail}")
+
+    active_raw = payload.get("activeAccountNumber")
+    active_num: int | None = None
+    if isinstance(active_raw, int) and not isinstance(active_raw, bool):
+        active_num = active_raw
+    elif isinstance(active_raw, str) and active_raw.isdigit():
+        active_num = int(active_raw)
+
+    raw_accounts = payload.get("accounts")
+    if not isinstance(raw_accounts, list):
+        raw_accounts = []
+
+    slots: list[CswapAccountSlot] = []
+    for entry in raw_accounts:
+        if not isinstance(entry, dict):
+            continue
+        raw_num = entry.get("number")
+        if isinstance(raw_num, int) and not isinstance(raw_num, bool):
+            num = raw_num
+        elif isinstance(raw_num, str) and raw_num.isdigit():
+            num = int(raw_num)
+        else:
+            continue
+        email = entry.get("email")
+        if not isinstance(email, str) or not email.strip():
+            email = f"account-{num}"
+        org_uuid = entry.get("organizationUuid")
+        if not isinstance(org_uuid, str) or not org_uuid.strip():
+            org_uuid = None
+        plan = entry.get("plan")
+        if not isinstance(plan, str) or not plan.strip():
+            plan = None
+        usage_status = entry.get("usageStatus")
+        if not isinstance(usage_status, str) or not usage_status.strip():
+            usage_status = None
+        usage = entry.get("usage") if isinstance(entry.get("usage"), dict) else {}
+        five_hour_pct = _extract_window_pct(usage.get("fiveHour"))
+        seven_day_pct = _extract_window_pct(usage.get("sevenDay"))
+        active = bool(entry.get("active")) or (active_num is not None and num == active_num)
+        account_type = str(entry.get("accountType") or "").strip().lower()
+        is_api_key = (
+            account_type == "api_key"
+            or (plan is not None and plan.strip().lower() == "api_key")
+            or email.startswith("api-key-")
+        )
+        slots.append(
+            CswapAccountSlot(
+                number=num,
+                email=email.strip(),
+                organization_uuid=org_uuid,
+                active=active,
+                plan=plan,
+                usage_status=usage_status,
+                five_hour_pct=five_hour_pct,
+                seven_day_pct=seven_day_pct,
+                is_api_key=is_api_key,
+            )
+        )
+    slots.sort(key=lambda slot: slot.number)
+    if active_num is None:
+        for slot in slots:
+            if slot.active:
+                active_num = slot.number
+                break
+    return CswapInventory(active_account_number=active_num, accounts=tuple(slots))
+
+
+def load_cswap_inventory(
+    *,
+    timeout_s: float = 10.0,
+    cswap_bin: str | None = None,
+) -> CswapInventory | None:
+    """Query ``cswap list --json`` and return the current account inventory.
+
+    :param timeout_s: Subprocess timeout in seconds.
+    :param cswap_bin: Optional explicit path to the ``cswap`` executable.
+    :returns: :class:`CswapInventory`, or ``None`` if ``cswap`` is unavailable
+        or returns an error.
+    """
+    binary = resolve_cswap_binary(cswap_bin)
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [binary, "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _logger.warning("cswap list --json failed: %s", exc)
+        return None
+    if proc.returncode != 0:
+        _logger.warning(
+            "cswap list --json exited with code %s: %s",
+            proc.returncode,
+            (proc.stderr or proc.stdout or "").strip()[:300],
+        )
+        return None
+    try:
+        return parse_cswap_list_json(proc.stdout)
+    except CswapError as exc:
+        _logger.warning("Could not parse cswap list --json: %s", exc)
+        return None
+
+
+async def load_cswap_inventory_async(
+    *,
+    timeout_s: float = 10.0,
+    cswap_bin: str | None = None,
+) -> CswapInventory | None:
+    """Async wrapper around :func:`load_cswap_inventory`.
+
+    :param timeout_s: Subprocess timeout in seconds.
+    :param cswap_bin: Optional explicit path to the ``cswap`` executable.
+    :returns: :class:`CswapInventory`, or ``None`` on failure.
+    """
+    return await asyncio.to_thread(
+        load_cswap_inventory,
+        timeout_s=timeout_s,
+        cswap_bin=cswap_bin,
+    )
+
+
+def select_launch_slot(
+    inventory: CswapInventory,
+    *,
+    explicit_slot: int | None = None,
+    preferred_slot: int | None = None,
+    exclude_slot: int | None = None,
+    threshold_5h_pct: float = 90.0,
+    threshold_7d_pct: float = 95.0,
+    hysteresis_pct: float = 10.0,
+    force_rotate: bool = False,
+) -> CswapAccountSlot | None:
+    """Choose the best Claude account slot for launching or rotating a session.
+
+    - If *explicit_slot* is requested (manual user rotation), returns that slot
+      when it is usable, else ``None``.
+    - If *preferred_slot* is already pinned to this session and *force_rotate*
+      is ``False``, keeps *preferred_slot* as long as it is usable and below
+      the rotation threshold (preserving session affinity).
+    - Otherwise selects the usable candidate (excluding *exclude_slot*) with
+      the lowest effective utilization. When automatically rotating away from
+      *preferred_slot*, requires the target to either be below threshold or
+      have at least *hysteresis_pct* more headroom so sessions never ping-pong
+      between two exhausted accounts.
+
+    :param inventory: Current cswap inventory.
+    :param explicit_slot: Explicit slot number chosen by the user.
+    :param preferred_slot: Currently pinned slot number for the session.
+    :param exclude_slot: Slot number to exclude from candidate selection.
+    :param threshold_5h_pct: 5-hour utilization threshold.
+    :param threshold_7d_pct: 7-day utilization threshold.
+    :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
+    :param force_rotate: When ``True``, bypasses affinity and hysteresis.
+    :returns: Selected :class:`CswapAccountSlot`, or ``None`` when no usable
+        target slot exists.
+    """
+    if explicit_slot is not None:
+        target = inventory.slot_by_number(explicit_slot)
+        if target is not None and target.is_usable():
+            return target
+        return None
+
+    current = inventory.slot_by_number(preferred_slot) if preferred_slot is not None else None
+    if (
+        current is not None
+        and not force_rotate
+        and exclude_slot != current.number
+        and current.is_usable()
+        and not current.needs_rotation(
+            threshold_5h_pct=threshold_5h_pct,
+            threshold_7d_pct=threshold_7d_pct,
+        )
+    ):
+        return current
+
+    candidates = [
+        slot
+        for slot in inventory.accounts
+        if slot.is_usable() and (exclude_slot is None or slot.number != exclude_slot)
+    ]
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda slot: (
+            slot.needs_rotation(
+                threshold_5h_pct=threshold_5h_pct,
+                threshold_7d_pct=threshold_7d_pct,
+            ),
+            slot.effective_utilization_pct(),
+            slot.seven_day_pct if slot.seven_day_pct is not None else 0.0,
+            not slot.active,
+            slot.number,
+        )
+    )
+    best = candidates[0]
+
+    if current is not None and not force_rotate and best.number != current.number:
+        best_needs = best.needs_rotation(
+            threshold_5h_pct=threshold_5h_pct,
+            threshold_7d_pct=threshold_7d_pct,
+        )
+        if best_needs:
+            headroom_gain = current.effective_utilization_pct() - best.effective_utilization_pct()
+            if headroom_gain < hysteresis_pct:
+                return None
+    return best
+
+
+def _cswap_python_executable(cswap_binary: str) -> str:
+    """Resolve the Python interpreter hosting the ``claude_swap`` package.
+
+    Reads the ``#!`` shebang of the resolved ``cswap`` script (e.g. uv tool's
+    dedicated venv interpreter), falling back to ``sys.executable``.
+
+    :param cswap_binary: Path to the ``cswap`` console script.
+    :returns: Path to the Python executable to run ``setup_session`` with.
+    """
+    try:
+        resolved = Path(cswap_binary).resolve()
+        with resolved.open("r", encoding="utf-8", errors="ignore") as handle:
+            first_line = handle.readline().strip()
+        if first_line.startswith("#!"):
+            shebang = first_line[2:].strip().split()
+            if shebang:
+                candidate = shebang[0]
+                if Path(candidate).name == "env" and len(shebang) > 1:
+                    found = shutil.which(shebang[1])
+                    if found:
+                        return found
+                elif Path(candidate).is_file():
+                    return candidate
+    except OSError:
+        pass
+    return sys.executable
+
+
+def prepare_slot_config_dir(
+    slot: CswapAccountSlot,
+    inventory: CswapInventory,
+    *,
+    default_config_dir: Path | None = None,
+    cswap_bin: str | None = None,
+    timeout_s: float = 30.0,
+) -> PreparedCswapProfile:
+    """Prepare an isolated ``CLAUDE_CONFIG_DIR`` for *slot*.
+
+    - When *slot* is ``cswap``'s active default login, returns the default
+      Claude config directory directly (honoring ``cswap``'s single-copy
+      refresh-token invariant so two copies of the active token cannot drift).
+    - For every other slot, invokes ``cswap``'s own
+      ``SessionManager.setup_session(slot, share=True, share_history=False)``
+      so cswap's locking, token refresh gate, shared config symlinks, and
+      per-account ``projects/`` isolation are all honored identically.
+
+    :param slot: Target account slot.
+    :param inventory: Inventory from which *slot* was selected.
+    :param default_config_dir: Optional override for the default Claude config
+        directory (tests).
+    :param cswap_bin: Optional explicit path to ``cswap`` (tests).
+    :param timeout_s: Subprocess timeout in seconds.
+    :returns: :class:`PreparedCswapProfile` pointing at the slot's config dir.
+    :raises CswapError: If ``cswap`` is missing or profile setup fails.
+    """
+    if inventory.active_account_number == slot.number:
+        return PreparedCswapProfile(
+            slot=slot,
+            config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
+            is_default_profile=True,
+        )
+
+    binary = resolve_cswap_binary(cswap_bin)
+    if binary is None:
+        raise CswapError("cswap executable was not found on PATH")
+    python_exe = _cswap_python_executable(binary)
+
+    try:
+        proc = subprocess.run(
+            [python_exe, "-c", _SETUP_SESSION_SCRIPT, str(slot.number), _SETUP_RESULT_PREFIX],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CswapError(f"Failed to prepare cswap profile for slot {slot.number}: {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        raise CswapError(
+            f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
+        )
+
+    parsed: dict[str, object] | None = None
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(_SETUP_RESULT_PREFIX):
+            raw_payload = stripped[len(_SETUP_RESULT_PREFIX) :]
+            try:
+                candidate = json.loads(raw_payload)
+            except ValueError as exc:
+                raise CswapError(f"Malformed cswap setup_session output: {exc}") from exc
+            if isinstance(candidate, dict):
+                parsed = candidate
+                break
+
+    if parsed is None or not isinstance(parsed.get("session_dir"), str):
+        raise CswapError(f"cswap setup_session returned no session_dir for slot {slot.number}")
+
+    session_dir = Path(parsed["session_dir"]).expanduser()
+    if not session_dir.is_dir():
+        raise CswapError(
+            f"Prepared cswap session dir for slot {slot.number} does not exist: {session_dir}"
+        )
+    return PreparedCswapProfile(
+        slot=slot,
+        config_dir=session_dir,
+        is_default_profile=False,
+    )
+
+
+async def prepare_slot_config_dir_async(
+    slot: CswapAccountSlot,
+    inventory: CswapInventory,
+    *,
+    default_config_dir: Path | None = None,
+    cswap_bin: str | None = None,
+    timeout_s: float = 30.0,
+) -> PreparedCswapProfile:
+    """Async wrapper around :func:`prepare_slot_config_dir`.
+
+    :param slot: Target account slot.
+    :param inventory: Inventory from which *slot* was selected.
+    :param default_config_dir: Optional override for default Claude config dir.
+    :param cswap_bin: Optional explicit path to ``cswap``.
+    :param timeout_s: Subprocess timeout in seconds.
+    :returns: Prepared :class:`PreparedCswapProfile`.
+    """
+    return await asyncio.to_thread(
+        prepare_slot_config_dir,
+        slot,
+        inventory,
+        default_config_dir=default_config_dir,
+        cswap_bin=cswap_bin,
+        timeout_s=timeout_s,
+    )
+
+
+def parse_slot_label(labels: Mapping[str, str] | None) -> int | None:
+    """Parse ``omnigent.claude_account_slot`` from session labels.
+
+    :param labels: Session label mapping, or ``None``.
+    :returns: Positive integer slot number, or ``None`` if absent/invalid.
+    """
+    if not labels:
+        return None
+    raw = labels.get(CLAUDE_ACCOUNT_SLOT_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip().isdigit():
+        return None
+    slot = int(raw.strip())
+    return slot if slot > 0 else None
+
+
+def build_account_labels(
+    slot: CswapAccountSlot,
+    *,
+    rotated: bool = False,
+) -> dict[str, str]:
+    """Build session labels identifying the pinned Claude account.
+
+    :param slot: Pinned cswap slot.
+    :param rotated: When ``True``, stamps ``omnigent.claude_account_rotated_at``.
+    :returns: Dict of label keys and string values safe to PATCH onto a session.
+    """
+    labels: dict[str, str] = {
+        CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str(slot.number),
+        CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: slot.email,
+    }
+    if slot.organization_uuid:
+        labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = slot.organization_uuid
+    if rotated:
+        labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = (
+            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+    return labels
+
+
+def format_rotation_note(
+    *,
+    from_slot: CswapAccountSlot | None,
+    to_slot: CswapAccountSlot,
+    reason: str,
+) -> str:
+    """Format a concise human-readable summary of an account rotation.
+
+    :param from_slot: Outgoing account slot, if known.
+    :param to_slot: Incoming account slot.
+    :param reason: Short trigger description, e.g. ``"usage threshold"`` or
+        ``"manual request"``.
+    :returns: Human-readable status sentence.
+    """
+    if from_slot is not None and from_slot.number != to_slot.number:
+        return (
+            f"Switched Claude account from #{from_slot.number} ({from_slot.email}) "
+            f"to #{to_slot.number} ({to_slot.email}) ({reason}; fresh session transcript)."
+        )
+    return (
+        f"Switched Claude account to #{to_slot.number} ({to_slot.email}) "
+        f"({reason}; fresh session transcript)."
+    )

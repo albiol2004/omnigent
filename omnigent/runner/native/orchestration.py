@@ -493,6 +493,408 @@ _COST_POPUP_REPOP_TASKS: set[asyncio.Task[object]] = set()
 # references keep the tasks alive after session creation returns.
 _TERMINAL_INTERACTIVE_TASKS: set[asyncio.Task[None]] = set()
 
+
+@dataclasses.dataclass
+class _ClaudeCswapSessionHandle:
+    """Runner-side state for one cswap-pinned claude-native terminal."""
+
+    session_id: str
+    resource_registry: SessionResourceRegistry
+    publish_event: Callable[[str, _JsonObject], None]
+    server_client: httpx.AsyncClient
+    event_dispatcher: RunnerEventDispatcher | None
+    bundle_dir: Path | None
+    agent_name: str | None
+    agent_spec: AgentSpec | ResolvedSpec | None
+    skills_filter: str | list[str]
+    auth_token_factory: Callable[[], str | None] | None
+    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None
+    record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None
+    rebind_bridge: Callable[[str, str], Awaitable[None]] | None
+    bridge_dir: Path
+    terminal_id: str
+    pinned_slot: Any  # CswapAccountSlot
+    config_dir: Path
+    rotation_lock: asyncio.Lock
+    wake_event: asyncio.Event
+    pending_slot: int | None = None
+    pending_reason: str | None = None
+    pending_force: bool = False
+
+
+_CLAUDE_CSWAP_SESSIONS: dict[str, _ClaudeCswapSessionHandle] = {}
+_CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
+_CLAUDE_CSWAP_IDLE_RETRY_S: float = 3.0
+
+
+def _is_claude_session_safe_to_rotate(
+    resource_registry: SessionResourceRegistry,
+    session_id: str,
+    bridge_dir: Path,
+) -> bool:
+    """Return whether a claude-native session is at a safe idle turn boundary.
+
+    :param resource_registry: Runner terminal registry tracking active turns.
+    :param session_id: Omnigent conversation identifier.
+    :param bridge_dir: Session's Claude bridge directory.
+    :returns: ``True`` when no turn and no background agents are active.
+    """
+    if resource_registry.session_turn_is_active(session_id):
+        return False
+    from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
+
+    try:
+        if BackgroundAgentsAfterTurnReader(bridge_dir).read():
+            return False
+    except Exception:  # noqa: BLE001 — fail closed when state cannot be read
+        return False
+    return True
+
+
+async def _execute_claude_cswap_rotation(
+    session_id: str,
+    handle: _ClaudeCswapSessionHandle,
+    *,
+    target_slot: Any,
+    inventory: Any,
+    reason: str,
+) -> dict[str, object]:
+    """Rotate a live claude-native session to *target_slot* with a clean transcript.
+
+    Runs as a detached task (never inside the forwarder task itself, because
+    ``_auto_create_claude_terminal`` cancels the outgoing forwarder task).
+    Verifies the target slot's isolated ``CLAUDE_CONFIG_DIR`` *before* closing
+    the live terminal so a preparation failure never disrupts the running pane.
+
+    :param session_id: Omnigent conversation identifier.
+    :param handle: Active cswap handle for *session_id*.
+    :param target_slot: Selected destination :class:`CswapAccountSlot`.
+    :param inventory: Current :class:`CswapInventory`.
+    :param reason: Short human-readable trigger description.
+    :returns: Summary payload describing the completed rotation.
+    """
+    from omnigent.harnesses.claude_native.cswap import (
+        format_rotation_note,
+        prepare_slot_config_dir_async,
+    )
+
+    async with handle.rotation_lock:
+        if _CLAUDE_CSWAP_SESSIONS.get(session_id) is not handle:
+            return {"status": "superseded"}
+        # Pre-flight the target slot profile BEFORE closing the live pane so a
+        # cswap setup error leaves the user's current session intact.
+        await prepare_slot_config_dir_async(target_slot, inventory)
+
+        previous_slot = handle.pinned_slot
+        _logger.info(
+            "Rotating claude-native session %s from slot #%s (%s) to slot #%s (%s) (%s)",
+            session_id,
+            getattr(previous_slot, "number", None),
+            getattr(previous_slot, "email", ""),
+            target_slot.number,
+            target_slot.email,
+            reason,
+            extra={"session_id": session_id},
+        )
+        # Close the outgoing Claude process so it cleanly flushes state, give
+        # the outgoing forwarder a brief beat to drain any final bytes, then
+        # let _auto_create_claude_terminal cancel the forwarder and relaunch
+        # with a brand-new external_session_id and verbatim signature-free JSONL.
+        with contextlib.suppress(Exception):
+            await handle.resource_registry.close_terminal(session_id, handle.terminal_id)
+        await asyncio.sleep(0.25)
+
+        await _auto_create_claude_terminal(
+            session_id,
+            handle.resource_registry,
+            handle.publish_event,
+            server_client=handle.server_client,
+            event_dispatcher=handle.event_dispatcher,
+            bundle_dir=handle.bundle_dir,
+            agent_name=handle.agent_name,
+            agent_spec=handle.agent_spec,
+            skills_filter=handle.skills_filter,
+            auth_token_factory=handle.auth_token_factory,
+            resolve_launch_config=handle.resolve_launch_config,
+            record_launch_config=handle.record_launch_config,
+            rebind_bridge=handle.rebind_bridge,
+            cswap_override_slot=target_slot.number,
+            cswap_force_new_external_session_id=True,
+        )
+        note = format_rotation_note(
+            from_slot=previous_slot,
+            to_slot=target_slot,
+            reason=reason,
+        )
+        _logger.info("%s (session=%s)", note, session_id, extra={"session_id": session_id})
+        return {
+            "status": "rotated",
+            "slot": target_slot.number,
+            "email": target_slot.email,
+            "note": note,
+        }
+
+
+def _schedule_claude_cswap_rotation(
+    session_id: str,
+    handle: _ClaudeCswapSessionHandle,
+    *,
+    target_slot: Any,
+    inventory: Any,
+    reason: str,
+) -> asyncio.Task[object]:
+    """Launch :func:`_execute_claude_cswap_rotation` detached from the forwarder."""
+    task: asyncio.Task[object] = asyncio.create_task(
+        _execute_claude_cswap_rotation(
+            session_id,
+            handle,
+            target_slot=target_slot,
+            inventory=inventory,
+            reason=reason,
+        ),
+        name=f"claude-cswap-rotate-{session_id}",
+    )
+    _CLAUDE_CSWAP_ROTATION_TASKS.add(task)
+
+    def _done(done_task: asyncio.Task[object]) -> None:
+        _CLAUDE_CSWAP_ROTATION_TASKS.discard(done_task)
+        if not done_task.cancelled():
+            exc = done_task.exception()
+            if exc is not None:
+                _logger.warning(
+                    "Claude cswap rotation failed for session %s: %s",
+                    session_id,
+                    exc,
+                    exc_info=exc,
+                    extra={"session_id": session_id},
+                )
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def _monitor_claude_cswap_rotation(
+    session_id: str,
+    handle: _ClaudeCswapSessionHandle,
+) -> None:
+    """Watch pinned cswap account headroom and rotate cleanly at idle boundaries."""
+    from omnigent.harnesses.claude_native.cswap import (
+        cswap_rotation_config,
+        load_cswap_inventory_async,
+        select_launch_slot,
+    )
+
+    while True:
+        cfg = cswap_rotation_config()
+        wait_s = _CLAUDE_CSWAP_IDLE_RETRY_S if handle.pending_slot is not None else cfg.poll_interval_s
+        try:
+            await asyncio.wait_for(handle.wake_event.wait(), timeout=wait_s)
+            handle.wake_event.clear()
+        except TimeoutError:
+            pass
+
+        if _CLAUDE_CSWAP_SESSIONS.get(session_id) is not handle:
+            return
+        if handle.rotation_lock.locked():
+            continue
+
+        manual_slot = handle.pending_slot
+        manual_force = handle.pending_force
+        if manual_slot is None and not cfg.enabled:
+            continue
+
+        inventory = await load_cswap_inventory_async()
+        if inventory is None:
+            continue
+
+        current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
+        current_live = inventory.slot_by_number(current_num) if current_num is not None else None
+
+        if manual_slot is not None:
+            target = select_launch_slot(
+                inventory,
+                explicit_slot=manual_slot if manual_slot > 0 else None,
+                preferred_slot=current_num,
+                exclude_slot=current_num if manual_slot <= 0 else None,
+                threshold_5h_pct=cfg.threshold_5h_pct,
+                threshold_7d_pct=cfg.threshold_7d_pct,
+                hysteresis_pct=cfg.hysteresis_pct,
+                force_rotate=True,
+            )
+            reason = handle.pending_reason or "manual request"
+        else:
+            if current_live is None or not current_live.needs_rotation(
+                threshold_5h_pct=cfg.threshold_5h_pct,
+                threshold_7d_pct=cfg.threshold_7d_pct,
+            ):
+                continue
+            target = select_launch_slot(
+                inventory,
+                preferred_slot=current_num,
+                exclude_slot=current_num,
+                threshold_5h_pct=cfg.threshold_5h_pct,
+                threshold_7d_pct=cfg.threshold_7d_pct,
+                hysteresis_pct=cfg.hysteresis_pct,
+                force_rotate=False,
+            )
+            reason = "usage threshold"
+
+        if target is None or target.number == current_num:
+            if manual_slot is not None:
+                handle.pending_slot = None
+                handle.pending_reason = None
+                handle.pending_force = False
+            continue
+
+        if not manual_force and not _is_claude_session_safe_to_rotate(
+            handle.resource_registry, session_id, handle.bridge_dir
+        ):
+            # Stay queued until the current turn and background agents finish.
+            if handle.pending_slot is None:
+                handle.pending_slot = target.number
+                handle.pending_reason = reason
+            continue
+
+        handle.pending_slot = None
+        handle.pending_reason = None
+        handle.pending_force = False
+        _schedule_claude_cswap_rotation(
+            session_id,
+            handle,
+            target_slot=target,
+            inventory=inventory,
+            reason=reason,
+        )
+        return
+
+
+async def request_claude_cswap_rotation(
+    session_id: str,
+    *,
+    target_slot: int | None = None,
+    force: bool = False,
+) -> tuple[int, dict[str, object]]:
+    """Handle an explicit request to rotate a claude-native session's account.
+
+    :param session_id: Omnigent conversation identifier.
+    :param target_slot: Optional 1-based cswap slot number; ``None`` picks the
+        best alternate usable account.
+    :param force: When ``True``, rotates immediately even if a turn appears active.
+    :returns: ``(http_status_code, json_payload)`` for the runner control route.
+    """
+    from omnigent.harnesses.claude_native.cswap import (
+        CswapError,
+        cswap_rotation_config,
+        load_cswap_inventory_async,
+        select_launch_slot,
+    )
+
+    handle = _CLAUDE_CSWAP_SESSIONS.get(session_id)
+    if handle is None:
+        return (
+            409,
+            {
+                "error": "claude_cswap_session_unavailable",
+                "detail": (
+                    "This session is not managed by cswap account rotation. "
+                    "Ensure OMNIGENT_CLAUDE_CSWAP_ROTATION=1 and cswap are active."
+                ),
+            },
+        )
+    inventory = await load_cswap_inventory_async()
+    if inventory is None:
+        return (
+            503,
+            {
+                "error": "cswap_unavailable",
+                "detail": "cswap is not available or returned no accounts.",
+            },
+        )
+
+    cfg = cswap_rotation_config()
+    current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
+    target = select_launch_slot(
+        inventory,
+        explicit_slot=target_slot,
+        preferred_slot=current_num,
+        exclude_slot=current_num if target_slot is None else None,
+        threshold_5h_pct=cfg.threshold_5h_pct,
+        threshold_7d_pct=cfg.threshold_7d_pct,
+        hysteresis_pct=cfg.hysteresis_pct,
+        force_rotate=True,
+    )
+    if target is None:
+        return (
+            409,
+            {
+                "error": "no_alternate_claude_account",
+                "detail": "No usable alternate Claude account is available in cswap.",
+            },
+        )
+    if target.number == current_num:
+        return (
+            200,
+            {
+                "status": "unchanged",
+                "slot": target.number,
+                "email": target.email,
+            },
+        )
+
+    if not force and not _is_claude_session_safe_to_rotate(
+        handle.resource_registry, session_id, handle.bridge_dir
+    ):
+        handle.pending_slot = target.number
+        handle.pending_reason = "manual request"
+        handle.pending_force = False
+        handle.wake_event.set()
+        return (
+            200,
+            {
+                "status": "queued",
+                "slot": target.number,
+                "email": target.email,
+            },
+        )
+
+    task = _schedule_claude_cswap_rotation(
+        session_id,
+        handle,
+        target_slot=target,
+        inventory=inventory,
+        reason="manual request",
+    )
+    try:
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=45.0)
+    except TimeoutError:
+        return (
+            200,
+            {
+                "status": "rotating",
+                "slot": target.number,
+                "email": target.email,
+            },
+        )
+    except CswapError as exc:
+        return (
+            503,
+            {
+                "error": "claude_cswap_rotation_failed",
+                "detail": str(exc),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return (
+            503,
+            {
+                "error": "claude_cswap_rotation_failed",
+                "detail": f"Claude account rotation failed: {exc}",
+            },
+        )
+    if isinstance(result, dict):
+        return (200, result)
+    return (200, {"status": "rotated", "slot": target.number, "email": target.email})
+
 # Tool-relay starts that follow a Claude terminal launch, kept referenced
 # until they finish.
 _CLAUDE_RELAY_START_TASKS: set[asyncio.Task[None]] = set()
@@ -10008,6 +10410,8 @@ async def _auto_create_claude_terminal(
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
+    cswap_override_slot: int | None = None,
+    cswap_force_new_external_session_id: bool = False,
 ) -> SessionResourceView:
     """
     Auto-create a Claude Code terminal for a claude-native session.
@@ -10233,6 +10637,81 @@ async def _auto_create_claude_terminal(
             extra={"session_id": session_id},
         )
 
+    # Per-session cswap account pinning (when OMNIGENT_CLAUDE_CSWAP_ROTATION=1
+    # or an explicit rotation slot is requested, and no custom inference binding
+    # overrides Claude OAuth). Keeps each session on an isolated CLAUDE_CONFIG_DIR
+    # and synthesizes a clean verbatim transcript under a brand-new UUID whenever
+    # the account changes so prior account thinking signatures never cross orgs.
+    from omnigent.harnesses.claude_native.cswap import (
+        PreparedCswapProfile,
+        build_account_labels,
+        cswap_rotation_config,
+        cswap_rotation_enabled,
+        load_cswap_inventory_async,
+        parse_slot_label,
+        prepare_slot_config_dir_async,
+        select_launch_slot,
+    )
+    from omnigent.inference_config import (
+        binding_for_harness as _cswap_binding_for_harness,
+        load_runtime_inference_config as _cswap_load_inference_config,
+    )
+
+    cswap_profile: PreparedCswapProfile | None = None
+    cswap_account_changed = False
+    cswap_previous_slot: int | None = parse_slot_label(
+        session_init.snapshot.labels if session_init is not None else None
+    )
+    if cswap_previous_slot is None:
+        existing_cswap_handle = _CLAUDE_CSWAP_SESSIONS.get(session_id)
+        if existing_cswap_handle is not None and existing_cswap_handle.pinned_slot is not None:
+            cswap_previous_slot = existing_cswap_handle.pinned_slot.number
+    if (
+        cswap_override_slot is not None or cswap_rotation_enabled()
+    ) and _cswap_binding_for_harness(_cswap_load_inference_config(), "claude-native") is None:
+        _cswap_cfg = cswap_rotation_config()
+        _cswap_inventory = await load_cswap_inventory_async()
+        if _cswap_inventory is not None:
+            _selected_slot = select_launch_slot(
+                _cswap_inventory,
+                explicit_slot=cswap_override_slot,
+                preferred_slot=cswap_previous_slot,
+                threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
+                threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
+                hysteresis_pct=_cswap_cfg.hysteresis_pct,
+                force_rotate=cswap_force_new_external_session_id,
+            )
+            if _selected_slot is not None:
+                try:
+                    cswap_profile = await prepare_slot_config_dir_async(
+                        _selected_slot, _cswap_inventory
+                    )
+                    cswap_account_changed = cswap_force_new_external_session_id or (
+                        cswap_previous_slot is not None
+                        and cswap_previous_slot != _selected_slot.number
+                    )
+                    _logger.info(
+                        "Pinned claude-native session %s to cswap slot #%s (%s) "
+                        "config_dir=%s default=%s changed=%s",
+                        session_id,
+                        _selected_slot.number,
+                        _selected_slot.email,
+                        cswap_profile.config_dir,
+                        cswap_profile.is_default_profile,
+                        cswap_account_changed,
+                        extra={"session_id": session_id},
+                    )
+                except Exception:  # noqa: BLE001 — fall back to default Claude login on setup error
+                    _logger.warning(
+                        "Failed to prepare cswap profile for slot #%s on session %s; "
+                        "falling back to default Claude config dir",
+                        _selected_slot.number,
+                        session_id,
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+    cswap_config_dir: Path | None = cswap_profile.config_dir if cswap_profile is not None else None
+
     # Cold resume: when this session wraps a prior Claude session,
     # synthesize the local ``~/.claude/projects/<workspace>/<sid>.jsonl``
     # transcript that Claude's ``--resume`` reads, then pass ``--resume``.
@@ -10252,37 +10731,67 @@ async def _auto_create_claude_terminal(
 
     # A side chat's copied parent history is reference context only.
     reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
-    if server_client is not None and session_external_id is not None:
+    if server_client is not None and (session_external_id is not None or cswap_account_changed):
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
             _ensure_local_claude_resume_transcript,
         )
 
         try:
-            # If a background Claude job still holds this session, resume a copy under a fresh id.
-            resume_session_id = _claude_resume_session_id(
-                session_external_id, session_id=session_id
-            )
+            if cswap_account_changed:
+                # Account changed: ALWAYS mint a fresh Claude session UUID and
+                # synthesize verbatim signature-free records from Omnigent items
+                # into the new account's isolated CLAUDE_CONFIG_DIR.
+                resume_session_id = str(uuid.uuid4())
+            else:
+                assert session_external_id is not None
+                # If a background Claude job still holds this session, resume a copy under a fresh id.
+                resume_session_id = _claude_resume_session_id(
+                    session_external_id, session_id=session_id
+                )
             _transcript = await _ensure_local_claude_resume_transcript(
                 server_client,
                 session_id=session_id,
                 external_session_id=resume_session_id,
                 workspace=Path(workspace).resolve(),
                 bridge_dir=bridge_dir,
-                resume_copy=resume_session_id != session_external_id,
-                resume_cost_usd=launch_metadata.resume_cost_usd,
+                resume_copy=(
+                    not cswap_account_changed and resume_session_id != session_external_id
+                ),
+                resume_cost_usd=None if cswap_account_changed else launch_metadata.resume_cost_usd,
                 reference_boundary=reference_boundary,
+                claude_config_dir=cswap_config_dir,
             )
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
                 resume_prefix_bytes = _measured_prefix_bytes(_transcript)
+            if cswap_account_changed and server_client is not None:
+                patch_body: dict[str, object] = {}
+                if resume_external_session_id is not None:
+                    patch_body["external_session_id"] = resume_external_session_id
+                if cswap_profile is not None:
+                    patch_body["labels"] = build_account_labels(
+                        cswap_profile.slot, rotated=True
+                    )
+                if patch_body:
+                    with contextlib.suppress(httpx.HTTPError):
+                        await server_client.patch(
+                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                            json=patch_body,
+                            params={"include_usage": "false"},
+                            timeout=10.0,
+                        )
         except Exception:  # best-effort; launch fresh on failure
             _logger.warning(
                 "Could not synthesize Claude resume transcript for %s; launching without --resume",
                 session_id,
                 exc_info=True,
             )
-    elif session_external_id is None and fork_source_external_id is not None:
+    elif (
+        session_external_id is None
+        and fork_source_external_id is not None
+        and cswap_profile is None
+    ):
         # Forked clone with no native session yet: clone the SOURCE's
         # local Claude transcript into the clone's OWN project dir under a
         # uuid we assign — rewriting per-record sessionId/cwd — then launch
@@ -10383,6 +10892,7 @@ async def _auto_create_claude_terminal(
                 workspace=_clone_workspace,
                 bridge_dir=bridge_dir,
                 reference_boundary=reference_boundary,
+                claude_config_dir=cswap_config_dir,
             )
         except Exception:  # best-effort; launch fresh on failure
             _built = None
@@ -10920,6 +11430,11 @@ async def _auto_create_claude_terminal(
             ),
             **claude_terminal_relay_env(bridge_dir),
             **claude_auto_memory_env,
+            **(
+                {"CLAUDE_CONFIG_DIR": str(cswap_config_dir)}
+                if cswap_config_dir is not None
+                else {}
+            ),
         },
         scrollback=50000,
         # Keep the private tmux server alive if the `claude` CLI exits (e.g. a
@@ -11129,6 +11644,43 @@ async def _auto_create_claude_terminal(
     # ``claude_native.py``.
     from omnigent.harnesses.claude_native.forwarder import supervise_forwarder
 
+    # Mirror pinned cswap account labels onto the session when not already
+    # stamped during an account-change PATCH above.
+    if cswap_profile is not None and not cswap_account_changed and server_client is not None:
+        with contextlib.suppress(httpx.HTTPError):
+            await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"labels": build_account_labels(cswap_profile.slot, rotated=False)},
+                params={"include_usage": "false"},
+                timeout=10.0,
+            )
+
+    cswap_handle: _ClaudeCswapSessionHandle | None = None
+    if cswap_profile is not None and server_client is not None:
+        terminal_id_str = str(terminal_payload.get("id") or "")
+        cswap_handle = _ClaudeCswapSessionHandle(
+            session_id=session_id,
+            resource_registry=resource_registry,
+            publish_event=publish_event,
+            server_client=server_client,
+            event_dispatcher=event_dispatcher,
+            bundle_dir=bundle_dir,
+            agent_name=agent_name,
+            agent_spec=agent_spec,
+            skills_filter=skills_filter,
+            auth_token_factory=auth_token_factory,
+            resolve_launch_config=resolve_launch_config,
+            record_launch_config=record_launch_config,
+            rebind_bridge=rebind_bridge,
+            bridge_dir=bridge_dir,
+            terminal_id=terminal_id_str,
+            pinned_slot=cswap_profile.slot,
+            config_dir=cswap_profile.config_dir,
+            rotation_lock=asyncio.Lock(),
+            wake_event=asyncio.Event(),
+        )
+        _CLAUDE_CSWAP_SESSIONS[session_id] = cswap_handle
+
     async def _supervise_bridge() -> None:
         hook_auth_task = (
             asyncio.create_task(
@@ -11140,6 +11692,14 @@ async def _auto_create_claude_terminal(
                 name=f"claude-hook-auth-{session_id}",
             )
             if _auth_factory is not None
+            else None
+        )
+        cswap_monitor_task = (
+            asyncio.create_task(
+                _monitor_claude_cswap_rotation(session_id, cswap_handle),
+                name=f"claude-cswap-monitor-{session_id}",
+            )
+            if cswap_handle is not None
             else None
         )
         try:
@@ -11155,6 +11715,11 @@ async def _auto_create_claude_terminal(
                 event_dispatcher=event_dispatcher,
             )
         finally:
+            if cswap_monitor_task is not None:
+                cswap_monitor_task.cancel()
+                await asyncio.gather(cswap_monitor_task, return_exceptions=True)
+            if cswap_handle is not None and _CLAUDE_CSWAP_SESSIONS.get(session_id) is cswap_handle:
+                del _CLAUDE_CSWAP_SESSIONS[session_id]
             if hook_auth_task is not None:
                 hook_auth_task.cancel()
                 await asyncio.gather(hook_auth_task, return_exceptions=True)

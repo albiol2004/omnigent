@@ -475,6 +475,8 @@ class ClaudeModelAccess:
                         "protected credential paths must stay outside sandbox grants: "
                         f"source {str(path)!r} conflicts with grant {str(grant)!r}"
                     )
+            if not os.path.lexists(path):
+                continue  # nothing to protect yet (e.g. a path of another platform)
             protect_credential_source(
                 CredentialSourceSpec(kind="file", path=str(path)), policy, cwd=cwd
             )

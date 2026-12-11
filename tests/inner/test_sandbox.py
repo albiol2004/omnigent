@@ -139,7 +139,7 @@ def test_exec_launcher_freezes_phoenix_proc_choice(
     monkeypatch.setenv(HOST_SANDBOX_BACKEND_ENV, "phoenix-kubernetes")
     monkeypatch.setattr(
         "omnigent.inner.sandbox._launcher_inline_source",
-        lambda _target, resolved, *, cwd=None, target_environment_path=None: (
+        lambda _target, resolved, *, cwd=None, target_environment_path=None, start_dir=None: (
             captured.append(resolved) or "pass"
         ),
     )
@@ -390,6 +390,36 @@ def test_credential_source_paths_survive_serialization_and_cloning(tmp_path: pat
     assert cloned.credential_source_paths == [protected]
     assert cloned.credential_source_paths is not decoded.credential_source_paths
     assert SandboxPolicy.from_jsonable({}).credential_source_paths is None
+
+
+def test_home_read_grant_accepts_credential_sources_the_sandbox_hides(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A whole-home read grant must not reject credential dirs that dot-hiding or a mask covers."""
+    from omnigent.inner.datamodel import CredentialSourceSpec
+    from omnigent.inner.sandbox import protect_credential_source
+
+    home = tmp_path.resolve()
+    (home / ".claude").mkdir()
+    (home / "vault").mkdir()
+    (home / "visible").mkdir()
+    policy = dataclasses.replace(
+        _noop_policy(),
+        backend_type="linux_bwrap",
+        active=True,
+        read_roots=[home],
+        cwd_allow_hidden=[".local"],
+        mask_paths=[home / "vault"],
+    )
+
+    def source(path: pathlib.Path) -> CredentialSourceSpec:
+        return CredentialSourceSpec(kind="file", path=str(path))
+
+    protect_credential_source(source(home / ".claude" / "c.json"), policy, cwd=home)
+    protect_credential_source(source(home / "vault" / "c.json"), policy, cwd=home)
+    with pytest.raises(ValueError, match="sandbox-readable"):
+        (home / "visible" / "c.json").write_text("x")
+        protect_credential_source(source(home / "visible" / "c.json"), policy, cwd=home)
 
 
 def test_sandbox_policy_round_trips_deny_unix_socket_paths() -> None:

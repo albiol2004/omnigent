@@ -1112,6 +1112,21 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
     return policy
 
 
+def _hidden_from_readers(candidate: Path, grant_root: Path, sandbox: SandboxPolicy) -> bool:
+    """Whether the sandbox already hides *candidate* inside the readable *grant_root*.
+
+    True for a path under an explicit ``mask_paths`` entry, or under a top-level
+    dot entry of the root that ``cwd_allow_hidden`` does not allow.
+    """
+    for mask in sandbox.mask_paths or []:
+        if candidate.is_relative_to(mask.resolve()) or candidate.is_relative_to(mask.absolute()):
+            return True
+    if sandbox.cwd_allow_hidden is None or "*" in sandbox.cwd_allow_hidden:
+        return False
+    parts = candidate.relative_to(grant_root).parts
+    return bool(parts) and parts[0].startswith(".") and parts[0] not in sandbox.cwd_allow_hidden
+
+
 def protect_credential_source(
     source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
 ) -> Path:
@@ -1131,6 +1146,16 @@ def protect_credential_source(
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
+    # A read grant may cover a source the sandbox already hides.
+    source_hidden = all(
+        any(
+            _hidden_from_readers(form, root, sandbox)
+            for root in read_roots
+            if form.is_relative_to(root)
+        )
+        or not any(form.is_relative_to(root) for root in read_roots)
+        for form in (path.absolute(), path.resolve())
+    )
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
             writable_grant = next(
@@ -1145,7 +1170,7 @@ def protect_credential_source(
             readable_grant = next(
                 (root for root in read_roots if candidate.is_relative_to(root)), None
             )
-            if readable_grant is not None:
+            if readable_grant is not None and not source_hidden:
                 raise ValueError(
                     "refresh source must stay outside sandbox-readable paths: "
                     f"source {str(path)!r} conflicts with grant {str(readable_grant)!r}"

@@ -712,7 +712,9 @@ class BwrapSandboxBackend(SandboxBackend):
                     continue
                 mounted_source = Path(bwrap_args[index + 1]).resolve()
                 if any(
-                    path.is_relative_to(mounted_source) for path in policy.credential_source_paths
+                    path.is_relative_to(mounted_source)
+                    and not _masked_after(path, bwrap_args, index)
+                    for path in policy.credential_source_paths
                 ):
                     raise ValueError("credential source must stay outside sandbox-visible mounts")
         bwrap_args.extend(argv)
@@ -1138,6 +1140,21 @@ def _socket_mask_args(policy: SandboxPolicy) -> list[str]:
         for path in policy.deny_unix_socket_paths or []
         for arg in ("--bind-try", "/dev/null", str(path))
     ]
+
+
+def _masked_after(path: Path, bwrap_args: Sequence[str], bind_index: int) -> bool:
+    """Whether a ``--tmpfs`` or ``/dev/null`` mask emitted after the bind hides *path*."""
+    for index in range(bind_index + 1, len(bwrap_args) - 2):
+        argument = bwrap_args[index]
+        if argument == "--tmpfs":
+            destination = Path(bwrap_args[index + 1])
+            if path.is_relative_to(destination) or path.is_relative_to(destination.resolve()):
+                return True
+        elif argument in _BIND_FLAGS and bwrap_args[index + 1] == "/dev/null":
+            destination = Path(bwrap_args[index + 2])
+            if path in (destination, destination.resolve()):
+                return True
+    return False
 
 
 def _mount_target_identities(

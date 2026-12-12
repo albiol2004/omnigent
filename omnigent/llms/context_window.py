@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -30,6 +31,51 @@ DEFAULT_CONTEXT_WINDOW: int = 128_000
 
 _ANTHROPIC_1M_BETA_WINDOW = 1_000_000
 
+_DISPLAY_PAREN_SUFFIX_RE = re.compile(r"(?:\s*\([^()]*\))+$")
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
+
+
+def _model_alias_candidates(model: str) -> list[str]:
+    """Return normalized catalog-id candidates for display names and effort-suffixed ids."""
+    trimmed = model.strip()
+    if not trimmed:
+        return []
+    candidates: list[str] = []
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate != trimmed and candidate not in candidates:
+            candidates.append(candidate)
+
+    # Antigravity CLI/RPC effort-suffixed ids, e.g. "gemini-2.5-pro-high".
+    de_effort = _EFFORT_SUFFIX_RE.sub("", trimmed)
+    if de_effort != trimmed:
+        _add(de_effort)
+
+    # Human-readable display names, e.g. "Gemini 4 Neon (High)" or "Claude Opus 4.6 (Thinking)".
+    has_display_shape = " " in trimmed or bool(_DISPLAY_PAREN_SUFFIX_RE.search(trimmed))
+    if has_display_shape:
+        base = _DISPLAY_PAREN_SUFFIX_RE.sub("", trimmed).strip()
+        if base:
+            slug = re.sub(r"\s+", "-", base.lower())
+            _add(slug)
+            if "claude" in slug:
+                _add(slug.replace(".", "-"))
+            if "gemini" in slug and not slug.endswith("-preview"):
+                _add(f"{slug}-preview")
+    return candidates
+
+
+def _find_catalog_models_with_aliases(model: str) -> list[ModelInfo]:
+    """Look up *model* in the catalog, falling back to normalized display/effort aliases."""
+    matches = find_catalog_models(model)
+    if matches:
+        return matches
+    for candidate in _model_alias_candidates(model):
+        matches = find_catalog_models(candidate)
+        if matches:
+            return matches
+    return []
+
 
 class _LiteLLM(Protocol):
     def get_model_info(self, model: str) -> Mapping[str, object]: ...
@@ -47,7 +93,7 @@ def _catalog_context_window(model: str) -> int | None:
     """Return catalog context metadata when every matching entry agrees."""
     windows = {
         candidate.max_input_tokens
-        for candidate in find_catalog_models(model)
+        for candidate in _find_catalog_models_with_aliases(model)
         if candidate.max_input_tokens is not None
     }
     if len(windows) == 1:
@@ -250,7 +296,7 @@ def fetch_model_pricing(model: str) -> ModelPricing | None:
             ),
         )
 
-    matches = find_catalog_models(model)
+    matches = _find_catalog_models_with_aliases(model)
     prices = {price for info in matches if (price := _extract(info)) is not None}
     if len(prices) == 1:
         return next(iter(prices))

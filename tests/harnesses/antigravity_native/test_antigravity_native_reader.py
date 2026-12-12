@@ -2985,10 +2985,140 @@ async def test_two_turn_usage_is_cumulative(
     assert usage_events[0][1]["cumulative_input_tokens"] == 1000
     assert usage_events[0][1]["cumulative_output_tokens"] == 50
     assert usage_events[0][1]["cumulative_cache_read_input_tokens"] == 100
-    # Turn 2: RUNNING total (2000 input, not 1000 again).
+    assert usage_events[0][1]["context_tokens"] == 1150
+    assert usage_events[0][1]["context_window"] == 1_048_576
+    # Turn 2: RUNNING total (2000 input, not 1000 again), while context_tokens stays per-turn.
     assert usage_events[1][1]["cumulative_input_tokens"] == 2000
     assert usage_events[1][1]["cumulative_output_tokens"] == 100
     assert usage_events[1][1]["cumulative_cache_read_input_tokens"] == 200
+    assert usage_events[1][1]["context_tokens"] == 1150
+    assert usage_events[1][1]["context_window"] == 1_048_576
+
+
+@pytest.mark.asyncio
+async def test_session_usage_emits_per_turn_context_tokens_and_updates_across_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """``context_tokens`` reflects the latest turn's fill (not cumulative) and updates per turn."""
+    catalog: dict[str, object] = {
+        "models": {
+            "neon-high": {
+                "model": "MODEL_NEON_HIGH",
+                "displayName": "Gemini 4 Neon (High)",
+                "recommended": True,
+            }
+        }
+    }
+    turn1 = _planner_with_model_usage(
+        step_index=2,
+        input_tokens="1200",
+        output_tokens="100",
+        cache_read_tokens="300",
+        model_enum="MODEL_NEON_HIGH",
+    )
+    turn2 = _planner_with_model_usage(
+        step_index=5,
+        input_tokens="600",
+        output_tokens="80",
+        cache_read_tokens="2500",
+        model_enum="MODEL_NEON_HIGH",
+    )
+    turn3 = _planner_with_model_usage(
+        step_index=8,
+        input_tokens="400",
+        output_tokens="50",
+        cache_read_tokens="0",
+        model_enum="MODEL_NEON_HIGH",
+    )
+    frames = [
+        _frame([turn1]),
+        _frame([turn1, turn2]),
+        _frame([turn1, turn2, turn3]),
+    ]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+        catalog=catalog,
+    )
+
+    usage_events = [d for et, d in sink.posts if et == "external_session_usage"]
+    assert len(usage_events) == 3
+    # Turn 1: 1200 + 300 + 100 = 1600
+    assert usage_events[0]["context_tokens"] == 1600
+    assert usage_events[0]["context_window"] == 1_048_576
+    assert usage_events[0]["model"] == "Gemini 4 Neon (High)"
+    # Turn 2: 600 + 2500 + 80 = 3180 (per-turn, NOT cumulative 4780)
+    assert usage_events[1]["context_tokens"] == 3180
+    assert usage_events[1]["cumulative_input_tokens"] == 1800
+    assert usage_events[1]["cumulative_cache_read_input_tokens"] == 2800
+    assert usage_events[1]["cumulative_output_tokens"] == 180
+    # Turn 3: smaller context updates downward to 400 + 0 + 50 = 450
+    assert usage_events[2]["context_tokens"] == 450
+    assert usage_events[2]["cumulative_input_tokens"] == 2200
+    assert usage_events[2]["cumulative_output_tokens"] == 230
+
+
+@pytest.mark.asyncio
+async def test_session_usage_context_window_catalog_field_and_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """Explicit catalog context fields win; Gemini/Claude fallbacks cover uncatalogued names."""
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    catalog: dict[str, object] = {
+        "models": {
+            "explicit": {
+                "model": "MODEL_EXPLICIT",
+                "displayName": "Custom Model",
+                "maxContextTokens": 524_288,
+            },
+            "claude-opus": {
+                "model": "MODEL_CLAUDE_OPUS",
+                "displayName": "Claude Opus 4.6 (Thinking)",
+            },
+            "future-gemini": {
+                "model": "MODEL_FUTURE_GEMINI",
+                "displayName": "Gemini 5 Plasma (High)",
+            },
+            "unknown": {
+                "model": "MODEL_UNKNOWN_X",
+                "displayName": "Mystery Box",
+            },
+        }
+    }
+    steps = [
+        _planner_with_model_usage(step_index=2, model_enum="MODEL_EXPLICIT"),
+        _planner_with_model_usage(step_index=4, model_enum="MODEL_CLAUDE_OPUS"),
+        _planner_with_model_usage(step_index=6, model_enum="MODEL_FUTURE_GEMINI"),
+        _planner_with_model_usage(step_index=8, model_enum="MODEL_UNKNOWN_X"),
+    ]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript([_frame(steps)]),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+        catalog=catalog,
+    )
+
+    usage_events = [d for et, d in sink.posts if et == "external_session_usage"]
+    assert len(usage_events) == 4
+    assert usage_events[0]["context_window"] == 524_288
+    assert usage_events[1]["context_window"] == 1_000_000
+    assert usage_events[2]["context_window"] == 1_048_576
+    assert "context_window" not in usage_events[3]
 
 
 # ---------------------------------------------------------------------------
@@ -4388,7 +4518,11 @@ async def test_rotate_session_for_cascade_mirrors_claude_sequence(
     snapshot: dict[str, object] = {
         "agent_id": "agent_xyz",
         "runner_id": "runner_abc",
-        "labels": {ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "bridge-123"},
+        "labels": {
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "bridge-123",
+            "omnigent.last_context_tokens": "42000",
+            "omnigent.last_context_window": "1048576",
+        },
         "title": "Fix login flow",
         "project_id": "proj_alpha",
     }
@@ -4438,6 +4572,8 @@ async def test_rotate_session_for_cascade_mirrors_claude_sequence(
     assert create_body["agent_id"] == "agent_xyz"
     assert isinstance(create_body["labels"], dict)
     assert create_body["labels"][ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY] == "bridge-123"
+    assert "omnigent.last_context_tokens" not in create_body["labels"]
+    assert "omnigent.last_context_window" not in create_body["labels"]
     assert create_body.get("title") == "Fix login flow"
     assert create_body.get("project_id") == "proj_alpha"
     assert create_body.get("workspace", "missing") is None

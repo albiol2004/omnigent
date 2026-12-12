@@ -11939,7 +11939,10 @@ def _spec_harness(spec: AgentSpec) -> str:
 def _session_model_and_context_window(
     conv: Conversation, spec: AgentSpec | None
 ) -> tuple[str | None, int | None]:
-    from omnigent.llms.context_window import resolve_effective_context_window
+    from omnigent.llms.context_window import (
+        find_model_context_window,
+        resolve_effective_context_window,
+    )
     from omnigent.onboarding.provider_config import harness_owns_its_credential
 
     owns_model = spec is not None and harness_owns_its_credential(
@@ -11949,17 +11952,24 @@ def _session_model_and_context_window(
     raw_window = conv.labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
     if isinstance(raw_window, str) and raw_window.isdigit() and (observed := int(raw_window)) > 0:
         return model, observed
-    if spec is None:
-        return model, None
-    try:
-        window = resolve_effective_context_window(
-            None if owns_model else spec.executor.context_window,
-            model,
-            model_override=conv.model_override,
-        )
-    except Exception:  # noqa: BLE001
-        _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
-        window = None
+    window: int | None = None
+    if spec is not None:
+        try:
+            window = resolve_effective_context_window(
+                None if owns_model else spec.executor.context_window,
+                model,
+                model_override=conv.model_override,
+            )
+        except Exception:  # noqa: BLE001
+            _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
+            window = None
+    if window is None and not owns_model:
+        candidate = conv.model_override or concrete_reported_model(conv.reported_model)
+        if candidate:
+            try:
+                window = find_model_context_window(candidate)
+            except Exception:  # noqa: BLE001
+                _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
     return model, window
 
 

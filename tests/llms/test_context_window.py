@@ -422,3 +422,117 @@ def test_get_model_context_window_encoded_and_offline_fallback(
     assert get_model_context_window("claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("anthropic/claude-opus-4-8[1m]") == 1_000_000
     assert get_model_context_window("uncatalogued-model") == 128_000
+
+
+@pytest.mark.parametrize(
+    ("display_name", "expected_window"),
+    [
+        ("Gemini 4 Neon (High)", 1_048_576),
+        ("Gemini 4 Hydrogen (High)", 1_048_576),
+        ("Gemini 4 Carbon (Medium)", 1_048_576),
+        ("Gemini 2.5 Flash", 1_048_576),
+        ("Gemini 2.5 Pro", 1_048_576),
+        ("gemini-2.5-pro-high", 1_048_576),
+        ("Claude Opus 4.6 (Thinking)", 1_000_000),
+        ("Claude Sonnet 4.6 (Thinking)", 1_000_000),
+        ("Claude Opus 4.5 (Thinking)", 200_000),
+    ],
+)
+def test_find_model_context_window_resolves_antigravity_display_names(
+    monkeypatch: pytest.MonkeyPatch,
+    display_name: str,
+    expected_window: int,
+) -> None:
+    """Antigravity display names and effort-suffixed ids resolve via the shared catalog."""
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    catalog_entries = {
+        "gemini-4-neon": ModelInfo(
+            name="gemini-4-neon",
+            provider="gemini",
+            max_input_tokens=1_048_576,
+            input_price=3.0,
+            output_price=15.0,
+        ),
+        "gemini-4-hydrogen": ModelInfo(
+            name="gemini-4-hydrogen",
+            provider="gemini",
+            max_input_tokens=1_048_576,
+            input_price=1.5,
+            output_price=7.5,
+        ),
+        "gemini-4-carbon": ModelInfo(
+            name="gemini-4-carbon",
+            provider="gemini",
+            max_input_tokens=1_048_576,
+            input_price=4.0,
+            output_price=20.0,
+        ),
+        "gemini-2.5-flash": ModelInfo(
+            name="gemini-2.5-flash",
+            provider="gemini",
+            max_input_tokens=1_048_576,
+            input_price=0.3,
+            output_price=2.5,
+        ),
+        "gemini-2.5-pro": ModelInfo(
+            name="gemini-2.5-pro",
+            provider="gemini",
+            max_input_tokens=1_048_576,
+            input_price=1.25,
+            output_price=10.0,
+        ),
+        "claude-opus-4-6": ModelInfo(
+            name="claude-opus-4-6",
+            provider="anthropic",
+            max_input_tokens=1_000_000,
+            input_price=5.0,
+            output_price=25.0,
+        ),
+        "claude-sonnet-4-6": ModelInfo(
+            name="claude-sonnet-4-6",
+            provider="anthropic",
+            max_input_tokens=1_000_000,
+            input_price=3.0,
+            output_price=15.0,
+        ),
+        "claude-opus-4-5": ModelInfo(
+            name="claude-opus-4-5",
+            provider="anthropic",
+            max_input_tokens=200_000,
+            input_price=5.0,
+            output_price=25.0,
+        ),
+    }
+    monkeypatch.setattr(
+        context_window,
+        "find_catalog_models",
+        lambda model: [catalog_entries[model]] if model in catalog_entries else [],
+    )
+    assert find_model_context_window(display_name) == expected_window
+
+
+def test_fetch_model_pricing_resolves_antigravity_display_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Antigravity display names normalize to catalog pricing entries."""
+    monkeypatch.setattr(
+        context_window,
+        "find_catalog_models",
+        lambda model: (
+            [
+                ModelInfo(
+                    name="gemini-4-neon",
+                    provider="gemini",
+                    max_input_tokens=1_048_576,
+                    input_price=3.0,
+                    output_price=15.0,
+                )
+            ]
+            if model == "gemini-4-neon"
+            else []
+        ),
+    )
+    pricing = fetch_model_pricing("Gemini 4 Neon (High)")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(3e-6)
+    assert pricing.output_per_token == pytest.approx(1.5e-5)

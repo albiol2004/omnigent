@@ -8476,6 +8476,86 @@ async def test_post_external_session_usage_window_only_payload_persists_window(
     assert snapshot["context_window"] == 1_000_000
 
 
+async def test_antigravity_native_session_populates_context_gauge_fields(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``GET /v1/sessions/{id}`` returns ``last_total_tokens`` and ``context_window``
+    for an ``antigravity-native`` session after ``external_session_usage`` posts.
+    """
+    from omnigent.llms import context_window as cw_mod
+    from omnigent.onboarding.providers import ModelInfo
+
+    monkeypatch.setattr(
+        cw_mod,
+        "find_catalog_models",
+        lambda model: (
+            [ModelInfo(name="gemini-4-neon", provider="gemini", max_input_tokens=1_048_576)]
+            if model == "gemini-4-neon"
+            else []
+        ),
+    )
+    agent = await create_test_agent(
+        client,
+        name="agy-agent",
+        executor={"harness": "antigravity-native"},
+        include_llm=False,
+    )
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+
+    # After external_model_change (before usage), reported_model resolves context_window.
+    model_resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "external_model_change", "data": {"model": "Gemini 4 Neon (High)"}},
+    )
+    assert model_resp.status_code == 202, model_resp.text
+    pre_usage_snap = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert pre_usage_snap["llm_model"] == "Gemini 4 Neon (High)"
+    assert pre_usage_snap["context_window"] == 1_048_576
+    assert pre_usage_snap["last_total_tokens"] is None
+
+    # Turn 1 usage: populates both last_total_tokens and context_window.
+    resp1 = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "external_session_usage",
+            "data": {
+                "cumulative_input_tokens": 1000,
+                "cumulative_output_tokens": 100,
+                "cumulative_cache_read_input_tokens": 200,
+                "context_tokens": 1300,
+                "context_window": 1_048_576,
+                "model": "Gemini 4 Neon (High)",
+            },
+        },
+    )
+    assert resp1.status_code == 202, resp1.text
+    snap1 = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert snap1["last_total_tokens"] == 1300
+    assert snap1["context_window"] == 1_048_576
+
+    # Turn 2 usage: last_total_tokens updates to turn 2's per-turn size, not cumulative.
+    resp2 = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "external_session_usage",
+            "data": {
+                "cumulative_input_tokens": 1500,
+                "cumulative_output_tokens": 180,
+                "cumulative_cache_read_input_tokens": 1400,
+                "context_tokens": 1780,
+                "context_window": 1_048_576,
+                "model": "Gemini 4 Neon (High)",
+            },
+        },
+    )
+    assert resp2.status_code == 202, resp2.text
+    snap2 = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert snap2["last_total_tokens"] == 1780
+    assert snap2["context_window"] == 1_048_576
+
+
 async def test_post_external_session_usage_rejects_empty_payload(
     client: httpx.AsyncClient,
 ) -> None:

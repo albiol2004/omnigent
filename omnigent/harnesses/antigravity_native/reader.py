@@ -59,6 +59,8 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -380,6 +382,61 @@ def _requested_model_enum_from_step(step: dict[str, object]) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+_CATALOG_CONTEXT_WINDOW_KEYS: tuple[str, ...] = (
+    "maxContextTokens",
+    "contextWindow",
+    "maxInputTokens",
+    "context_window",
+    "max_context_tokens",
+    "max_input_tokens",
+)
+_GEMINI_DEFAULT_CONTEXT_WINDOW = 1_048_576
+_CLAUDE_1M_CONTEXT_WINDOW = 1_000_000
+_CLAUDE_DEFAULT_CONTEXT_WINDOW = 200_000
+_CLAUDE_200K_RE = re.compile(
+    r"claude[-_\s]+(?:3(?:[.\-]|$)|opus[-_\s]+4[.\-]?(?:0|1|5)\b|"
+    r"sonnet[-_\s]+4[.\-]?5\b|haiku[-_\s]+4[.\-]?5\b|4[-_\s]+opus\b)",
+    re.IGNORECASE,
+)
+_CLAUDE_1M_VERSION_RE = re.compile(
+    r"claude[-_\s]+(?:(?:opus|sonnet)[-_\s]+4[.\-]?(?:6|7|8|9)\b|"
+    r"(?:opus|sonnet|haiku|fable|mythos)[-_\s]+5\b|fable\b|mythos\b)",
+    re.IGNORECASE,
+)
+_CLEAR_RESET_LABEL_KEYS: tuple[str, ...] = (
+    "omnigent.last_context_tokens",
+    "omnigent.last_context_window",
+)
+
+
+def _positive_int(val: object) -> int | None:
+    """Parse a positive integer (ignoring bools), or return ``None``."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        try:
+            parsed = int(val)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _find_catalog_entry(
+    model_enum: str, catalog: dict[str, object]
+) -> tuple[str | None, dict[str, object] | None]:
+    """Return ``(catalog_key, entry)`` for ``model_enum`` in ``catalog['models']``."""
+    models = catalog.get("models")
+    if not isinstance(models, dict):
+        return None, None
+    for key, entry in models.items():
+        if isinstance(entry, dict) and entry.get("model") == model_enum:
+            return (key if isinstance(key, str) else None), entry
+    return None, None
+
+
 def _resolve_display_name(model_enum: str, catalog: dict[str, object]) -> str:
     """
     Resolve a model enum to its human-readable ``displayName``.
@@ -395,17 +452,99 @@ def _resolve_display_name(model_enum: str, catalog: dict[str, object]) -> str:
     :returns: The ``displayName`` string, e.g. ``"Gemini 2.5 Flash"``, or the
         raw enum as a fallback.
     """
-    models = catalog.get("models")
-    if not isinstance(models, dict):
-        return model_enum
-    for entry in models.values():
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("model") == model_enum:
-            display = entry.get("displayName")
-            if isinstance(display, str) and display:
-                return display
+    _, entry = _find_catalog_entry(model_enum, catalog)
+    if entry is not None:
+        display = entry.get("displayName")
+        if isinstance(display, str) and display:
+            return display
     return model_enum
+
+
+def _fallback_context_window(name: str) -> int | None:
+    """Return a known family context window when catalog metadata cannot resolve *name*."""
+    lower = name.strip().lower()
+    if not lower:
+        return None
+    if "gemini" in lower and not any(
+        tok in lower
+        for tok in ("embedding", "imagen", "veo", "tts", "image", "gemma", "gemini-1", "gemini 1")
+    ):
+        return _GEMINI_DEFAULT_CONTEXT_WINDOW
+    if "claude" in lower:
+        if "[1m]" in lower or "(1m)" in lower:
+            return _CLAUDE_1M_CONTEXT_WINDOW
+        if _CLAUDE_200K_RE.search(lower):
+            return _CLAUDE_DEFAULT_CONTEXT_WINDOW
+        if _CLAUDE_1M_VERSION_RE.search(lower):
+            return _CLAUDE_1M_CONTEXT_WINDOW
+        return _CLAUDE_DEFAULT_CONTEXT_WINDOW
+    return None
+
+
+def _resolve_context_window(
+    model_enum: str,
+    catalog: dict[str, object],
+    *,
+    display_name: str | None = None,
+) -> int | None:
+    """
+    Resolve the model's context window size in tokens, or ``None`` if unknown.
+
+    Resolution order:
+    1. ``AP_CONTEXT_WINDOW_OVERRIDE`` env var when set to a positive integer.
+    2. Explicit context-window metadata on the ``GetAvailableModels`` catalog entry
+       (e.g. ``maxContextTokens``, ``contextWindow``, ``maxInputTokens``).
+    3. :func:`omnigent.llms.context_window.find_model_context_window` against
+       the enum, catalog key, entry id, or resolved ``displayName``.
+    4. Family fallback for known Gemini (1,048,576) and Claude models
+       (200,000 / 1,000,000) not yet listed in the local catalog.
+    """
+    override = _positive_int(os.environ.get("AP_CONTEXT_WINDOW_OVERRIDE"))
+    if override is not None:
+        return override
+
+    catalog_key, entry = _find_catalog_entry(model_enum, catalog)
+    if entry is not None:
+        for key in _CATALOG_CONTEXT_WINDOW_KEYS:
+            if (window := _positive_int(entry.get(key))) is not None:
+                return window
+
+    candidates: list[str] = []
+    for raw in (
+        model_enum,
+        catalog_key,
+        entry.get("id") if entry is not None else None,
+        display_name,
+    ):
+        if isinstance(raw, str) and raw and raw not in candidates:
+            candidates.append(raw)
+
+    from omnigent.llms.context_window import find_model_context_window
+
+    for candidate in candidates:
+        try:
+            window = find_model_context_window(candidate)
+        except Exception:  # metadata lookup is best-effort
+            window = None
+        if isinstance(window, int) and window > 0:
+            return window
+
+    # Prefer display_name over catalog_key for family fallback: agy catalog keys
+    # can be generic short names (e.g. "claude-opus") while displayName carries
+    # the full version ("Claude Opus 4.6 (Thinking)").
+    fallback_candidates: list[str] = []
+    for raw in (
+        display_name,
+        model_enum,
+        entry.get("id") if entry is not None else None,
+        catalog_key,
+    ):
+        if isinstance(raw, str) and raw and raw not in fallback_candidates:
+            fallback_candidates.append(raw)
+    for candidate in fallback_candidates:
+        if (fallback := _fallback_context_window(candidate)) is not None:
+            return fallback
+    return None
 
 
 def _parse_activity_timestamp(value: object) -> datetime | None:
@@ -2896,21 +3035,46 @@ async def _maybe_emit_session_usage(
     def _int_field(d: dict[str, object], key: str) -> int:
         """Return ``d[key]`` as an int, or 0 when absent / not an int."""
         val = d.get(key, 0)
-        return val if isinstance(val, int) else 0
+        return val if isinstance(val, int) and not isinstance(val, bool) else 0
+
+    per_call_input = _int_field(per_call, "cumulative_input_tokens")
+    per_call_output = _int_field(per_call, "cumulative_output_tokens")
+    per_call_cache_read = _int_field(per_call, "cumulative_cache_read_input_tokens")
 
     # Accumulate per-call values into running session totals (SET semantics).
-    state.cumulative_input_tokens += _int_field(per_call, "cumulative_input_tokens")
-    state.cumulative_output_tokens += _int_field(per_call, "cumulative_output_tokens")
-    state.cumulative_cache_read_input_tokens += _int_field(
-        per_call, "cumulative_cache_read_input_tokens"
-    )
-    # Resolve the raw model enum to a displayName if the catalog is available.
-    model_enum = per_call.get("model")
+    state.cumulative_input_tokens += per_call_input
+    state.cumulative_output_tokens += per_call_output
+    state.cumulative_cache_read_input_tokens += per_call_cache_read
+    # Per-call context occupancy drives the context-window gauge (not cumulative).
+    context_tokens = per_call_input + per_call_cache_read + per_call_output
+
+    # Resolve the raw model enum to a displayName + context_window if available.
+    raw_model = per_call.get("model")
+    model_enum = raw_model if isinstance(raw_model, str) and raw_model else None
+    window_model_enum = model_enum
+    if window_model_enum is None:
+        metadata = step.get("metadata")
+        gen_model = metadata.get("generatorModel") if isinstance(metadata, dict) else None
+        if isinstance(gen_model, str) and gen_model:
+            window_model_enum = gen_model
+        elif state.posted_model_enum:
+            window_model_enum = state.posted_model_enum
+
     display_name: str | None = None
-    if isinstance(model_enum, str) and model_enum:
+    context_window: int | None = None
+    if window_model_enum is not None:
         catalog = await _ensure_catalog(state)
-        display_name = _resolve_display_name(model_enum, catalog)
-    # Build the cumulative payload (SET-semantics running totals).
+        resolved_name = _resolve_display_name(window_model_enum, catalog)
+        if model_enum is not None:
+            display_name = resolved_name
+        context_window = await asyncio.to_thread(
+            _resolve_context_window,
+            window_model_enum,
+            catalog,
+            display_name=resolved_name,
+        )
+
+    # Build the payload (cumulative SET-semantics totals + per-turn context fill).
     payload: dict[str, object] = {}
     if state.cumulative_input_tokens > 0:
         payload["cumulative_input_tokens"] = state.cumulative_input_tokens
@@ -2918,6 +3082,10 @@ async def _maybe_emit_session_usage(
         payload["cumulative_output_tokens"] = state.cumulative_output_tokens
     if state.cumulative_cache_read_input_tokens > 0:
         payload["cumulative_cache_read_input_tokens"] = state.cumulative_cache_read_input_tokens
+    if context_tokens > 0:
+        payload["context_tokens"] = context_tokens
+    if context_window is not None:
+        payload["context_window"] = context_window
     if display_name is not None:
         payload["model"] = display_name
     if not payload:
@@ -3379,7 +3547,11 @@ async def _rotate_session_for_cascade(
         runner_id = old.get("runner_id")
         raw_labels = old.get("labels")
         labels = (
-            {str(key): str(value) for key, value in raw_labels.items()}
+            {
+                str(key): str(value)
+                for key, value in raw_labels.items()
+                if str(key) not in _CLEAR_RESET_LABEL_KEYS
+            }
             if isinstance(raw_labels, dict)
             else {}
         )

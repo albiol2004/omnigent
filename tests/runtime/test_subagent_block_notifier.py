@@ -1285,3 +1285,154 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
     """
     conv = _make_conv(id="fd996830e1375c7af31f7164fdab4de0", title="")
     assert _child_label(conv) == "fd996830e1375c7af31f7164fdab4de0"
+
+
+@pytest.mark.asyncio
+async def test_deferred_backoff_retry_delivers_after_immediate_retries_fail(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient immediate failures fall back to deferred retries and follow up on resolve."""
+    monkeypatch.setattr(subagent_block_notifier, "_sleep", _instant_sleep, raising=True)
+    deferred_delays: list[float] = []
+
+    async def _record_deferred_sleep(seconds: float) -> None:
+        deferred_delays.append(seconds)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        subagent_block_notifier,
+        "_deferred_retry_sleep",
+        _record_deferred_sleep,
+        raising=True,
+    )
+
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:deferred", parent_conversation_id=parent.id
+    )
+
+    # Fail immediate attempts (1 + _WAKE_RETRIES = 3) + 1st deferred attempt; succeed on 2nd.
+    fail_budget = 1 + subagent_block_notifier._WAKE_RETRIES + 1
+    calls: list[str] = []
+    delivered_event = asyncio.Event()
+    resolved_event = asyncio.Event()
+
+    async def _dispatch(parent_id: str, child_conv: Conversation, notice: str) -> bool:
+        del parent_id, child_conv
+        calls.append(notice)
+        if len(calls) <= fail_budget:
+            return False
+        if "blocked awaiting human approval" in notice:
+            delivered_event.set()
+        if "has been resolved" in notice:
+            resolved_event.set()
+        return True
+
+    notifier = SubagentBlockNotifier(
+        conversation_store=conv_store,
+        wake_dispatch=_dispatch,
+        loop=asyncio.get_running_loop(),
+    )
+    try:
+        notifier.observe(child.id, _request_event("elicit_deferred", message="Run deploy"))
+        await asyncio.wait_for(delivered_event.wait(), timeout=2.0)
+        assert deferred_delays == list(subagent_block_notifier._DEFERRED_RETRY_DELAYS_S[:2])
+
+        # Resolving the block after deferred delivery still emits the resolution notice.
+        notifier.observe(child.id, _resolved_event("elicit_deferred", action="accept"))
+        await asyncio.wait_for(resolved_event.wait(), timeout=2.0)
+        assert any("action: accept" in n for n in calls)
+    finally:
+        notifier.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_backoff_retry_stops_when_block_resolves(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolving a block during deferred retry cancels delivery so no stale notice is sent."""
+    monkeypatch.setattr(subagent_block_notifier, "_sleep", _instant_sleep, raising=True)
+    deferred_started = asyncio.Event()
+    deferred_release = asyncio.Event()
+
+    async def _gated_deferred_sleep(_seconds: float) -> None:
+        deferred_started.set()
+        await deferred_release.wait()
+
+    monkeypatch.setattr(
+        subagent_block_notifier,
+        "_deferred_retry_sleep",
+        _gated_deferred_sleep,
+        raising=True,
+    )
+
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:resolved-early", parent_conversation_id=parent.id
+    )
+    calls: list[str] = []
+
+    async def _always_false(parent_id: str, child_conv: Conversation, notice: str) -> bool:
+        del parent_id, child_conv
+        calls.append(notice)
+        return False
+
+    notifier = SubagentBlockNotifier(
+        conversation_store=conv_store,
+        wake_dispatch=_always_false,
+        loop=asyncio.get_running_loop(),
+    )
+    try:
+        notifier.observe(child.id, _request_event("elicit_moot", message="Approve?"))
+        await asyncio.wait_for(deferred_started.wait(), timeout=2.0)
+        immediate_count = len(calls)
+        assert immediate_count == 1 + subagent_block_notifier._WAKE_RETRIES
+
+        notifier.observe(child.id, _resolved_event("elicit_moot", action="accept"))
+        deferred_release.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert len(calls) == immediate_count
+    finally:
+        notifier.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_retry_hook_invoked_on_immediate_exhaustion(
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a durable deferred_retry_hook is supplied, exhausted wakes hand off to it."""
+    monkeypatch.setattr(subagent_block_notifier, "_sleep", _instant_sleep, raising=True)
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="codex:hook", parent_conversation_id=parent.id
+    )
+    handoffs: list[tuple[str, str, str]] = []
+    handoff_event = asyncio.Event()
+
+    async def _hook(parent_id: str, child_conv: Conversation, notice: str) -> bool:
+        handoffs.append((parent_id, child_conv.id, notice))
+        handoff_event.set()
+        return True
+
+    async def _always_false(_parent_id: str, _child_conv: Conversation, _notice: str) -> bool:
+        return False
+
+    notifier = SubagentBlockNotifier(
+        conversation_store=conv_store,
+        wake_dispatch=_always_false,
+        loop=asyncio.get_running_loop(),
+        deferred_retry_hook=_hook,
+    )
+    try:
+        notifier.observe(child.id, _request_event("elicit_hook", message="Needs approval"))
+        await asyncio.wait_for(handoff_event.wait(), timeout=2.0)
+        assert len(handoffs) == 1
+        assert handoffs[0][0] == parent.id
+        assert handoffs[0][1] == child.id
+        assert "Needs approval" in handoffs[0][2]
+    finally:
+        notifier.close()

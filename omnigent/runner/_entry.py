@@ -1969,6 +1969,9 @@ def create_app(
     # CLI launcher and this runner process via env var.
     runner_auth_token = binding_token
 
+    from omnigent.process_logging import data_dir as _runner_data_dir
+    from omnigent.runner.parent_wake_outbox import default_wake_outbox_path
+
     app = create_runner_app(
         process_manager=pm,
         spec_resolver=spec_resolver,
@@ -1984,6 +1987,7 @@ def create_app(
         native_pane_idle_timeout_s=resolve_native_pane_idle_timeout_s(
             _load_runner_idle_timeout_s_from_config()
         ),
+        wake_outbox_path=default_wake_outbox_path(_runner_data_dir()),
     )
 
     async def _start_pm() -> None:
@@ -2045,12 +2049,27 @@ def create_app(
             ),
             name="runner-subagent-launch-reaper",
         )
+        _run_wake_sweeper = getattr(app.state, "run_parent_wake_sweeper", None)
+        if _run_wake_sweeper is not None:
+            app.state.parent_wake_sweeper = asyncio.create_task(
+                _run_wake_sweeper(),
+                name="runner-parent-wake-sweeper",
+            )
 
     async def _stop_pm() -> None:
         """Stop runner-owned resources for graceful process exit.
 
         :returns: None.
         """
+        _wake_sweeper = getattr(app.state, "parent_wake_sweeper", None)
+        if _wake_sweeper is not None:
+            _wake_sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _wake_sweeper
+        _wake_outbox = getattr(app.state, "parent_wake_outbox", None)
+        if _wake_outbox is not None:
+            with contextlib.suppress(Exception):
+                _wake_outbox.close()
         _launch_reaper = getattr(app.state, "subagent_launch_reaper", None)
         if _launch_reaper is not None:
             _launch_reaper.cancel()

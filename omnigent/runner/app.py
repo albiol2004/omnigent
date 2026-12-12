@@ -1499,6 +1499,7 @@ def create_runner_app(
     auth_token: str | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
     native_pane_idle_timeout_s: float | None = None,
+    wake_outbox_path: Path | None = None,
 ) -> FastAPI:
     """Build a fresh runner FastAPI app.
 
@@ -1865,6 +1866,20 @@ def create_runner_app(
     # join _stranded_wake_parents on the parent's next delivered turn or a tunnel
     # reconnect, not on the failed turn's own continuation (that would loop).
     _refused_wake_parents: set[str] = set()
+
+    from omnigent.runner.parent_wake_outbox import (
+        ParentWakeOutbox,
+        ParentWakeRecord,
+    )
+    from omnigent.runner.parent_wake_outbox import (
+        run_parent_wake_sweeper as _run_parent_wake_sweeper_loop,
+    )
+    from omnigent.runner.parent_wake_outbox import (
+        sweep_parent_wake_outbox as _sweep_outbox_once,
+    )
+
+    _parent_wake_outbox = ParentWakeOutbox(wake_outbox_path)
+    app.state.parent_wake_outbox = _parent_wake_outbox
 
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
@@ -2696,14 +2711,28 @@ def create_runner_app(
         # A dead required terminal cannot still be working a turn.
         _forget_native_pane_status(event.session_id)
 
+        active_subagent_work = get_subagent_work(event.session_id)
+        has_unsettled_subagent_work = (
+            active_subagent_work is not None
+            and active_subagent_work.status not in _subagent_work._SUBAGENT_TERMINAL_STATUSES
+        )
+
         # A claude /exit or /quit prints this banner and exits 0. Printing it
         # can flip the idle memo back to "running" before pane death, so treat
-        # a banner exit as a clean stop rather than a failure.
-        if (event.terminal_name in ("qwen", "antigravity") and event.session_key == "main") or (
-            event.exit_status == 0
-            and event.terminal_name == "claude"
-            and event.last_output is not None
-            and _CLAUDE_VOLUNTARY_EXIT_MARKER in event.last_output
+        # a banner exit as a clean stop rather than a failure — unless a
+        # sub-agent dispatch is still unsettled or the process exited non-zero.
+        if not has_unsettled_subagent_work and (
+            (
+                event.terminal_name in ("qwen", "antigravity")
+                and event.session_key == "main"
+                and event.exit_status in (None, 0)
+            )
+            or (
+                event.exit_status == 0
+                and event.terminal_name == "claude"
+                and event.last_output is not None
+                and _CLAUDE_VOLUNTARY_EXIT_MARKER in event.last_output
+            )
         ):
             # Releasing the harness can sever this response's stream after its clean exit.
             _required_terminal_exit_errors.pop(event.session_id, None)
@@ -2716,8 +2745,10 @@ def create_runner_app(
 
         # The finished turn's background agent died with the pane. Nothing else
         # ends the server's ``waiting`` (or clears its agent list), so settle it
-        # here; a replacement pane owns the session's status instead.
-        if event.session_was_waiting:
+        # here; a replacement pane owns the session's status instead. If this
+        # session itself has unsettled sub-agent work, fall through so its
+        # unexpected exit fails the dispatch and wakes the parent.
+        if event.session_was_waiting and not has_unsettled_subagent_work:
             _required_terminal_exit_errors.pop(event.session_id, None)
             if _terminal_exit_still_owns_session(event, exit_turn_epoch):
                 _clean_terminal_exit_responses[event.session_id] = _live_response_id.get(
@@ -2738,7 +2769,10 @@ def create_runner_app(
         error = _build_required_terminal_error(event, diagnosis)
         _required_terminal_exit_errors[event.session_id] = error
 
-        if event.session_was_idle:
+        unexpected_crash_exit = (
+            event.exit_status is not None and event.exit_status != 0
+        ) or event.closed_outside_omnigent
+        if event.session_was_idle and not (has_unsettled_subagent_work and unexpected_crash_exit):
             _release_required_terminal_session(event)
             return
 
@@ -2792,11 +2826,39 @@ def create_runner_app(
         # next idle consuming that pending record, could mis-settle a later
         # dispatch on this session.
         _native_interrupt_runner.clear_pending_interrupt(event.session_id)
-        _mark_subagent_terminal_and_wake(
+        crash_ack = _mark_subagent_terminal_and_wake(
             event.session_id,
             status="failed",
             output=error["message"],
+            enqueue_outbox_on_missing_inbox=True,
         )
+        if crash_ack.entry is None and (
+            event.session_id in _session_sub_agent_names
+            or event.session_id in _subagent_work._child_session_parents
+        ):
+            # Rehydrate lost sub-agent work metadata (e.g. post-restart crash)
+            # so the orchestrator still receives a durable failure notification.
+            async def _recover_and_fail_crashed_child(
+                child_id: str = event.session_id,
+                err_msg: str = error["message"],
+            ) -> None:
+                recovered = await _ensure_subagent_work_entry(child_id)
+                if recovered is not None:
+                    _mark_subagent_terminal_and_wake(
+                        child_id,
+                        status="failed",
+                        output=err_msg,
+                        enqueue_outbox_on_missing_inbox=True,
+                    )
+
+            try:
+                _crash_task = asyncio.get_running_loop().create_task(
+                    _recover_and_fail_crashed_child()
+                )
+                _crash_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_crash_task)
+            except RuntimeError:
+                pass
         _release_required_terminal_session(event)
 
     resource_registry.set_terminal_exit_publisher(_publish_terminal_exit)
@@ -4532,6 +4594,7 @@ def create_runner_app(
         _deferred_async_result_wakes.discard(session_id)
         _queued_wake_bodies.pop(session_id, None)
         _refused_wake_parents.discard(session_id)
+        _parent_wake_outbox.clear_parent(session_id)
         _session_sub_agent_names.pop(session_id, None)
         unregister_child_session(session_id)
         unregister_subagent_work_for_session(session_id)
@@ -5858,6 +5921,7 @@ def create_runner_app(
         if _stranded_wake_kinds.get(parent_id) is not delivery:
             return
         if delivered:
+            _parent_wake_outbox.mark_delivered(parent_id, delivery.trigger_id)
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
             if delivery.is_rewake:
@@ -5865,10 +5929,16 @@ def create_runner_app(
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
+            _parent_wake_outbox.mark_failed(
+                parent_id,
+                delivery.trigger_id,
+                kind="stranded",
+                error="wake POST failed",
+            )
             _logger.warning(
                 "Sub-agent wake POST failed for parent=%s child=%s after %d attempt(s); "
-                "result remains in the parent inbox; the wake will be re-attempted "
-                "after the next tunnel reconnect or parent turn",
+                "result remains in the parent inbox; persisted in durable outbox for "
+                "periodic sweeper and reconnect retry",
                 parent_id,
                 child_id,
                 _WAKE_POST_MAX_ATTEMPTS,
@@ -5935,6 +6005,18 @@ def create_runner_app(
                 is_rewake=is_rewake,
                 notice_key=notice_key,
             )
+        _parent_wake_outbox.enqueue(
+            parent_session_id=session_id,
+            wake_id=delivery.trigger_id,
+            stable_id=delivery.stable_id,
+            trigger_id=delivery.trigger_id,
+            source_id=source_id,
+            notice=notice,
+            created_by=created_by,
+            is_rewake=delivery.is_rewake,
+            notice_key=delivery.notice_key,
+            kind="pending",
+        )
         _subagent_wake_pending.add(session_id)
         _stranded_wake_kinds[session_id] = delivery
         _wake_task = loop.create_task(
@@ -6094,9 +6176,37 @@ def create_runner_app(
             or error.get("code") != CLAUDE_PROMPT_PENDING_CODE
         ):
             _refused_wake_parents.add(parent_id)
+            notice = _format_subagent_wake_notice(
+                agent=latest.agent,
+                title=latest.title,
+                status=latest.status,
+                pending=None,
+            )
+            trigger_id = f"subagent:{latest.work_id}:{latest.status}"
+            previous = _stranded_wake_kinds.get(parent_id)
+            stable_id = (
+                previous.stable_id
+                if previous is not None and previous.trigger_id == trigger_id
+                else uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"inbox-wake:{parent_id}:{trigger_id}:refused",
+                ).hex
+            )
+            _parent_wake_outbox.enqueue(
+                parent_session_id=parent_id,
+                wake_id=trigger_id,
+                stable_id=stable_id,
+                trigger_id=trigger_id,
+                source_id=latest.child_session_id,
+                notice=notice,
+                created_by=latest.created_by,
+                notice_key=f"{notice}:{inbox.qsize()}",
+                kind="refused",
+                work_id=latest.work_id,
+            )
             _logger.warning(
-                "Sub-agent wake refused for parent=%s child=%s (%s); left for the "
-                "next reconnect or parent turn",
+                "Sub-agent wake refused for parent=%s child=%s (%s); persisted in "
+                "durable outbox for sweeper, reconnect, or next parent turn",
                 parent_id,
                 child_id,
                 reason,
@@ -6131,6 +6241,22 @@ def create_runner_app(
         _session_message_buffers.setdefault(parent_id, []).append(wake_body)
         _queued_wake_bodies[parent_id] = wake_body
         _subagent_wake_pending.add(parent_id)
+        _trigger_id = f"subagent:{latest.work_id}:{latest.status}"
+        _parent_wake_outbox.enqueue(
+            parent_session_id=parent_id,
+            wake_id=_trigger_id,
+            stable_id=uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"inbox-wake:{parent_id}:{_trigger_id}:queued",
+            ).hex,
+            trigger_id=_trigger_id,
+            source_id=latest.child_session_id,
+            notice=notice,
+            created_by=latest.created_by,
+            notice_key=f"{notice}:{inbox.qsize()}",
+            kind="refused",
+            work_id=latest.work_id,
+        )
         _start_claude_prompt_waiter(parent_id)
 
     def _rewake_parent_if_inbox_stranded(parent_session_id: str) -> None:
@@ -6146,6 +6272,7 @@ def create_runner_app(
             _last_rewake_notice.pop(parent_session_id, None)
             _stranded_wake_parents.discard(parent_session_id)
             _stranded_wake_kinds.pop(parent_session_id, None)
+            _parent_wake_outbox.clear_parent(parent_session_id)
         # A parent whose wake POST exhausted its retries has no pending flag,
         # but its inbox still holds an undelivered result — rescue it too.
         stranded_retry = parent_session_id in _stranded_wake_parents
@@ -6215,6 +6342,61 @@ def create_runner_app(
                 # drained-inbox check above prevents true duplicates.
                 _schedule_latest_inbox_wake(parent_id)
 
+    def _is_local_inbox_drained_for_outbox(parent_id: str) -> bool:
+        inbox = _session_inboxes.get(parent_id)
+        if inbox is None or not inbox.empty():
+            return False
+        if parent_id not in _subagent_recovery_done:
+            return False
+        return not any(
+            entry.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and not entry.delivered
+            for entry in list_subagent_work(parent_id)
+        )
+
+    async def _sweep_parent_wake_outbox(*, now: float | None = None) -> int:
+        def _on_started(parent_id: str) -> None:
+            _subagent_wake_pending.add(parent_id)
+            _subagent_wake_posted_at[parent_id] = _subagent_work._wake_clock()
+
+        def _on_delivered(record: ParentWakeRecord) -> None:
+            parent_id = record.parent_session_id
+            _subagent_wake_posted_at.pop(parent_id, None)
+            _stranded_wake_parents.discard(parent_id)
+            _refused_wake_parents.discard(parent_id)
+            if (
+                existing := _stranded_wake_kinds.get(parent_id)
+            ) is not None and existing.trigger_id == record.trigger_id:
+                _stranded_wake_kinds.pop(parent_id, None)
+            if parent_id not in _session_inboxes:
+                # Post-restart delivery for a parent not currently hosted on this
+                # runner: release the in-flight marker so subsequent child wakes
+                # are not blocked waiting on a local turn-end callback.
+                _subagent_wake_pending.discard(parent_id)
+
+        def _on_failed(record: ParentWakeRecord) -> None:
+            parent_id = record.parent_session_id
+            _subagent_wake_posted_at.pop(parent_id, None)
+            _subagent_wake_pending.discard(parent_id)
+            _stranded_wake_parents.add(parent_id)
+
+        return await _sweep_outbox_once(
+            _parent_wake_outbox,
+            server_client=server_client,
+            is_wake_in_flight=lambda pid: pid in _subagent_wake_pending,
+            is_local_inbox_drained=_is_local_inbox_drained_for_outbox,
+            on_wake_started=_on_started,
+            on_wake_delivered=_on_delivered,
+            on_wake_failed=_on_failed,
+            deliver_wake=_deliver_subagent_wake_post,
+            now=now,
+        )
+
+    async def _run_parent_wake_sweeper() -> None:
+        await _run_parent_wake_sweeper_loop(_sweep_parent_wake_outbox)
+
+    app.state.sweep_parent_wake_outbox = _sweep_parent_wake_outbox
+    app.state.run_parent_wake_sweeper = _run_parent_wake_sweeper
+
     def _retry_stranded_wakes() -> None:
         # A wake POST that exhausted its bounded retries (the server was down
         # when the child finished) left the result in the parent's inbox with
@@ -6224,13 +6406,20 @@ def create_runner_app(
         # whose inbox still holds results, including parents that refused one.
         _stranded_wake_parents.update(_refused_wake_parents)
         _refused_wake_parents.clear()
-        if not _stranded_wake_parents:
-            return
-        if _stranded_wake_retry_task and not _stranded_wake_retry_task[0].done():
+        _parent_wake_outbox.mark_all_due_now()
+        has_persisted_outbox_entries = bool(_parent_wake_outbox.due_entries())
+        if not _stranded_wake_parents and not has_persisted_outbox_entries:
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            return
+        if not _stranded_wake_parents and has_persisted_outbox_entries:
+            _outbox_task = loop.create_task(_sweep_parent_wake_outbox())
+            _outbox_task.add_done_callback(_background_tasks.discard)
+            _background_tasks.add(_outbox_task)
+            return
+        if _stranded_wake_retry_task and not _stranded_wake_retry_task[0].done():
             return
         _retry_task = loop.create_task(_retry_stranded_wakes_soon())
         _stranded_wake_retry_task[:] = [_retry_task]
@@ -6259,6 +6448,7 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        enqueue_outbox_on_missing_inbox: bool = False,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
@@ -6270,6 +6460,42 @@ def create_runner_app(
         )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
+        elif (
+            enqueue_outbox_on_missing_inbox
+            and ack.entry is not None
+            and not ack.delivered
+            and ack.reason == _subagent_work._SUBAGENT_DELIVERY_MISSING_PARENT_INBOX
+            and subagent_needs_inbox_wake(ack.entry)
+            and ack.entry.parent_session_id != ack.entry.child_session_id
+        ):
+            # A child process crashed without a forwarder retry loop while the
+            # parent's inbox is not yet on this runner. Persist the wake in the
+            # durable outbox so the sweeper wakes the parent to collect from
+            # server-side recovery.
+            entry = ack.entry
+            notice = _format_subagent_wake_notice(
+                agent=entry.agent,
+                title=entry.title,
+                status=entry.status,
+                pending=None,
+            )
+            trigger_id = f"subagent:{entry.work_id}:{entry.status}"
+            _parent_wake_outbox.enqueue(
+                parent_session_id=entry.parent_session_id,
+                wake_id=trigger_id,
+                stable_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"inbox-wake:{entry.parent_session_id}:{trigger_id}:crash",
+                ).hex,
+                trigger_id=trigger_id,
+                source_id=entry.child_session_id,
+                notice=notice,
+                created_by=entry.created_by,
+                notice_key=f"{notice}:1",
+                kind="stranded",
+                work_id=entry.work_id,
+                next_retry_at=time.time(),
+            )
         return ack
 
     # Seam for the entrypoint's launch reaper (and tests): terminal delivery

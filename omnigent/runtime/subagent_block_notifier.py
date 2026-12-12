@@ -49,6 +49,14 @@ _WAKE_RETRIES = 2
 # rebinding) is on the order of a second, not minutes.
 _WAKE_RETRY_BACKOFF_S = 0.5
 
+# Bounded deferred backoff schedule used after immediate retries fail
+# transiently (e.g. parent runner restarting or server briefly unreachable),
+# so a still-blocked child does not silently strand its parent after 1 second.
+_DEFERRED_RETRY_DELAYS_S: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+
+# Optional durable retry handoff called when immediate retries exhaust.
+DeferredRetryHook = Callable[[str, "Conversation", str], Awaitable[bool] | None]
+
 # How long a block may sit unanswered before the parent agent is woken.
 # The approval card is already mirrored into the parent chat, so an
 # attended session resolves silently; the wake is the unattended fallback.
@@ -81,6 +89,18 @@ async def _sleep(seconds: float) -> None:
     backoff without clobbering the process-global ``asyncio.sleep``.
 
     :param seconds: Seconds to sleep, e.g. ``0.5``.
+    :returns: None.
+    """
+    await asyncio.sleep(seconds)
+
+
+async def _deferred_retry_sleep(seconds: float) -> None:
+    """
+    Indirection over :func:`asyncio.sleep` for deferred backoff retries, kept
+    separate from :func:`_sleep` and :func:`_escalation_sleep` so tests can
+    control immediate retries and deferred retries independently.
+
+    :param seconds: Seconds to sleep, e.g. ``5.0``.
     :returns: None.
     """
     await asyncio.sleep(seconds)
@@ -122,13 +142,20 @@ class SubagentBlockNotifier:
         conversation_store: ConversationStore,
         wake_dispatch: WakeDispatch,
         loop: asyncio.AbstractEventLoop,
+        *,
+        deferred_retry_hook: DeferredRetryHook | None = None,
     ) -> None:
         self._conversation_store = conversation_store
         self._wake_dispatch = wake_dispatch
         self._loop = loop
+        self._deferred_retry_hook = deferred_retry_hook
         self._lock = threading.Lock()
         # Each re-arm gets an identity so an old handler cannot act on its replacement.
         self._notified: dict[tuple[str, str], object] = {}
+        # Active deferred-retry tokens for blocks whose immediate retries failed;
+        # cleared by observe() on resolve or re-publish so stale retries never fire.
+        self._deferred_pending: dict[tuple[str, str], object] = {}
+        self._deferred_verdicts: dict[object, str] = {}
         # Per-block resolve signal, registered by the handler before it
         # dispatches a wake so a resolve racing the in-flight wake is never
         # missed; observe() sets it on the resolved event.
@@ -165,12 +192,15 @@ class SubagentBlockNotifier:
         event_type = event.get("type")
         if event_type == _RESOLVED_TYPE:
             with self._lock:
+                action = _resolution_action(event)
+                deferred_token = self._deferred_pending.pop(key, None)
+                if deferred_token is not None and action is not None:
+                    self._deferred_verdicts[deferred_token] = action
                 # Only the conversation that armed this block may resolve it.
                 if key not in self._notified:
                     return
                 self._notified.pop(key)
                 signal = self._resolution_signals.get(key)
-                action = _resolution_action(event)
                 if signal is not None and action is not None:
                     self._verdicts[signal] = action
             if signal is not None:
@@ -189,6 +219,10 @@ class SubagentBlockNotifier:
                 return  # already armed for this block — debounce
             # A replacement may resolve before its handler registers a signal.
             self._resolution_signals.pop(key, None)
+            # Supersede any deferred retry from an earlier failed publish of this block.
+            old_deferred = self._deferred_pending.pop(key, None)
+            if old_deferred is not None:
+                self._deferred_verdicts.pop(old_deferred, None)
             arm = object()
             self._notified[key] = arm
         try:
@@ -248,6 +282,8 @@ class SubagentBlockNotifier:
         with self._lock:
             inflight = list(self._inflight)
             self._inflight.clear()
+            self._deferred_pending.clear()
+            self._deferred_verdicts.clear()
         for future in inflight:
             future.cancel()
 
@@ -315,10 +351,21 @@ class SubagentBlockNotifier:
         try:
             outcome = await self._deliver_with_retry(parent_id, child, notice, armed_id=(key, arm))
             if outcome is _WakeOutcome.FAILED:
-                # Release the arm so a later publish of this id can retry.
+                # Release the arm so a later publish of this id can retry immediately,
+                # and hand off / schedule a bounded deferred backoff retry so an
+                # un-republished block still wakes the parent once reachable.
+                still_armed = False
                 with self._lock:
                     if self._notified.get(key) is arm:
                         self._notified.pop(key)
+                        still_armed = True
+                if still_armed:
+                    await self._handoff_or_schedule_deferred_retry(
+                        parent_id,
+                        child,
+                        notice,
+                        block_key=key,
+                    )
                 return
             if outcome is _WakeOutcome.MOOT:
                 return
@@ -328,14 +375,168 @@ class SubagentBlockNotifier:
                 if key in self._notified or self._resolution_signals.get(key) is not signal:
                     return
                 verdict = self._verdicts.pop(signal, None)
-            await self._deliver_with_retry(
-                parent_id, child, _format_resolution_notice(child, verdict), armed_id=None
+            resolution_notice = _format_resolution_notice(child, verdict)
+            res_outcome = await self._deliver_with_retry(
+                parent_id, child, resolution_notice, armed_id=None
             )
+            if res_outcome is _WakeOutcome.FAILED:
+                await self._handoff_or_schedule_deferred_retry(
+                    parent_id,
+                    child,
+                    resolution_notice,
+                    block_key=None,
+                )
         finally:
             with self._lock:
                 if self._resolution_signals.get(key) is signal:
                     self._resolution_signals.pop(key, None)
                 self._verdicts.pop(signal, None)
+
+    async def _handoff_or_schedule_deferred_retry(
+        self,
+        parent_id: str,
+        child: Conversation,
+        notice: str,
+        *,
+        block_key: tuple[str, str] | None,
+    ) -> None:
+        """Hand off a failed wake to a durable retry hook or bounded backoff task."""
+        if self._deferred_retry_hook is not None:
+            try:
+                result = self._deferred_retry_hook(parent_id, child, notice)
+                if result is not None:
+                    await result
+            except Exception:
+                _logger.warning(
+                    "subagent block notifier: deferred retry hook raised for parent=%s child=%s",
+                    parent_id,
+                    child.id,
+                    exc_info=True,
+                )
+            return
+        if not _DEFERRED_RETRY_DELAYS_S:
+            return
+        token: object | None = None
+        if block_key is not None:
+            with self._lock:
+                if block_key in self._notified:
+                    return
+                token = object()
+                self._deferred_pending[block_key] = token
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._run_deferred_retry(
+                    parent_id,
+                    child,
+                    notice,
+                    block_key=block_key,
+                    token=token,
+                ),
+                self._loop,
+            )
+        except RuntimeError:
+            if block_key is not None and token is not None:
+                with self._lock:
+                    if self._deferred_pending.get(block_key) is token:
+                        self._deferred_pending.pop(block_key, None)
+                    self._deferred_verdicts.pop(token, None)
+            return
+        with self._lock:
+            self._inflight.add(future)
+        future.add_done_callback(self._discard_inflight)
+
+    async def _run_deferred_retry(
+        self,
+        parent_id: str,
+        child: Conversation,
+        notice: str,
+        *,
+        block_key: tuple[str, str] | None,
+        token: object | None,
+    ) -> None:
+        """Retry an undelivered notice with bounded exponential backoff."""
+        delivered = False
+        try:
+            for idx, delay_s in enumerate(_DEFERRED_RETRY_DELAYS_S, start=1):
+                await _deferred_retry_sleep(delay_s)
+                if block_key is not None and token is not None:
+                    with self._lock:
+                        if (
+                            self._deferred_pending.get(block_key) is not token
+                            or block_key in self._notified
+                        ):
+                            return
+                try:
+                    if await self._wake_dispatch(parent_id, child, notice):
+                        delivered = True
+                        break
+                except Exception:
+                    _logger.warning(
+                        "subagent block notifier: deferred wake dispatch raised for "
+                        "parent=%s child=%s (deferred attempt %d/%d)",
+                        parent_id,
+                        child.id,
+                        idx,
+                        len(_DEFERRED_RETRY_DELAYS_S),
+                        exc_info=True,
+                    )
+            if not delivered:
+                _logger.warning(
+                    "subagent block notifier: deferred retry exhausted after %d attempt(s) "
+                    "for parent=%s child=%s",
+                    len(_DEFERRED_RETRY_DELAYS_S),
+                    parent_id,
+                    child.id,
+                )
+                return
+            if block_key is None or token is None:
+                return
+            # Block notice delivered on a deferred attempt: follow up with the
+            # resolution notice once the block clears (or immediately if it
+            # cleared while the deferred dispatch was in flight).
+            resolved_already = False
+            verdict: str | None = None
+            signal: asyncio.Event | None = None
+            with self._lock:
+                if self._deferred_pending.get(block_key) is not token:
+                    resolved_already = True
+                    verdict = self._deferred_verdicts.pop(token, None)
+                else:
+                    self._deferred_pending.pop(block_key, None)
+                    if block_key in self._notified:
+                        return
+                    self._notified[block_key] = object()
+                    signal = asyncio.Event()
+                    self._resolution_signals[block_key] = signal
+            if resolved_already:
+                await self._deliver_with_retry(
+                    parent_id, child, _format_resolution_notice(child, verdict), armed_id=None
+                )
+                return
+            assert signal is not None
+            try:
+                await signal.wait()
+                with self._lock:
+                    if (
+                        block_key in self._notified
+                        or self._resolution_signals.get(block_key) is not signal
+                    ):
+                        return
+                    verdict = self._verdicts.pop(signal, None)
+                await self._deliver_with_retry(
+                    parent_id, child, _format_resolution_notice(child, verdict), armed_id=None
+                )
+            finally:
+                with self._lock:
+                    if self._resolution_signals.get(block_key) is signal:
+                        self._resolution_signals.pop(block_key, None)
+                    self._verdicts.pop(signal, None)
+        finally:
+            if block_key is not None and token is not None:
+                with self._lock:
+                    if self._deferred_pending.get(block_key) is token:
+                        self._deferred_pending.pop(block_key, None)
+                    self._deferred_verdicts.pop(token, None)
 
     async def _deliver_with_retry(
         self,

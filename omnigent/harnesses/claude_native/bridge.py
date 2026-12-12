@@ -420,6 +420,14 @@ _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
 # whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
 _SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# ANSI/VT escape sequences emitted by ``tmux capture-pane -e``.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[(?P<csi_params>[0-9:;?]*)(?P<csi_final>[ -/]*[@-~])"
+    r"|\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)"
+    r"|[@-Z\\-_]"
+    r")"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -5598,7 +5606,10 @@ def _paste_and_submit_inner(
     delivery_diagnostics.set_stage("pasting")
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    empty_before_paste = _empty_live_composer(transcript_before_paste)
+    empty_before_paste = _pane_has_empty_live_composer(
+        socket_path, tmux_target, transcript_before_paste
+    )
+    ghost_before_paste = empty_before_paste and not _empty_live_composer(transcript_before_paste)
     delivery_diagnostics.record_details(composer_empty_before_paste=empty_before_paste)
     draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
         _paste_and_await_draft(
@@ -5609,6 +5620,7 @@ def _paste_and_submit_inner(
             needle=needle,
             tail_needle=tail_needle,
             overflow_text=text if empty_before_paste else None,
+            ignore_dim_ghost=ghost_before_paste,
         )
     )
     box = _composer_box(pane)
@@ -5620,7 +5632,11 @@ def _paste_and_submit_inner(
         not draft_seen
         and not overflow_seen
         and not submitted_by_paste
-        and (box is None or (box.framed and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH))
+        and (
+            box is None
+            or (box.framed and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH)
+            or _pane_has_empty_live_composer(socket_path, tmux_target, pane)
+        )
     ):
         # A resuming TUI can drop the paste, then remount an empty composer
         # before the draft wait ends. Recover once before sending any Enter.
@@ -5634,7 +5650,13 @@ def _paste_and_submit_inner(
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         transcript_before_paste = _capture_pane(socket_path, tmux_target)
-        empty_before_paste = _empty_live_composer(transcript_before_paste)
+        empty_before_paste = _pane_has_empty_live_composer(
+            socket_path, tmux_target, transcript_before_paste
+        )
+        ghost_before_paste = empty_before_paste and not _empty_live_composer(
+            transcript_before_paste
+        )
+        delivery_diagnostics.record_details(composer_empty_before_paste=empty_before_paste)
         draft_seen, pane, polls, empty_captures, paste_wait_started, overflow_seen = (
             _paste_and_await_draft(
                 bridge_dir,
@@ -5644,6 +5666,7 @@ def _paste_and_submit_inner(
                 needle=needle,
                 tail_needle=tail_needle,
                 overflow_text=text if empty_before_paste else None,
+                ignore_dim_ghost=ghost_before_paste,
             )
         )
     delivery_diagnostics.record_draft(
@@ -5684,7 +5707,12 @@ def _paste_and_submit_inner(
             )
     if require_complete_draft:
         pane = _capture_pane(socket_path, tmux_target)
-        if not _complete_draft_matches(pane, text, before_paste=transcript_before_paste):
+        if not _complete_draft_matches(
+            pane,
+            text,
+            before_paste=transcript_before_paste,
+            empty_before_paste=empty_before_paste,
+        ):
             raise ClaudePromptTimeout(
                 "Cannot prove the resized composer holds exactly this message; message not sent."
             )
@@ -5713,6 +5741,7 @@ def _paste_and_submit_inner(
             overflow_delivery=overflow_delivery,
             require_complete_draft=require_complete_draft,
             before_paste=transcript_before_paste,
+            empty_before_paste=empty_before_paste,
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -5737,6 +5766,7 @@ def _paste_and_await_draft(
     needle: str,
     tail_needle: str = "",
     overflow_text: str | None = None,
+    ignore_dim_ghost: bool = False,
 ) -> tuple[bool, str, int, int, float, bool]:
     """
     Paste *payload* into the composer, then poll until its draft shows or the paste budget ends.
@@ -5797,6 +5827,8 @@ def _paste_and_await_draft(
         empty_captures += not pane.strip()
         if _draft_in_input_box(
             pane, needle, tail_needle=tail_needle, submitted_text=overflow_text
+        ) and not (
+            ignore_dim_ghost and _pane_has_empty_live_composer(socket_path, tmux_target, pane)
         ):
             draft_seen = True
             break
@@ -5818,6 +5850,7 @@ def _verify_submit_accepted(
     overflow_verification: bool = True,
     require_complete_draft: bool = False,
     before_paste: str | None = None,
+    empty_before_paste: bool | None = None,
 ) -> bool:
     """
     Wait for a submitted draft to leave the input box, re-sending Enter.
@@ -5899,6 +5932,8 @@ def _verify_submit_accepted(
             first = rows[0].lstrip() if rows else ""
             first = first.removeprefix(_CLAUDE_PROMPT_GLYPH)
             empty = not (first + "".join(rows[1:])).strip()
+            if not empty and overflow_box is None:
+                empty = _pane_has_empty_live_composer(socket_path, tmux_target, pane)
             if started_overflowing and not empty:
                 return False
             matching = submitted_text is not None and _rows_match_submitted_text(
@@ -5910,6 +5945,8 @@ def _verify_submit_accepted(
             empty = not _draft_in_input_box(
                 pane, needle, tail_needle=tail_needle, submitted_text=submitted_text
             )
+            if not empty and _pane_has_empty_live_composer(socket_path, tmux_target, pane):
+                empty = True
         if empty:
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
@@ -5942,7 +5979,10 @@ def _verify_submit_accepted(
             _raise_if_user_prompt_pending(bridge_dir, pane)
             if require_complete_draft:
                 if submitted_text is None or not _complete_draft_matches(
-                    pane, submitted_text, before_paste=before_paste
+                    pane,
+                    submitted_text,
+                    before_paste=before_paste,
+                    empty_before_paste=empty_before_paste,
                 ):
                     retry_blocked = True
                 if retry_blocked:
@@ -7205,7 +7245,13 @@ def _usable_composer_height(
             _INJECTION_CANCEL_EVENT.reset(token)
 
 
-def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = False) -> str:
+def _capture_pane(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    join_wrapped: bool = False,
+    escape: bool = False,
+) -> str:
     """
     Capture the current visible contents of a tmux pane.
 
@@ -7219,12 +7265,16 @@ def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = Fa
     :param join_wrapped: Join rows the pane wrapped at its width back into one
         line (``capture-pane -J``), so an address wider than the pane reads
         back whole.
+    :param escape: Include ANSI escape sequences (``capture-pane -e``) so
+        callers can distinguish dim ghost suggestions from typed text.
     :returns: The pane's visible text, or ``""`` if capture failed.
     """
     import subprocess
 
     _check_injection_cancelled()
     args = ["tmux", "-S", socket_path, "capture-pane", "-t", tmux_target, "-p"]
+    if escape:
+        args.append("-e")
     if join_wrapped:
         args.append("-J")
     try:
@@ -8130,16 +8180,181 @@ def _composer_reads_clear(box: _ComposerBox | None) -> bool:
     return box is not None and box.framed and not any(row.strip() for row in box.rows[1:])
 
 
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI/VT escape sequences from captured terminal text."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _apply_sgr_dim(params: str, dim: bool) -> bool:
+    """Update SGR dim/faint state from one CSI ``m`` parameter list."""
+    if not params:
+        return False
+    tokens = params.split(";")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if ":" in tok:
+            lead = tok.split(":", 1)[0]
+            code = 0 if not lead else (int(lead) if lead.isdigit() else -1)
+            if code in (0, 22):
+                dim = False
+            elif code == 2:
+                dim = True
+            i += 1
+            continue
+        code = 0 if not tok else (int(tok) if tok.isdigit() else -1)
+        if code in (38, 48, 58):
+            # Extended color sequences: ``38;5;N`` or ``38;2;R;G;B``. Skip
+            # sub-parameters so ``2`` (RGB mode) or color bytes equal to
+            # ``0``/``2``/``22`` are never misread as SGR dim/reset.
+            if i + 1 < len(tokens) and tokens[i + 1] == "5":
+                i += 3
+                continue
+            if i + 1 < len(tokens) and tokens[i + 1] == "2":
+                i += 5
+                continue
+        elif code in (0, 22):
+            dim = False
+        elif code == 2:
+            dim = True
+        i += 1
+    return dim
+
+
+def _strip_dim_text_with_state(
+    ansi_text: str,
+    *,
+    initial_dim: bool = False,
+    after_prompt_glyph: bool = False,
+) -> tuple[str, bool]:
+    """Strip ANSI escapes and dim-styled characters, returning ``(text, end_dim)``.
+
+    When *after_prompt_glyph* is ``True``, text up to and including the first
+    :data:`_CLAUDE_PROMPT_GLYPH` is preserved regardless of dim state, and only
+    dim-styled characters after the glyph are dropped.
+    """
+    dim = initial_dim
+    stripping = not after_prompt_glyph
+    out: list[str] = []
+    pos = 0
+    for match in _ANSI_ESCAPE_RE.finditer(ansi_text):
+        chunk = ansi_text[pos : match.start()]
+        if chunk:
+            if not stripping:
+                glyph_idx = chunk.find(_CLAUDE_PROMPT_GLYPH)
+                if glyph_idx >= 0:
+                    split_at = glyph_idx + len(_CLAUDE_PROMPT_GLYPH)
+                    out.append(chunk[:split_at])
+                    stripping = True
+                    remainder = chunk[split_at:]
+                    if remainder and not dim:
+                        out.append(remainder)
+                else:
+                    out.append(chunk)
+            elif not dim:
+                out.append(chunk)
+        params = match.group("csi_params")
+        final = match.group("csi_final")
+        if final == "m" and params is not None and not params.startswith("?"):
+            dim = _apply_sgr_dim(params, dim)
+        pos = match.end()
+    tail = ansi_text[pos:]
+    if tail:
+        if not stripping:
+            glyph_idx = tail.find(_CLAUDE_PROMPT_GLYPH)
+            if glyph_idx >= 0:
+                split_at = glyph_idx + len(_CLAUDE_PROMPT_GLYPH)
+                out.append(tail[:split_at])
+                remainder = tail[split_at:]
+                if remainder and not dim:
+                    out.append(remainder)
+            else:
+                out.append(tail)
+        elif not dim:
+            out.append(tail)
+    return "".join(out), dim
+
+
+def _strip_dim_ghost_text(ansi_line: str, *, initial_dim: bool = False) -> str:
+    """Return *ansi_line* with ANSI escapes and dim ghost text after ``❯`` removed."""
+    after_prompt = _CLAUDE_PROMPT_GLYPH in ansi_line
+    stripped, _ = _strip_dim_text_with_state(
+        ansi_line, initial_dim=initial_dim, after_prompt_glyph=after_prompt
+    )
+    return stripped
+
+
 def _empty_live_composer(pane: str) -> bool:
-    """Require a complete, empty chat composer before modifying its input."""
-    box = _composer_box(pane)
-    return (
-        _claude_prompt_rendered(pane)
+    """Require a complete, empty chat composer before modifying its input.
+
+    Accepts both plain captures and ``tmux capture-pane -e`` ANSI captures:
+    when ANSI SGR sequences are present, dim/faint ghost prompt suggestions
+    rendered after ``❯`` (and dim-only continuation rows inside the box) count
+    as empty, while any non-dim text still counts as a live draft.
+    """
+    if "\x1b" not in pane:
+        box = _composer_box(pane)
+        return (
+            _claude_prompt_rendered(pane)
+            and box is not None
+            and box.framed
+            and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH
+            and not _has_live_overflow_border(pane)
+        )
+    plain = _strip_ansi(pane)
+    if not _claude_prompt_rendered(plain) or _has_live_overflow_border(plain):
+        return False
+    plain_lines = plain.splitlines()
+    ansi_lines = pane.splitlines()
+    rules = _composer_frame_rule_indices(plain_lines)
+    if len(rules) < 2:
+        return False
+    first = _first_non_blank(plain_lines, rules[-2] + 1, rules[-1])
+    if first >= rules[-1] or not plain_lines[first].lstrip().startswith(_CLAUDE_PROMPT_GLYPH):
+        return False
+    if len(ansi_lines) != len(plain_lines):
+        return False
+    dim = False
+    for line in ansi_lines[:first]:
+        for match in _ANSI_ESCAPE_RE.finditer(line):
+            params = match.group("csi_params")
+            final = match.group("csi_final")
+            if final == "m" and params is not None and not params.startswith("?"):
+                dim = _apply_sgr_dim(params, dim)
+    stripped_rows: list[str] = []
+    for idx, row in enumerate(ansi_lines[first : rules[-1]]):
+        stripped, dim = _strip_dim_text_with_state(
+            row, initial_dim=dim, after_prompt_glyph=(idx == 0)
+        )
+        stripped_rows.append(stripped)
+    return "".join(stripped_rows).strip() == _CLAUDE_PROMPT_GLYPH
+
+
+def _pane_has_empty_live_composer(socket_path: str, tmux_target: str, plain_pane: str) -> bool:
+    """Return whether the live composer box is empty, allowing ANSI dim ghost text.
+
+    Plain captures strip ANSI SGR codes, so Claude Code's dimmed ghost prompt
+    suggestions look like typed draft text. When *plain_pane* already reads
+    empty, no second capture is needed. Otherwise, when a framed live chat
+    composer is visible with text inside it, re-capture with ``capture-pane -e``
+    and verify that all non-whitespace text after ``❯`` is rendered dim.
+    """
+    if _empty_live_composer(plain_pane):
+        return True
+    box = _composer_box(plain_pane)
+    if not (
+        _claude_prompt_rendered(plain_pane)
         and box is not None
         and box.framed
-        and "".join(box.rows).strip() == _CLAUDE_PROMPT_GLYPH
-        and not _has_live_overflow_border(pane)
-    )
+        and box.rows[0].lstrip().startswith(_CLAUDE_PROMPT_GLYPH)
+        and not _has_live_overflow_border(plain_pane)
+    ):
+        return False
+    try:
+        ansi_pane = _capture_pane(socket_path, tmux_target, escape=True)
+    except TypeError:
+        return False
+    return bool(ansi_pane) and _empty_live_composer(ansi_pane)
 
 
 def _first_non_blank(lines: list[str], start: int, end: int) -> int:
@@ -8632,7 +8847,13 @@ def _draft_in_input_box(
     )
 
 
-def _complete_draft_matches(pane: str, text: str, *, before_paste: str | None = None) -> bool:
+def _complete_draft_matches(
+    pane: str,
+    text: str,
+    *,
+    before_paste: str | None = None,
+    empty_before_paste: bool | None = None,
+) -> bool:
     """Require a complete normal-mode composer containing the pasted payload."""
     box = _composer_box(pane)
     payload = _composer_paste_bytes(text).decode("utf-8").replace("\r", "\n")
@@ -8653,8 +8874,14 @@ def _complete_draft_matches(pane: str, text: str, *, before_paste: str | None = 
         return False
     draft = "\n".join(rows).strip().removeprefix(_CLAUDE_PROMPT_GLYPH).strip()
     placeholder = re.fullmatch(r"\[Pasted text #(\d+) \+(\d+) lines\]", draft)
-    if placeholder and before_paste is not None and _empty_live_composer(before_paste):
-        old_numbers = re.findall(r"\[Pasted text #(\d+) \+\d+ lines\]", before_paste)
+    was_empty_before_paste = (
+        empty_before_paste
+        if empty_before_paste is not None
+        else (before_paste is not None and _empty_live_composer(before_paste))
+    )
+    if placeholder and before_paste is not None and was_empty_before_paste:
+        plain_before = _strip_ansi(before_paste) if "\x1b" in before_paste else before_paste
+        old_numbers = re.findall(r"\[Pasted text #(\d+) \+\d+ lines\]", plain_before)
         if (
             int(placeholder.group(2)) == payload.count("\n")
             and placeholder.group(1) not in old_numbers

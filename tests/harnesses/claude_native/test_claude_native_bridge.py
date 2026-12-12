@@ -20193,6 +20193,337 @@ def test_resized_submit_does_not_retry_foreign_draft(
     assert len(enters) == 1
 
 
+@pytest.mark.parametrize(
+    ("ansi_line", "expected"),
+    [
+        ("\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m", "❯ "),
+        ("\x1b[39m❯ \x1b[0;2mpublish the boss instructions\x1b[0m", "❯ "),
+        ("\x1b[39m❯ \x1b[2;38;5;245mpublish the boss instructions\x1b[0m", "❯ "),
+        ("\x1b[39m❯ \x1b[2;38;2;128;128;128mpublish the boss instructions\x1b[0m", "❯ "),
+        ("\x1b[39m❯ \x1b[38;2;128;128;128;2mpublish the boss instructions\x1b[0m", "❯ "),
+        ("\x1b[39m❯ \x1b[2;38:2::128:128:128mpublish the boss instructions\x1b[0m", "❯ "),
+        ("\x1b[39m❯ actual user draft", "❯ actual user draft"),
+        ("\x1b[39m❯ \x1b[38;2;200;200;200mreal truecolor draft\x1b[0m", "❯ real truecolor draft"),
+        ("\x1b[39m❯ \x1b[38;5;2mgreen draft\x1b[0m", "❯ green draft"),
+        ("\x1b[39m❯ fix\x1b[2m the bug\x1b[0m", "❯ fix"),
+        ("\x1b[39m❯ \x1b[2m \x1b[22mreal draft", "❯ real draft"),
+        ("\x1b[39m❯ \x1b[2m \x1b[mreal draft", "❯ real draft"),
+    ],
+)
+def test_strip_dim_ghost_text_sgr_variants(ansi_line: str, expected: str) -> None:
+    """Only ANSI dim/faint SGR text after ``❯`` is stripped; real drafts survive."""
+    assert claude_native_bridge._strip_dim_ghost_text(ansi_line) == expected
+
+
+def test_empty_live_composer_distinguishes_dim_ghost_from_real_draft() -> None:
+    """Dim ghost suggestions count as empty; any non-dim text counts as a live draft."""
+    rule = "─" * 30
+    dim_rule = f"\x1b[2m{rule}\x1b[0m"
+    ghost_pane = (
+        f"{dim_rule}\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m\n"
+        f"{dim_rule}\n"
+        "  ? for shortcuts\n"
+    )
+    wrapped_ghost_pane = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instruction\n"
+        "  s as a page\x1b[0m\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+    real_draft_pane = f"{rule}\n\x1b[39m❯ actual user draft\n{rule}\n  ? for shortcuts\n"
+    truecolor_draft_pane = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[38;2;200;200;200mactual user draft\x1b[0m\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+    mixed_inline_pane = f"{rule}\n\x1b[39m❯ fix\x1b[2m the bug\x1b[0m\n{rule}\n  ? for shortcuts\n"
+    second_row_real_pane = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[2mghost\x1b[0m\n"
+        "\x1b[39m  real second line\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+
+    assert claude_native_bridge._empty_live_composer(_composer_pane())
+    assert not claude_native_bridge._empty_live_composer(
+        _composer_pane("publish the boss instructions as a page")
+    )
+    assert claude_native_bridge._empty_live_composer(ghost_pane)
+    assert claude_native_bridge._empty_live_composer(wrapped_ghost_pane)
+    assert not claude_native_bridge._empty_live_composer(real_draft_pane)
+    assert not claude_native_bridge._empty_live_composer(truecolor_draft_pane)
+    assert not claude_native_bridge._empty_live_composer(mixed_inline_pane)
+    assert not claude_native_bridge._empty_live_composer(second_row_real_pane)
+
+
+def test_medium_paste_with_dim_ghost_suggestion_submits_collapsed_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 425-byte 4-newline paste collapsed to a placeholder submits over a dim ghost."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    text = "\n".join(f"line-{idx} " + ("x" * 77) for idx in range(5))
+    assert len(text.encode("utf-8")) == 424
+    text += "!"
+    assert len(text.encode("utf-8")) == 425
+    assert text.count("\n") == 4
+    needle = claude_native_bridge._submit_needle(text)
+
+    rule = "─" * 30
+    ghost_plain = _composer_pane("publish the boss instructions as a page")
+    ghost_ansi = (
+        f"\x1b[2m{rule}\x1b[0m\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m\n"
+        f"\x1b[2m{rule}\x1b[0m\n"
+        "  ? for shortcuts\n"
+    )
+    post_ghost_plain = _composer_pane("run the test suite")
+    post_ghost_ansi = (
+        f"\x1b[2m{rule}\x1b[0m\n"
+        "\x1b[39m❯ \x1b[2mrun the test suite\x1b[0m\n"
+        f"\x1b[2m{rule}\x1b[0m\n"
+        "  ? for shortcuts\n"
+    )
+    placeholder_plain = _composer_pane("[Pasted text #1 +4 lines]")
+    placeholder_ansi = f"{rule}\n\x1b[39m❯ [Pasted text #1 +4 lines]\n{rule}\n  ? for shortcuts\n"
+
+    state = {"plain": ghost_plain, "ansi": ghost_ansi, "enters": 0, "escape_captures": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if "-e" in cmd:
+                state["escape_captures"] += 1
+                return SimpleNamespace(returncode=0, stdout=state["ansi"], stderr="")
+            return SimpleNamespace(returncode=0, stdout=state["plain"], stderr="")
+        if "paste-buffer" in cmd:
+            state["plain"] = placeholder_plain
+            state["ansi"] = placeholder_ansi
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+            # Swallow the first Enter to also verify retry path keeps empty_before_paste.
+            if state["enters"] >= 2:
+                state["plain"] = post_ghost_plain
+                state["ansi"] = post_ghost_ansi
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    claude_native_bridge._paste_and_submit_inner(
+        tmp_path,
+        "socket",
+        "pane",
+        text=text,
+        needle=needle,
+        require_complete_draft=True,
+    )
+    assert state["enters"] == 2
+    assert state["escape_captures"] >= 1
+
+
+def test_overflowing_paste_with_dim_ghost_suggestion_submits_and_accepts_post_submit_ghost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An overflowing paste over a dim ghost submits and accepts a post-submit dim ghost."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    lines = [f"step {idx}: verify composer delivery behavior" for idx in range(1, 15)]
+    text = "\n".join(lines)
+    needle = claude_native_bridge._submit_needle(text)
+
+    rule = "─" * 30
+    ghost_plain = _composer_pane("publish the boss instructions as a page")
+    ghost_ansi = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+    overflow_body = "\n".join(f"  {line}" for line in lines[-4:])
+    overflow_plain = f"─── ↑ 10 more {'─' * 16}\n{overflow_body}\n{rule}\n  ? for shortcuts\n"
+    post_ghost_plain = _composer_pane("verify the output")
+    post_ghost_ansi = (
+        f"{rule}\n\x1b[39m❯ \x1b[2mverify the output\x1b[0m\n{rule}\n  ? for shortcuts\n"
+    )
+
+    state = {"plain": ghost_plain, "ansi": ghost_ansi, "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if "-e" in cmd:
+                return SimpleNamespace(returncode=0, stdout=state["ansi"], stderr="")
+            return SimpleNamespace(returncode=0, stdout=state["plain"], stderr="")
+        if "paste-buffer" in cmd:
+            state["plain"] = overflow_plain
+            state["ansi"] = overflow_plain
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+            state["plain"] = post_ghost_plain
+            state["ansi"] = post_ghost_ansi
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    claude_native_bridge._paste_and_submit_inner(
+        tmp_path,
+        "socket",
+        "pane",
+        text=text,
+        needle=needle,
+        require_complete_draft=False,
+    )
+    assert state["enters"] == 1
+
+
+@pytest.mark.parametrize("mode", ["medium_placeholder", "overflow"])
+def test_leftover_non_dim_draft_before_paste_still_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A real non-dim draft before paste must still block placeholder and overflow submits."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    rule = "─" * 30
+    leftover_plain = _composer_pane("leftover user draft")
+    leftover_ansi = f"{rule}\n\x1b[39m❯ leftover user draft\x1b[0m\n{rule}\n  ? for shortcuts\n"
+
+    if mode == "medium_placeholder":
+        text = "\n".join(f"line-{idx} " + ("x" * 77) for idx in range(5)) + "!"
+        pasted_plain = _composer_pane("[Pasted text #1 +4 lines]")
+        pasted_ansi = f"{rule}\n\x1b[39m❯ [Pasted text #1 +4 lines]\n{rule}\n  ? for shortcuts\n"
+        require_complete_draft = True
+        expected_error = "resized composer"
+    else:
+        lines = [f"step {idx}: verify composer delivery behavior" for idx in range(1, 15)]
+        text = "\n".join(lines)
+        overflow_body = "\n".join(f"  {line}" for line in lines[-4:])
+        pasted_plain = f"─── ↑ 10 more {'─' * 16}\n{overflow_body}\n{rule}\n  ? for shortcuts\n"
+        pasted_ansi = pasted_plain
+        require_complete_draft = False
+        expected_error = "overflowing composer"
+
+    needle = claude_native_bridge._submit_needle(text)
+    state = {"plain": leftover_plain, "ansi": leftover_ansi, "enters": 0}
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if "-e" in cmd:
+                return SimpleNamespace(returncode=0, stdout=state["ansi"], stderr="")
+            return SimpleNamespace(returncode=0, stdout=state["plain"], stderr="")
+        if "paste-buffer" in cmd:
+            state["plain"] = pasted_plain
+            state["ansi"] = pasted_ansi
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    with pytest.raises(claude_native_bridge.ClaudePromptTimeout, match=expected_error):
+        claude_native_bridge._paste_and_submit_inner(
+            tmp_path,
+            "socket",
+            "pane",
+            text=text,
+            needle=needle,
+            require_complete_draft=require_complete_draft,
+        )
+    assert state["enters"] == 0
+
+
+def test_verify_submit_accepted_recognizes_post_submit_dim_ghost_matching_needle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new dim ghost suggestion containing the submitted needle counts as accepted."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    rule = "─" * 30
+    ghost_plain = _composer_pane("publish the boss instructions as a page")
+    ghost_ansi = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+    send = Mock()
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=ghost_ansi if "-e" in cmd else ghost_plain,
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    assert claude_native_bridge._verify_submit_accepted(
+        "socket",
+        "pane",
+        needle="publish the boss instructions",
+        what="submitted message",
+        submitted_text="publish the boss instructions",
+    )
+    send.assert_not_called()
+
+
+def test_paste_and_await_draft_waits_past_dim_ghost_matching_needle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-paste dim ghost matching *needle* must not count as a committed draft."""
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    rule = "─" * 30
+    ghost_plain = _composer_pane("publish the boss instructions as a page")
+    ghost_ansi = (
+        f"{rule}\n"
+        "\x1b[39m❯ \x1b[2mpublish the boss instructions as a page\x1b[0m\n"
+        f"{rule}\n"
+        "  ? for shortcuts\n"
+    )
+    real_plain = _composer_pane("publish the boss instructions")
+    real_ansi = f"{rule}\n\x1b[39m❯ publish the boss instructions\n{rule}\n  ? for shortcuts\n"
+
+    state = {
+        "plain": ghost_plain,
+        "ansi": ghost_ansi,
+        "pasted": False,
+        "post_paste_polls": 0,
+        "enters": 0,
+        "entered_on_real_draft": False,
+    }
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            if state["pasted"] and state["enters"] == 0:
+                if "-e" not in cmd:
+                    state["post_paste_polls"] += 1
+                    # Simulate paste taking 2 polls to replace the dim ghost suggestion.
+                    if state["post_paste_polls"] >= 2:
+                        state["plain"] = real_plain
+                        state["ansi"] = real_ansi
+            return SimpleNamespace(
+                returncode=0,
+                stdout=state["ansi"] if "-e" in cmd else state["plain"],
+                stderr="",
+            )
+        if "paste-buffer" in cmd:
+            state["pasted"] = True
+        if cmd[-1] == "Enter":
+            state["enters"] += 1
+            state["entered_on_real_draft"] = state["ansi"] == real_ansi
+            state["plain"] = _composer_pane()
+            state["ansi"] = _composer_pane()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+    claude_native_bridge._paste_and_submit_inner(
+        tmp_path,
+        "socket",
+        "pane",
+        text="publish the boss instructions",
+        needle="publish the boss instructions",
+    )
+    assert state["enters"] == 1
+    assert state["post_paste_polls"] >= 2
+    assert state["entered_on_real_draft"] is True
+
+
 @pytest.mark.asyncio
 async def test_codex_policy_relay_uses_codex_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

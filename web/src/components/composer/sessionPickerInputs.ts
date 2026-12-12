@@ -117,6 +117,7 @@ export function composerHarnessLabel(
   if (modelPickerKind === "kiro") return "Kiro";
   if (modelPickerKind === "opencode") return "OpenCode";
   if (modelPickerKind === "devin") return "Devin";
+  if (modelPickerKind === "antigravity") return "Antigravity";
   const display = agentName ? agentDisplayLabel(agentName) : null;
   const harness = sessionHarness ? (harnessLabels[canonicalHarness(sessionHarness)] ?? null) : null;
   if (display && harness) return `${display} (${harness})`;
@@ -198,6 +199,7 @@ const HOST_PROBE_HARNESS: Partial<Record<NativeModelPickerKind, string>> = {
   codex: "codex-native",
   claude: "claude-native",
   devin: "devin-native",
+  antigravity: "antigravity-native",
 };
 
 /**

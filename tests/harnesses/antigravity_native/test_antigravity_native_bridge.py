@@ -2841,6 +2841,90 @@ def test_seed_isolated_agy_home_skill_links_never_mutate_real_home(
     assert sorted(p.name for p in real_shared.iterdir()) == []
 
 
+def test_seed_isolated_agy_rules_seeds_user_md_and_skips_omnigent_instructions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """User ``~/.gemini/config/rules/*.md`` rules seed without clobbering Omnigent's."""
+    fake_home = tmp_path / "real-home"
+    real_rules = fake_home / ".gemini" / "config" / "rules"
+    real_rules.mkdir(parents=True)
+    (real_rules / "suite_instructions.md").write_text(
+        "---\ntrigger: always_on\n---\n\nPersonal Suite rules.\n",
+        encoding="utf-8",
+    )
+    (real_rules / "extra.md").write_text("# Extra rule\n", encoding="utf-8")
+    (real_rules / "omnigent_instructions.md").write_text(
+        "SHOULD NOT BE SEEDED\n", encoding="utf-8"
+    )
+    (real_rules / "notes.txt").write_text("ignored non-md", encoding="utf-8")
+    (real_rules / "subdir.md").mkdir()
+    (real_rules / "broken.md").symlink_to(tmp_path / "does-not-exist.md")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_rules = agy_gemini_dir(bridge_dir) / "config" / "rules"
+    assert iso_rules.is_dir() and not iso_rules.is_symlink()
+    assert (iso_rules / "suite_instructions.md").read_text(encoding="utf-8") == (
+        "---\ntrigger: always_on\n---\n\nPersonal Suite rules.\n"
+    )
+    assert (iso_rules / "extra.md").read_text(encoding="utf-8") == "# Extra rule\n"
+    assert not (iso_rules / "omnigent_instructions.md").exists()
+    assert not (iso_rules / "notes.txt").exists()
+    assert not (iso_rules / "subdir.md").exists()
+    assert not (iso_rules / "broken.md").exists()
+
+    # Writing Omnigent's own startup rules afterwards stays contained and succeeds.
+    written = write_agent_instructions(bridge_dir, "Omnigent startup guidance.")
+    assert written == iso_rules / "omnigent_instructions.md"
+    assert "Omnigent startup guidance." in written.read_text(encoding="utf-8")
+    # Real home rule file was never modified.
+    assert (real_rules / "omnigent_instructions.md").read_text(encoding="utf-8") == (
+        "SHOULD NOT BE SEEDED\n"
+    )
+
+
+def test_seed_isolated_agy_rules_handles_in_home_gemini_profile_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeding resolves an in-home ``~/.gemini`` profile symlink cleanly."""
+    fake_home = tmp_path / "real-home"
+    profile_gemini = fake_home / ".gemini-work"
+    real_rules = profile_gemini / "config" / "rules"
+    real_rules.mkdir(parents=True)
+    (real_rules / "suite_instructions.md").write_text("Work profile rule.\n", encoding="utf-8")
+    (fake_home / ".gemini").symlink_to(profile_gemini, target_is_directory=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_rules = agy_gemini_dir(bridge_dir) / "config" / "rules"
+    assert not iso_rules.is_symlink()
+    assert (iso_rules / "suite_instructions.md").read_text(encoding="utf-8") == (
+        "Work profile rule.\n"
+    )
+
+
+def test_seed_isolated_agy_rules_tolerates_missing_rules_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing ``~/.gemini/config/rules`` directory seeds cleanly with no error."""
+    fake_home = tmp_path / "real-home"
+    (fake_home / ".gemini").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_rules = agy_gemini_dir(bridge_dir) / "config" / "rules"
+    assert not iso_rules.exists()
+
+
 def test_agy_home_dir_is_under_bridge_dir(tmp_path: Path) -> None:
     """The isolated state parent is a child of the per-session bridge dir."""
     bridge_dir = tmp_path / "bridge"

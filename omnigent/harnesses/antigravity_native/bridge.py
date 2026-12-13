@@ -405,6 +405,10 @@ _AGY_IMPORT_MANIFEST = "import_manifest.json"
 
 
 _AGY_HOOKS_FILE = "hooks.json"
+_AGY_RULES_DIR = "rules"
+_AGY_OMNIGENT_RULES_FILE = "omnigent_instructions.md"
+_AGY_SUITE_PROJECT_RULES_FILE = "suite_project_instructions.md"
+_AGY_RESERVED_RULE_FILES = frozenset({_AGY_OMNIGENT_RULES_FILE, _AGY_SUITE_PROJECT_RULES_FILE})
 
 
 # Link agy's home skill trees so skills discovered from the user's home also
@@ -513,7 +517,7 @@ def build_mcp_config(
 def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path | None:
     """Write composed startup text as a private, always-on agy rule."""
     gemini_dir = agy_gemini_dir(bridge_dir)
-    path = gemini_dir / "config" / "rules" / "omnigent_instructions.md"
+    path = gemini_dir / _MCP_CONFIG_DIR / _AGY_RULES_DIR / _AGY_OMNIGENT_RULES_FILE
     try:
         contained = gemini_dir.resolve().is_relative_to(bridge_dir.resolve()) and (
             path.parent.resolve().is_relative_to(gemini_dir.resolve())
@@ -537,6 +541,68 @@ def write_agent_instructions(bridge_dir: Path, instructions: str | None) -> Path
         os.replace(tmp_name, path)
     finally:
         Path(tmp_name).unlink(missing_ok=True)
+    return path
+
+
+def write_suite_project_instructions(
+    bridge_dir: Path,
+    workspace: Path | str | None,
+    *,
+    home_dir: Path | None = None,
+) -> Path | None:
+    """Write or clear per-session Suite project instructions as an isolated agy rule.
+
+    Resolves Suite project instructions for *workspace* via
+    :func:`omnigent.suite_project_instructions.resolve_suite_project_instructions`
+    and writes them into ``<iso_gemini>/config/rules/suite_project_instructions.md``
+    (or unlinks any stale file when none apply). Strictly non-fatal and never
+    writes inside the user's repository.
+    """
+    from omnigent.suite_project_instructions import resolve_suite_project_instructions
+
+    gemini_dir = agy_gemini_dir(bridge_dir)
+    rules_dir = gemini_dir / _MCP_CONFIG_DIR / _AGY_RULES_DIR
+    path = rules_dir / _AGY_SUITE_PROJECT_RULES_FILE
+    try:
+        if rules_dir.is_symlink():
+            return None
+        contained = gemini_dir.resolve().is_relative_to(bridge_dir.resolve()) and (
+            rules_dir.resolve().is_relative_to(gemini_dir.resolve())
+        )
+    except (OSError, RuntimeError):
+        contained = False
+    if not contained:
+        return None
+
+    instructions = resolve_suite_project_instructions(workspace, home_dir=home_dir)
+    if instructions is None:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return None
+
+    try:
+        rules_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="suite_project_instructions.", dir=rules_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if not instructions.startswith(("---\n", "---\r\n")):
+                    handle.write("---\ntrigger: always_on\n---\n\n")
+                handle.write(instructions)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        finally:
+            with contextlib.suppress(OSError):
+                Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        _logger.warning(
+            "Could not write Suite project instructions at %s",
+            path,
+            exc_info=True,
+        )
+        return None
     return path
 
 
@@ -680,6 +746,8 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_plugins(real_home, iso_gemini)
     _seed_isolated_agy_skills(real_home, iso_gemini)
     _seed_isolated_agy_hooks(real_home, iso_gemini)
+    _seed_isolated_agy_rules(real_home, iso_gemini)
+    write_suite_project_instructions(bridge_dir, trusted_workspace, home_dir=real_home)
 
     if trusted_workspace is not None:
         _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
@@ -907,6 +975,78 @@ def _seed_isolated_agy_hooks(real_home: Path, iso_gemini: Path) -> None:
             Path(tmp_name).unlink(missing_ok=True)
     except (OSError, ValueError):
         _logger.warning("Could not refresh Antigravity hooks at %s", iso_hooks, exc_info=True)
+
+
+def _seed_isolated_agy_rules(real_home: Path, iso_gemini: Path) -> None:
+    """Seed the user's ``~/.gemini/config/rules/*.md`` files into the isolated dir.
+
+    Copies each readable markdown rule file (e.g. ``suite_instructions.md``)
+    into ``<iso_gemini>/config/rules/`` while keeping ``config/rules/`` itself
+    isolated so Omnigent's own ``omnigent_instructions.md`` (written later by
+    :func:`write_agent_instructions`) and per-session
+    ``suite_project_instructions.md`` are never clobbered.
+
+    Handles in-home symlinks (such as a symlinked ``~/.gemini`` profile dir or
+    symlinked ``rules/`` dir) by resolving the source directory cleanly.
+    Strictly non-fatal: ignores missing directories, subdirectories, non-files,
+    broken symlinks, and unreadable entries.
+
+    :param real_home: The user's real home directory.
+    :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
+    """
+    real_rules_path = real_home / ".gemini" / _MCP_CONFIG_DIR / _AGY_RULES_DIR
+    try:
+        if not real_rules_path.is_dir():
+            return
+        real_rules = real_rules_path.resolve(strict=True)
+        if not real_rules.is_dir():
+            return
+        entries = sorted(real_rules.iterdir(), key=lambda entry: entry.name)
+    except (OSError, RuntimeError):
+        return
+
+    iso_rules = iso_gemini / _MCP_CONFIG_DIR / _AGY_RULES_DIR
+    iso_rules_ready = False
+
+    for entry in entries:
+        if entry.name in _AGY_RESERVED_RULE_FILES:
+            continue
+        if entry.suffix.lower() != ".md":
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            resolved_entry = entry.resolve(strict=True)
+            if not stat.S_ISREG(resolved_entry.stat().st_mode):
+                continue
+            payload = resolved_entry.read_bytes()
+        except (OSError, RuntimeError):
+            continue
+
+        if not iso_rules_ready:
+            try:
+                if iso_rules.is_symlink():
+                    return
+                iso_rules.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not iso_rules.resolve().is_relative_to(iso_gemini.resolve()):
+                    return
+            except (OSError, RuntimeError):
+                return
+            iso_rules_ready = True
+
+        dst = iso_rules / entry.name
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{entry.name}.", dir=iso_rules)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, dst)
+            finally:
+                with contextlib.suppress(OSError):
+                    Path(tmp_name).unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def _link_into_isolated_gemini_dir(real: Path, link: Path) -> None:

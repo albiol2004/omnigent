@@ -1180,6 +1180,90 @@ def codex_minimal_config_requested() -> bool:
     return os.environ.get(_CODEX_MINIMAL_CONFIG_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
+_CODEX_SUITE_AGENTS_MARKER = ".omnigent-suite-project-agents"
+
+
+def _write_composed_codex_agents_file(
+    dst: Path,
+    src: Path,
+    project_instructions: str,
+) -> None:
+    """Atomically compose *src* (if readable) + *project_instructions* into *dst*.
+
+    Uses ``os.replace`` so an existing symlink at *dst* is replaced in place
+    without ever writing through to *src* (the user's real ``~/.codex`` file).
+    """
+    base = ""
+    try:
+        if src.is_file():
+            base = src.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        base = ""
+    composed = f"{base}\n\n{project_instructions}\n" if base else f"{project_instructions}\n"
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(composed)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, dst)
+        finally:
+            with suppress(OSError):
+                Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Could not write composed Codex instructions at %s", dst, exc_info=True)
+
+
+def compose_codex_home_project_instructions(
+    target_dir: Path,
+    source_dir: Path,
+    workspace_dir: Path | str | None,
+    *,
+    home_dir: Path | None = None,
+) -> None:
+    """Compose Suite project instructions into isolated ``$CODEX_HOME/AGENTS.md``.
+
+    Preserves the user's real ``source_dir/AGENTS.md`` (and
+    ``AGENTS.override.md`` when present) without ever modifying files under
+    *source_dir* or inside the user's git repository. Strictly non-fatal.
+    """
+    from omnigent.suite_project_instructions import resolve_suite_project_instructions
+
+    project_instructions = resolve_suite_project_instructions(workspace_dir, home_dir=home_dir)
+    marker = target_dir / _CODEX_SUITE_AGENTS_MARKER
+    if project_instructions is None:
+        if marker.exists():
+            for filename in ("AGENTS.md", "AGENTS.override.md"):
+                dst = target_dir / filename
+                src = source_dir / filename
+                with suppress(OSError):
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    if src.is_file():
+                        try:
+                            dst.symlink_to(src)
+                        except OSError:
+                            shutil.copy2(src, dst)
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
+        return
+
+    _write_composed_codex_agents_file(
+        target_dir / "AGENTS.md",
+        source_dir / "AGENTS.md",
+        project_instructions,
+    )
+    if (source_dir / "AGENTS.override.md").is_file():
+        _write_composed_codex_agents_file(
+            target_dir / "AGENTS.override.md",
+            source_dir / "AGENTS.override.md",
+            project_instructions,
+        )
+    with suppress(OSError):
+        marker.write_text("1\n", encoding="utf-8")
+
+
 def _populate_codex_home_config(
     target_dir: Path,
     source_dir: Path,
@@ -1191,6 +1275,7 @@ def _populate_codex_home_config(
     include_credentials: bool = True,
     required_brokered_probe: tuple[str, Path, OSEnvSpec] | None = None,
     require_native_tools_disabled: bool = False,
+    workspace_dir: Path | str | None = None,
 ) -> None:
     """
     Bridge user config files from the real ``CODEX_HOME`` into the temp one.
@@ -1261,11 +1346,12 @@ def _populate_codex_home_config(
                 verify_brokered_codex_native_tools_disabled(probe.launch_path, target_dir)
         finally:
             probe.close()
-    if not source_dir.is_dir():
-        return
-
     if minimal_config is None:
         minimal_config = codex_minimal_config_requested()
+    if not source_dir.is_dir():
+        if not minimal_config and workspace_dir is not None:
+            compose_codex_home_project_instructions(target_dir, source_dir, workspace_dir)
+        return
     symlink_files: tuple[str, ...] = _CODEX_HOME_SYMLINK_FILES
     if not include_credentials:
         symlink_files = tuple(
@@ -1363,6 +1449,9 @@ def _populate_codex_home_config(
                 )
                 if catalog_path is not None:
                     set_codex_model_catalog_path(dest_path, catalog_path)
+
+    if not minimal_config and workspace_dir is not None:
+        compose_codex_home_project_instructions(target_dir, source_dir, workspace_dir)
 
 
 def materialize_codex_provider_config(
@@ -3298,6 +3387,7 @@ class _CodexAppServerSession:
                 if (self._signer is not None or brokered_gateway) and self._os_env_spec is not None
                 else None
             ),
+            workspace_dir=process_cwd,
         )
         if self._signer is not None or brokered_gateway:
             # The signer replaces gateway attribution from its own launch metadata.

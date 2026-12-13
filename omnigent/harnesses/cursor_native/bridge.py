@@ -972,10 +972,56 @@ def write_cursor_plugin(
             session_hooks,
         ),
     )
+    _write_cursor_plugin_suite_project_rules(plugin_dir, workspace)
     if workspace is not None:
         enable_mcp_for_workspace(workspace, server_id)
     allow_mcp_tools_in_cli_config(server_id)
     return plugin_dir
+
+
+_CURSOR_SUITE_PROJECT_RULE_FILE = "suite-project-instructions.mdc"
+
+
+def _write_cursor_plugin_suite_project_rules(
+    plugin_dir: Path,
+    workspace: Path | None,
+) -> Path | None:
+    """Write or clear per-session Suite project instructions in the Cursor plugin.
+
+    Writes an always-apply ``.mdc`` rule inside the bridge-owned ``plugin_dir``
+    (never inside the user's repository). Strictly non-fatal.
+    """
+    from omnigent.suite_project_instructions import resolve_suite_project_instructions
+
+    rules_dir = plugin_dir / "rules"
+    rule_path = rules_dir / _CURSOR_SUITE_PROJECT_RULE_FILE
+    instructions = resolve_suite_project_instructions(workspace) if workspace is not None else None
+    if instructions is None:
+        with contextlib.suppress(OSError):
+            rule_path.unlink(missing_ok=True)
+        return None
+
+    try:
+        _ensure_dir(rules_dir)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{_CURSOR_SUITE_PROJECT_RULE_FILE}.", dir=rules_dir
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if not instructions.startswith(("---\n", "---\r\n")):
+                    handle.write(
+                        "---\ndescription: Suite project instructions\nalwaysApply: true\n---\n\n"
+                    )
+                handle.write(instructions)
+                handle.write("\n")
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, rule_path)
+        finally:
+            with contextlib.suppress(OSError):
+                Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        return None
+    return rule_path
 
 
 def is_plugin_stop_armer(entry: object) -> bool:

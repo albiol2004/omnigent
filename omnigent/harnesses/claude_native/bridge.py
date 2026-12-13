@@ -3342,7 +3342,19 @@ def augment_claude_args(
         mcp_config = build_mcp_config(bridge_dir, python_executable=python_executable)
         args.extend(["--mcp-config", json.dumps(mcp_config, separators=(",", ":"))])
     args.extend(["--settings", str(settings_path)])
-    args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)
+    effective_append_system_prompt = append_system_prompt
+    if workspace is not None:
+        from omnigent.suite_project_instructions import resolve_suite_project_instructions
+
+        suite_project_instructions = resolve_suite_project_instructions(workspace)
+        if suite_project_instructions:
+            if effective_append_system_prompt and effective_append_system_prompt.strip():
+                effective_append_system_prompt = (
+                    f"{effective_append_system_prompt}\n\n{suite_project_instructions}"
+                )
+            else:
+                effective_append_system_prompt = suite_project_instructions
+    args = _merge_append_system_prompt(args, effective_append_system_prompt, bridge_dir=bridge_dir)
     # Imported here: bundle-skills parsing rides the spec graph; launch-only.
     from omnigent.inner.bundle_skills import claude_agents_skill_args, claude_native_skill_args
 

@@ -59,6 +59,7 @@ def create_mcp_registry_router(
                     "description": entry.description,
                     "auth": entry.auth,
                     "connected": connected,
+                    "default_enabled": entry.default_enabled,
                     "tools": entry.tools,
                     "connect_provider": f"mcp-{entry.id}" if entry.oauth else entry.auth,
                 }

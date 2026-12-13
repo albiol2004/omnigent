@@ -7418,6 +7418,22 @@ def create_runner_app(
             await _ensure_comment_relay_started(
                 conv, explicit_bridge_dir=codex_bdir, await_notify=False
             )
+        elif harness_name == "cursor-native":
+            from omnigent.harnesses.cursor_native.bridge import (
+                bridge_dir_for_session_id as cursor_bridge_dir_for_session,
+            )
+            from omnigent.harnesses.cursor_native.bridge import (
+                write_mcp_bridge_config as write_cursor_mcp_bridge_config,
+            )
+
+            cursor_bdir = cursor_bridge_dir_for_session(conv)
+            write_cursor_mcp_bridge_config(cursor_bdir)
+            await _ensure_comment_relay_started(
+                conv,
+                explicit_bridge_dir=cursor_bdir,
+                await_notify=False,
+                session_labels=startup_labels,
+            )
         elif harness_name == "antigravity-native":
             from omnigent.harnesses.antigravity_native.bridge import (
                 ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,

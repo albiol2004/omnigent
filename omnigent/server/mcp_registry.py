@@ -13,6 +13,7 @@ import secrets
 import ssl
 import time
 from builtins import ExceptionGroup
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlencode, urlsplit
@@ -88,16 +89,65 @@ def _upstream_error(exc: Exception) -> McpUpstreamError:
     )
 
 
-class OAuthConfig(BaseModel):
-    """Explicit OAuth configuration for an approved MCP resource."""
+def _validate_url(url: str, *, allow_http: bool) -> None:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in ({"http", "https"} if allow_http else {"https"})
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+    ):
+        raise ValueError("MCP/OAuth URLs require HTTPS (allow_http is for local development)")
 
-    model_config = ConfigDict(extra="forbid")
+
+def _validate_discovered_url(url: Any, *, allow_http: bool, label: str) -> str:
+    if not isinstance(url, str) or not url:
+        raise ConnectionError(f"MCP OAuth discovery returned an invalid {label} URL")
+    try:
+        _validate_url(url, allow_http=allow_http)
+    except ValueError as exc:
+        raise ConnectionError(f"MCP OAuth discovery returned an unsafe {label} URL") from exc
+    return url
+
+
+@dataclass(frozen=True)
+class ResolvedOAuth:
+    """Concrete OAuth endpoints and client credentials after static/discovered resolution."""
+
     authorize_url: str
     token_url: str
     client_id: str
+    client_secret: str | None = None
+    resource: str | None = None
+    scopes: tuple[str, ...] = ()
+
+
+class OAuthConfig(BaseModel):
+    """Explicit or RFC 9728/8414/7591-discovered OAuth config for an approved MCP resource."""
+
+    model_config = ConfigDict(extra="forbid")
+    discover: bool = False
+    authorize_url: str | None = None
+    token_url: str | None = None
+    client_id: str | None = None
     client_secret_env: str | None = None
     scopes: list[str] = Field(default_factory=list)
     resource: str | None = None
+
+    @model_validator(mode="after")
+    def validate_oauth(self) -> OAuthConfig:
+        if not self.discover:
+            missing = [
+                name
+                for name in ("authorize_url", "token_url", "client_id")
+                if not getattr(self, name)
+            ]
+            if missing:
+                raise ValueError(
+                    f"OAuth configuration requires {', '.join(missing)} when discover=False"
+                )
+        return self
 
 
 class McpService(BaseModel):
@@ -112,6 +162,7 @@ class McpService(BaseModel):
     oauth: OAuthConfig | None = None
     allowed_users: list[str] | None = None
     tools: list[str] = Field(min_length=1)
+    default_enabled: bool = False
     allow_http: bool = False
     timeout: int = Field(default=60, ge=1, le=300)
 
@@ -123,23 +174,22 @@ class McpService(BaseModel):
             raise ValueError("oauth configuration is required only for auth=oauth")
         urls = [self.url]
         if self.oauth:
-            urls += [self.oauth.authorize_url, self.oauth.token_url]
-        for url in urls:
-            parsed = urlsplit(url)
-            if (
-                parsed.scheme not in ({"http", "https"} if self.allow_http else {"https"})
-                or not parsed.hostname
-                or parsed.username
-                or parsed.password
-                or parsed.fragment
+            for candidate in (
+                self.oauth.authorize_url,
+                self.oauth.token_url,
+                self.oauth.resource,
             ):
-                raise ValueError(
-                    "MCP/OAuth URLs require HTTPS (allow_http is for local development)"
-                )
+                if candidate is not None:
+                    urls.append(candidate)
+        for url in urls:
+            _validate_url(url, allow_http=self.allow_http)
         return self
 
     def permits(self, user_id: str) -> bool:
         return self.allowed_users is None or user_id in self.allowed_users
+
+    def allows_tool(self, name: str) -> bool:
+        return "*" in self.tools or name in self.tools
 
 
 class McpRegistryConfig(BaseModel):
@@ -201,8 +251,14 @@ class McpRegistry:
         self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._oauth_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
-            raise ValueError("MCP account connections require the existing KMS or Vault cipher")
+            raise ValueError(
+                "MCP account connections require a configured credential cipher "
+                "(KMS, Vault, or local key file)"
+            )
         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
         if any(s.oauth for s in config.services) and len(self.state_secret) < 32:
             raise ValueError(
@@ -290,21 +346,311 @@ class McpRegistry:
             raise ConnectionError("MCP provider returned an invalid token expiry") from None
         return {"expires_at": time.time() + seconds}
 
+    def oauth_redirect_uri(self, service_id: str) -> str:
+        if not self.config.public_url:
+            raise ConnectionError("public_url is required for OAuth callbacks")
+        base = str(self.config.public_url).rstrip("/")
+        return f"{base}/v1/connections/mcp-{service_id}/callback"
+
+    @staticmethod
+    async def _fetch_json_document(client: httpx.AsyncClient, url: str) -> dict[str, Any] | None:
+        try:
+            response = await client.get(url, headers={"Accept": "application/json"})
+        except httpx.RequestError:
+            raise ConnectionError(
+                "MCP OAuth discovery could not reach the provider; try again"
+            ) from None
+        if response.status_code != 200:
+            return None
+        try:
+            payload = response.json()
+        except ValueError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _cached_oauth(
+        self,
+        service: McpService,
+        oauth: OAuthConfig,
+        redirect_uri: str,
+    ) -> ResolvedOAuth | None:
+        if self.store is None:
+            return None
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        cached = self.store.get(
+            RESERVED_USER_LOCAL,
+            f"mcp-oauth-client:{service.id}",
+            with_secret=True,
+        )
+        if (
+            cached is None
+            or not cached.secret
+            or cached.metadata.get("redirect_uri") != redirect_uri
+            or cached.metadata.get("service_url") != service.url
+        ):
+            return None
+        authorize_url = oauth.authorize_url or cached.secret.get("authorize_url")
+        token_url = oauth.token_url or cached.secret.get("token_url")
+        client_id = oauth.client_id or cached.secret.get("client_id")
+        client_secret = cached.secret.get("client_secret") if not oauth.client_id else None
+        resource = oauth.resource or cached.secret.get("resource")
+        if not (
+            isinstance(authorize_url, str)
+            and authorize_url
+            and isinstance(token_url, str)
+            and token_url
+            and isinstance(client_id, str)
+            and client_id
+        ):
+            return None
+        authorize_url = _validate_discovered_url(
+            authorize_url, allow_http=service.allow_http, label="authorize"
+        )
+        token_url = _validate_discovered_url(
+            token_url, allow_http=service.allow_http, label="token"
+        )
+        if resource is not None:
+            resource = _validate_discovered_url(
+                resource, allow_http=service.allow_http, label="resource"
+            )
+        if client_secret is not None and not isinstance(client_secret, str):
+            client_secret = None
+        return ResolvedOAuth(
+            authorize_url=authorize_url,
+            token_url=token_url,
+            client_id=client_id,
+            client_secret=client_secret or None,
+            resource=resource,
+            scopes=tuple(oauth.scopes),
+        )
+
+    async def resolve_oauth(self, service: McpService) -> ResolvedOAuth:
+        """Resolve static or RFC 9728 / 8414 / 7591-discovered OAuth metadata."""
+        oauth = service.oauth
+        assert oauth is not None
+        if not oauth.discover:
+            assert oauth.authorize_url and oauth.token_url and oauth.client_id
+            return ResolvedOAuth(
+                authorize_url=oauth.authorize_url,
+                token_url=oauth.token_url,
+                client_id=oauth.client_id,
+                client_secret=None,
+                resource=oauth.resource,
+                scopes=tuple(oauth.scopes),
+            )
+
+        redirect_uri = self.oauth_redirect_uri(service.id)
+        cached = await asyncio.to_thread(self._cached_oauth, service, oauth, redirect_uri)
+        if cached is not None:
+            return cached
+
+        from omnigent.db.db_models import current_workspace_id
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+
+        lock_key = (current_workspace_id(), service.id)
+        lock = self._oauth_locks.setdefault(lock_key, asyncio.Lock())
+        async with lock:
+            cached = await asyncio.to_thread(self._cached_oauth, service, oauth, redirect_uri)
+            if cached is not None:
+                return cached
+
+            parsed = urlsplit(service.url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            path = parsed.path.rstrip("/")
+            prm_candidates = (
+                [
+                    f"{origin}/.well-known/oauth-protected-resource{path}",
+                    f"{origin}/.well-known/oauth-protected-resource",
+                ]
+                if path
+                else [f"{origin}/.well-known/oauth-protected-resource"]
+            )
+
+            tls = await _tls_context()
+            async with httpx.AsyncClient(follow_redirects=False, timeout=20, verify=tls) as client:
+                # 1. RFC 9728 Protected Resource Metadata
+                prm: dict[str, Any] | None = None
+                for url in prm_candidates:
+                    prm = await self._fetch_json_document(client, url)
+                    if prm is not None:
+                        break
+
+                auth_server = origin
+                discovered_resource = service.url
+                if prm is not None:
+                    raw_servers = prm.get("authorization_servers")
+                    if isinstance(raw_servers, list) and raw_servers:
+                        auth_server = _validate_discovered_url(
+                            raw_servers[0],
+                            allow_http=service.allow_http,
+                            label="authorization_server",
+                        )
+                    if prm.get("resource") is not None:
+                        discovered_resource = _validate_discovered_url(
+                            prm.get("resource"),
+                            allow_http=service.allow_http,
+                            label="resource",
+                        )
+
+                # 2. RFC 8414 Authorization Server Metadata (+ OIDC fallback)
+                auth_parsed = urlsplit(auth_server)
+                auth_origin = f"{auth_parsed.scheme}://{auth_parsed.netloc}"
+                auth_path = auth_parsed.path.rstrip("/")
+                as_candidates_raw = (
+                    [
+                        f"{auth_origin}/.well-known/oauth-authorization-server{auth_path}",
+                        f"{auth_origin}/.well-known/oauth-authorization-server",
+                        f"{auth_origin}/.well-known/openid-configuration{auth_path}",
+                        f"{auth_origin}{auth_path}/.well-known/openid-configuration",
+                        f"{auth_origin}/.well-known/openid-configuration",
+                    ]
+                    if auth_path
+                    else [
+                        f"{auth_origin}/.well-known/oauth-authorization-server",
+                        f"{auth_origin}/.well-known/openid-configuration",
+                    ]
+                )
+                as_candidates = list(dict.fromkeys(as_candidates_raw))
+                as_meta: dict[str, Any] | None = None
+                for url in as_candidates:
+                    doc = await self._fetch_json_document(client, url)
+                    if doc is not None and (
+                        "authorization_endpoint" in doc or "token_endpoint" in doc
+                    ):
+                        as_meta = doc
+                        break
+
+                discovered_authorize = (
+                    _validate_discovered_url(
+                        as_meta.get("authorization_endpoint"),
+                        allow_http=service.allow_http,
+                        label="authorization_endpoint",
+                    )
+                    if as_meta and as_meta.get("authorization_endpoint") is not None
+                    else None
+                )
+                discovered_token = (
+                    _validate_discovered_url(
+                        as_meta.get("token_endpoint"),
+                        allow_http=service.allow_http,
+                        label="token_endpoint",
+                    )
+                    if as_meta and as_meta.get("token_endpoint") is not None
+                    else None
+                )
+                authorize_url = oauth.authorize_url or discovered_authorize
+                token_url = oauth.token_url or discovered_token
+                if not authorize_url or not token_url:
+                    raise ConnectionError(
+                        "MCP OAuth discovery failed to resolve authorization and token endpoints"
+                    )
+                resource = oauth.resource or discovered_resource
+
+                # 3. RFC 7591 Dynamic Client Registration (when client_id is not static)
+                client_id = oauth.client_id
+                client_secret: str | None = None
+                if not client_id:
+                    reg_endpoint = (
+                        _validate_discovered_url(
+                            as_meta.get("registration_endpoint"),
+                            allow_http=service.allow_http,
+                            label="registration_endpoint",
+                        )
+                        if as_meta and as_meta.get("registration_endpoint") is not None
+                        else None
+                    )
+                    if not reg_endpoint:
+                        raise ConnectionError(
+                            "MCP OAuth provider does not advertise a dynamic client "
+                            "registration endpoint"
+                        )
+                    try:
+                        reg_response = await client.post(
+                            reg_endpoint,
+                            json={
+                                "client_name": "Omnigent",
+                                "redirect_uris": [redirect_uri],
+                                "grant_types": ["authorization_code", "refresh_token"],
+                                "response_types": ["code"],
+                                "token_endpoint_auth_method": "none",
+                            },
+                            headers={"Accept": "application/json"},
+                        )
+                    except httpx.RequestError:
+                        raise ConnectionError(
+                            "MCP OAuth client registration could not reach the provider; try again"
+                        ) from None
+                    if reg_response.status_code not in {200, 201}:
+                        raise ConnectionError(
+                            "MCP OAuth dynamic client registration was rejected by the provider"
+                        )
+                    try:
+                        reg_body = reg_response.json()
+                    except ValueError:
+                        raise ConnectionError(
+                            "MCP OAuth client registration returned an invalid response"
+                        ) from None
+                    if (
+                        not isinstance(reg_body, dict)
+                        or not isinstance(reg_body.get("client_id"), str)
+                        or not reg_body["client_id"]
+                    ):
+                        raise ConnectionError(
+                            "MCP OAuth client registration did not return a valid client_id"
+                        )
+                    client_id = reg_body["client_id"]
+                    raw_secret = reg_body.get("client_secret")
+                    if isinstance(raw_secret, str) and raw_secret:
+                        client_secret = raw_secret
+
+            if self.store is not None:
+                secret_payload: dict[str, Any] = {
+                    "client_id": client_id,
+                    "authorize_url": authorize_url,
+                    "token_url": token_url,
+                    "resource": resource,
+                }
+                if client_secret:
+                    secret_payload["client_secret"] = client_secret
+                try:
+                    await asyncio.to_thread(
+                        self.store.upsert,
+                        RESERVED_USER_LOCAL,
+                        f"mcp-oauth-client:{service.id}",
+                        secret=secret_payload,
+                        metadata={"redirect_uri": redirect_uri, "service_url": service.url},
+                    )
+                except SecretTooLargeError as exc:
+                    raise ConnectionError(str(exc)) from None
+
+            return ResolvedOAuth(
+                authorize_url=authorize_url,
+                token_url=token_url,
+                client_id=client_id,
+                client_secret=client_secret,
+                resource=resource,
+                scopes=tuple(oauth.scopes),
+            )
+
     async def exchange(self, service: McpService, data: dict[str, Any]) -> dict[str, Any]:
         oauth = service.oauth
         assert oauth is not None
-        data = {**data, "client_id": oauth.client_id}
+        resolved = await self.resolve_oauth(service)
+        data = {**data, "client_id": resolved.client_id}
         if oauth.client_secret_env:
             secret = os.environ.get(oauth.client_secret_env)
             if not secret:
                 raise ConnectionError("MCP OAuth client secret is not configured")
             data["client_secret"] = secret
-        if oauth.resource:
-            data["resource"] = oauth.resource
+        elif resolved.client_secret:
+            data["client_secret"] = resolved.client_secret
+        if resolved.resource:
+            data["resource"] = resolved.resource
         try:
             async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
                 response = await client.post(
-                    oauth.token_url, data=data, headers={"Accept": "application/json"}
+                    resolved.token_url, data=data, headers={"Accept": "application/json"}
                 )
         except httpx.RequestError:
             raise ConnectionError(
@@ -346,7 +692,7 @@ class McpRegistry:
         arguments: dict[str, Any] | None = None,
     ) -> Any:
         service = self.service(service_id, user_id)
-        if tool is not None and tool not in service.tools:
+        if tool is not None and not service.allows_tool(tool):
             raise ConnectionError("Tool is not allowed by the MCP registry")
         token = await self.token(service, user_id, app_state)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -374,7 +720,7 @@ class McpRegistry:
                     cursor = None
                     for _ in range(100):
                         result = await session.list_tools(cursor=cursor)
-                        tools.extend(t for t in result.tools if t.name in service.tools)
+                        tools.extend(t for t in result.tools if service.allows_tool(t.name))
                         cursor = result.nextCursor
                         if not cursor:
                             return tools
@@ -421,7 +767,7 @@ class McpOAuthHooks:
     def status_fields(self, connection: ProviderConnection | None) -> dict[str, Any]:  # noqa: ARG002
         return {}
 
-    def begin(self, request: Any, build_state: Any) -> ConnectStart:
+    async def begin(self, request: Any, build_state: Any) -> ConnectStart:
         oauth = self.service.oauth
         assert oauth is not None
         from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -429,11 +775,13 @@ class McpOAuthHooks:
 
         user_id = require_user(request, request.app.state.mcp_registry_auth) or RESERVED_USER_LOCAL
         self.registry.service(self.service.id, user_id)
+        resolved = await self.registry.resolve_oauth(self.service)
         verifier = secrets.token_urlsafe(48)
         nonce = secrets.token_urlsafe(32)
         assert self.registry.store is not None
         try:
-            self.registry.store.upsert(
+            await asyncio.to_thread(
+                self.registry.store.upsert,
                 user_id,
                 f"mcp-pending:{self.service.id}",
                 secret={"verifier": verifier, "nonce": nonce},
@@ -442,24 +790,24 @@ class McpOAuthHooks:
         except SecretTooLargeError as exc:
             raise ConnectionError(str(exc)) from None
         params = {
-            "client_id": oauth.client_id,
+            "client_id": resolved.client_id,
             "response_type": "code",
             "redirect_uri": self.redirect_uri(),
-            "scope": " ".join(oauth.scopes),
             "state": build_state({"nonce": nonce, "service": self.service.id}),
             "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
             .rstrip(b"=")
             .decode(),
             "code_challenge_method": "S256",
         }
-        if oauth.resource:
-            params["resource"] = oauth.resource
-        separator = "&" if "?" in oauth.authorize_url else "?"
-        return ConnectStart(authorize_url=oauth.authorize_url + separator + urlencode(params))
+        if resolved.scopes:
+            params["scope"] = " ".join(resolved.scopes)
+        if resolved.resource:
+            params["resource"] = resolved.resource
+        separator = "&" if "?" in resolved.authorize_url else "?"
+        return ConnectStart(authorize_url=resolved.authorize_url + separator + urlencode(params))
 
     def redirect_uri(self) -> str:
-        base = str(self.registry.config.public_url).rstrip("/")
-        return f"{base}/v1/connections/{self.provider}/callback"
+        return self.registry.oauth_redirect_uri(self.service.id)
 
     async def complete(self, user_id: str, code: str, claims: dict[str, Any]) -> None:
         self.registry.service(self.service.id, user_id)

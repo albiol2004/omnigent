@@ -13,6 +13,7 @@ server uses it only for sessions in that provider's sandboxes.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
@@ -225,3 +226,77 @@ def _unique_services(services: Sequence[str]) -> tuple[str, ...]:
             code=ErrorCode.INVALID_INPUT,
         )
     return unique
+
+
+async def default_enabled_registry_labels(
+    request: Request,
+    spec: AgentSpec | None,
+    user_id: str | None,
+    *,
+    existing_labels: Mapping[str, str] | None = None,
+    explicit_selection_provided: bool = False,
+    sub_agent_name: str | None = None,
+    host_id: str | None = None,
+    runner_id: str | None = None,
+    runner_router: Any = None,
+) -> dict[str, str]:
+    """Build session labels for ``default_enabled`` connected MCP registry services.
+
+    Returns ``{}`` when:
+    - the caller explicitly supplied ``mcp_registry_services`` (including ``[]``),
+    - the session is a named sub-agent (which uses its authored MCP services),
+    - *spec* could not be loaded or opts out of user-level settings
+      (``loads_user_settings == False``, i.e. ``skills_filter == "none"``),
+    - no MCP registry is configured on the app, or
+    - the target host/runner does not advertise ``CAP_MCP_REGISTRY``.
+    """
+    if explicit_selection_provided or sub_agent_name or spec is None:
+        return {}
+    if not spec.loads_user_settings:
+        return {}
+    registry = getattr(request.app.state, "mcp_registry", None)
+    if registry is None:
+        return {}
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.runtime_compatibility import require_runtime_support
+
+    owner = user_id or RESERVED_USER_LOCAL
+    existing = existing_labels or {}
+    custom_servers = {srv.name for srv in spec.mcp_servers if srv.transport != "registry"}
+
+    candidates: list[str] = []
+    for service_id in sorted(registry.services):
+        service = registry.services[service_id]
+        if not service.default_enabled:
+            continue
+        if not service.permits(owner):
+            continue
+        if existing.get(MCP_SELECTION_PREFIX + service.id) == "0":
+            continue
+        if service.id in custom_servers:
+            continue
+        if not await asyncio.to_thread(registry.connected, service, owner, request.app.state):
+            continue
+        candidates.append(service.id)
+
+    if not candidates:
+        return {}
+
+    selected = candidates[:MAX_SESSION_MCP_SERVICES]
+    try:
+        await asyncio.to_thread(
+            require_runtime_support,
+            selected,
+            host_id=host_id,
+            runner_id=runner_id,
+            host_registry=getattr(request.app.state, "host_registry", None),
+            tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+            runner_router=runner_router,
+        )
+    except OmnigentError as exc:
+        if exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH:
+            return {}
+        raise
+
+    return {MCP_SELECTION_PREFIX + service_id: "1" for service_id in selected}

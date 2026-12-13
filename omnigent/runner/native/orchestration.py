@@ -4278,6 +4278,15 @@ async def _auto_create_cursor_terminal(
         model = launch_config.model_override or _cursor_native_model_from_spec(agent_spec)
         if model is not None:
             cursor_args.extend(["--model", model])
+    # Start the Omnigent MCP/tool relay before launching cursor-agent so
+    # ``tool_relay.json`` (including selected registry MCP tools) is already on
+    # disk when cursor-agent spawns ``serve-mcp`` (mirrors codex/antigravity).
+    if server_client is not None and ensure_comment_relay is not None:
+        await ensure_comment_relay(
+            session_id,
+            explicit_bridge_dir=bridge_dir,
+            await_notify=False,
+        )
     # Inherit the agent's os_env so its declared sandbox is honored by Cursor.
     # Otherwise launch_required_terminal selects the platform-default sandbox
     # instead of the sandbox declared by the agent spec.
@@ -4349,12 +4358,6 @@ async def _auto_create_cursor_terminal(
     )
     from omnigent.harnesses.cursor_native.usage import supervise_cursor_usage_forwarder
 
-    if server_client is not None and ensure_comment_relay is not None:
-        await ensure_comment_relay(
-            session_id,
-            explicit_bridge_dir=bridge_dir,
-            await_notify=False,
-        )
     if mcp_config is not None:
         approve_mcp_server_for_workspace(Path(workspace))
 

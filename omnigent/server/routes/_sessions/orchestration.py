@@ -452,6 +452,7 @@ from omnigent.server.session_level_cap import (
     refuse_capped_identity_session,
 )
 from omnigent.server.session_mcp_selection import (
+    default_enabled_registry_labels,
     mcp_selection_for,
     session_mcp_services,
     worker_sandbox,
@@ -14644,6 +14645,19 @@ async def _create_session_from_existing_agent(
             user_id=user_id,
             runner_id=inherited_runner_id,
         )
+    default_mcp_labels: dict[str, str] = {}
+    if not body.mcp_registry_services and not inherited_mcp_labels:
+        default_mcp_labels = await default_enabled_registry_labels(
+            request,
+            selection_spec,
+            user_id,
+            existing_labels=body.labels,
+            explicit_selection_provided="mcp_registry_services" in body.model_fields_set,
+            sub_agent_name=body.sub_agent_name,
+            host_id=runtime_host_id,
+            runner_id=inherited_runner_id,
+            runner_router=runner_router,
+        )
 
     selected_harness = (
         harness_override or _spec_harness(selection_spec)
@@ -15000,6 +15014,7 @@ async def _create_session_from_existing_agent(
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
     initial_labels.update(inherited_mcp_labels)
+    initial_labels.update(default_mcp_labels)
     if created_worktree_path is not None:
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,

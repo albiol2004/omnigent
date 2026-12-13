@@ -2761,6 +2761,26 @@ def register_core_routes(
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
             runner_router=runner_router,
         )
+        if not parsed_metadata.mcp_registry_services:
+            from omnigent.mcp_selection import selected_mcp_spec
+            from omnigent.server.session_mcp_selection import default_enabled_registry_labels
+
+            default_labels = await default_enabled_registry_labels(
+                request,
+                spec,
+                user_id,
+                existing_labels=parsed_metadata.labels,
+                explicit_selection_provided=(
+                    "mcp_registry_services" in parsed_metadata.model_fields_set
+                ),
+                host_id=runtime_host_id,
+                runner_id=inherited_runner_id,
+                runner_router=runner_router,
+            )
+            if default_labels:
+                labels = {**parsed_metadata.labels, **default_labels}
+                parsed_metadata = parsed_metadata.model_copy(update={"labels": labels})
+                spec = selected_mcp_spec(spec, labels)
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 

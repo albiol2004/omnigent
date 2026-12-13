@@ -15,8 +15,10 @@ copy of this flow.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -69,10 +71,13 @@ class ConnectionHooks(Protocol):
     def status_fields(self, connection: Any | None) -> dict[str, Any]:
         """Non-secret, provider-specific ``status`` fields (never tokens)."""
 
-    def begin(self, request: Request, build_state: Any) -> ConnectStart | None:
-        """Start authorization in a worker thread. ``build_state(extra_claims)`` returns a signed
-        state string carrying ``extra_claims`` alongside the shared ones. Return
-        ``None`` on bad input (e.g. a missing/invalid workspace)."""
+    def begin(
+        self, request: Request, build_state: Any
+    ) -> ConnectStart | Awaitable[ConnectStart | None] | None:
+        """Start authorization (sync in a worker thread, or async directly).
+        ``build_state(extra_claims)`` returns a signed state string carrying
+        ``extra_claims`` alongside the shared ones. Return ``None`` on bad input
+        (e.g. a missing/invalid workspace)."""
 
     async def complete(self, user_id: str, code: str, claims: dict[str, Any]) -> None:
         """Exchange *code* and persist the connection for *user_id*. Raise
@@ -159,7 +164,11 @@ def create_connection_router(
             return jwt.encode(payload, key, algorithm=_STATE_ALG)
 
         try:
-            start = await asyncio.to_thread(hooks.begin, request, build_state)
+            if inspect.iscoroutinefunction(hooks.begin):
+                start = await hooks.begin(request, build_state)
+            else:
+                result = await asyncio.to_thread(hooks.begin, request, build_state)
+                start = await result if inspect.isawaitable(result) else result
         except ConnectionError as exc:
             _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
             return redirect_with_status(provider, clamped, "error")

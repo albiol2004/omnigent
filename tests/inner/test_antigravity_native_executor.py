@@ -776,3 +776,68 @@ def test_fork_preamble_survives_failure_and_clears_after_delivery(
     assert "Prior conversation" in content
     assert content.endswith("hello")
     assert read_fork_preamble(tmp_path) is None
+
+
+def test_run_turn_holds_message_while_permission_prompt_open_then_delivers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A message arriving during a permission prompt waits until answered, then delivers."""
+    from omnigent.harnesses.antigravity_native.bridge import AgyUserPromptPending
+
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "_MESSAGE_HOLD_POLL_S", 0.005)
+    monkeypatch.setattr(executor_mod, "_MESSAGE_HOLD_S", 1.0)
+    state = {"pending": True, "polls": 0}
+    delivered: list[str] = []
+
+    def _fake_inject(bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        del bridge_dir
+        if state["pending"]:
+            raise AgyUserPromptPending("waiting for permission", nothing_typed=True)
+        delivered.append(content)
+
+    def _fake_has_pending(bridge_dir: Path) -> bool:
+        del bridge_dir
+        state["polls"] += 1
+        if state["polls"] >= 2:
+            state["pending"] = False
+        return state["pending"]
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _fake_inject)
+    monkeypatch.setattr(executor_mod, "has_pending_user_prompt", _fake_has_pending)
+
+    executor = _executor(tmp_path)
+    events = asyncio.run(_run(executor, "roster update"))
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+    assert delivered == ["roster update"]
+    assert executor._holding_message is False
+
+
+def test_run_turn_prompt_hold_timeout_preserves_session_and_marks_undelivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a permission prompt outlives the hold, return a session-preserving undelivered error."""
+    from omnigent.harnesses.antigravity_native.bridge import AgyUserPromptPending
+
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "_MESSAGE_HOLD_POLL_S", 0.005)
+    monkeypatch.setattr(executor_mod, "_MESSAGE_HOLD_S", 0.02)
+
+    def _always_pending(bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        del bridge_dir, content
+        raise AgyUserPromptPending("waiting for permission", nothing_typed=True)
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _always_pending)
+    monkeypatch.setattr(executor_mod, "has_pending_user_prompt", lambda _dir: True)
+
+    executor = _executor(tmp_path)
+    events = asyncio.run(_run(executor, "roster update"))
+    assert len(events) == 1
+    err = events[0]
+    assert isinstance(err, ExecutorError)
+    assert err.code == executor_mod.AGY_PROMPT_PENDING_CODE
+    assert err.undelivered is True
+    assert err.preserve_session is True
+    assert asyncio.run(executor.enqueue_session_message("k", "steer")) is False
+

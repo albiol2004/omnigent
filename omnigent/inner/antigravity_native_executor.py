@@ -65,6 +65,8 @@ from pathlib import Path
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyUserPromptPending,
+    has_pending_user_prompt,
     inject_user_message_via_tui,
     is_placeholder_conversation_id,
     read_bridge_state,
@@ -98,6 +100,12 @@ _logger = logging.getLogger(__name__)
 # the user was on for that turn (the tier-1 model-echo source, design §10.4).
 _USER_INPUT_STEP_TYPE = "CORTEX_STEP_TYPE_USER_INPUT"
 
+# Hold messages refused before typing while a permission or question prompt is
+# open in agy, matching ClaudeNativeExecutor's hold window.
+_MESSAGE_HOLD_S = 8 * 60.0
+_MESSAGE_HOLD_POLL_S = 1.0
+AGY_PROMPT_PENDING_CODE = "agy_prompt_pending"
+
 
 class AntigravityNativeExecutor(Executor):
     """
@@ -118,6 +126,8 @@ class AntigravityNativeExecutor(Executor):
         # enqueue_session_message (mid-turn steer, live message queue) don't send
         # to agy at once or deliver out of order.
         self._send_lock = asyncio.Lock()
+        # Set while ``run_turn`` holds a message behind a pending agy prompt.
+        self._holding_message = False
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — assistant output is emitted by the RPC read driver."""
@@ -142,10 +152,15 @@ class AntigravityNativeExecutor(Executor):
             when there was no text to send or delivery failed.
         """
         del session_key
+        if self._holding_message:
+            return False
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        outcome = await self._deliver(text)
+        try:
+            outcome = await self._deliver(text)
+        except AgyUserPromptPending:
+            return False
         return outcome is None
 
     async def interrupt_session(self, session_key: str) -> bool:
@@ -243,11 +258,56 @@ class AntigravityNativeExecutor(Executor):
         if not text:
             yield ExecutorError(message="Antigravity native turn had no user text to send")
             return
-        outcome = await self._deliver(text)
+        hold_deadline: float | None = None
+        while True:
+            try:
+                outcome = await self._deliver(text)
+                break
+            except AgyUserPromptPending as exc:
+                if not exc.nothing_typed:
+                    yield ExecutorError(
+                        message=str(exc),
+                        code=AGY_PROMPT_PENDING_CODE,
+                        undelivered=True,
+                        preserve_session=True,
+                    )
+                    return
+                if hold_deadline is None:
+                    hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
+                if not await self._wait_for_prompt_clear(hold_deadline):
+                    _logger.warning(
+                        "antigravity-native: pending agy prompt timed out hold; message not delivered",
+                    )
+                    yield ExecutorError(
+                        message=str(exc),
+                        code=AGY_PROMPT_PENDING_CODE,
+                        undelivered=True,
+                        preserve_session=True,
+                    )
+                    return
         if outcome is not None:
             yield ExecutorError(message=outcome)
         else:
             yield TurnComplete(response=None)
+
+    async def _wait_for_prompt_clear(self, deadline: float) -> bool:
+        """Hold a turn refused before typing until agy's interactive prompt clears."""
+        self._holding_message = True
+        _logger.info(
+            "antigravity-native: holding message until the pending agy prompt is answered"
+        )
+        try:
+            loop = asyncio.get_running_loop()
+            while loop.time() < deadline:
+                await asyncio.sleep(_MESSAGE_HOLD_POLL_S)
+                try:
+                    if not await asyncio.to_thread(has_pending_user_prompt, self._bridge_dir):
+                        return True
+                except (OSError, RuntimeError):
+                    continue
+            return False
+        finally:
+            self._holding_message = False
 
     async def _deliver(self, text: str) -> str | None:
         """
@@ -300,6 +360,8 @@ class AntigravityNativeExecutor(Executor):
                     self._bridge_dir,
                     content=text,
                 )
+            except AgyUserPromptPending:
+                raise
             except RuntimeError as exc:
                 # The TUI pane is gone / never advertised / the submit never
                 # started a turn. Surface it so the UI can prompt a restart

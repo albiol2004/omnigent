@@ -1856,6 +1856,62 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
+class AgyUserPromptPending(RuntimeError):
+    """Raised before typing when agy is showing a permission or question prompt."""
+
+    def __init__(self, message: str, *, nothing_typed: bool = True) -> None:
+        super().__init__(message)
+        self.nothing_typed = nothing_typed
+
+
+_AGY_PENDING_PROMPT_MESSAGE = (
+    "Answer the pending Antigravity question or permission request before sending a message."
+)
+
+
+def _is_first_run_setup_pane(pane: str) -> bool:
+    """Return whether *pane* is displaying agy's first-run onboarding wizard."""
+    return "↑/↓ Navigate" in pane and (
+        "Choose your color scheme" in pane
+        or "Terms of Service & Data Use" in pane
+        or "Select login method:" in pane
+    )
+
+
+def _pane_has_pending_user_prompt(pane: str) -> bool:
+    """Return whether *pane* is blocked on an agy permission or question prompt.
+
+    While agy's live chat composer footer (``? for shortcuts`` or ``esc to cancel``)
+    is mounted, stale prompt lines in transcript scrollback are ignored. First-run
+    onboarding screens are handled separately by :func:`_is_first_run_setup_pane`.
+    """
+    if not pane:
+        return False
+    if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+        return False
+    if _is_first_run_setup_pane(pane):
+        return False
+    tail_lines = [line.strip() for line in pane.splitlines() if line.strip()][-20:]
+    tail = "\n".join(tail_lines)
+    return (
+        "Requesting permission for:" in tail
+        or "Run this command?" in tail
+        or "↑/↓ Navigate" in tail
+    )
+
+
+def has_pending_user_prompt(bridge_dir: Path) -> bool:
+    """Return whether the agy TUI pane currently shows an interactive prompt."""
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return False
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        return False
+    return _pane_has_pending_user_prompt(_capture_pane(socket_path, tmux_target))
+
+
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
@@ -1865,28 +1921,32 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     mean the input box is mounted and can take a paste — agy accepts a mid-turn
     paste and queues it as the next turn — so a mid-turn steer must NOT wait for
     the idle footer that will not appear until the active turn ends (that would
-    burn the whole budget). Falls through after *timeout_s* rather than raising:
-    the submit step is the real guard, and a changed footer string in a future
-    agy build must not hard-block delivery.
+    burn the whole budget). Refuses immediately with :class:`AgyUserPromptPending`
+    when a permission or question modal is open so keystrokes are never pasted
+    onto the prompt. Falls through after *timeout_s* rather than raising for
+    unknown footers: the submit step is the real guard, and a changed footer
+    string in a future agy build must not hard-block delivery.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
     :returns: None.
+    :raises AgyUserPromptPending: When agy is waiting on a permission or question
+        prompt (nothing typed).
     """
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while True:
         pane = _capture_pane(socket_path, tmux_target)
-        if "↑/↓ Navigate" in pane and (
-            "Choose your color scheme" in pane
-            or "Terms of Service & Data Use" in pane
-            or "Select login method:" in pane
-        ):
+        if _is_first_run_setup_pane(pane):
             raise RuntimeError(
                 "agy is showing its first-run setup; run `agy` once on the host, finish setup, "
                 "and UNCHECK data sharing (checked by default)"
             )
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+            return
+        if _pane_has_pending_user_prompt(pane):
+            raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
+        if time.monotonic() >= deadline:
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
@@ -2027,6 +2087,9 @@ def _paste_and_submit(
     :raises RuntimeError: When the TUI has exited, a tmux command fails, the
         pasted draft never renders, or the submit never starts a turn.
     """
+    pre_pane = _capture_pane(socket_path, tmux_target)
+    if _pane_has_pending_user_prompt(pre_pane):
+        raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -2082,6 +2145,8 @@ def _paste_and_submit(
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
     if not draft_seen and not mid_turn:
+        if _pane_has_pending_user_prompt(last_commit_pane):
+            raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"

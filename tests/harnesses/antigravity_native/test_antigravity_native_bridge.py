@@ -3622,3 +3622,77 @@ def test_agy_model_command_is_queued_during_a_turn(
     monkeypatch.setattr(bridge, "_capture_pane", lambda *a: "esc to cancel")
     bridge.inject_model_command(tmp_path, model="gemini-test", timeout_s=1)
     assert sent == ["/model gemini-test"]
+
+
+_PERMISSION_PROMPT_PANE = """\
+Requesting permission for:
+  git -C /home/coder/ekona/notion_replacement push origin main
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'git push'
+  3. Yes, and always allow for commands that start with 'git push' (Persist to settings.json)
+  4. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+Antigravity
+"""
+
+
+def test_inject_user_message_refuses_permission_prompt_without_pasting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A live permission prompt must never receive pasted keystrokes."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    writes: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=_PERMISSION_PROMPT_PANE, stderr="")
+        writes.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(_mod.AgyUserPromptPending) as raised:
+        inject_user_message_via_tui(bridge_dir, content="roster update", timeout_s=0.5)
+    assert raised.value.nothing_typed is True
+    assert not writes
+    assert _mod.has_pending_user_prompt(bridge_dir) is True
+
+
+def test_inject_user_message_mid_paste_permission_prompt_raises_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """If a permission prompt pops up mid-paste, classify as pending rather than fatal."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    tui = {"pane": "> \n? for shortcuts"}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = _PERMISSION_PROMPT_PANE
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(_mod.AgyUserPromptPending) as raised:
+        inject_user_message_via_tui(bridge_dir, content="roster update", timeout_s=0.5)
+    assert raised.value.nothing_typed is True
+
+
+def test_pending_user_prompt_ignores_stale_scrollback_when_composer_mounted() -> None:
+    """An active/idle composer footer means earlier permission text is stale scrollback."""
+    pane_with_composer = f"{_PERMISSION_PROMPT_PANE}\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts"
+    assert _mod._pane_has_pending_user_prompt(pane_with_composer) is False
+    assert _mod._pane_has_pending_user_prompt(_PERMISSION_PROMPT_PANE) is True
+

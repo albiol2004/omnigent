@@ -418,6 +418,12 @@ class TestShouldSkipPermissions:
         """``None`` mode + headless skips (headless wins regardless of mode)."""
         assert should_skip_permissions(permission_mode=None, headless=True) is True
 
+    def test_none_mode_respects_default_bypass_env(self, monkeypatch) -> None:
+        """OMNIGENT_AGY_DEFAULT_BYPASS=1 defaults unset permission_mode to bypass without overriding explicit 'default'."""
+        monkeypatch.setenv("OMNIGENT_AGY_DEFAULT_BYPASS", "1")
+        assert should_skip_permissions(permission_mode=None, headless=False) is True
+        assert should_skip_permissions(permission_mode="default", headless=False) is False
+
 
 def test_agy_catalog_groups_efforts_and_excludes_claude() -> None:
     from omnigent.harnesses.antigravity_native.models import parse_agy_models

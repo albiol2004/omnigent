@@ -36,6 +36,7 @@ Key design points:
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import shutil
 from dataclasses import dataclass, field
@@ -188,6 +189,12 @@ def should_skip_permissions(
     :returns: ``True`` when the bypass flag should be appended to the agy argv.
     """
     if permission_mode == _BYPASS_PERMISSION_MODE:
+        return True
+    if permission_mode is None and os.environ.get("OMNIGENT_AGY_DEFAULT_BYPASS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
         return True
     return headless
 

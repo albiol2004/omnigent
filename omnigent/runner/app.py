@@ -2785,22 +2785,27 @@ def create_runner_app(
             and active_subagent_work.status not in _subagent_work._SUBAGENT_TERMINAL_STATUSES
         )
 
-        # A claude /exit or /quit prints this banner and exits 0. Printing it
-        # can flip the idle memo back to "running" before pane death, so treat
-        # a banner exit as a clean stop rather than a failure — unless a
-        # sub-agent dispatch is still unsettled or the process exited non-zero.
-        if not has_unsettled_subagent_work and (
-            (
-                event.terminal_name in ("qwen", "antigravity")
-                and event.session_key == "main"
-                and event.exit_status in (None, 0)
+        # A claude /exit or /quit prints this banner and exits 0, while qwen /
+        # antigravity print "Goodbye!" on voluntary /exit. When a session has
+        # unsettled sub-agent work, require that explicit exit-0 banner so a
+        # silent exit still fails the dispatch and wakes the parent.
+        if (
+            event.terminal_name in ("qwen", "antigravity")
+            and event.session_key == "main"
+            and event.exit_status in (None, 0)
+            and (
+                not has_unsettled_subagent_work
+                or (
+                    event.exit_status == 0
+                    and event.last_output is not None
+                    and "Goodbye!" in event.last_output
+                )
             )
-            or (
-                event.exit_status == 0
-                and event.terminal_name == "claude"
-                and event.last_output is not None
-                and _CLAUDE_VOLUNTARY_EXIT_MARKER in event.last_output
-            )
+        ) or (
+            event.exit_status == 0
+            and event.terminal_name == "claude"
+            and event.last_output is not None
+            and _CLAUDE_VOLUNTARY_EXIT_MARKER in event.last_output
         ):
             # Releasing the harness can sever this response's stream after its clean exit.
             _required_terminal_exit_errors.pop(event.session_id, None)

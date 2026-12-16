@@ -324,6 +324,9 @@ def register_mcp_routes(
                         },
                     )
             else:
+                from omnigent.runner.tool_dispatch import _os_tool_refusal
+
+                target = arguments.get("tool") if tool_name == "sys_call_async" else tool_name
                 spec_entry = _session_spec_cache.get(session_id)
                 spec_workdir = _resolved_workdir_for_spec(spec_entry, runner_workspace)
                 spec = _unwrap_resolved_spec(spec_entry)
@@ -334,6 +337,16 @@ def register_mcp_routes(
                         spec_workdir = _resolved_workdir_for_spec(resolved_entry, runner_workspace)
                         spec = _unwrap_resolved_spec(resolved_entry)
                     except (OmnigentError, httpx.HTTPError, RuntimeError) as exc:
+                        refusal = (
+                            _os_tool_refusal(target, None, resolution_failed=True)
+                            if isinstance(target, str)
+                            else None
+                        )
+                        if refusal:
+                            return JSONResponse(
+                                status_code=200,
+                                content={"result": {"output": _json.dumps({"error": refusal})}},
+                            )
                         return JSONResponse(
                             status_code=200,
                             content={
@@ -355,9 +368,6 @@ def register_mcp_routes(
                                 }
                             },
                         )
-                from omnigent.runner.tool_dispatch import _os_tool_refusal
-
-                target = arguments.get("tool") if tool_name == "sys_call_async" else tool_name
                 refusal = _os_tool_refusal(target, spec) if isinstance(target, str) else None
                 if refusal:
                     return JSONResponse(

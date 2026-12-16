@@ -985,6 +985,7 @@ async def test_clean_terminal_exit_cancels_its_live_stream(
     )
     publish["exit"] = app.state.session_resource_registry._terminal_exit_publisher
     work = None
+    parent_inbox: asyncio.Queue[dict[str, Any]] | None = None
     if tracked_child:
         work = subagent_work.register_subagent_work(
             parent_session_id="synthetic-parent",
@@ -992,7 +993,8 @@ async def test_clean_terminal_exit_cancels_its_live_stream(
             agent="worker",
             title="worker",
         )
-        subagent_work._session_inboxes_ref["synthetic-parent"] = asyncio.Queue()
+        parent_inbox = asyncio.Queue()
+        subagent_work._session_inboxes_ref["synthetic-parent"] = parent_inbox
     try:
         events = await _streamed_events(app, _CONV_ID)
         statuses = _failed_statuses(_CONV_ID)
@@ -1001,17 +1003,28 @@ async def test_clean_terminal_exit_cancels_its_live_stream(
         subagent_work.unregister_subagent_work(_CONV_ID)
         subagent_work._session_inboxes_ref.pop("synthetic-parent", None)
 
-    assert [event for event in events if event.get("type") == "response.failed"] == []
+    failed = [event for event in events if event.get("type") == "response.failed"]
     cancelled = [event for event in events if event.get("type") == "response.cancelled"]
-    assert len(cancelled) == int(response_created)
-    if response_created:
-        response = CancelledEvent.model_validate(cancelled[0]).response
-        assert response.id == "resp_drop"
-        assert response.status == "cancelled"
-        assert response.model == "plain-agent"
-        assert response.created_at == 1
-    assert statuses == []
+    if work is not None:
+        # Fork semantics: a voluntary exit banner while sub-agent work is unsettled
+        # still fails the dispatch and wakes the parent.
+        assert len(failed) == 1
+        assert failed[0]["error"]["code"] == "required_terminal_exited"
+        assert cancelled == []
+        assert statuses
+        assert all(s["error"]["code"] == "required_terminal_exited" for s in statuses)
+        assert work.status == "failed"
+        assert parent_inbox is not None and parent_inbox.qsize() == 1
+        assert parent_inbox.get_nowait()["status"] == "failed"
+    else:
+        assert failed == []
+        assert len(cancelled) == int(response_created)
+        if response_created:
+            response = CancelledEvent.model_validate(cancelled[0]).response
+            assert response.id == "resp_drop"
+            assert response.status == "cancelled"
+            assert response.model == "plain-agent"
+            assert response.created_at == 1
+        assert statuses == []
     assert _CONV_ID not in app.state.live_response_id
     assert _CONV_ID not in app.state.required_terminal_exit_errors
-    if work is not None:
-        assert work.status == "cancelled"

@@ -72,22 +72,30 @@ def run_migrations_online() -> None:
     if connection is not None:
         _run_with_connection(connection)
     else:
-        from omnigent.db.writer_fence import guard_engine, hold_for_process
+        from omnigent.db.writer_fence import _holders, fence_for_url, guard_engine, hold_for_process
 
         url = config.get_main_option("sqlalchemy.url") or ""
-        hold_for_process(url)
+        already_held = fence_for_url(url) is not None
+        fence = hold_for_process(url)
         connectable = engine_from_config(
             config.get_section(config.config_ini_section, {}),
             prefix="sqlalchemy.",
             poolclass=pool.NullPool,
         )
         guard_engine(connectable, url)
-        with connectable.connect() as conn:
-            _run_with_connection(conn)
-            # A migration that commits part way, as some do on CockroachDB, leaves the
-            # rest of its work in a transaction Alembic did not begin and never commits.
-            if conn.in_transaction():
-                conn.commit()
+        try:
+            with connectable.connect() as conn:
+                _run_with_connection(conn)
+                # A migration that commits part way, as some do on CockroachDB, leaves the
+                # rest of its work in a transaction Alembic did not begin and never commits.
+                if conn.in_transaction():
+                    conn.commit()
+        finally:
+            connectable.dispose()
+            if not already_held and fence is not None:
+                if fence in _holders:
+                    _holders.remove(fence)
+                fence.close()
 
 
 def _run_with_connection(connection: Connection) -> None:

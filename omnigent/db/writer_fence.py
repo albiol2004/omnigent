@@ -234,6 +234,13 @@ def fence_for_url(url: str) -> WriterFence | None:
     return None
 
 
+def release_all() -> None:
+    """Close and clear all held writer fences (used by test teardown)."""
+    for fence in _holders:
+        fence.close()
+    _holders.clear()
+
+
 def verify_or_exit(fence: WriterFence, path: Path | None = None) -> None:
     try:
         fence.verify_identity(path)

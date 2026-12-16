@@ -6996,24 +6996,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
 
     def _clear_worktree_cleanup_labels(self, session: Session, conversation_id: str) -> None:
-        """Delete stale worktree cleanup labels only if present (avoids extra DELETE SQL)."""
-        has_labels = session.scalar(
-            select(SqlConversationLabel.key)
-            .where(
+        """Delete stale worktree cleanup labels in a single DELETE statement."""
+        session.execute(
+            delete(SqlConversationLabel).where(
                 SqlConversationLabel.workspace_id == current_workspace_id(),
                 SqlConversationLabel.conversation_id == conversation_id,
                 SqlConversationLabel.key.in_(WORKTREE_CLEANUP_LABEL_KEYS),
             )
-            .limit(1)
         )
-        if has_labels is not None:
-            session.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key.in_(WORKTREE_CLEANUP_LABEL_KEYS),
-                )
-            )
 
     def _clear_stuck_tool_call_labels(
         self, conversation_id: str, *, session: Session | None = None

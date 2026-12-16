@@ -627,12 +627,15 @@ def test_factory_off_stop_paths_skip_monitor_cleanup(
         else:
             store.update_conversation(conv.id, archived=True)
     if operation in {"archive", "conditional"}:
-        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        # Archive owns AP rows and clears worktree cleanup labels with one DELETE;
+        # only the additional monitor delete/savepoint is forbidden.
         assert not any("SAVEPOINT" in sql.upper() for sql in statements)
-        assert not any(
-            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+        delete_statements = [
+            sql
             for sql in statements
-        )
+            if sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+        ]
+        assert len(delete_statements) == 1
         assert store.get_conversation(conv.id).archived
     else:
         assert statements == []

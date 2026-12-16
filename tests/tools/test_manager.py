@@ -67,6 +67,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
@@ -98,6 +99,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
         # Timers register unless the spec sets ``timers: false``, so a workflow
         # run can keep its progress timer.
         "sys_timer_set",
@@ -1847,6 +1849,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_scheduled_task_update",
             "sys_scheduled_task_delete",
             "sys_reminder_set",
+            "sys_trigger_subscription_update",
         }
     ),
     "comments": frozenset({"list_comments", "update_comment"}),

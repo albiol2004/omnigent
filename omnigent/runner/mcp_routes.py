@@ -21,6 +21,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.errors import OmnigentError
 from omnigent.llms.summarize import (
     build_summarization_input,
     build_summarization_prompt,
@@ -104,6 +105,7 @@ def register_mcp_routes(
     spec_resolver: SpecResolver | None,
     terminal_registry: TerminalRegistry | None,
     wake_on_async_result: AsyncResultWake | None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
 ) -> None:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
@@ -325,28 +327,52 @@ def register_mcp_routes(
                 spec_entry = _session_spec_cache.get(session_id)
                 spec_workdir = _resolved_workdir_for_spec(spec_entry, runner_workspace)
                 spec = _unwrap_resolved_spec(spec_entry)
-                resolution_failed = False
-                if spec is None and spec_resolver is not None:
+                if spec is None:
+                    # Builtin tools require the session spec and its sandbox.
                     try:
                         resolved_entry = await _resolve_session_spec_entry(session_id)
                         spec_workdir = _resolved_workdir_for_spec(resolved_entry, runner_workspace)
                         spec = _unwrap_resolved_spec(resolved_entry)
-                    except Exception:  # noqa: BLE001
-                        resolution_failed = True
+                    except (OmnigentError, httpx.HTTPError, RuntimeError) as exc:
+                        return JSONResponse(
+                            status_code=200,
+                            content={
+                                "error": {
+                                    "code": -32000,
+                                    "message": _client_safe_error_detail(
+                                        exc, context="builtin tool dispatch"
+                                    ),
+                                }
+                            },
+                        )
+                    if spec is None:
+                        return JSONResponse(
+                            status_code=200,
+                            content={
+                                "error": {
+                                    "code": -32000,
+                                    "message": f"No spec available for session {session_id!r}",
+                                }
+                            },
+                        )
                 from omnigent.runner.tool_dispatch import _os_tool_refusal
 
                 target = arguments.get("tool") if tool_name == "sys_call_async" else tool_name
-                refusal = (
-                    _os_tool_refusal(target, spec, resolution_failed=resolution_failed)
-                    if isinstance(target, str)
-                    else None
-                )
+                refusal = _os_tool_refusal(target, spec) if isinstance(target, str) else None
                 if refusal:
                     return JSONResponse(
                         status_code=200,
                         content={"result": {"output": _json.dumps({"error": refusal})}},
                     )
                 _agent_id_local = _session_agent_ids.get(session_id)
+
+                def request_origin_compaction(target: str) -> _JsonObject:
+                    if not mcp_execution_registry.current_operation_can_execute(target):
+                        return {"error": "The requesting turn is no longer active."}
+                    if request_compaction is None:
+                        return {"error": "sys_session_compact is unavailable on this runner"}
+                    return request_compaction(target)
+
                 try:
                     dispatch_workspace = await _session_runtime_cwd(session_id)
                     output = await execute_tool(
@@ -370,6 +396,7 @@ def register_mcp_routes(
                         filesystem_registry=filesystem_registry,
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
+                        request_compaction=request_origin_compaction,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

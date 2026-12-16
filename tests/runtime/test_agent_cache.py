@@ -9,10 +9,12 @@ import io
 import logging
 import os
 import pickle
+import shutil
 import tarfile
 import threading
 import weakref
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -448,6 +450,44 @@ def test_evict_tolerates_concurrent_removal(
     assert agent_cache.load("agent-race", location).workdir.is_dir()
 
 
+def test_evict_tolerates_a_concurrent_eviction_of_the_same_agent(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+) -> None:
+    """Fork layout: eviction only drops memory, so repeated or racing evictions
+    of the same agent (even after another process removed the version dir)
+    must not fail and the agent must reload."""
+    loc = "agent-5/abc123"
+    _store_bundle(artifact_store, loc)
+    workdir = agent_cache.load("agent-5", loc).workdir
+    shutil.rmtree(workdir)
+
+    agent_cache.evict("agent-5")
+    agent_cache.evict("agent-5")
+
+    assert agent_cache.load("agent-5", loc).workdir.is_dir()
+
+
+def test_evict_never_removes_version_dirs_inline(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fork layout keeps immutable per-version dirs for running readers, so
+    evict must not rmtree them (that is the sweep's job)."""
+    loc = "agent-6/abc123"
+    _store_bundle(artifact_store, loc)
+    workdir = agent_cache.load("agent-6", loc).workdir
+
+    def failing_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr("omnigent.runtime.agent_cache.shutil.rmtree", failing_rmtree)
+    agent_cache.evict("agent-6")
+
+    assert workdir.is_dir()
+
+
 def test_evict_noop_for_uncached_agent(
     agent_cache: AgentCache,
 ) -> None:
@@ -515,6 +555,96 @@ def test_cache_operations_reject_unsafe_agent_ids(
         agent_cache.evict(agent_id)
 
     assert not cache_dir.exists()
+    assert agent_cache._resolved_cache_root is None
+
+
+def _count_realpath_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real_realpath = os.path.realpath
+
+    def counting(path: str | os.PathLike[str], *, strict: bool = False) -> str:
+        calls.append(os.fspath(path))
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", counting)
+    return calls
+
+
+def test_absolute_cache_root_resolved_once(
+    agent_cache: AgentCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Absolute cache roots resolve once and share that root across cache and staging paths."""
+    calls = _count_realpath_calls(monkeypatch)
+
+    first = agent_cache._cache_path("ag_alpha")
+    second = agent_cache._cache_path("ag_alpha")
+    other = agent_cache._cache_path("ag_other")
+    staging = agent_cache._staging_root()
+
+    root = agent_cache._resolved_cache_root
+    assert root is not None
+    assert first == second == root / ".versions" / "ag_alpha"
+    assert other == root / ".versions" / "ag_other"
+    assert staging == root / ".staging"
+    # 1 root resolve + 2 per-call resolves (versions root, child) x 3 + 1 staging-root check.
+    assert len(calls) == 8
+
+
+def test_relative_cache_dir_resolves_per_call(
+    artifact_store: LocalArtifactStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative cache roots are not memoized so cwd changes take effect immediately."""
+    dir_a = tmp_path / "cwd-a"
+    dir_b = tmp_path / "cwd-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    resolved_a = dir_a.resolve()
+    resolved_b = dir_b.resolve()
+    cache = AgentCache(artifact_store, Path("rel-cache"))
+    calls = _count_realpath_calls(monkeypatch)
+
+    monkeypatch.chdir(dir_a)
+    first = cache._cache_path("ag_alpha")
+    second = cache._cache_path("ag_alpha")
+
+    assert first == second == resolved_a / "rel-cache" / ".versions" / "ag_alpha"
+    assert len(calls) == 6
+    assert cache._resolved_cache_root is None
+
+    monkeypatch.chdir(dir_b)
+    third = cache._cache_path("ag_alpha")
+
+    assert third == resolved_b / "rel-cache" / ".versions" / "ag_alpha"
+    assert len(calls) == 9
+    assert cache._resolved_cache_root is None
+
+
+def test_retargeted_symlink_root_stays_consistent_with_staging(
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """After warmup, cache and staging paths remain on the same resolved root."""
+    real_a = tmp_path / "real-a"
+    real_b = tmp_path / "real-b"
+    real_a.mkdir()
+    real_b.mkdir()
+    try:
+        cache_dir.symlink_to(real_a, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    cache = AgentCache(artifact_store, cache_dir)
+    first = cache._cache_path("ag_alpha")
+    assert first.parent == real_a.resolve() / ".versions"
+
+    cache_dir.unlink()
+    cache_dir.symlink_to(real_b, target_is_directory=True)
+
+    assert cache._cache_path("ag_alpha").parent == real_a.resolve() / ".versions"
+    assert cache._staging_root().parent == real_a.resolve()
 
 
 @pytest.mark.parametrize("operation", ["load", "replace", "evict"])

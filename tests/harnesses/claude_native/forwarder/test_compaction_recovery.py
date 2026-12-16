@@ -4410,6 +4410,7 @@ async def test_promoted_queued_precompact_survives_same_poll_abort_followed_by_l
     assert final.pending is None
     assert final.queued_precompacts == ()
     assert final.deferred_precompacts == ()
+
     assert compaction_statuses == [
         "in_progress",
         "in_progress",
@@ -5384,3 +5385,273 @@ async def test_interrupted_overflow_stop_failure_replay_preserves_queued_token(
     assert final.pending is None
     assert final.queued_precompacts == ()
     assert final.deferred_precompacts == ()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_overflow_stop_failure_replay_with_new_precompact_preserves_queued_token(
+    tmp_path: Path,
+) -> None:
+    """
+    Appending ``PreCompact(38)`` before replaying overflow ``StopFailure(37)``
+    (after token 36 was discarded and cancellation hit before persisting
+    ``hook_cursor = 37``) must not abort queued token 5.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_overflow_replay_precompact"
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    request = httpx.Request("POST", "http://test/events")
+    response = httpx.Response(503, request=request)
+    persist = AsyncMock(
+        side_effect=[
+            httpx.HTTPStatusError("unavailable", request=request, response=response),
+            None,
+            None,
+            None,
+            None,
+        ]
+    )
+    status_post = AsyncMock(
+        side_effect=[
+            httpx.HTTPStatusError("transient", request=request, response=response),
+            *([None] * 25),
+        ]
+    )
+    real_write_hook_state = forwarder._write_hook_state_async
+    cursor37_write_calls = 0
+
+    async def interrupting_write_hook_state(
+        write_bridge_dir: Path,
+        state: forwarder.HookForwardState,
+        **kwargs: Any,
+    ) -> None:
+        nonlocal cursor37_write_calls
+        if state.event_cursor == 37:
+            cursor37_write_calls += 1
+            if cursor37_write_calls == 1:
+                raise asyncio.CancelledError
+        await real_write_hook_state(write_bridge_dir, state, **kwargs)
+
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(forwarder, "_post_external_compaction_status", AsyncMock()),
+        patch.object(forwarder, "post_external_session_status", status_post),
+        patch.object(
+            forwarder,
+            "_write_hook_state_async",
+            AsyncMock(side_effect=interrupting_write_hook_state),
+        ),
+    ):
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_overflow_replay_precompact"
+        )
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_overflow_replay_precompact",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("compaction 1 summary"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is False
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_overflow_replay_precompact",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 1
+
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+        record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "StopFailure",
+                "session_id": "claude-1",
+                "error": "invalid_request",
+            },
+        )
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_overflow_replay_precompact"
+        )
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_overflow_replay_precompact",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("compaction 1 summary"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+        # Stall at hook cursor 3 with pending=2, queued=[5], deferred=(3, 4).
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_overflow_replay_precompact",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 3
+
+        # Append 16 overflow PreCompact -> StopFailure pairs ((6, 7)..(36, 37)).
+        for _ in range(forwarder._MAX_DEFERRED_PRECOMPACTS):
+            record_hook_event(
+                bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"}
+            )
+            record_hook_event(
+                bridge_dir,
+                {
+                    "hook_event_name": "StopFailure",
+                    "session_id": "claude-1",
+                    "error": "invalid_request",
+                },
+            )
+
+        # Cancel immediately before persisting hook_cursor = 37 (after token 36 is discarded).
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_overflow_replay_precompact"
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await forwarder._forward_available_status_events(
+                client=AsyncMock(),
+                session_id="conv_overflow_replay_precompact",
+                bridge_dir=bridge_dir,
+                state=hook_state,
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+            )
+
+        reloaded_hook_state = forwarder._read_hook_state(bridge_dir)
+        assert reloaded_hook_state is not None
+        assert reloaded_hook_state.event_cursor == 36
+        after_write_cancel = forwarder._read_compaction_state(bridge_dir)
+        assert after_write_cancel.pending is not None
+        assert after_write_cancel.pending.precompact_cursor == 2
+        assert [entry.precompact_cursor for entry in after_write_cancel.queued_precompacts] == [5]
+        assert after_write_cancel.consumed_stop_failure_cursors == (37,)
+
+        # Append PreCompact(38) before replay so prescan advances last_precompact_cursor to 38.
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+
+        fresh_tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+        fresh_dedupe = forwarder._ForwardDedupeState()
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, reloaded_hook_state, session_id="conv_overflow_replay_precompact"
+        )
+        after_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert after_prescan.last_precompact_cursor == 38
+        assert [entry.precompact_cursor for entry in after_prescan.queued_precompacts] == [5, 38]
+        assert after_prescan.consumed_stop_failure_cursors == (37,)
+        token38_seq = after_prescan.queued_precompacts[1].seq
+
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_overflow_replay_precompact",
+            bridge_dir=bridge_dir,
+            state=reloaded_hook_state,
+            retry_tracker=fresh_tracker,
+            compaction_retry_tracker=fresh_tracker,
+            dedupe=fresh_dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 38
+        after_replay = forwarder._read_compaction_state(bridge_dir)
+        assert after_replay.pending is not None
+        assert after_replay.pending.precompact_cursor == 2
+        assert [entry.precompact_cursor for entry in after_replay.queued_precompacts] == [5, 38]
+        assert after_replay.consumed_stop_failure_cursors == ()
+        assert after_replay.deferred_precompacts == ()
+
+        for label in ("compaction 2 summary", "compaction 3 summary", "compaction 4 summary"):
+            assert (
+                await forwarder._handle_compact_summary_item(
+                    AsyncMock(),
+                    session_id="conv_overflow_replay_precompact",
+                    bridge_dir=bridge_dir,
+                    item=_compact_summary_item(label),
+                    retry_tracker=fresh_tracker,
+                    compaction_retry_tracker=fresh_tracker,
+                )
+                is True
+            )
+
+    assert persist.await_count == 5
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1, 2, 3, token38_seq)
+    assert final.pending is None
+    assert final.queued_precompacts == ()
+    assert final.deferred_precompacts == ()
+    assert final.consumed_stop_failure_cursors == ()
+
+    # Serialization, malformed-entry sanitization, earliest-cap, stale-drop, and reset.
+    roundtrip_bridge = tmp_path / "consumed_sf_roundtrip"
+    overflow_cursors = tuple(range(10, 10 + forwarder._MAX_CONSUMED_STOP_FAILURE_CURSORS + 5))
+    forwarder._write_compaction_state(
+        roundtrip_bridge,
+        forwarder.CompactionForwardState(consumed_stop_failure_cursors=overflow_cursors),
+    )
+    loaded_written = forwarder._read_compaction_state(roundtrip_bridge)
+    assert (
+        loaded_written.consumed_stop_failure_cursors
+        == overflow_cursors[: forwarder._MAX_CONSUMED_STOP_FAILURE_CURSORS]
+    )
+    (roundtrip_bridge / forwarder._COMPACTION_STATE_FILE).write_text(
+        json.dumps(
+            {
+                "last_seq": 0,
+                "consumed_stop_failure_cursors": [
+                    "bad",
+                    True,
+                    False,
+                    -1,
+                    None,
+                    37,
+                    4,
+                    37,
+                    *reversed(overflow_cursors),
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_sanitized = forwarder._read_compaction_state(roundtrip_bridge)
+    assert loaded_sanitized.consumed_stop_failure_cursors == (
+        4,
+        *overflow_cursors[: forwarder._MAX_CONSUMED_STOP_FAILURE_CURSORS - 1],
+    )
+    # Dropping entries <= hook_cursor keeps stale cursors from evicting a new unforwarded cursor.
+    assert forwarder._with_consumed_stop_failure_cursor(
+        overflow_cursors[: forwarder._MAX_CONSUMED_STOP_FAILURE_CURSORS],
+        200,
+        hook_cursor=199,
+    ) == (200,)
+    # Hook cursor reset clears consumed_stop_failure_cursors.
+    forwarder._reset_compaction_hook_cursors(roundtrip_bridge)
+    assert forwarder._read_compaction_state(roundtrip_bridge).consumed_stop_failure_cursors == ()

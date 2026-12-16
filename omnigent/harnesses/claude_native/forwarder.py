@@ -9529,6 +9529,7 @@ def _stop_failure_aborts_token(
     persisted_seqs: tuple[int, ...],
     record: ClaudeHookRecord,
     min_precompact_cursor: int | None = None,
+    last_precompact_cursor: int = 0,
 ) -> bool:
     """Return whether ``StopFailure`` aborts a pending or queued compaction token."""
     if (
@@ -9543,6 +9544,13 @@ def _stop_failure_aborts_token(
     ):
         return False
     if token.precompact_cursor is not None and record.event_cursor is not None:
+        if (
+            last_precompact_cursor > 0
+            and token.precompact_cursor < last_precompact_cursor < record.event_cursor
+        ):
+            # A later PreCompact already intervened before this StopFailure, so
+            # this failure cannot belong to an earlier token (e.g. on replay).
+            return False
         if token.precompact_cursor > record.event_cursor:
             return False
     elif (
@@ -9571,6 +9579,7 @@ def _stop_failure_aborts_pending(
         persisted_seqs=state.persisted_seqs,
         record=record,
         min_precompact_cursor=min_precompact_cursor,
+        last_precompact_cursor=state.last_precompact_cursor,
     )
 
 
@@ -9654,7 +9663,7 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
     after spinner dismissal and hook-cursor persistence complete.
     """
 
-    def _discard_if_aborted() -> tuple[bool, int | None, int | None]:
+    def _find_aborted_target() -> tuple[bool, int | None, int | None]:
         state = _read_compaction_state(bridge_dir)
         # Reconcile an unminted deferred PreCompact bound to this StopFailure
         # cursor before touching earlier pending/queued tokens. Keep the entry
@@ -9690,8 +9699,29 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
                 persisted_seqs=state.persisted_seqs,
                 record=record,
                 min_precompact_cursor=effective_min_cursor,
+                last_precompact_cursor=state.last_precompact_cursor,
             ):
-                aborted_seq = candidate.seq
+                return True, candidate.seq, None
+        if _stop_failure_aborts_pending(
+            state,
+            record,
+            min_precompact_cursor=effective_min_cursor,
+        ):
+            assert state.pending is not None
+            return True, state.pending.seq, None
+        if legacy_deferred_cursor is not None:
+            return True, None, legacy_deferred_cursor
+        return False, None, None
+
+    def _discard_aborted_token(target_seq: int) -> None:
+        state = _read_compaction_state(bridge_dir)
+        for idx in range(len(state.queued_precompacts) - 1, -1, -1):
+            candidate = state.queued_precompacts[idx]
+            if (
+                candidate.seq == target_seq
+                and not candidate.summary_observed
+                and candidate.seq not in state.persisted_seqs
+            ):
                 remaining_queued = (
                     state.queued_precompacts[:idx] + state.queued_precompacts[idx + 1 :]
                 )
@@ -9702,14 +9732,13 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
                         queued_precompacts=remaining_queued,
                     ),
                 )
-                return True, aborted_seq, None
-        if _stop_failure_aborts_pending(
-            state,
-            record,
-            min_precompact_cursor=effective_min_cursor,
+                return
+        if (
+            state.pending is not None
+            and state.pending.seq == target_seq
+            and not state.pending.summary_observed
+            and state.pending.seq not in state.persisted_seqs
         ):
-            assert state.pending is not None
-            aborted_seq = state.pending.seq
             next_pending, remaining_queued, remaining_superseded = _next_pending_after_abort(state)
             _write_compaction_state(
                 bridge_dir,
@@ -9720,16 +9749,10 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
                     superseded_pendings=remaining_superseded,
                 ),
             )
-            return True, aborted_seq, None
-        if legacy_deferred_cursor is not None:
-            return True, None, legacy_deferred_cursor
-        return False, None, None
 
-    dismissed, aborted_seq, deferred_event_cursor = await asyncio.to_thread(_discard_if_aborted)
+    dismissed, aborted_seq, deferred_event_cursor = await asyncio.to_thread(_find_aborted_target)
     if not dismissed:
         return None
-    if compaction_retry_tracker is not None and aborted_seq is not None:
-        compaction_retry_tracker.clear_snapshot_failure(f"compaction-snapshot:{aborted_seq}")
     try:
         await _post_external_compaction_status(
             client,
@@ -9746,6 +9769,10 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
             exc_info=True,
             extra={"session_id": session_id},
         )
+    if aborted_seq is not None:
+        await asyncio.to_thread(_discard_aborted_token, aborted_seq)
+        if compaction_retry_tracker is not None:
+            compaction_retry_tracker.clear_snapshot_failure(f"compaction-snapshot:{aborted_seq}")
     return deferred_event_cursor
 
 

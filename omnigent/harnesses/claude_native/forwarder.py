@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mappi
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import httpx
 
@@ -7676,6 +7676,71 @@ def _restore_preserved_compaction_messages(
     return snapshot
 
 
+def _claude_config_dir_from_transcript_path(transcript_path: Path | None) -> Path | None:
+    """Derive ``CLAUDE_CONFIG_DIR`` from ``<config_dir>/projects/<project>/<sid>.jsonl``."""
+    if transcript_path is None:
+        return None
+    projects_dir = transcript_path.parent.parent
+    if projects_dir.name != "projects":
+        return None
+    return projects_dir.parent
+
+
+def _read_claude_session_messages(
+    claude_sid: str,
+    *,
+    transcript_path: Path | None,
+) -> list[Any]:
+    """Read Claude session messages from the session's own ``CLAUDE_CONFIG_DIR``.
+
+    ``claude_agent_sdk.get_session_messages`` only accepts a workspace
+    ``directory``, not a config dir or env override, so it always reads the
+    process-wide ``CLAUDE_CONFIG_DIR``. Reading through the SDK's parser
+    against the session's derived config dir avoids missing transcripts in
+    non-default cswap slots without mutating ``os.environ`` across sessions.
+    """
+    import claude_agent_sdk
+    from claude_agent_sdk._internal import sessions as sdk_sessions
+
+    if claude_agent_sdk.get_session_messages is not sdk_sessions.get_session_messages:
+        return claude_agent_sdk.get_session_messages(claude_sid)
+
+    config_dir = _claude_config_dir_from_transcript_path(transcript_path)
+    if config_dir is None or not all(
+        hasattr(sdk_sessions, name)
+        for name in (
+            "_validate_uuid",
+            "_try_read_session_file",
+            "_parse_transcript_entries",
+            "_entries_to_session_messages",
+        )
+    ):
+        return claude_agent_sdk.get_session_messages(claude_sid)
+
+    if not sdk_sessions._validate_uuid(claude_sid):
+        return []
+
+    assert transcript_path is not None
+    content: str | None = None
+    if transcript_path.stem == claude_sid:
+        content = sdk_sessions._try_read_session_file(transcript_path.parent, transcript_path.name)
+    if not content:
+        file_name = f"{claude_sid}.jsonl"
+        try:
+            project_dirs = list((config_dir / "projects").iterdir())
+        except OSError:
+            project_dirs = []
+        for project_dir in project_dirs:
+            content = sdk_sessions._try_read_session_file(project_dir, file_name)
+            if content:
+                break
+    if not content:
+        return []
+
+    entries = sdk_sessions._parse_transcript_entries(content)
+    return sdk_sessions._entries_to_session_messages(entries, None, 0)
+
+
 async def _persist_native_compaction_item(
     client: httpx.AsyncClient,
     *,
@@ -7755,12 +7820,15 @@ async def _persist_native_compaction_item(
             expected_summary_uuid = summary_source_id[: -len(suffix)]
             if not expected_summary_uuid:
                 raise ValueError("Missing compaction summary identity")
-        from claude_agent_sdk import get_session_messages
-
         claude_sid = read_claude_session_id(bridge_dir)
         if not claude_sid:
             raise ValueError("Claude native session id is unavailable")
-        msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        transcript_path = read_transcript_path(bridge_dir)
+        msgs = await asyncio.to_thread(
+            _read_claude_session_messages,
+            claude_sid,
+            transcript_path=transcript_path,
+        )
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("Claude session reader returned no messages")
         native_messages = []
@@ -7781,7 +7849,6 @@ async def _persist_native_compaction_item(
         if not native_messages:
             raise ValueError("Claude session reader returned no usable messages")
         sdk_message_count = len(native_messages)
-        transcript_path = read_transcript_path(bridge_dir)
         if expected_summary_uuid is None:
             if transcript_path is None:
                 raise ValueError("Claude transcript path is unavailable")

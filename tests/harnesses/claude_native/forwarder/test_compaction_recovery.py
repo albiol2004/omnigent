@@ -3101,3 +3101,399 @@ async def test_same_poll_precompact_and_stop_failure_without_summary_aborts_clea
     assert handled is True
     persist.assert_not_awaited()
     assert forwarder._read_compaction_state(bridge_dir).persisted_seqs == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["http_503", "snapshot_error"])
+async def test_same_poll_retrying_summary_followed_by_aborted_compaction_recovers(
+    tmp_path: Path,
+    failure_kind: str,
+) -> None:
+    """
+    A subsequent aborted ``PreCompact`` -> ``StopFailure`` must not destroy a retrying boundary.
+
+    Regression: in a same-poll batch ``[PreCompact(1), StopFailure(2, rate_limit),
+    PreCompact(3), StopFailure(4, invalid_request)]`` where ``isCompactSummary(1)``
+    fails transiently (HTTP 503 or ``_CompactionSnapshotError``), ``PreCompact(3)``
+    overwrote compaction 1's retrying ``summary_observed=True`` pending token and
+    ``StopFailure(4)`` cleared ``pending``, causing the retry to drop compaction 1.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "rate_limit"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_retry_then_abort"
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    compaction_statuses: list[str] = []
+
+    async def record_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    if failure_kind == "http_503":
+        request = httpx.Request("POST", "http://test/events")
+        response = httpx.Response(503, request=request)
+        first_error: Exception = httpx.HTTPStatusError(
+            "unavailable", request=request, response=response
+        )
+    else:
+        first_error = forwarder._CompactionSnapshotError("boundary not ready")
+
+    persist = AsyncMock(side_effect=[first_error, None])
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(
+            forwarder,
+            "_post_external_compaction_status",
+            AsyncMock(side_effect=record_status),
+        ),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # Poll 1: isCompactSummary(1) promotes PreCompact(1) and fails transiently;
+        # hook phase sees StopFailure(2), PreCompact(3), StopFailure(4).
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_retry_then_abort"
+        )
+        first_attempt = await forwarder._handle_compact_summary_item(
+            AsyncMock(),
+            session_id="conv_retry_then_abort",
+            bridge_dir=bridge_dir,
+            item=_compact_summary_item("retrying compaction 1 summary"),
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+        )
+        assert first_attempt is False
+        observed = forwarder._read_compaction_state(bridge_dir)
+        assert observed.pending is not None
+        assert observed.pending.seq == 1
+        assert observed.pending.summary_observed is True
+        assert observed.pending.precompact_cursor == 1
+
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_retry_then_abort",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 4
+        assert compaction_statuses == ["in_progress", "in_progress", "failed"]
+        after_hooks = forwarder._read_compaction_state(bridge_dir)
+        assert after_hooks.pending is not None
+        assert after_hooks.pending.seq == 1
+        assert after_hooks.pending.summary_observed is True
+        assert after_hooks.pending.precompact_cursor == 1
+        assert after_hooks.last_precompact_cursor == 3
+        if failure_kind == "snapshot_error":
+            assert "compaction-snapshot:1" in tracker._entries
+            assert tracker._entries["compaction-snapshot:1"].attempts == 1
+
+        # Poll 2: retry of isCompactSummary(1) persists seq 1 cleanly.
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_retry_then_abort"
+        )
+        retry_attempt = await forwarder._handle_compact_summary_item(
+            AsyncMock(),
+            session_id="conv_retry_then_abort",
+            bridge_dir=bridge_dir,
+            item=_compact_summary_item("retrying compaction 1 summary"),
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+        )
+        assert retry_attempt is True
+        assert persist.await_count == 2
+        recovered = forwarder._read_compaction_state(bridge_dir)
+        assert recovered.persisted_seqs == (1,)
+        assert recovered.pending is None
+        assert recovered.expect_completion_ack is True
+        assert recovered.expect_completion_ack_seq == 1
+
+        # Poll 3: a delayed SessionStart(source=compact) acknowledging compaction 1 is absorbed.
+        record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "SessionStart", "source": "compact", "session_id": "claude-1"},
+        )
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_retry_then_abort"
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_retry_then_abort",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    assert hook_state.event_cursor == 5
+    assert persist.await_count == 2
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1,)
+    assert final.pending is None
+    assert final.expect_completion_ack is False
+
+
+@pytest.mark.asyncio
+async def test_retrying_summary_with_subsequent_real_precompact_persists_both(
+    tmp_path: Path,
+) -> None:
+    """
+    A non-aborted ``PreCompact`` arriving while compaction 1 is retrying queues cleanly.
+
+    Compaction 1's retry persists ``seq 1`` and promotes the queued second compaction so
+    its ``isCompactSummary`` persists ``seq 2`` without losing either boundary.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_retry_then_real"
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    request = httpx.Request("POST", "http://test/events")
+    response = httpx.Response(503, request=request)
+    persist = AsyncMock(
+        side_effect=[
+            httpx.HTTPStatusError("unavailable", request=request, response=response),
+            None,
+            None,
+        ]
+    )
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(forwarder, "_post_external_compaction_status", AsyncMock()),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # Poll 1: PreCompact(1) + isCompactSummary(1) fails transiently.
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_retry_then_real"
+        )
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_retry_then_real",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("compaction 1 summary"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is False
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_retry_then_real",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 1
+
+        # Poll 2: A real second PreCompact(2) arrives while compaction 1 is still retrying.
+        record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+        )
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_retry_then_real"
+        )
+        mid = forwarder._read_compaction_state(bridge_dir)
+        assert mid.pending is not None
+        assert mid.pending.seq == 1
+        assert mid.pending.summary_observed is True
+
+        # Retry of compaction 1 persists seq 1 and promotes compaction 2's queued token.
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_retry_then_real",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("compaction 1 summary"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+        after_first = forwarder._read_compaction_state(bridge_dir)
+        assert after_first.persisted_seqs == (1,)
+        assert after_first.pending is not None
+        assert after_first.pending.seq == 2
+
+        # Compaction 2's summary consumes seq 2 and persists it.
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_retry_then_real",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("compaction 2 summary"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_retry_then_real",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    assert hook_state.event_cursor == 2
+    assert persist.await_count == 3
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1, 2)
+    assert final.pending is None
+    assert final.last_seq == 2
+
+
+@pytest.mark.asyncio
+async def test_delayed_compact_session_start_after_intervening_abort_does_not_mint_extra_boundary(
+    tmp_path: Path,
+) -> None:
+    """
+    Delayed ``SessionStart(source=compact)`` after an intervening abort is absorbed.
+
+    Regression: in ``[PreCompact(1), isCompactSummary(1) -> persisted seq 1,
+    StopFailure(2, rate_limit), PreCompact(3), StopFailure(4, invalid_request)]``,
+    ``PreCompact(3)`` cleared ``expect_completion_ack`` for compaction 1 and
+    ``StopFailure(4)`` cleared ``pending``, causing a later delayed
+    ``SessionStart(source=compact)`` for compaction 1 to mint a duplicate ``seq 3``
+    via ``_claim_standalone_completion``.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "rate_limit"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_delayed_ack_after_abort"
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    compaction_statuses: list[str] = []
+
+    async def record_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    persist = _persist_mock()
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(
+            forwarder,
+            "_post_external_compaction_status",
+            AsyncMock(side_effect=record_status),
+        ),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # Poll 1: compaction 1 persists via summary; compaction 3 starts and aborts.
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_delayed_ack_after_abort"
+        )
+        handled = await forwarder._handle_compact_summary_item(
+            AsyncMock(),
+            session_id="conv_delayed_ack_after_abort",
+            bridge_dir=bridge_dir,
+            item=_compact_summary_item("compaction 1 summary"),
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+        )
+        assert handled is True
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_delayed_ack_after_abort",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 4
+        assert compaction_statuses == ["in_progress", "in_progress", "failed"]
+        after_abort = forwarder._read_compaction_state(bridge_dir)
+        assert after_abort.persisted_seqs == (1,)
+        assert after_abort.pending is None
+        assert after_abort.last_seq == 2
+        assert after_abort.expect_completion_ack is True
+        assert after_abort.expect_completion_ack_seq == 1
+
+        # Poll 2: delayed SessionStart(source=compact) acknowledging compaction 1 arrives.
+        record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "SessionStart", "source": "compact", "session_id": "claude-1"},
+        )
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_delayed_ack_after_abort"
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_delayed_ack_after_abort",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    assert hook_state.event_cursor == 5
+    assert persist.await_count == 1
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1,)
+    assert final.pending is None
+    assert final.last_seq == 2
+    assert final.expect_completion_ack is False
+    assert final.expect_completion_ack_seq == 0

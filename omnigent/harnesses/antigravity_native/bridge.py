@@ -749,9 +749,6 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_rules(real_home, iso_gemini)
     write_suite_project_instructions(bridge_dir, trusted_workspace, home_dir=real_home)
 
-    if trusted_workspace is not None:
-        _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
-
     return {}
 
 
@@ -1195,31 +1192,6 @@ def ensure_agy_feedback_survey_disabled(
             settings_path,
             exc_info=True,
         )
-
-
-def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> None:
-    """Add *workspace* to isolated agy ``trustedWorkspaces`` settings."""
-    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
-    data: dict[str, object] = {}
-    if settings_path.is_file():
-        try:
-            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(loaded, dict):
-            return
-        data = loaded
-    workspace_key = str(workspace.resolve())
-    existing = data.get("trustedWorkspaces")
-    trusted = list(existing) if isinstance(existing, list) else []
-    if workspace_key in trusted:
-        return
-    trusted.append(workspace_key)
-    data["trustedWorkspaces"] = trusted
-    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = settings_path.with_suffix(settings_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, settings_path)
 
 
 # Serializes bridge-state writes in this process, so a guarded conversation-id update

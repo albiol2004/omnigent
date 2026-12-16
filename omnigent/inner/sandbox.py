@@ -1894,8 +1894,8 @@ def run_launcher(
                     launcher_argv,
                     sandbox,
                     Path(cwd or os.getcwd()),
-                    chdir=Path(start_dir) if start_dir else None,
                     target=target_path,
+                    **({"chdir": Path(start_dir)} if start_dir else {}),
                 )
             )
             if wrapped == launcher_argv:

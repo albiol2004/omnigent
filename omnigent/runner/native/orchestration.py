@@ -10948,7 +10948,7 @@ async def _auto_create_claude_terminal(
                 ),
                 resume_cost_usd=None if cswap_account_changed else launch_metadata.resume_cost_usd,
                 reference_boundary=reference_boundary,
-                claude_config_dir=cswap_config_dir,
+                **({"claude_config_dir": cswap_config_dir} if cswap_config_dir is not None else {}),
             )
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
@@ -11080,7 +11080,7 @@ async def _auto_create_claude_terminal(
                 workspace=_clone_workspace,
                 bridge_dir=bridge_dir,
                 reference_boundary=reference_boundary,
-                claude_config_dir=cswap_config_dir,
+                **({"claude_config_dir": cswap_config_dir} if cswap_config_dir is not None else {}),
             )
         except Exception:  # best-effort; launch fresh on failure
             _built = None

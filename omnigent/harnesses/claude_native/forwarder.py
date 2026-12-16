@@ -683,11 +683,12 @@ class CompactionForwardState:
         this seq is in :attr:`persisted_seqs`, otherwise the path biases to
         persisting a fresh boundary. Zero means no ack armed (or a legacy state
         file).
-    :param last_standalone_cursor: Highest hook ``event_cursor`` already claimed
-        by a standalone ``SessionStart source=compact`` hook, keeping retries of
-        a held completion hook idempotent per cursor.
+    :param last_standalone_key: Hook record identity most recently claimed by a
+        standalone ``SessionStart source=compact`` hook, keeping retries of a
+        held completion hook idempotent without blocking newer records after a
+        hook cursor reset.
     :param last_standalone_seq: Sequence number claimed for
-        :attr:`last_standalone_cursor`, reused if that held hook retries before
+        :attr:`last_standalone_key`, reused if that held hook retries before
         its boundary is persisted.
     """
 
@@ -697,7 +698,7 @@ class CompactionForwardState:
     last_precompact_cursor: int = 0
     expect_completion_ack: bool = False
     expect_completion_ack_seq: int = 0
-    last_standalone_cursor: int = 0
+    last_standalone_key: str | None = None
     last_standalone_seq: int = 0
 
 
@@ -4740,6 +4741,8 @@ def reset_transcript_forward_state(bridge_dir: Path, *, reset_hooks: bool = True
     for filename in filenames:
         with contextlib.suppress(FileNotFoundError):
             (bridge_dir / filename).unlink()
+    if reset_hooks:
+        _reset_compaction_hook_cursors(bridge_dir)
 
 
 async def _ensure_hook_state(
@@ -4767,6 +4770,7 @@ async def _ensure_hook_state(
     byte_offset = 0
     if start_at_end:
         byte_offset = await asyncio.to_thread(_hook_end_offset, bridge_dir)
+    await asyncio.to_thread(_reset_compaction_hook_cursors, bridge_dir)
     state = HookForwardState(
         event_cursor=0,
         byte_offset=byte_offset,
@@ -4875,6 +4879,8 @@ async def _forward_available_status_events(
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
+    if state.byte_offset is not None and result.byte_offset < state.byte_offset:
+        await asyncio.to_thread(_reset_compaction_hook_cursors, bridge_dir)
     # Read all session ids ever pinned to this bridge so a rotation race
     # (batch spans the old id's StopFailure and the new SessionStart)
     # does not drop the parent's own failure as a subagent event.
@@ -5088,9 +5094,13 @@ async def _forward_available_status_events(
                         # standalone-completion safety must still persist
                         # exactly one boundary in the latter case, or resume
                         # reloads the full pre-compaction history.
+                        claim_key = (
+                            f"{record.event_cursor}:{record.byte_offset}:{record.recorded_at}:"
+                            f"{next_durable.cursor_fingerprint}"
+                        )
                         seq = await _claim_standalone_completion(
                             bridge_dir,
-                            event_cursor=record.event_cursor,
+                            claim_key=claim_key,
                         )
                     else:
                         # Only a boundary written after this ``PreCompact`` fired
@@ -6312,9 +6322,10 @@ async def _prescan_precompact_edges(
     if hook_state is None:
         return
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, hook_state)
+    if hook_state.byte_offset is not None and result.byte_offset < hook_state.byte_offset:
+        await asyncio.to_thread(_reset_compaction_hook_cursors, bridge_dir)
     if not result.records:
         return
-    compaction_state = await asyncio.to_thread(_read_compaction_state, bridge_dir)
     parent_claude_session_ids = await asyncio.to_thread(read_seen_claude_session_ids, bridge_dir)
 
     # Never scan past an unforwarded ``SessionStart(source=compact)``: it owns
@@ -6328,17 +6339,7 @@ async def _prescan_precompact_edges(
     if not prefix:
         return
 
-    has_active_pending = (
-        compaction_state.pending is not None
-        and compaction_state.pending.seq not in compaction_state.persisted_seqs
-    )
     for idx, record in enumerate(prefix):
-        if record.event_name == "StopFailure" and not _is_subagent_hook_record(
-            record, parent_claude_session_ids=parent_claude_session_ids
-        ):
-            if has_active_pending and _stop_failure_aborts_pending(compaction_state, record):
-                has_active_pending = False
-            continue
         if record.event_name != "PreCompact":
             continue
         record_transcript = (
@@ -6363,7 +6364,7 @@ async def _prescan_precompact_edges(
             )
             for later in prefix[idx + 1 :]
         )
-        if aborted_in_batch or has_active_pending:
+        if aborted_in_batch:
             continue
         await _note_precompact(
             bridge_dir,
@@ -6372,7 +6373,6 @@ async def _prescan_precompact_edges(
             event_cursor=record.event_cursor,
             recorded_at=record.recorded_at,
         )
-        has_active_pending = True
 
 
 def _validated_hook_state(
@@ -6420,6 +6420,7 @@ def _validated_hook_state(
             state.byte_offset,
             extra={"session_id": session_id},
         )
+    _reset_compaction_hook_cursors(bridge_dir)
     return HookForwardState(
         event_cursor=0,
         byte_offset=0,
@@ -8419,13 +8420,12 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         or expect_completion_ack_seq < 0
     ):
         expect_completion_ack_seq = 0
-    last_standalone_cursor = raw.get("last_standalone_cursor")
-    if (
-        not isinstance(last_standalone_cursor, int)
-        or isinstance(last_standalone_cursor, bool)
-        or last_standalone_cursor < 0
-    ):
-        last_standalone_cursor = 0
+    last_standalone_key_raw = raw.get("last_standalone_key")
+    last_standalone_key = (
+        last_standalone_key_raw
+        if isinstance(last_standalone_key_raw, str) and last_standalone_key_raw
+        else None
+    )
     last_standalone_seq = raw.get("last_standalone_seq")
     if (
         not isinstance(last_standalone_seq, int)
@@ -8473,7 +8473,7 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         last_precompact_cursor=last_precompact_cursor,
         expect_completion_ack=expect_completion_ack,
         expect_completion_ack_seq=expect_completion_ack_seq,
-        last_standalone_cursor=last_standalone_cursor,
+        last_standalone_key=last_standalone_key,
         last_standalone_seq=last_standalone_seq,
     )
 
@@ -8493,10 +8493,11 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
         "last_precompact_cursor": state.last_precompact_cursor,
         "expect_completion_ack": state.expect_completion_ack,
         "expect_completion_ack_seq": state.expect_completion_ack_seq,
-        "last_standalone_cursor": state.last_standalone_cursor,
         "last_standalone_seq": state.last_standalone_seq,
         "updated_at": time.time(),
     }
+    if state.last_standalone_key is not None:
+        payload["last_standalone_key"] = state.last_standalone_key
     if state.pending is not None:
         pending_payload: dict[str, object] = {"seq": state.pending.seq}
         if state.pending.claude_session_id is not None:
@@ -8511,6 +8512,27 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
             pending_payload["is_standalone"] = True
         payload["pending"] = pending_payload
     _write_json_atomic(bridge_dir / _COMPACTION_STATE_FILE, payload)
+
+
+def _reset_compaction_hook_cursors(bridge_dir: Path) -> None:
+    """Clear hook-cursor-relative compaction fields after a hook cursor reset."""
+    if not (bridge_dir / _COMPACTION_STATE_FILE).exists():
+        return
+    state = _read_compaction_state(bridge_dir)
+    pending = state.pending
+    clear_pending_cursor = pending is not None and pending.precompact_cursor is not None
+    if state.last_precompact_cursor == 0 and not clear_pending_cursor:
+        return
+    if pending is not None and clear_pending_cursor:
+        pending = replace(pending, precompact_cursor=None)
+    _write_compaction_state(
+        bridge_dir,
+        replace(
+            state,
+            pending=pending,
+            last_precompact_cursor=0,
+        ),
+    )
 
 
 async def _note_precompact(
@@ -8658,6 +8680,15 @@ async def _consume_pending_compaction(
     return await asyncio.to_thread(_check)
 
 
+def _is_standalone_pending(pending: _PendingCompaction) -> bool:
+    """Return whether ``pending`` originated from a standalone completion hook."""
+    return pending.is_standalone or (
+        pending.claude_session_id is None
+        and pending.transcript_path is None
+        and pending.precompact_cursor is None
+    )
+
+
 async def _pending_compaction_seen_at(bridge_dir: Path, seq: int) -> float | None:
     """
     Return when the pending ``PreCompact`` for ``seq`` fired, if known.
@@ -8677,9 +8708,7 @@ async def _pending_compaction_seen_at(bridge_dir: Path, seq: int) -> float | Non
         pending = _read_compaction_state(bridge_dir).pending
         if pending is None or pending.seq != seq:
             return None
-        if pending.is_standalone or (
-            pending.claude_session_id is None and pending.transcript_path is None
-        ):
+        if _is_standalone_pending(pending):
             return None
         return pending.seen_at
 
@@ -8811,7 +8840,7 @@ def _stop_failure_aborts_pending(
 ) -> bool:
     """Return whether ``StopFailure`` aborts the currently pending compaction."""
     pending = state.pending
-    if pending is None or pending.is_standalone or pending.seq in state.persisted_seqs:
+    if pending is None or _is_standalone_pending(pending) or pending.seq in state.persisted_seqs:
         return False
     if pending.precompact_cursor is not None and record.event_cursor is not None:
         if pending.precompact_cursor > record.event_cursor:
@@ -8938,7 +8967,7 @@ async def _maybe_dismiss_stranded_compaction_spinner(
 async def _claim_standalone_completion(
     bridge_dir: Path,
     *,
-    event_cursor: int | None = None,
+    claim_key: str | None = None,
 ) -> int | None:
     """
     Resolve a completion hook that found no pending ``PreCompact`` token.
@@ -8977,14 +9006,15 @@ async def _claim_standalone_completion(
     its seq is not persisted (corrupt/partial state, or a legacy file with no
     recorded seq), we bias to safe and persist rather than absorb.
 
-    When ``event_cursor`` is supplied, retrying a held completion hook at the
-    same cursor never mints a second sequence: it reuses the unpersisted
-    sequence already claimed for that cursor, or returns ``None`` once that
-    sequence has been persisted.
+    When ``claim_key`` is supplied, retrying a held completion hook with the
+    same hook-record identity never mints a second sequence: it reuses the
+    unpersisted sequence already claimed for that key, or returns ``None``
+    once that sequence has been persisted. Exact equality (not ``<=``) ensures
+    a new record after a hook cursor reset is never dropped.
 
     :param bridge_dir: Native Claude bridge directory.
-    :param event_cursor: Hook ``event_cursor`` of this completion record, or
-        ``None`` for callers without a cursor.
+    :param claim_key: Stable identity of this hook record, or ``None`` for
+        callers without one.
     :returns: The ``seq`` to persist for a genuine standalone boundary, or
         ``None`` when the hook is a trailing ack (already persisted) or a
         pending token appeared concurrently.
@@ -9016,10 +9046,9 @@ async def _claim_standalone_completion(
                 ),
             )
             return None
-        if event_cursor is not None and event_cursor <= state.last_standalone_cursor:
+        if claim_key is not None and claim_key == state.last_standalone_key:
             if (
-                event_cursor == state.last_standalone_cursor
-                and state.last_standalone_seq > 0
+                state.last_standalone_seq > 0
                 and state.last_standalone_seq not in state.persisted_seqs
             ):
                 _write_compaction_state(
@@ -9063,11 +9092,11 @@ async def _claim_standalone_completion(
                     is_standalone=True,
                 ),
                 last_seq=next_seq,
-                last_standalone_cursor=(
-                    event_cursor if event_cursor is not None else state.last_standalone_cursor
+                last_standalone_key=(
+                    claim_key if claim_key is not None else state.last_standalone_key
                 ),
                 last_standalone_seq=(
-                    next_seq if event_cursor is not None else state.last_standalone_seq
+                    next_seq if claim_key is not None else state.last_standalone_seq
                 ),
                 expect_completion_ack=False,
                 expect_completion_ack_seq=0,

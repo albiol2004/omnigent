@@ -62,3 +62,7 @@ def isolate_native_bridge_roots(root: Path, monkeypatch: pytest.MonkeyPatch) -> 
     ):
         module = importlib.import_module(f"omnigent.harnesses.{family}_native.bridge")
         monkeypatch.setattr(module, "_BRIDGE_ROOT", root / f"{family}-native")
+        if hasattr(module, "_TRUSTED_PARENT"):
+            # The bridge refuses dirs outside its trusted parent; keep the
+            # isolated root trusted when pytest tmp lives outside /tmp.
+            monkeypatch.setattr(module, "_TRUSTED_PARENT", root)

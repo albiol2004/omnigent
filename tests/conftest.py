@@ -806,6 +806,28 @@ def _isolate_databricks_org_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(PINNED_DATABRICKS_ORG_ENV_VAR)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_claude_cswap_and_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scrub ambient Claude cswap and config-dir overrides from the test environment.
+
+    Developer shells may export ``OMNIGENT_CLAUDE_CSWAP_*`` or
+    ``CLAUDE_CONFIG_DIR`` for live Omnigent sessions; leaving them set makes
+    unit tests pin sessions to the host's real cswap profiles instead of
+    testing the default launch env. Tests that exercise those settings opt in
+    by setting them via ``monkeypatch.setenv``.
+    """
+    for name in (
+        "CLAUDE_CONFIG_DIR",
+        "CSWAP_DATA_DIR",
+        "OMNIGENT_CLAUDE_CSWAP_ROTATION",
+        "OMNIGENT_CLAUDE_CSWAP_THRESHOLD_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_WEEKLY_THRESHOLD_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_HYSTERESIS_PCT",
+        "OMNIGENT_CLAUDE_CSWAP_POLL_INTERVAL_S",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def origin_identity_probe() -> None:
     """Opt in to the real workspace-id probe (see ``_isolate_origin_identity``)."""

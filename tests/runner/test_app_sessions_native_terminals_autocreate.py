@@ -4374,12 +4374,13 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         resume_copy: bool = False,
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
+        claude_config_dir: Path | None = None,
     ) -> Path | None:
         """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
         assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
-        del client, session_id, workspace
+        del client, session_id, workspace, claude_config_dir
         synth_calls.append(external_session_id)
         synth_costs.append(resume_cost_usd)
         if not resume_transcript_available:
@@ -4548,11 +4549,12 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         resume_copy: bool,
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
+        claude_config_dir: Path | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert resume_copy
         assert reference_boundary is None
-        del client, session_id, workspace, bridge_dir
+        del client, session_id, workspace, bridge_dir, claude_config_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
 
@@ -4621,11 +4623,12 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         resume_copy: bool,
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
+        claude_config_dir: Path | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert not resume_copy
         assert reference_boundary is None
-        del client, session_id, workspace, bridge_dir
+        del client, session_id, workspace, bridge_dir, claude_config_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
 
@@ -5241,11 +5244,12 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         resume_copy: bool,
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
+        claude_config_dir: Path | None = None,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         assert not resume_copy
         assert reference_boundary is None
-        del client, session_id, workspace
+        del client, session_id, workspace, claude_config_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
 

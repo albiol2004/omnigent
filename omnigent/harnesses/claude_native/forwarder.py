@@ -122,6 +122,8 @@ _TRUNCATABLE_SUBAGENT_FIELDS = frozenset(
 # surviving a cursor rewind that re-reads an already-persisted summary.
 _MAX_PERSISTED_COMPACTION_SEQS = 16
 _MAX_DEFERRED_PRECOMPACTS = 16
+_MAX_QUEUED_PRECOMPACTS = 16
+_MAX_COMPLETION_ACK_SEQS = 16
 _COMPACTION_SNAPSHOT_MAX_FAILURES = 8
 
 
@@ -676,7 +678,7 @@ class _DeferredPreCompact:
     seen_at: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class CompactionForwardState:
     """
     Durable compaction-boundary reconciliation state.
@@ -697,14 +699,10 @@ class CompactionForwardState:
         a cursor rewind or restart.
     :param last_precompact_cursor: Highest hook ``event_cursor`` already minted;
         de-dupes the ``PreCompact`` edge across the twice-per-poll scan.
-    :param expect_completion_ack: One-shot flag: a transcript boundary just
-        persisted and a paired completion hook may still trail it, so the
-        standalone-completion path absorbs (not re-persists) that hook.
-    :param expect_completion_ack_seq: The ``seq`` that armed
-        :attr:`expect_completion_ack`; the trailing hook is absorbed only when
-        this seq is in :attr:`persisted_seqs`, otherwise the path biases to
-        persisting a fresh boundary. Zero means no ack armed (or a legacy state
-        file).
+    :param expect_completion_ack_seqs: Bounded FIFO queue of ``seq`` values
+        whose transcript boundary persisted and may still be followed by a
+        paired ``SessionStart source=compact`` hook; each trailing hook pops
+        and absorbs the oldest seq when it is present in :attr:`persisted_seqs`.
     :param last_standalone_key: Hook record identity most recently claimed by a
         standalone ``SessionStart source=compact`` hook, keeping retries of a
         held completion hook idempotent without blocking newer records after a
@@ -715,22 +713,60 @@ class CompactionForwardState:
     :param deferred_precompacts: Unminted ``PreCompact`` edges followed by
         ``StopFailure`` in the current hook batch, promotable if a transcript
         ``isCompactSummary`` proves compaction succeeded.
-    :param queued_precompact: A newer ``PreCompact`` token queued while
-        :attr:`pending` is an unpersisted ``summary_observed`` boundary
-        awaiting retry, promoted once :attr:`pending` completes or aborted if
-        a matching ``StopFailure`` arrives first.
+    :param queued_precompacts: Bounded FIFO queue of newer ``PreCompact``
+        tokens queued while :attr:`pending` is an unpersisted
+        ``summary_observed`` boundary awaiting retry, promoted oldest-first
+        once :attr:`pending` clears or pruned individually on a matching
+        ``StopFailure``.
     """
 
     pending: _PendingCompaction | None = None
     last_seq: int = 0
     persisted_seqs: tuple[int, ...] = ()
     last_precompact_cursor: int = 0
-    expect_completion_ack: bool = False
-    expect_completion_ack_seq: int = 0
+    expect_completion_ack_seqs: tuple[int, ...] = ()
     last_standalone_key: str | None = None
     last_standalone_seq: int = 0
     deferred_precompacts: tuple[_DeferredPreCompact, ...] = ()
-    queued_precompact: _PendingCompaction | None = None
+    queued_precompacts: tuple[_PendingCompaction, ...] = ()
+
+    def __init__(
+        self,
+        pending: _PendingCompaction | None = None,
+        last_seq: int = 0,
+        persisted_seqs: tuple[int, ...] = (),
+        last_precompact_cursor: int = 0,
+        expect_completion_ack_seqs: tuple[int, ...] = (),
+        last_standalone_key: str | None = None,
+        last_standalone_seq: int = 0,
+        deferred_precompacts: tuple[_DeferredPreCompact, ...] = (),
+        queued_precompacts: tuple[_PendingCompaction, ...] = (),
+        *,
+        expect_completion_ack: bool | None = None,
+        expect_completion_ack_seq: int | None = None,
+    ) -> None:
+        if not expect_completion_ack_seqs and expect_completion_ack:
+            ack_seq = expect_completion_ack_seq if expect_completion_ack_seq is not None else 0
+            expect_completion_ack_seqs = (ack_seq,)
+        object.__setattr__(self, "pending", pending)
+        object.__setattr__(self, "last_seq", last_seq)
+        object.__setattr__(self, "persisted_seqs", persisted_seqs)
+        object.__setattr__(self, "last_precompact_cursor", last_precompact_cursor)
+        object.__setattr__(self, "expect_completion_ack_seqs", expect_completion_ack_seqs)
+        object.__setattr__(self, "last_standalone_key", last_standalone_key)
+        object.__setattr__(self, "last_standalone_seq", last_standalone_seq)
+        object.__setattr__(self, "deferred_precompacts", deferred_precompacts)
+        object.__setattr__(self, "queued_precompacts", queued_precompacts)
+
+    @property
+    def expect_completion_ack(self) -> bool:
+        """Whether at least one transcript-persisted boundary awaits a completion hook."""
+        return bool(self.expect_completion_ack_seqs)
+
+    @property
+    def expect_completion_ack_seq(self) -> int:
+        """Oldest sequence number awaiting a completion hook, or ``0`` when none."""
+        return self.expect_completion_ack_seqs[0] if self.expect_completion_ack_seqs else 0
 
 
 @dataclass(frozen=True)
@@ -8641,14 +8677,30 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         or last_precompact_cursor < 0
     ):
         last_precompact_cursor = 0
-    expect_completion_ack = bool(raw.get("expect_completion_ack"))
-    expect_completion_ack_seq = raw.get("expect_completion_ack_seq")
-    if (
-        not isinstance(expect_completion_ack_seq, int)
-        or isinstance(expect_completion_ack_seq, bool)
-        or expect_completion_ack_seq < 0
-    ):
-        expect_completion_ack_seq = 0
+    expect_completion_ack_seqs: tuple[int, ...] = ()
+    ack_seqs_raw = raw.get("expect_completion_ack_seqs")
+    if isinstance(ack_seqs_raw, list):
+        parsed_ack_seqs: list[int] = []
+        for s in ack_seqs_raw:
+            if (
+                isinstance(s, int)
+                and not isinstance(s, bool)
+                and s >= 0
+                and s not in parsed_ack_seqs
+            ):
+                parsed_ack_seqs.append(s)
+        expect_completion_ack_seqs = tuple(parsed_ack_seqs[-_MAX_COMPLETION_ACK_SEQS:])
+    else:
+        legacy_expect_ack = bool(raw.get("expect_completion_ack"))
+        legacy_ack_seq = raw.get("expect_completion_ack_seq")
+        if (
+            not isinstance(legacy_ack_seq, int)
+            or isinstance(legacy_ack_seq, bool)
+            or legacy_ack_seq < 0
+        ):
+            legacy_ack_seq = 0
+        if legacy_expect_ack:
+            expect_completion_ack_seqs = (legacy_ack_seq,)
     last_standalone_key_raw = raw.get("last_standalone_key")
     last_standalone_key = (
         last_standalone_key_raw
@@ -8669,7 +8721,17 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
             s for s in persisted_raw if isinstance(s, int) and not isinstance(s, bool) and s >= 0
         )[-_MAX_PERSISTED_COMPACTION_SEQS:]
     pending = _parse_pending_compaction(raw.get("pending"))
-    queued_precompact = _parse_pending_compaction(raw.get("queued_precompact"))
+    queued_precompacts_list: list[_PendingCompaction] = []
+    queued_raw = raw.get("queued_precompacts")
+    if isinstance(queued_raw, list):
+        for entry_raw in queued_raw[-_MAX_QUEUED_PRECOMPACTS:]:
+            parsed_queued = _parse_pending_compaction(entry_raw)
+            if parsed_queued is not None:
+                queued_precompacts_list.append(parsed_queued)
+    else:
+        legacy_queued = _parse_pending_compaction(raw.get("queued_precompact"))
+        if legacy_queued is not None:
+            queued_precompacts_list.append(legacy_queued)
     deferred_precompacts: list[_DeferredPreCompact] = []
     deferred_raw = raw.get("deferred_precompacts")
     if isinstance(deferred_raw, list):
@@ -8699,12 +8761,11 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         last_seq=last_seq,
         persisted_seqs=persisted_seqs,
         last_precompact_cursor=last_precompact_cursor,
-        expect_completion_ack=expect_completion_ack,
-        expect_completion_ack_seq=expect_completion_ack_seq,
+        expect_completion_ack_seqs=expect_completion_ack_seqs,
         last_standalone_key=last_standalone_key,
         last_standalone_seq=last_standalone_seq,
         deferred_precompacts=tuple(deferred_precompacts),
-        queued_precompact=queued_precompact,
+        queued_precompacts=tuple(queued_precompacts_list),
     )
 
 
@@ -8723,6 +8784,9 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
         "last_precompact_cursor": state.last_precompact_cursor,
         "expect_completion_ack": state.expect_completion_ack,
         "expect_completion_ack_seq": state.expect_completion_ack_seq,
+        "expect_completion_ack_seqs": list(
+            state.expect_completion_ack_seqs[-_MAX_COMPLETION_ACK_SEQS:]
+        ),
         "last_standalone_seq": state.last_standalone_seq,
         "updated_at": time.time(),
     }
@@ -8730,8 +8794,11 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
         payload["last_standalone_key"] = state.last_standalone_key
     if state.pending is not None:
         payload["pending"] = _serialize_pending_compaction(state.pending)
-    if state.queued_precompact is not None:
-        payload["queued_precompact"] = _serialize_pending_compaction(state.queued_precompact)
+    if state.queued_precompacts:
+        payload["queued_precompacts"] = [
+            _serialize_pending_compaction(entry)
+            for entry in state.queued_precompacts[-_MAX_QUEUED_PRECOMPACTS:]
+        ]
     if state.deferred_precompacts:
         deferred_payload: list[dict[str, object]] = []
         for entry in state.deferred_precompacts[-_MAX_DEFERRED_PRECOMPACTS:]:
@@ -8753,9 +8820,9 @@ def _reset_compaction_hook_cursors(bridge_dir: Path) -> None:
         return
     state = _read_compaction_state(bridge_dir)
     pending = state.pending
-    queued = state.queued_precompact
+    queued_precompacts = state.queued_precompacts
     clear_pending_cursor = pending is not None and pending.precompact_cursor is not None
-    clear_queued_cursor = queued is not None and queued.precompact_cursor is not None
+    clear_queued_cursor = any(entry.precompact_cursor is not None for entry in queued_precompacts)
     if (
         state.last_precompact_cursor == 0
         and not clear_pending_cursor
@@ -8765,14 +8832,19 @@ def _reset_compaction_hook_cursors(bridge_dir: Path) -> None:
         return
     if pending is not None and clear_pending_cursor:
         pending = replace(pending, precompact_cursor=None)
-    if queued is not None and clear_queued_cursor:
-        queued = replace(queued, precompact_cursor=None)
+    if clear_queued_cursor:
+        queued_precompacts = tuple(
+            replace(entry, precompact_cursor=None)
+            if entry.precompact_cursor is not None
+            else entry
+            for entry in queued_precompacts
+        )
     _write_compaction_state(
         bridge_dir,
         replace(
             state,
             pending=pending,
-            queued_precompact=queued,
+            queued_precompacts=queued_precompacts,
             last_precompact_cursor=0,
             deferred_precompacts=(),
         ),
@@ -8850,12 +8922,15 @@ async def _note_precompact(
             seen_at=recorded_at,
             precompact_cursor=event_cursor,
         )
-        if _pending_is_protected_retrying(state):
+        if _pending_is_protected_retrying(state) or (
+            state.pending is not None and bool(state.queued_precompacts)
+        ):
+            queued = (*state.queued_precompacts, new_token)[-_MAX_QUEUED_PRECOMPACTS:]
             _write_compaction_state(
                 bridge_dir,
                 replace(
                     state,
-                    queued_precompact=new_token,
+                    queued_precompacts=queued,
                     last_seq=next_seq,
                     last_precompact_cursor=new_last_cursor,
                     deferred_precompacts=remaining_deferred,
@@ -8867,7 +8942,7 @@ async def _note_precompact(
             replace(
                 state,
                 pending=new_token,
-                queued_precompact=None,
+                queued_precompacts=(),
                 last_seq=next_seq,
                 last_precompact_cursor=new_last_cursor,
                 deferred_precompacts=remaining_deferred,
@@ -8943,10 +9018,8 @@ async def _promote_deferred_precompact(bridge_dir: Path) -> int | None:
                 ),
                 last_seq=next_seq,
                 last_precompact_cursor=chosen.event_cursor,
-                expect_completion_ack=False,
-                expect_completion_ack_seq=0,
                 deferred_precompacts=tuple(remaining[1:]),
-                queued_precompact=None,
+                queued_precompacts=(),
             ),
         )
         return next_seq
@@ -9110,23 +9183,28 @@ async def _mark_compaction_persisted(
         if seq not in persisted:
             persisted = (*persisted, seq)[-_MAX_PERSISTED_COMPACTION_SEQS:]
         pending = state.pending
-        queued_precompact = state.queued_precompact
+        queued_precompacts = state.queued_precompacts
         if pending is not None and pending.seq == seq:
-            pending = queued_precompact
-            queued_precompact = None
+            if queued_precompacts:
+                pending = queued_precompacts[0]
+                queued_precompacts = queued_precompacts[1:]
+            else:
+                pending = None
+        # Preserve earlier unacknowledged transcript boundaries and append THIS
+        # boundary's seq when persisted via the transcript path so multiple
+        # delayed completion hooks are each absorbed once without minting
+        # duplicate standalone boundaries.
+        ack_seqs = tuple(s for s in state.expect_completion_ack_seqs if s != seq)
+        if expect_completion_ack:
+            ack_seqs = (*ack_seqs, seq)[-_MAX_COMPLETION_ACK_SEQS:]
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
                 pending=pending,
-                queued_precompact=queued_precompact,
+                queued_precompacts=queued_precompacts,
                 persisted_seqs=persisted,
-                expect_completion_ack=expect_completion_ack,
-                # Bind the ack window to THIS boundary's seq so a trailing
-                # completion hook is only absorbed as an ack for the exact
-                # compaction the transcript path just persisted, never a
-                # different one whose PreCompact also went missing (P2-1).
-                expect_completion_ack_seq=(seq if expect_completion_ack else 0),
+                expect_completion_ack_seqs=ack_seqs,
             ),
         )
 
@@ -9140,7 +9218,7 @@ async def _note_transcript_summary_without_token(bridge_dir: Path) -> None:
     An ``isCompactSummary`` record with no consumable token is either a
     historical/replayed summary or the leading edge of a NEW compaction
     whose ``PreCompact`` was dropped. Either way the previous
-    transcript-persist's ack window is over: clear ``expect_completion_ack``
+    transcript-persist's ack window is over: clear ``expect_completion_ack_seqs``
     so a ``SessionStart source=compact`` hook that follows THIS summary is
     correctly treated as a standalone boundary to persist, not as a trailing
     ack to absorb.
@@ -9151,14 +9229,13 @@ async def _note_transcript_summary_without_token(bridge_dir: Path) -> None:
 
     def _mutate() -> None:
         state = _read_compaction_state(bridge_dir)
-        if not state.expect_completion_ack:
+        if not state.expect_completion_ack_seqs:
             return
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
-                expect_completion_ack=False,
-                expect_completion_ack_seq=0,
+                expect_completion_ack_seqs=(),
             ),
         )
 
@@ -9190,12 +9267,14 @@ async def _discard_pending_compaction(bridge_dir: Path, seq: int) -> bool:
         state = _read_compaction_state(bridge_dir)
         if state.pending is None or state.pending.seq != seq:
             return False
+        next_pending = state.queued_precompacts[0] if state.queued_precompacts else None
+        remaining_queued = state.queued_precompacts[1:] if state.queued_precompacts else ()
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
-                pending=state.queued_precompact,
-                queued_precompact=None,
+                pending=next_pending,
+                queued_precompacts=remaining_queued,
             ),
         )
         return True
@@ -9265,29 +9344,39 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
 
     def _discard_if_aborted() -> int | None:
         state = _read_compaction_state(bridge_dir)
-        if state.queued_precompact is not None and _stop_failure_aborts_token(
-            state.queued_precompact,
-            persisted_seqs=state.persisted_seqs,
-            record=record,
-        ):
-            aborted_seq = state.queued_precompact.seq
-            _write_compaction_state(
-                bridge_dir,
-                replace(
-                    state,
-                    queued_precompact=None,
-                ),
-            )
-            return aborted_seq
+        # Inspect queued PreCompacts newest-first so an aborted later compaction
+        # removes only itself and leaves earlier queued valid tokens intact.
+        for idx in range(len(state.queued_precompacts) - 1, -1, -1):
+            candidate = state.queued_precompacts[idx]
+            if _stop_failure_aborts_token(
+                candidate,
+                persisted_seqs=state.persisted_seqs,
+                record=record,
+            ):
+                aborted_seq = candidate.seq
+                remaining_queued = (
+                    state.queued_precompacts[:idx] + state.queued_precompacts[idx + 1 :]
+                )
+                _write_compaction_state(
+                    bridge_dir,
+                    replace(
+                        state,
+                        queued_precompacts=remaining_queued,
+                    ),
+                )
+                return aborted_seq
         if not _stop_failure_aborts_pending(state, record):
             return None
         assert state.pending is not None
         aborted_seq = state.pending.seq
+        next_pending = state.queued_precompacts[0] if state.queued_precompacts else None
+        remaining_queued = state.queued_precompacts[1:] if state.queued_precompacts else ()
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
-                pending=None,
+                pending=next_pending,
+                queued_precompacts=remaining_queued,
             ),
         )
         return aborted_seq
@@ -9425,23 +9514,21 @@ async def _claim_standalone_completion(
             # A token appeared between the caller's consume and this
             # mutation — the standard consume path owns it, do not mint.
             return None
-        ack_seq = state.expect_completion_ack_seq
-        ack_is_genuine = (
-            state.expect_completion_ack and ack_seq > 0 and ack_seq in state.persisted_seqs
-        )
+        ack_seqs = state.expect_completion_ack_seqs
+        ack_seq = ack_seqs[0] if ack_seqs else 0
+        ack_is_genuine = bool(ack_seqs) and ack_seq > 0 and ack_seq in state.persisted_seqs
         if ack_is_genuine:
-            # Trailing completion hook for the transcript-persisted boundary
-            # ``ack_seq`` (which is confirmed stored). Absorb it and close the
-            # one-shot window so a subsequent hook — e.g. a different
-            # compaction whose PreCompact was dropped — is NOT swallowed as a
-            # stale ack (P2-1).
+            # Trailing completion hook for the oldest transcript-persisted
+            # boundary ``ack_seq`` (which is confirmed stored). Pop only this
+            # one-shot entry so additional delayed hooks for later persisted
+            # boundaries are also absorbed while any further hook falls through
+            # to a standalone persist.
             _write_compaction_state(
                 bridge_dir,
                 replace(
                     state,
                     pending=None,
-                    expect_completion_ack=False,
-                    expect_completion_ack_seq=0,
+                    expect_completion_ack_seqs=ack_seqs[1:],
                 ),
             )
             return None
@@ -9460,14 +9547,13 @@ async def _claim_standalone_completion(
                             transcript_path=None,
                             is_standalone=True,
                         ),
-                        expect_completion_ack=False,
-                        expect_completion_ack_seq=0,
+                        expect_completion_ack_seqs=(),
                     ),
                 )
                 return state.last_standalone_seq
             return None
-        if state.expect_completion_ack:
-            # Flag armed but its seq is not persisted (corrupt/partial write,
+        if ack_seqs:
+            # Ack armed but its seq is not persisted (corrupt/partial write,
             # or a legacy state file with no recorded seq). Bias to safe: fall
             # through and persist a fresh boundary rather than absorb a hook we
             # cannot prove is a duplicate — a lost boundary reloads the full
@@ -9497,8 +9583,7 @@ async def _claim_standalone_completion(
                 last_standalone_seq=(
                     next_seq if claim_key is not None else state.last_standalone_seq
                 ),
-                expect_completion_ack=False,
-                expect_completion_ack_seq=0,
+                expect_completion_ack_seqs=(),
             ),
         )
         return next_seq

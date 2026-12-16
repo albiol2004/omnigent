@@ -198,15 +198,44 @@ def _assert_loopback_url(url: str) -> None:
     raise ValueError(f"refusing non-loopback connect-RPC URL (verify is disabled): {url!r}")
 
 
-def _rpc_url(port: int, method: str) -> str:
+# Scheme each agy connect-RPC port answered ``Heartbeat`` on, keyed by port and
+# bound to the owning pid: ``port -> (pid, "https" | "http")``. agy <= 1.5.31
+# serves connect-RPC over self-signed HTTPS; 1.5.32 opens one plain-HTTP
+# loopback listener instead. Only ports whose owner is an attributed agy are
+# recorded, so a plain-HTTP URL is never built for an unattributed port.
+_RPC_PORT_SCHEMES: dict[int, tuple[int, str]] = {}
+_RPC_SCHEMES = ("https", "http")
+
+
+def _learned_scheme(port: int) -> str | None:
+    """Return the cached scheme for ``port`` while its recorded owner still owns it."""
+    with _RPC_PORT_OWNERS_LOCK:
+        entry = _RPC_PORT_SCHEMES.get(port)
+        owner = _RPC_PORT_OWNERS.get(port)
+    if entry is not None and owner is not None and owner.pid == entry[0]:
+        return entry[1]
+    return None
+
+
+def _rpc_scheme(port: int) -> str:
+    """Return the remembered scheme for ``port`` (HTTPS when unknown or stale)."""
+    return _learned_scheme(port) or "https"
+
+
+def _rpc_url(port: int, method: str, scheme: str | None = None) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :param scheme: ``"https"`` or ``"http"``; ``None`` uses the scheme this
+        port's agy was validated on (HTTPS when unknown).
+    :returns: Full ``<scheme>://127.0.0.1:<port>/<service>/<method>`` URL.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    scheme = scheme or _rpc_scheme(port)
+    if scheme not in _RPC_SCHEMES:
+        raise ValueError(f"unsupported connect-RPC scheme: {scheme!r}")
+    return f"{scheme}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -231,42 +260,68 @@ def _namespace_pid(pid: int) -> int:
     return pid
 
 
-def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the HTTPS bind announcement from this process's private launch log."""
+def _logged_rpc_listener(pid: int) -> tuple[int, str] | None:
+    """
+    Read the connect-RPC bind announcement from this process's private launch log.
+
+    agy <= 1.5.31 announces ``for HTTPS (gRPC)`` (preferred when present, as
+    before); 1.5.32 announces a single ``for HTTP`` listener.
+
+    :returns: ``(port, scheme)`` with scheme ``"https"`` or ``"http"``, or ``None``.
+    """
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
         if not args or Path(args[0]).name != "agy":
-            return []
+            return None
         filename = _flag_value(args, "--log-file")
         if not filename:
-            return []
+            return None
         path = Path(filename)
         parent = path.parent.stat()
         if not path.is_absolute() or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
-            return []
+            return None
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as log:
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_mtime < process.create_time():
-                return []
+                return None
             lines = log.read(4096).splitlines()
         prefix = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
-        if not lines or not re.fullmatch(
-            prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
+        starting = prefix + r"Starting language server process with pid "
+        listening = prefix + r"Language server listening on random port at (\d+) for "
+        # 1.5.32 logs a few resolver.go lines before the server start line, so
+        # the start line is the first server.go start announcement, not line 0;
+        # it must name this pid and precede the listen line.
+        start = next(
+            (index for index, line in enumerate(lines) if re.fullmatch(starting + r"\d+", line)),
+            None,
+        )
+        if start is None or not re.fullmatch(
+            starting + str(_namespace_pid(pid)),
+            lines[start],
         ):
-            return []
-        for line in lines[1:]:
-            match = re.fullmatch(
-                prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
-                line,
-            )
-            if match and process.is_running():
-                port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+            return None
+        found: dict[str, int] = {}
+        for line in lines[start + 1 :]:
+            if re.fullmatch(starting + r"\d+", line):
+                break  # another process's section of the log: never take its listen line
+            match = re.fullmatch(listening + r"(HTTPS \(gRPC\)|HTTP)", line)
+            if match:
+                found.setdefault("https" if match[2] != "HTTP" else "http", int(match[1]))
+        for scheme in _RPC_SCHEMES:
+            port = found.get(scheme)
+            if port is not None and 0 < port < 65536 and process.is_running():
+                return port, scheme
     except (OSError, psutil.Error):
         pass
-    return []
+    return None
+
+
+def _logged_rpc_ports(pid: int) -> list[int]:
+    """Return the connect-RPC port announced in this process's private launch log."""
+    listener = _logged_rpc_listener(pid)
+    return [listener[0]] if listener else []
 
 
 def _pid_rpc_ports(pid: int) -> list[int]:
@@ -555,26 +610,44 @@ def _heartbeat_ok(port: int) -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
+    HTTPS is tried first (agy <= 1.5.31), then plain HTTP (agy 1.5.32 serves
+    connect-RPC on a single plain-HTTP loopback listener); the order flips when
+    the agy's launch log announced ``for HTTP``. Plain HTTP is only tried for a
+    port attributed to a running agy pid (the same attribution that gates the
+    CSRF token), so unattributed loopback ports in the fallback scan are never
+    probed over plain HTTP. The working scheme is remembered per (pid, port)
+    and used by every later URL for this port. Any transport/TLS error counts as
     "not it".
 
     :param port: Candidate loopback port, e.g. ``52548``.
     :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
     """
-    url = _rpc_url(port, _METHOD_HEARTBEAT)
-    _assert_loopback_url(url)
-    try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
-            response = client.post(
-                url,
-                headers=_rpc_headers(port),
-                content=b"{}",
-            )
-    except httpx.HTTPError:
-        return False
-    return response.status_code == 200
+    headers = _rpc_headers(port)
+    with _RPC_PORT_OWNERS_LOCK:
+        owner = _RPC_PORT_OWNERS.get(port)
+    schemes: tuple[str, ...] = ("https",)
+    if owner is not None and "x-codeium-csrf-token" in headers:
+        first = _learned_scheme(port)
+        if first is None:
+            listener = _logged_rpc_listener(owner.pid)
+            first = "http" if listener == (port, "http") else "https"
+        schemes = (first, "http" if first == "https" else "https")
+    for scheme in schemes:
+        url = _rpc_url(port, _METHOD_HEARTBEAT, scheme=scheme)
+        _assert_loopback_url(url)
+        try:
+            with _sync_client(_PROBE_TIMEOUT_S) as client:
+                response = client.post(url, headers=headers, content=b"{}")
+        except httpx.HTTPError:
+            continue
+        if response.status_code == 200:
+            with _RPC_PORT_OWNERS_LOCK:
+                if owner is not None and len(schemes) > 1:
+                    _RPC_PORT_SCHEMES[port] = (owner.pid, scheme)
+                else:
+                    _RPC_PORT_SCHEMES.pop(port, None)
+            return True
+    return False
 
 
 def _conversation_matches(port: int, conversation_id: str) -> bool:
@@ -732,7 +805,32 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
                 content=json.dumps(body).encode("utf-8"),
             )
     except httpx.HTTPError as e:
-        raise AntigravityRpcError(f"transport error contacting agy: {e}") from e
+        # Invariant: these RPCs (SendUserCascadeMessage, StartCascade,
+        # HandleCascadeUserInteraction) are NOT idempotent, so they are retried
+        # only when no request bytes were delivered: a connection-establishment
+        # failure or a TLS handshake failure (httpx surfaces an HTTPS client
+        # talking to a plain-HTTP server as ConnectError wrapping ssl.SSLError).
+        # Any other transport error may follow server-side processing, so it is
+        # never retried; the learned scheme is dropped so the next call re-probes.
+        if not isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+            with _RPC_PORT_OWNERS_LOCK:
+                _RPC_PORT_SCHEMES.pop(port, None)
+            raise AntigravityRpcError(f"transport error contacting agy: {e}") from e
+        # _heartbeat_ok only probes plain HTTP for a port owned by our live agy
+        # pid with its token. One retry, only if the resolved URL changed.
+        retry_url = _rpc_url(port, method) if _heartbeat_ok(port) else url
+        if retry_url == url:
+            raise AntigravityRpcError(f"transport error contacting agy: {e}") from e
+        _assert_loopback_url(retry_url)
+        try:
+            with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
+                response = client.post(
+                    retry_url,
+                    headers=_rpc_headers(port),
+                    content=json.dumps(body).encode("utf-8"),
+                )
+        except httpx.HTTPError as e2:
+            raise AntigravityRpcError(f"transport error contacting agy: {e2}") from e2
     if response.status_code >= 400:
         raise AntigravityRpcError(response.text)
 

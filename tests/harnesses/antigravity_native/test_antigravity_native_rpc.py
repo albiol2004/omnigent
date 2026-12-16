@@ -42,6 +42,7 @@ _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 @pytest.fixture(autouse=True)
 def isolated_rpc_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
+    monkeypatch.setattr(rpc, "_RPC_PORT_SCHEMES", {}, raising=False)
 
 
 @pytest.fixture
@@ -114,6 +115,180 @@ def test_authenticated_discovery_without_socket_attribution(
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
     assert set(seen) == {(52548, "first"), (52550, "second")}
+
+
+def _http_only_agy(seen: list[tuple[str, int, str | None, str]]) -> httpx.MockTransport:
+    """agy 1.5.32: 52548 is pid 101's plain-HTTP listener; TLS to it fails."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("x-codeium-csrf-token")
+        seen.append((request.url.scheme, request.url.port, token, request.url.path))
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("TLS handshake failed")
+        if request.url.port != 52548 or token != "first":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"metadata": {"rootConversationId": _CONVERSATION_ID}})
+
+    return httpx.MockTransport(respond)
+
+
+def test_http_only_agy_is_discovered_bound_and_polled_over_http(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+) -> None:
+    """Bug: agy 1.5.32 serves plain HTTP; a TLS-only heartbeat never binds it."""
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: {101: [52548], 102: []}[pid])
+    seen: list[tuple[str, int, str | None, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _http_only_agy(seen))
+    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 101)
+    monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda pid: pid)
+
+    assert rpc.discover_language_server_port(101) == 52548
+    # Cold start binds at once instead of polling until the deadline.
+    assert (
+        rpc.resolve_cold_start_agy_rpc_port(tmux_socket=tmp_path / "tmux.sock", tmux_target="main")
+        == 52548
+    )
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52548
+    seen.clear()
+    rpc.get_all_cascade_trajectories(52548)
+    assert [(scheme, path.rsplit("/", 1)[-1]) for scheme, _, _, path in seen] == [
+        ("http", "GetAllCascadeTrajectories")
+    ]
+
+
+def test_https_agy_keeps_https(
+    authenticated_agy: dict[int, Mock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug: an HTTPS agy must not be downgraded or re-probed over plain HTTP."""
+    schemes: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        schemes.append(request.url.scheme)
+        return httpx.Response(200 if request.url.scheme == "https" else 404, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    assert rpc.discover_language_server_port(101) == 52548
+    rpc.get_all_cascade_trajectories(52548)
+    assert schemes == ["https", "https"]
+
+
+def test_plain_http_and_token_only_reach_ports_attributed_to_agy(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock]
+) -> None:
+    """Bug: the loopback fallback scan must not probe or authenticate foreign ports."""
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+    monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [8385, 52548])
+    seen: list[tuple[str, int, str | None, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _http_only_agy(seen))
+    assert rpc._candidate_agy_rpc_ports() == []
+    assert {(scheme, token) for scheme, _, token, _ in seen} == {("https", None)}
+
+
+def test_launch_log_announcing_only_http_yields_http_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+) -> None:
+    """Bug: the 1.5.32 log (resolver lines first, ``for HTTP``) yields no port."""
+    _write_launch_log(tmp_path / "log", 101, 52548, authenticated_agy[101])
+    log = tmp_path / "log" / "agy.log"
+    mtime = log.stat().st_mtime
+    log.write_text(
+        "I1216 08:40:44.437665       1 resolver.go:87] Model resolved via default\n"
+        "I1216 08:40:44.437924      44 server.go:3675] "
+        "Starting language server process with pid 101\n"
+        "I1216 08:40:44.439920      44 server.go:1715] "
+        "Language server listening on random port at 52548 for HTTP\n"
+    )
+    os.utime(log, (mtime, mtime))
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+    assert rpc._logged_rpc_listener(101) == (52548, "http")
+    assert rpc._logged_rpc_ports(101) == [52548]
+    seen: list[tuple[str, int, str | None, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _http_only_agy(seen))
+    assert rpc._heartbeat_ok(52548)
+    assert [(scheme, token) for scheme, _, token, _ in seen] == [("http", "first")]
+
+
+def test_launch_log_ignores_listen_line_after_another_pids_start_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+) -> None:
+    """Bug: a listen line in another process's log section was taken as ours."""
+    _write_launch_log(tmp_path / "log", 101, 52548, authenticated_agy[101])
+    log = tmp_path / "log" / "agy.log"
+    mtime = log.stat().st_mtime
+    log.write_text(
+        "I1216 08:40:44.437924      44 server.go:3675] "
+        "Starting language server process with pid 101\n"
+        "I1216 08:40:44.437925      44 server.go:3675] "
+        "Starting language server process with pid 999\n"
+        "I1216 08:40:44.439920      44 server.go:1715] "
+        "Language server listening on random port at 52548 for HTTP\n"
+    )
+    os.utime(log, (mtime, mtime))
+    assert rpc._logged_rpc_listener(101) is None
+
+
+def test_learned_scheme_is_probed_first_and_stale_scheme_is_relearned(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock]
+) -> None:
+    """Bug: HTTP-only agy paid a failed TLS probe each time; stale cache broke calls."""
+    monkeypatch.setattr(rpc, "_logged_rpc_listener", lambda pid: None)
+    seen: list[tuple[str, int, str | None, str]] = []
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", _http_only_agy(seen))
+    assert rpc._heartbeat_ok(52548)  # learns http (https fails first)
+    seen.clear()
+    assert rpc._heartbeat_ok(52548)
+    assert [scheme for scheme, *_ in seen] == ["http"]
+    # Cache says https (e.g. a new agy replaced an HTTPS one) but the port is HTTP.
+    rpc._RPC_PORT_SCHEMES[52548] = (101, "https")
+    seen.clear()
+    rpc._post_rpc_raising(52548, "SendUserCascadeMessage", {})
+    assert [scheme for scheme, *_ in seen] == ["https", "https", "http", "http"]
+    assert rpc._rpc_scheme(52548) == "http"
+
+
+def _stale_https_cache_agy(
+    monkeypatch: pytest.MonkeyPatch, fail_https: Exception
+) -> list[tuple[str, str]]:
+    """Port 52548 is plain HTTP; the cache wrongly says https. Records (scheme, path)."""
+    monkeypatch.setattr(rpc, "_logged_rpc_listener", lambda pid: None)
+    seen: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.scheme, request.url.path))
+        if request.url.scheme == "https":
+            raise fail_https
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    rpc._RPC_PORT_SCHEMES[52548] = (101, "https")
+    return seen
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError("TLS handshake failed"), httpx.ConnectTimeout("connect")]
+)
+def test_connect_failure_on_stale_scheme_retries_once_on_new_scheme(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock], error: Exception
+) -> None:
+    """Fails (no retry, so the send is lost) if the connect-phase retry is removed."""
+    seen = _stale_https_cache_agy(monkeypatch, error)
+    rpc._post_rpc_raising(52548, "SendUserCascadeMessage", {})
+    sends = [s for s in seen if s[1].endswith("/SendUserCascadeMessage")]
+    assert [scheme for scheme, _ in sends] == ["https", "http"]
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ReadError("reset"), httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("x")]
+)
+def test_post_send_transport_error_is_never_retried_and_invalidates_scheme(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock], error: Exception
+) -> None:
+    """Fails (duplicate user message/approval) if the retry is allowed after bytes were sent."""
+    seen = _stale_https_cache_agy(monkeypatch, error)
+    with pytest.raises(rpc.AntigravityRpcError):
+        rpc._post_rpc_raising(52548, "SendUserCascadeMessage", {})
+    assert len(seen) == 1  # exactly one delivery, no heartbeat probe, no retry
+    assert 52548 not in rpc._RPC_PORT_SCHEMES
 
 
 @pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
@@ -867,7 +1042,9 @@ def test_heartbeat_ok_rejects_non_loopback_url(monkeypatch: pytest.MonkeyPatch) 
     The sync probe shares the loopback guard, so a discovered port that ever
     resolved off-host is refused before the ``verify=False`` client is used.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme=None: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -1993,7 +2170,9 @@ async def test_stream_agent_state_updates_rejects_non_loopback_url(
     resolved off-host must be refused, since ``verify=False`` would otherwise
     silently trust any cert.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme=None: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")

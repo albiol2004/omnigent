@@ -171,7 +171,9 @@ class _SideEffectRecorder:
 # ── client factory ────────────────────────────────────────────────────────────
 
 
-def _make_client(store: _RecordingStore) -> TestClient:
+def _make_client(
+    store: _RecordingStore, *, raise_server_exceptions: bool = False
+) -> TestClient:
     """FastAPI test client with auth and permissions disabled."""
     router = create_sessions_router(
         conversation_store=store,  # type: ignore[arg-type]
@@ -190,7 +192,7 @@ def _make_client(store: _RecordingStore) -> TestClient:
         )
 
     app.include_router(router)
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def _post(body: Any, *, store: _RecordingStore | None = None) -> tuple[Any, _RecordingStore]:
@@ -834,3 +836,33 @@ def test_items_without_source_id_have_no_stable_id() -> None:
     assert appended[0].stable_id is None
     assert appended[1].stable_id == _stable_id("has_src")
     assert appended[2].stable_id is None
+
+
+# ── regression: rotate_claude_account on native-terminal session ──────────────
+
+
+def test_rotate_claude_account_native_terminal_session_no_name_error() -> None:
+    """Regression test for NameError: name '_is_native_terminal_session' is not defined.
+
+    Posting ``rotate_claude_account`` to a native-terminal session when no
+    runner is connected must check ``_is_native_terminal_session(conv)`` and
+    raise ``RUNNER_UNAVAILABLE`` (503) rather than crashing with ``NameError``.
+    """
+    conv = Conversation(
+        id=_SESSION_ID,
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=_SESSION_ID,
+        title="Test native conv",
+        harness_override="claude-native",
+    )
+    store = _RecordingStore(conv)
+    client = _make_client(store, raise_server_exceptions=True)
+
+    resp = client.post(
+        f"/sessions/{_SESSION_ID}/events",
+        json={"type": "rotate_claude_account", "data": {}},
+    )
+
+    assert resp.status_code == 503
+    assert "runner is offline" in resp.json()["error"]

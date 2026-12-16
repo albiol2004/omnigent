@@ -894,8 +894,7 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     """
     claude_root = _absolute_syntactic_path(_BRIDGE_ROOT)
     if target.is_relative_to(claude_root):
-        trusted_parent = _absolute_syntactic_path(_TRUSTED_PARENT)
-        return trusted_parent if claude_root.is_relative_to(trusted_parent) else claude_root.parent
+        return _absolute_syntactic_path(_TRUSTED_PARENT)
 
     from omnigent.harnesses.codex_native.bridge import bridge_root
 

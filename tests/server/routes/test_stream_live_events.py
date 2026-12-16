@@ -203,9 +203,11 @@ async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewer
     encoded: list[str] = []
     real_format_sse = helpers._format_sse
 
-    def counting_format_sse(event_type: str, data: dict[str, Any]) -> str:
+    def counting_format_sse(
+        event_type: str, data: dict[str, Any], event_id: str | None = None
+    ) -> str:
         encoded.append(event_type)
-        return real_format_sse(event_type, data)
+        return real_format_sse(event_type, data, event_id)
 
     monkeypatch.setattr(helpers, "_format_sse", counting_format_sse)
     cache = helpers._SharedSseEncodings(max_entries=8, max_chars=1024 * 1024)

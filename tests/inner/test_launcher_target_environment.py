@@ -215,7 +215,7 @@ def test_reexec_transports_payload_path_without_reading_values(
     inert_launcher.run.assert_not_called()
     assert "payload-read" not in inert_launcher.events
     wrapped_call = inert_launcher.backend.wrap_launcher_argv.call_args
-    assert wrapped_call.kwargs == {"target": _TARGET}
+    assert wrapped_call.kwargs == {"chdir": None, "target": _TARGET}
     argv = wrapped_call.args[0]
     inline = argv[argv.index("-c") + 1]
     parsed = ast.parse(inline)

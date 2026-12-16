@@ -1470,12 +1470,7 @@ class _SharedSseEncodings:
         if entry is not None and entry[0] is event:
             return entry[1]
         validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        dumped = validated.model_dump()
-        wire = (
-            _format_sse(event_type, dumped)
-            if event_id is None
-            else _format_sse(event_type, dumped, event_id)
-        )
+        wire = _format_sse(event_type, validated.model_dump(), event_id)
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])

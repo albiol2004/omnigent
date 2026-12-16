@@ -969,9 +969,6 @@ def clear_engine_cache() -> None:
         for engine in _engine_cache.values():
             engine.dispose()
         _engine_cache.clear()
-    from omnigent.db.writer_fence import release_all
-
-    release_all()
 
 
 # ── Managed session ────────────────────────────────────

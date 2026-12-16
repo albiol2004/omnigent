@@ -718,6 +718,10 @@ class CompactionForwardState:
         ``summary_observed`` boundary awaiting retry, promoted oldest-first
         once :attr:`pending` clears or pruned individually on a matching
         ``StopFailure``.
+    :param superseded_pendings: Bounded LIFO stack of unpersisted
+        :attr:`pending` tokens overwritten by a later ``PreCompact`` before
+        their summary arrived, restored newest-first if the replacement aborts
+        and cleared once a replacement confirms or persists.
     """
 
     pending: _PendingCompaction | None = None
@@ -729,6 +733,7 @@ class CompactionForwardState:
     last_standalone_seq: int = 0
     deferred_precompacts: tuple[_DeferredPreCompact, ...] = ()
     queued_precompacts: tuple[_PendingCompaction, ...] = ()
+    superseded_pendings: tuple[_PendingCompaction, ...] = ()
 
     def __init__(
         self,
@@ -741,6 +746,7 @@ class CompactionForwardState:
         last_standalone_seq: int = 0,
         deferred_precompacts: tuple[_DeferredPreCompact, ...] = (),
         queued_precompacts: tuple[_PendingCompaction, ...] = (),
+        superseded_pendings: tuple[_PendingCompaction, ...] = (),
         *,
         expect_completion_ack: bool | None = None,
         expect_completion_ack_seq: int | None = None,
@@ -757,6 +763,7 @@ class CompactionForwardState:
         object.__setattr__(self, "last_standalone_seq", last_standalone_seq)
         object.__setattr__(self, "deferred_precompacts", deferred_precompacts)
         object.__setattr__(self, "queued_precompacts", queued_precompacts)
+        object.__setattr__(self, "superseded_pendings", superseded_pendings)
 
     @property
     def expect_completion_ack(self) -> bool:
@@ -5015,7 +5022,7 @@ async def _forward_available_status_events(
         return durable
     superseded_failures = _superseded_failure_cursors(result.records, parent_claude_session_ids)
     durable = state
-    for record in result.records:
+    for record_index, record in enumerate(result.records):
         status = _HOOK_EVENT_TO_STATUS.get(record.event_name or "")
         next_durable = HookForwardState(
             event_cursor=record.event_cursor,
@@ -5175,6 +5182,11 @@ async def _forward_available_status_events(
                         ),
                         event_cursor=record.event_cursor,
                         recorded_at=record.recorded_at,
+                        aborted_in_batch=_precompact_followed_by_stop_failure(
+                            result.records,
+                            record_index,
+                            parent_claude_session_ids=parent_claude_session_ids,
+                        ),
                     )
                 elif compaction_status == "completed":
                     # Secondary, best-effort persist. The transcript's
@@ -6398,6 +6410,43 @@ def _read_hook_events_for_state(
     )
 
 
+def _precompact_followed_by_stop_failure(
+    records: Sequence[ClaudeHookRecord],
+    index: int,
+    *,
+    parent_claude_session_ids: Collection[str],
+) -> bool:
+    """Return whether ``records[index]`` is followed by a matching ``StopFailure`` in the cycle."""
+    record = records[index]
+    record_transcript = str(record.transcript_path) if record.transcript_path is not None else None
+    candidate = _PendingCompaction(
+        seq=0,
+        claude_session_id=record.claude_session_id,
+        transcript_path=record_transcript,
+    )
+    for later in records[index + 1 :]:
+        if _compaction_status_for_record(later) == "completed":
+            break
+        if _is_subagent_hook_record(later, parent_claude_session_ids=parent_claude_session_ids):
+            continue
+        later_transcript = (
+            str(later.transcript_path) if later.transcript_path is not None else None
+        )
+        if not _compaction_identifiers_match(
+            candidate,
+            claude_session_id=later.claude_session_id,
+            transcript_path=later_transcript,
+        ):
+            continue
+        if later.event_name == "PreCompact":
+            # A later PreCompact opens a new cycle; any StopFailure after it
+            # belongs to that later compaction, not this one.
+            break
+        if later.event_name == "StopFailure":
+            return True
+    return False
+
+
 async def _prescan_precompact_edges(
     bridge_dir: Path,
     hook_state: HookForwardState | None,
@@ -6475,34 +6524,11 @@ async def _prescan_precompact_edges(
         record_transcript = (
             str(record.transcript_path) if record.transcript_path is not None else None
         )
-        candidate = _PendingCompaction(
-            seq=0,
-            claude_session_id=record.claude_session_id,
-            transcript_path=record_transcript,
-        )
-        aborted_in_batch = False
-        for later in prefix[idx + 1 :]:
-            if _is_subagent_hook_record(
-                later, parent_claude_session_ids=parent_claude_session_ids
-            ):
-                continue
-            later_transcript = (
-                str(later.transcript_path) if later.transcript_path is not None else None
-            )
-            if not _compaction_identifiers_match(
-                candidate,
-                claude_session_id=later.claude_session_id,
-                transcript_path=later_transcript,
-            ):
-                continue
-            if later.event_name == "PreCompact":
-                # A later PreCompact opens a new cycle; any StopFailure after it
-                # belongs to that later compaction, not this one.
-                break
-            if later.event_name == "StopFailure":
-                aborted_in_batch = True
-                break
-        if aborted_in_batch:
+        if _precompact_followed_by_stop_failure(
+            prefix,
+            idx,
+            parent_claude_session_ids=parent_claude_session_ids,
+        ):
             # Defer minting until either isCompactSummary proves compaction
             # succeeded or the hook phase processes PreCompact -> StopFailure.
             deferred.append(
@@ -8732,6 +8758,13 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         legacy_queued = _parse_pending_compaction(raw.get("queued_precompact"))
         if legacy_queued is not None:
             queued_precompacts_list.append(legacy_queued)
+    superseded_pendings_list: list[_PendingCompaction] = []
+    superseded_raw = raw.get("superseded_pendings")
+    if isinstance(superseded_raw, list):
+        for entry_raw in superseded_raw[-_MAX_QUEUED_PRECOMPACTS:]:
+            parsed_superseded = _parse_pending_compaction(entry_raw)
+            if parsed_superseded is not None:
+                superseded_pendings_list.append(parsed_superseded)
     deferred_precompacts: list[_DeferredPreCompact] = []
     deferred_raw = raw.get("deferred_precompacts")
     if isinstance(deferred_raw, list):
@@ -8766,6 +8799,7 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         last_standalone_seq=last_standalone_seq,
         deferred_precompacts=tuple(deferred_precompacts),
         queued_precompacts=tuple(queued_precompacts_list),
+        superseded_pendings=tuple(superseded_pendings_list),
     )
 
 
@@ -8799,6 +8833,11 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
             _serialize_pending_compaction(entry)
             for entry in state.queued_precompacts[-_MAX_QUEUED_PRECOMPACTS:]
         ]
+    if state.superseded_pendings:
+        payload["superseded_pendings"] = [
+            _serialize_pending_compaction(entry)
+            for entry in state.superseded_pendings[-_MAX_QUEUED_PRECOMPACTS:]
+        ]
     if state.deferred_precompacts:
         deferred_payload: list[dict[str, object]] = []
         for entry in state.deferred_precompacts[-_MAX_DEFERRED_PRECOMPACTS:]:
@@ -8821,12 +8860,17 @@ def _reset_compaction_hook_cursors(bridge_dir: Path) -> None:
     state = _read_compaction_state(bridge_dir)
     pending = state.pending
     queued_precompacts = state.queued_precompacts
+    superseded_pendings = state.superseded_pendings
     clear_pending_cursor = pending is not None and pending.precompact_cursor is not None
     clear_queued_cursor = any(entry.precompact_cursor is not None for entry in queued_precompacts)
+    clear_superseded_cursor = any(
+        entry.precompact_cursor is not None for entry in superseded_pendings
+    )
     if (
         state.last_precompact_cursor == 0
         and not clear_pending_cursor
         and not clear_queued_cursor
+        and not clear_superseded_cursor
         and not state.deferred_precompacts
     ):
         return
@@ -8839,12 +8883,20 @@ def _reset_compaction_hook_cursors(bridge_dir: Path) -> None:
             else entry
             for entry in queued_precompacts
         )
+    if clear_superseded_cursor:
+        superseded_pendings = tuple(
+            replace(entry, precompact_cursor=None)
+            if entry.precompact_cursor is not None
+            else entry
+            for entry in superseded_pendings
+        )
     _write_compaction_state(
         bridge_dir,
         replace(
             state,
             pending=pending,
             queued_precompacts=queued_precompacts,
+            superseded_pendings=superseded_pendings,
             last_precompact_cursor=0,
             deferred_precompacts=(),
         ),
@@ -8868,6 +8920,7 @@ async def _note_precompact(
     transcript_path: str | None,
     event_cursor: int | None = None,
     recorded_at: float | None = None,
+    aborted_in_batch: bool = False,
 ) -> None:
     """
     Record that a ``PreCompact`` fired, minting a fresh pending token.
@@ -8922,8 +8975,17 @@ async def _note_precompact(
             seen_at=recorded_at,
             precompact_cursor=event_cursor,
         )
-        if _pending_is_protected_retrying(state) or (
-            state.pending is not None and bool(state.queued_precompacts)
+        is_deferred_abort = aborted_in_batch or (
+            event_cursor is not None
+            and any(entry.event_cursor == event_cursor for entry in state.deferred_precompacts)
+        )
+        has_unpersisted_pending = (
+            state.pending is not None and state.pending.seq not in state.persisted_seqs
+        )
+        if (
+            _pending_is_protected_retrying(state)
+            or (state.pending is not None and bool(state.queued_precompacts))
+            or (is_deferred_abort and has_unpersisted_pending)
         ):
             queued = (*state.queued_precompacts, new_token)[-_MAX_QUEUED_PRECOMPACTS:]
             _write_compaction_state(
@@ -8937,12 +8999,18 @@ async def _note_precompact(
                 ),
             )
             return
+        superseded = (
+            (*state.superseded_pendings, state.pending)[-_MAX_QUEUED_PRECOMPACTS:]
+            if has_unpersisted_pending and state.pending is not None
+            else ()
+        )
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
                 pending=new_token,
                 queued_precompacts=(),
+                superseded_pendings=superseded,
                 last_seq=next_seq,
                 last_precompact_cursor=new_last_cursor,
                 deferred_precompacts=remaining_deferred,
@@ -9020,6 +9088,7 @@ async def _promote_deferred_precompact(bridge_dir: Path) -> int | None:
                 last_precompact_cursor=chosen.event_cursor,
                 deferred_precompacts=tuple(remaining[1:]),
                 queued_precompacts=(),
+                superseded_pendings=(),
             ),
         )
         return next_seq
@@ -9142,13 +9211,16 @@ async def _mark_pending_summary_observed(bridge_dir: Path, seq: int) -> None:
     def _mutate() -> None:
         state = _read_compaction_state(bridge_dir)
         pending = state.pending
-        if pending is None or pending.seq != seq or pending.summary_observed:
+        if pending is None or pending.seq != seq:
+            return
+        if pending.summary_observed and not state.superseded_pendings:
             return
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
                 pending=replace(pending, summary_observed=True),
+                superseded_pendings=(),
             ),
         )
 
@@ -9184,7 +9256,9 @@ async def _mark_compaction_persisted(
             persisted = (*persisted, seq)[-_MAX_PERSISTED_COMPACTION_SEQS:]
         pending = state.pending
         queued_precompacts = state.queued_precompacts
+        superseded_pendings = state.superseded_pendings
         if pending is not None and pending.seq == seq:
+            superseded_pendings = ()
             if queued_precompacts:
                 pending = queued_precompacts[0]
                 queued_precompacts = queued_precompacts[1:]
@@ -9203,6 +9277,7 @@ async def _mark_compaction_persisted(
                 state,
                 pending=pending,
                 queued_precompacts=queued_precompacts,
+                superseded_pendings=superseded_pendings,
                 persisted_seqs=persisted,
                 expect_completion_ack_seqs=ack_seqs,
             ),
@@ -9242,6 +9317,28 @@ async def _note_transcript_summary_without_token(bridge_dir: Path) -> None:
     await asyncio.to_thread(_mutate)
 
 
+def _next_pending_after_abort(
+    state: CompactionForwardState,
+) -> tuple[
+    _PendingCompaction | None,
+    tuple[_PendingCompaction, ...],
+    tuple[_PendingCompaction, ...],
+]:
+    """Select the next pending token when the current pending aborts."""
+    if state.queued_precompacts:
+        return (
+            state.queued_precompacts[0],
+            state.queued_precompacts[1:],
+            state.superseded_pendings,
+        )
+    restorable = tuple(
+        entry for entry in state.superseded_pendings if entry.seq not in state.persisted_seqs
+    )
+    if restorable:
+        return restorable[-1], (), restorable[:-1]
+    return None, (), ()
+
+
 async def _discard_pending_compaction(bridge_dir: Path, seq: int) -> bool:
     """
     Drop the in-flight ``PreCompact`` token for ``seq`` that will never complete.
@@ -9267,14 +9364,14 @@ async def _discard_pending_compaction(bridge_dir: Path, seq: int) -> bool:
         state = _read_compaction_state(bridge_dir)
         if state.pending is None or state.pending.seq != seq:
             return False
-        next_pending = state.queued_precompacts[0] if state.queued_precompacts else None
-        remaining_queued = state.queued_precompacts[1:] if state.queued_precompacts else ()
+        next_pending, remaining_queued, remaining_superseded = _next_pending_after_abort(state)
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
                 pending=next_pending,
                 queued_precompacts=remaining_queued,
+                superseded_pendings=remaining_superseded,
             ),
         )
         return True
@@ -9369,14 +9466,14 @@ async def _maybe_dismiss_aborted_compaction_for_stop_failure(
             return None
         assert state.pending is not None
         aborted_seq = state.pending.seq
-        next_pending = state.queued_precompacts[0] if state.queued_precompacts else None
-        remaining_queued = state.queued_precompacts[1:] if state.queued_precompacts else ()
+        next_pending, remaining_queued, remaining_superseded = _next_pending_after_abort(state)
         _write_compaction_state(
             bridge_dir,
             replace(
                 state,
                 pending=next_pending,
                 queued_precompacts=remaining_queued,
+                superseded_pendings=remaining_superseded,
             ),
         )
         return aborted_seq
@@ -9528,6 +9625,7 @@ async def _claim_standalone_completion(
                 replace(
                     state,
                     pending=None,
+                    superseded_pendings=(),
                     expect_completion_ack_seqs=ack_seqs[1:],
                 ),
             )
@@ -9547,6 +9645,7 @@ async def _claim_standalone_completion(
                             transcript_path=None,
                             is_standalone=True,
                         ),
+                        superseded_pendings=(),
                         expect_completion_ack_seqs=(),
                     ),
                 )
@@ -9576,6 +9675,7 @@ async def _claim_standalone_completion(
                     transcript_path=None,
                     is_standalone=True,
                 ),
+                superseded_pendings=(),
                 last_seq=next_seq,
                 last_standalone_key=(
                     claim_key if claim_key is not None else state.last_standalone_key

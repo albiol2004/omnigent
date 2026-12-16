@@ -1430,3 +1430,353 @@ async def test_failed_items_get_does_not_mark_boundary_delivered(
     assert state.persisted_seqs == ()
     client.get.assert_awaited_once()
     client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_failure_after_precompact_clears_pending_and_dismisses_spinner(
+    tmp_path: Path,
+) -> None:
+    """
+    A ``StopFailure`` after ``PreCompact`` discards the aborted token and spinner.
+
+    When auto-compaction fails with ``invalid_request`` after ``PreCompact``
+    fired, Claude emits ``StopFailure`` with no completion hook or summary.
+    The forwarder must discard the dangling pending token and emit
+    ``external_compaction_status: failed`` so neither ``pending`` nor the
+    loading spinner stays stranded. A subagent ``StopFailure`` or a failure
+    predating a newer ``PreCompact`` must not disturb the live token.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    compaction_statuses: list[str] = []
+
+    async def record_compaction_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    async def poll_hooks(state: forwarder.HookForwardState) -> forwarder.HookForwardState:
+        return await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_stop_failure_abort",
+            bridge_dir=bridge_dir,
+            state=state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    with (
+        patch.object(
+            forwarder,
+            "_post_external_compaction_status",
+            AsyncMock(side_effect=record_compaction_status),
+        ),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # Poll 1: PreCompact raises the spinner and mints pending seq 1.
+        hook_state = await poll_hooks(hook_state)
+        assert hook_state.event_cursor == 1
+        assert compaction_statuses == ["in_progress"]
+        after_precompact = forwarder._read_compaction_state(bridge_dir)
+        assert after_precompact.pending is not None
+        assert after_precompact.pending.seq == 1
+
+        # A subagent StopFailure must not discard the parent's pending token.
+        record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "StopFailure",
+                "session_id": "claude-1",
+                "agent_id": "subagent-1",
+                "error": "invalid_request",
+            },
+        )
+        hook_state = await poll_hooks(hook_state)
+        assert hook_state.event_cursor == 2
+        assert compaction_statuses == ["in_progress"]
+        assert forwarder._read_compaction_state(bridge_dir).pending is not None
+
+        # Poll 3: parent StopFailure(invalid_request) aborts the compaction.
+        record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "StopFailure",
+                "session_id": "claude-1",
+                "error": "invalid_request",
+            },
+        )
+        hook_state = await poll_hooks(hook_state)
+        assert hook_state.event_cursor == 3
+        assert compaction_statuses == ["in_progress", "failed"]
+        after_failure = forwarder._read_compaction_state(bridge_dir)
+        assert after_failure.pending is None
+        assert after_failure.persisted_seqs == ()
+
+        # A subsequent genuine compaction reconciles cleanly.
+        record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+        )
+        record_hook_event(
+            bridge_dir,
+            {"hook_event_name": "SessionStart", "source": "compact", "session_id": "claude-1"},
+        )
+        persist = _persist_mock()
+        with patch.object(forwarder, "_persist_native_compaction_item", persist):
+            hook_state = await poll_hooks(hook_state)
+        assert hook_state.event_cursor == 5
+        persist.assert_awaited_once()
+        assert compaction_statuses == ["in_progress", "failed", "in_progress", "completed"]
+        final = forwarder._read_compaction_state(bridge_dir)
+        assert final.pending is None
+        assert final.persisted_seqs == (2,)
+
+
+@pytest.mark.asyncio
+async def test_prescan_skips_precompact_already_followed_by_stop_failure(
+    tmp_path: Path,
+) -> None:
+    """
+    ``_prescan_precompact_edges`` skips an already-aborted ``PreCompact``.
+
+    When ``PreCompact`` and its aborting ``StopFailure`` are both already in
+    ``hooks.jsonl``, prescanning must not mint a dead pending token (and must
+    not overwrite an existing active pending token).
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+
+    await forwarder._prescan_precompact_edges(bridge_dir, hook_state)
+    state = forwarder._read_compaction_state(bridge_dir)
+    assert state.pending is None
+    assert state.last_seq == 0
+
+
+@pytest.mark.asyncio
+async def test_held_compact_session_start_with_aborted_autocompact_preserves_pending_and_seq(
+    tmp_path: Path,
+) -> None:
+    """
+    A held ``SessionStart(source=compact)`` plus later failed auto-compaction
+    must not overwrite ``pending`` or mint extra sequences across retries.
+
+    Reproduces the compound bug: compaction 1's ``SessionStart(source=compact)``
+    is held on a snapshot retry while a subsequent auto-compaction fires
+    ``PreCompact`` -> ``StopFailure(invalid_request)``. Prescanning must not
+    scan past the held completion hook or clobber compaction 1's pending token
+    (and its ``seen_at`` bound), retries must keep reusing seq 1, and once
+    compaction 1 persists, the trailing aborted auto-compaction must clear its
+    pending token and dismiss its spinner.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    compaction_statuses: list[str] = []
+
+    async def record_compaction_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    async def poll_once(
+        state: forwarder.HookForwardState,
+        persist_mock: AsyncMock,
+    ) -> forwarder.HookForwardState:
+        await forwarder._prescan_precompact_edges(bridge_dir, state)
+        with (
+            patch.object(forwarder, "_persist_native_compaction_item", persist_mock),
+            patch.object(
+                forwarder,
+                "_post_external_compaction_status",
+                AsyncMock(side_effect=record_compaction_status),
+            ),
+            patch.object(forwarder, "post_external_session_status", AsyncMock()),
+        ):
+            return await forwarder._forward_available_status_events(
+                client=AsyncMock(),
+                session_id="conv_held_abort",
+                bridge_dir=bridge_dir,
+                state=state,
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+            )
+
+    # Poll 1: compaction 1 PreCompact is forwarded; pending seq 1 is active.
+    hook_state = await poll_once(hook_state, _persist_mock())
+    assert hook_state.event_cursor == 1
+    initial_pending = forwarder._read_compaction_state(bridge_dir).pending
+    assert initial_pending is not None
+    assert initial_pending.seq == 1
+    initial_seen_at = initial_pending.seen_at
+
+    # Compaction 1's completion hook arrives, followed by a failed auto-compaction.
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "SessionStart", "source": "compact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+
+    # Polls 2 and 3: snapshot is not ready yet; cursor stays held before cursor 2.
+    failing = AsyncMock(side_effect=forwarder._CompactionSnapshotError("boundary not ready"))
+    for _ in range(2):
+        hook_state = await poll_once(hook_state, failing)
+        assert hook_state.event_cursor == 1
+        held = forwarder._read_compaction_state(bridge_dir)
+        assert held.pending is not None
+        assert held.pending.seq == 1
+        assert held.pending.seen_at == initial_seen_at
+        assert held.last_seq == 1
+        assert held.last_precompact_cursor == 1
+    assert all(
+        call.kwargs["summary_not_before"] == initial_seen_at for call in failing.await_args_list
+    )
+
+    # Poll 4: compaction 1's snapshot succeeds; trailing aborted PreCompact -> StopFailure
+    # cleans up its pending token and dismisses its spinner.
+    ok = _persist_mock()
+    hook_state = await poll_once(hook_state, ok)
+    assert hook_state.event_cursor == 4
+    ok.assert_awaited_once()
+    assert ok.await_args is not None
+    assert ok.await_args.kwargs["summary_not_before"] == initial_seen_at
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1,)
+    assert final.pending is None
+    assert final.last_seq == 2
+    assert compaction_statuses == ["in_progress", "completed", "in_progress", "failed"]
+
+
+@pytest.mark.asyncio
+async def test_held_standalone_compact_session_start_retries_idempotently_per_cursor(
+    tmp_path: Path,
+) -> None:
+    """
+    A held standalone ``SessionStart(source=compact)`` is idempotent per cursor.
+
+    Retrying a held standalone completion hook — including alongside a later
+    aborted ``PreCompact`` -> ``StopFailure`` or even if ``pending`` was
+    cleared mid-retry — must never mint extra monotonic sequences via
+    ``_claim_standalone_completion``. A genuinely new standalone hook at a
+    higher cursor must still mint a fresh sequence.
+    """
+    bridge_dir = tmp_path / "bridge"
+    # PreCompact was dropped; only SessionStart(source=compact) arrived at cursor 1.
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "SessionStart", "source": "compact", "session_id": "claude-1"},
+    )
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    request = httpx.Request("POST", "http://test/events")
+    response = httpx.Response(503, request=request)
+    failing = AsyncMock(
+        side_effect=httpx.HTTPStatusError("unavailable", request=request, response=response)
+    )
+
+    async def poll_once(
+        state: forwarder.HookForwardState,
+        persist_mock: AsyncMock,
+    ) -> forwarder.HookForwardState:
+        await forwarder._prescan_precompact_edges(bridge_dir, state)
+        with (
+            patch.object(forwarder, "_persist_native_compaction_item", persist_mock),
+            patch.object(forwarder, "_post_external_compaction_status", AsyncMock()),
+            patch.object(forwarder, "post_external_session_status", AsyncMock()),
+        ):
+            return await forwarder._forward_available_status_events(
+                client=AsyncMock(),
+                session_id="conv_held_standalone",
+                bridge_dir=bridge_dir,
+                state=state,
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+            )
+
+    # Poll 1: standalone claim mints seq 1, then fails 503 and holds cursor 0.
+    hook_state = await poll_once(hook_state, failing)
+    assert hook_state.event_cursor == 0
+    after_first = forwarder._read_compaction_state(bridge_dir)
+    assert after_first.pending is not None
+    assert after_first.pending.seq == 1
+    assert after_first.last_seq == 1
+
+    # A subsequent aborted auto-compaction arrives while cursor 1 is still held.
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+
+    # Poll 2: still failing 503; prescan must not clobber seq 1 and retry must not bump last_seq.
+    hook_state = await poll_once(hook_state, failing)
+    assert hook_state.event_cursor == 0
+    after_second = forwarder._read_compaction_state(bridge_dir)
+    assert after_second.pending is not None
+    assert after_second.pending.seq == 1
+    assert after_second.last_seq == 1
+
+    # Even if pending is cleared while cursor 1 is still held, re-claiming the
+    # same cursor reuses seq 1 instead of minting seq 2.
+    assert await forwarder._discard_pending_compaction(bridge_dir, 1)
+    hook_state = await poll_once(hook_state, failing)
+    assert hook_state.event_cursor == 0
+    after_reclaim = forwarder._read_compaction_state(bridge_dir)
+    assert after_reclaim.pending is not None
+    assert after_reclaim.pending.seq == 1
+    assert after_reclaim.last_seq == 1
+
+    # Poll 4: persist succeeds; cursor 1 persists seq 1 and cursors 2-3 clean up.
+    ok = _persist_mock()
+    hook_state = await poll_once(hook_state, ok)
+    assert hook_state.event_cursor == 3
+    ok.assert_awaited_once()
+    after_ok = forwarder._read_compaction_state(bridge_dir)
+    assert after_ok.persisted_seqs == (1,)
+    assert after_ok.pending is None
+    assert after_ok.last_seq == 2
+
+    # Re-claiming the already-persisted cursor 1 is a no-op; a genuinely new
+    # standalone hook at cursor 4 still mints a fresh sequence.
+    assert await forwarder._claim_standalone_completion(bridge_dir, event_cursor=1) is None
+    assert forwarder._read_compaction_state(bridge_dir).last_seq == 2
+    fresh_seq = await forwarder._claim_standalone_completion(bridge_dir, event_cursor=4)
+    assert fresh_seq == 3
+    assert forwarder._read_compaction_state(bridge_dir).last_seq == 3

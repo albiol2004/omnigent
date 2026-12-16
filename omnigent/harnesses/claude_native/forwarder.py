@@ -644,6 +644,9 @@ class _PendingCompaction:
         standalone completion hook.
     :param is_standalone: ``True`` when minted by a standalone
         ``SessionStart source=compact`` hook rather than a ``PreCompact``.
+    :param summary_observed: ``True`` once the transcript's
+        ``isCompactSummary`` record has been observed for this token, proving
+        compaction succeeded so a later turn's ``StopFailure`` must not abort it.
     """
 
     seq: int
@@ -652,6 +655,7 @@ class _PendingCompaction:
     seen_at: float | None = None
     precompact_cursor: int | None = None
     is_standalone: bool = False
+    summary_observed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1655,6 +1659,12 @@ async def forward_claude_transcript_to_session(
                             start_at_end=start_at_end,
                             session_id=current_session_id,
                         )
+                    else:
+                        hook_state = await _validate_and_persist_hook_state(
+                            bridge_dir,
+                            hook_state,
+                            session_id=current_session_id,
+                        )
                     rotation = await _maybe_rotate_session_on_clear(
                         client=client,
                         session_id=current_session_id,
@@ -1844,13 +1854,27 @@ async def forward_claude_transcript_to_session(
                             seen_keys=seen_delta_keys,
                             batch_capability=delta_batch_capability,
                         )
+                        # Revalidate/persist any live hooks.jsonl truncation
+                        # ONCE before prescan and status-forwarding so both
+                        # share the rewound cursor and never reset compaction
+                        # hook cursors twice in the same poll.
+                        if hook_state is not None:
+                            hook_state = await _validate_and_persist_hook_state(
+                                bridge_dir,
+                                hook_state,
+                                session_id=current_session_id,
+                            )
                         # Mint a pending token for any PreCompact that first
                         # became visible THIS poll, before the transcript items
                         # phase (which consumes the isCompactSummary completion
                         # record) runs — else a PreCompact + summary landing in
                         # the same poll would lose the boundary. Cursor-keyed, so
                         # the main hook phase below does not re-mint.
-                        await _prescan_precompact_edges(bridge_dir, hook_state)
+                        await _prescan_precompact_edges(
+                            bridge_dir,
+                            hook_state,
+                            session_id=current_session_id,
+                        )
                         # Claude writes a turn's reply before firing Stop, so hooks
                         # visible before this transcript read never outrun the items
                         # they end; later hooks wait for the next poll.
@@ -4766,7 +4790,15 @@ async def _ensure_hook_state(
     """
     state = _read_hook_state(bridge_dir)
     if state is not None:
-        return _validated_hook_state(bridge_dir, state, session_id=session_id)
+        validated = await asyncio.to_thread(
+            _validated_hook_state,
+            bridge_dir,
+            state,
+            session_id=session_id,
+        )
+        if validated != state:
+            await _write_hook_state_async(bridge_dir, validated)
+        return validated
     byte_offset = 0
     if start_at_end:
         byte_offset = await asyncio.to_thread(_hook_end_offset, bridge_dir)
@@ -4878,9 +4910,21 @@ async def _forward_available_status_events(
     """
     if compaction_retry_tracker is None:
         compaction_retry_tracker = retry_tracker
+    state = await _validate_and_persist_hook_state(
+        bridge_dir,
+        state,
+        session_id=session_id,
+    )
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, state)
     if state.byte_offset is not None and result.byte_offset < state.byte_offset:
+        # TOCTOU fallback if hooks.jsonl truncated between validation and read.
         await asyncio.to_thread(_reset_compaction_hook_cursors, bridge_dir)
+        state = HookForwardState(
+            event_cursor=0,
+            byte_offset=0,
+            cursor_fingerprint=_jsonl_cursor_fingerprint(bridge_dir / _HOOKS_FILE, 0),
+        )
+        await _write_hook_state_async(bridge_dir, state)
     # Read all session ids ever pinned to this bridge so a rotation race
     # (batch spans the old id's StopFailure and the new SessionStart)
     # does not drop the parent's own failure as a subagent event.
@@ -5741,6 +5785,9 @@ async def _handle_compact_summary_item(
             )
         await _note_transcript_summary_without_token(bridge_dir)
         return True
+    # Durably record that compaction succeeded before any snapshot/POST retry
+    # so a subsequent turn's StopFailure cannot discard pending or its retry key.
+    await _mark_pending_summary_observed(bridge_dir, seq)
     retry_key = f"compaction:{seq}"
     if retry_tracker.retry_delay_s(retry_key) is not None:
         return False
@@ -6289,6 +6336,8 @@ def _read_hook_events_for_state(
 async def _prescan_precompact_edges(
     bridge_dir: Path,
     hook_state: HookForwardState | None,
+    *,
+    session_id: str = "",
 ) -> None:
     """
     Mint pending tokens for newly-visible ``PreCompact`` edges before items.
@@ -6317,13 +6366,26 @@ async def _prescan_precompact_edges(
     :param bridge_dir: Native Claude bridge directory.
     :param hook_state: Current hook cursor, or ``None`` before it is seeded
         (nothing to prescan yet).
+    :param session_id: Omnigent session/conversation id for cursor diagnostics.
     :returns: None.
     """
     if hook_state is None:
         return
+    hook_state = await _validate_and_persist_hook_state(
+        bridge_dir,
+        hook_state,
+        session_id=session_id or "prescan",
+    )
     result = await asyncio.to_thread(_read_hook_events_for_state, bridge_dir, hook_state)
     if hook_state.byte_offset is not None and result.byte_offset < hook_state.byte_offset:
+        # TOCTOU fallback if hooks.jsonl truncated between validation and read.
         await asyncio.to_thread(_reset_compaction_hook_cursors, bridge_dir)
+        rewound = HookForwardState(
+            event_cursor=0,
+            byte_offset=0,
+            cursor_fingerprint=_jsonl_cursor_fingerprint(bridge_dir / _HOOKS_FILE, 0),
+        )
+        await _write_hook_state_async(bridge_dir, rewound)
     if not result.records:
         return
     parent_claude_session_ids = await asyncio.to_thread(read_seen_claude_session_ids, bridge_dir)
@@ -6350,20 +6412,28 @@ async def _prescan_precompact_edges(
             claude_session_id=record.claude_session_id,
             transcript_path=record_transcript,
         )
-        aborted_in_batch = any(
-            later.event_name == "StopFailure"
-            and not _is_subagent_hook_record(
+        aborted_in_batch = False
+        for later in prefix[idx + 1 :]:
+            if _is_subagent_hook_record(
                 later, parent_claude_session_ids=parent_claude_session_ids
+            ):
+                continue
+            later_transcript = (
+                str(later.transcript_path) if later.transcript_path is not None else None
             )
-            and _compaction_identifiers_match(
+            if not _compaction_identifiers_match(
                 candidate,
                 claude_session_id=later.claude_session_id,
-                transcript_path=(
-                    str(later.transcript_path) if later.transcript_path is not None else None
-                ),
-            )
-            for later in prefix[idx + 1 :]
-        )
+                transcript_path=later_transcript,
+            ):
+                continue
+            if later.event_name == "PreCompact":
+                # A later PreCompact opens a new cycle; any StopFailure after it
+                # belongs to that later compaction, not this one.
+                break
+            if later.event_name == "StopFailure":
+                aborted_in_batch = True
+                break
         if aborted_in_batch:
             continue
         await _note_precompact(
@@ -6380,6 +6450,7 @@ def _validated_hook_state(
     state: HookForwardState,
     *,
     session_id: str,
+    reset_compaction_cursors: bool = True,
 ) -> HookForwardState:
     """
     Reset a hook cursor if its byte-offset fingerprint is stale.
@@ -6388,6 +6459,9 @@ def _validated_hook_state(
     :param state: Hook cursor loaded from memory or disk.
     :param session_id: Omnigent session/conversation id, e.g.
         ``"conv_abc123"``. Used for diagnostics.
+    :param reset_compaction_cursors: Whether a reset should also clear
+        hook-cursor-relative compaction fields in ``compaction_forwarder.json``.
+        Read-only observers pass ``False``.
     :returns: ``state`` when its byte cursor still matches the file,
         otherwise a fresh cursor at the beginning of ``hooks.jsonl``.
     """
@@ -6396,6 +6470,8 @@ def _validated_hook_state(
     hooks_path = bridge_dir / _HOOKS_FILE
     current_fingerprint = _jsonl_cursor_fingerprint(hooks_path, state.byte_offset)
     if current_fingerprint is None:
+        if not hooks_path.exists() and state.byte_offset == 0 and state.event_cursor == 0:
+            return state
         _logger.warning(
             "Claude hook JSONL cursor invalid; resetting cursor; session=%s byte_offset=%s",
             session_id,
@@ -6403,6 +6479,8 @@ def _validated_hook_state(
             extra={"session_id": session_id},
         )
     elif state.cursor_fingerprint is None:
+        if state.byte_offset == 0 and state.event_cursor == 0:
+            return replace(state, cursor_fingerprint=current_fingerprint)
         _logger.warning(
             "Claude hook JSONL cursor missing fingerprint; resetting cursor; "
             "session=%s byte_offset=%s",
@@ -6420,12 +6498,65 @@ def _validated_hook_state(
             state.byte_offset,
             extra={"session_id": session_id},
         )
-    _reset_compaction_hook_cursors(bridge_dir)
+    if reset_compaction_cursors:
+        _reset_compaction_hook_cursors(bridge_dir)
     return HookForwardState(
         event_cursor=0,
         byte_offset=0,
         cursor_fingerprint=_jsonl_cursor_fingerprint(hooks_path, 0),
     )
+
+
+async def _validate_and_persist_hook_state(
+    bridge_dir: Path,
+    state: HookForwardState,
+    *,
+    session_id: str,
+) -> HookForwardState:
+    """
+    Validate a hook cursor once and persist any rewind to ``hook_forwarder.json``.
+
+    Ensures a live ``hooks.jsonl`` truncation or replacement resets compaction
+    hook cursors at most once per rewind: the first caller resets compaction
+    cursors and persists ``(0, 0, fp0)``, and any later caller in the same poll
+    still holding the pre-rewind state adopts the persisted rewind without
+    resetting compaction cursors again.
+    """
+
+    def _validate_sync() -> tuple[HookForwardState, bool]:
+        if state.byte_offset is None:
+            return state, False
+        hooks_path = bridge_dir / _HOOKS_FILE
+        current_fingerprint = _jsonl_cursor_fingerprint(hooks_path, state.byte_offset)
+        if current_fingerprint is None:
+            if not hooks_path.exists() and state.byte_offset == 0 and state.event_cursor == 0:
+                return state, False
+        elif state.cursor_fingerprint is None:
+            if state.byte_offset == 0 and state.event_cursor == 0:
+                return replace(state, cursor_fingerprint=current_fingerprint), False
+        elif current_fingerprint == state.cursor_fingerprint:
+            return state, False
+        fp0 = _jsonl_cursor_fingerprint(hooks_path, 0)
+        disk_state = _read_hook_state(bridge_dir)
+        if (
+            disk_state is not None
+            and disk_state.event_cursor == 0
+            and disk_state.byte_offset == 0
+            and disk_state.cursor_fingerprint == fp0
+        ):
+            return disk_state, False
+        rewound = _validated_hook_state(
+            bridge_dir,
+            state,
+            session_id=session_id,
+            reset_compaction_cursors=True,
+        )
+        return rewound, True
+
+    validated, should_persist = await asyncio.to_thread(_validate_sync)
+    if should_persist:
+        await _write_hook_state_async(bridge_dir, validated)
+    return validated
 
 
 def _read_transcript_items_for_state(
@@ -6927,7 +7058,12 @@ def _read_pane_observation(
     if checkpoint is None:
         checkpoint = HookForwardState(event_cursor=0, byte_offset=0)
     else:
-        checkpoint = _validated_hook_state(bridge_dir, checkpoint, session_id=session_id)
+        checkpoint = _validated_hook_state(
+            bridge_dir,
+            checkpoint,
+            session_id=session_id,
+            reset_compaction_cursors=False,
+        )
     signals = read_pane_signals(bridge_dir)
     hooks = _read_hook_events_for_state(bridge_dir, checkpoint)
     if _has_parent_turn_transition(bridge_dir, hooks.records):
@@ -8465,6 +8601,7 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
                     else None
                 ),
                 is_standalone=bool(pending_raw.get("is_standalone")),
+                summary_observed=bool(pending_raw.get("summary_observed")),
             )
     return CompactionForwardState(
         pending=pending,
@@ -8510,6 +8647,8 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
             pending_payload["precompact_cursor"] = state.pending.precompact_cursor
         if state.pending.is_standalone:
             pending_payload["is_standalone"] = True
+        if state.pending.summary_observed:
+            pending_payload["summary_observed"] = True
         payload["pending"] = pending_payload
     _write_json_atomic(bridge_dir / _COMPACTION_STATE_FILE, payload)
 
@@ -8715,6 +8854,25 @@ async def _pending_compaction_seen_at(bridge_dir: Path, seq: int) -> float | Non
     return await asyncio.to_thread(_read)
 
 
+async def _mark_pending_summary_observed(bridge_dir: Path, seq: int) -> None:
+    """Durably mark that ``isCompactSummary`` was observed for pending ``seq``."""
+
+    def _mutate() -> None:
+        state = _read_compaction_state(bridge_dir)
+        pending = state.pending
+        if pending is None or pending.seq != seq or pending.summary_observed:
+            return
+        _write_compaction_state(
+            bridge_dir,
+            replace(
+                state,
+                pending=replace(pending, summary_observed=True),
+            ),
+        )
+
+    await asyncio.to_thread(_mutate)
+
+
 async def _mark_compaction_persisted(
     bridge_dir: Path,
     seq: int,
@@ -8840,7 +8998,12 @@ def _stop_failure_aborts_pending(
 ) -> bool:
     """Return whether ``StopFailure`` aborts the currently pending compaction."""
     pending = state.pending
-    if pending is None or _is_standalone_pending(pending) or pending.seq in state.persisted_seqs:
+    if (
+        pending is None
+        or _is_standalone_pending(pending)
+        or pending.summary_observed
+        or pending.seq in state.persisted_seqs
+    ):
         return False
     if pending.precompact_cursor is not None and record.event_cursor is not None:
         if pending.precompact_cursor > record.event_cursor:

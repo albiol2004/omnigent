@@ -44,6 +44,8 @@ _DDL = re.compile(r"\s*(CREATE|ALTER|DROP)\b", re.IGNORECASE)
 def engine(db_uri: str) -> Iterator[Engine]:
     """Step the database back to the previous revision, and return it to head after the test."""
     engine = get_or_create_engine(db_uri)
+    # Step off the merged fork branch before downgrading along the upstream chain.
+    _migrate_on_one_connection(engine, "zd3e4f5a6b7c@d0a1f879a01d", downgrade=True)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     yield engine
     _migrate_on_one_connection(engine, "head")

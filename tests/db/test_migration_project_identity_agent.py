@@ -19,6 +19,8 @@ _TABLE = "project_identities"
 @pytest.fixture
 def engine(db_uri: str) -> Iterator[sa.Engine]:
     database = get_or_create_engine(db_uri)
+    # Step off the merged fork branch before downgrading along the upstream chain.
+    _migrate_on_one_connection(database, "zd3e4f5a6b7c@d0a1f879a01d", downgrade=True)
     yield database
     _migrate_on_one_connection(database, "head")
 

@@ -35,6 +35,8 @@ Step = Callable[[Any, str], None]
 def engine(db_uri: str) -> Iterator[Engine]:
     """Return the shared database to head after each test."""
     engine = get_or_create_engine(db_uri)
+    # Step off the merged fork branch before downgrading along the upstream chain.
+    _migrate(db_uri, engine, command.downgrade, "zd3e4f5a6b7c@d0a1f879a01d")
     yield engine
     _migrate(db_uri, engine, command.upgrade, "head")
 

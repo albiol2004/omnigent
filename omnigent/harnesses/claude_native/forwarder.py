@@ -5043,6 +5043,9 @@ async def _forward_available_status_events(
     precompact_stop_failures = _precompact_stop_failure_cursors(
         result.records, parent_claude_session_ids=parent_claude_session_ids
     )
+    preceding_precompacts = _preceding_precompact_cursors_for_stop_failures(
+        result.records, parent_claude_session_ids=parent_claude_session_ids
+    )
     durable = state
     for record_index, record in enumerate(result.records):
         status = _HOOK_EVENT_TO_STATUS.get(record.event_name or "")
@@ -5130,11 +5133,7 @@ async def _forward_available_status_events(
                     bridge_dir=bridge_dir,
                     record=record,
                     compaction_retry_tracker=compaction_retry_tracker,
-                    min_precompact_cursor=_preceding_precompact_cursor_for_stop_failure(
-                        result.records,
-                        record_index,
-                        parent_claude_session_ids=parent_claude_session_ids,
-                    ),
+                    min_precompact_cursor=preceding_precompacts.get(record_index),
                     hook_cursor=durable.event_cursor,
                 )
             durable = next_durable
@@ -5580,11 +5579,7 @@ async def _forward_available_status_events(
                         bridge_dir=bridge_dir,
                         record=record,
                         compaction_retry_tracker=compaction_retry_tracker,
-                        min_precompact_cursor=_preceding_precompact_cursor_for_stop_failure(
-                            result.records,
-                            record_index,
-                            parent_claude_session_ids=parent_claude_session_ids,
-                        ),
+                        min_precompact_cursor=preceding_precompacts.get(record_index),
                         hook_cursor=durable.event_cursor,
                     )
                 durable = next_durable
@@ -5630,11 +5625,7 @@ async def _forward_available_status_events(
                 bridge_dir=bridge_dir,
                 record=record,
                 compaction_retry_tracker=compaction_retry_tracker,
-                min_precompact_cursor=_preceding_precompact_cursor_for_stop_failure(
-                    result.records,
-                    record_index,
-                    parent_claude_session_ids=parent_claude_session_ids,
-                ),
+                min_precompact_cursor=preceding_precompacts.get(record_index),
                 hook_cursor=durable.event_cursor,
             )
         if status_response_id is not None:
@@ -6757,6 +6748,62 @@ def _precompact_followed_by_stop_failure(
     )
 
 
+def _preceding_precompact_cursors_for_stop_failures(
+    records: Sequence[ClaudeHookRecord],
+    *,
+    parent_claude_session_ids: Collection[str],
+) -> dict[int, int]:
+    """
+    Map each parent ``StopFailure`` index in ``records`` to its nearest matching
+    preceding ``PreCompact`` cursor in the same compaction cycle in O(N) time.
+    """
+    preceding: dict[int, int] = {}
+    latest_by_exact: dict[tuple[str | None, str | None], tuple[int, int]] = {}
+    latest_by_sid: dict[str | None, tuple[int, int]] = {}
+    latest_by_tpath: dict[str | None, tuple[int, int]] = {}
+    latest_any: tuple[int, int] | None = None
+
+    for index, record in enumerate(records):
+        if _compaction_status_for_record(record) == "completed":
+            latest_by_exact.clear()
+            latest_by_sid.clear()
+            latest_by_tpath.clear()
+            latest_any = None
+            continue
+        if _is_subagent_hook_record(record, parent_claude_session_ids=parent_claude_session_ids):
+            continue
+        if record.event_name == "PreCompact":
+            sid = record.claude_session_id
+            tpath = str(record.transcript_path) if record.transcript_path is not None else None
+            entry = (index, record.event_cursor)
+            latest_by_exact[(sid, tpath)] = entry
+            latest_by_sid[sid] = entry
+            latest_by_tpath[tpath] = entry
+            latest_any = entry
+        elif record.event_name == "StopFailure":
+            sid = record.claude_session_id
+            tpath = str(record.transcript_path) if record.transcript_path is not None else None
+            best: tuple[int, int] | None = None
+            if sid is not None and tpath is not None:
+                for key in ((sid, tpath), (sid, None), (None, tpath), (None, None)):
+                    candidate = latest_by_exact.get(key)
+                    if candidate is not None and (best is None or candidate[0] > best[0]):
+                        best = candidate
+            elif sid is not None:
+                for candidate in (latest_by_sid.get(sid), latest_by_sid.get(None)):
+                    if candidate is not None and (best is None or candidate[0] > best[0]):
+                        best = candidate
+            elif tpath is not None:
+                for candidate in (latest_by_tpath.get(tpath), latest_by_tpath.get(None)):
+                    if candidate is not None and (best is None or candidate[0] > best[0]):
+                        best = candidate
+            else:
+                best = latest_any
+            if best is not None:
+                preceding[index] = best[1]
+    return preceding
+
+
 def _preceding_precompact_cursor_for_stop_failure(
     records: Sequence[ClaudeHookRecord],
     index: int,
@@ -6869,12 +6916,15 @@ async def _prescan_precompact_edges(
     for entry in pre_scan_state.deferred_precompacts:
         if entry.event_cursor in active_confirmed_cursors:
             continue
-        if (
-            hook_state.event_cursor is not None
-            and entry.stop_failure_cursor is not None
-            and entry.stop_failure_cursor > hook_state.event_cursor
+        if entry.stop_failure_cursor is not None and (
+            hook_state.event_cursor is None or entry.stop_failure_cursor > hook_state.event_cursor
         ):
             _insert_bounded_deferred(deferred_candidates, entry)
+    # Exclude PreCompacts already bound in deferred_precompacts (or already confirmed)
+    # from re-entering open_precompacts on replay prescans before hook advancement.
+    preserved_deferred_cursors = {
+        entry.event_cursor for entry in deferred_candidates
+    } | active_confirmed_cursors
 
     non_deferred_tail: deque[tuple[int, str | None, str | None, float | None]] = deque(
         maxlen=_MAX_QUEUED_PRECOMPACTS + 1
@@ -6961,18 +7011,19 @@ async def _prescan_precompact_edges(
                     transcript_path=record_transcript,
                 ):
                     _push_finalized(finalized)
-            evicted = open_precompacts.add(
-                claude_session_id=record.claude_session_id,
-                transcript_path=record_transcript,
-                payload=_PrescanOpenPreCompact(
-                    event_cursor=record.event_cursor,
+            if record.event_cursor not in preserved_deferred_cursors:
+                evicted = open_precompacts.add(
                     claude_session_id=record.claude_session_id,
                     transcript_path=record_transcript,
-                    recorded_at=record.recorded_at,
-                ),
-            )
-            if evicted is not None:
-                _push_finalized(evicted)
+                    payload=_PrescanOpenPreCompact(
+                        event_cursor=record.event_cursor,
+                        claude_session_id=record.claude_session_id,
+                        transcript_path=record_transcript,
+                        recorded_at=record.recorded_at,
+                    ),
+                )
+                if evicted is not None:
+                    _push_finalized(evicted)
         elif (
             record.event_name == "StopFailure"
             and open_precompacts
@@ -9694,10 +9745,8 @@ def _merge_deferred_precompacts(
     for entry in state.deferred_precompacts:
         if entry.event_cursor in active_confirmed_cursors:
             continue
-        if (
-            hook_cursor is not None
-            and entry.stop_failure_cursor is not None
-            and entry.stop_failure_cursor > hook_cursor
+        if entry.stop_failure_cursor is not None and (
+            hook_cursor is None or entry.stop_failure_cursor > hook_cursor
         ):
             preserved_by_cursor[entry.event_cursor] = entry
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -13,6 +15,7 @@ import pytest
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
+    ClaudeHookRecord,
     ClaudeTranscriptItem,
     TranscriptReadResult,
     record_hook_event,
@@ -6833,3 +6836,309 @@ async def test_prescan_and_stop_failure_cursors_linear_for_distinct_transcript_p
     assert churn_state.last_seq == churn_count + 1
     assert churn_state.last_precompact_cursor == churn_count + 1
     assert len(churn_state.superseded_pendings) == forwarder._MAX_QUEUED_PRECOMPACTS
+
+
+@pytest.mark.asyncio
+async def test_repeated_prescan_before_hook_advancement_preserves_deferred_binding_and_seq_order(
+    tmp_path: Path,
+) -> None:
+    """
+    Repeated prescans before hook cursor advancement must keep an already-bound
+    deferred ``PreCompact`` solely in ``deferred_precompacts`` (never duplicating
+    it into ``pending``, ``queued_precompacts``, or ``superseded_pendings``) so
+    later summaries persist in chronological order ``(1, 2)``.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_repeated_prescan"
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    persisted_summaries: list[str | None] = []
+
+    async def record_persist(_client: Any, **kwargs: Any) -> None:
+        persisted_summaries.append(kwargs.get("summary_override"))
+
+    persist = AsyncMock(side_effect=record_persist)
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(forwarder, "_post_external_compaction_status", AsyncMock()),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # Step 1-2: PreCompact(1) + StopFailure(2), prescan without advancing hook cursor.
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_prescan"
+        )
+        after_first_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert [
+            (entry.event_cursor, entry.stop_failure_cursor, entry.seq)
+            for entry in after_first_prescan.deferred_precompacts
+        ] == [(1, 2, None)]
+        assert after_first_prescan.pending is None
+        assert after_first_prescan.superseded_pendings == ()
+
+        # Step 3: Append PreCompact(3) and prescan again before hook advancement.
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_prescan"
+        )
+        after_second_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert [
+            (entry.event_cursor, entry.stop_failure_cursor)
+            for entry in after_second_prescan.deferred_precompacts
+        ] == [(1, 2)]
+        assert after_second_prescan.pending is not None
+        assert after_second_prescan.pending.precompact_cursor == 3
+        assert after_second_prescan.pending.seq == 1
+        assert after_second_prescan.queued_precompacts == ()
+        assert after_second_prescan.superseded_pendings == ()
+
+        # Step 4: Summary A -> forward hooks -> Summary B.
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_repeated_prescan",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("summary A"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_repeated_prescan",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 3
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_repeated_prescan",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("summary B"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+
+    assert persist.await_count == 2
+    assert persisted_summaries == ["summary A", "summary B"]
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1, 2)
+    assert final.pending is None
+    assert final.queued_precompacts == ()
+    assert final.superseded_pendings == ()
+    assert final.deferred_precompacts == ()
+    assert final.consumed_stop_failure_cursors == ()
+
+    # General case: PreCompact(1) already in deferred_precompacts WITH a pre-assigned seq
+    # remains solely in deferred_precompacts across repeated prescans.
+    preassigned_bridge = tmp_path / "preassigned_bridge"
+    record_hook_event(
+        preassigned_bridge, {"hook_event_name": "PreCompact", "session_id": "claude-1"}
+    )
+    record_hook_event(
+        preassigned_bridge,
+        {"hook_event_name": "StopFailure", "session_id": "claude-1", "error": "invalid_request"},
+    )
+    record_hook_event(
+        preassigned_bridge, {"hook_event_name": "PreCompact", "session_id": "claude-1"}
+    )
+    preassigned_hook_state = await forwarder._ensure_hook_state(
+        preassigned_bridge, start_at_end=False, session_id="conv_preassigned_deferred"
+    )
+    forwarder._write_compaction_state(
+        preassigned_bridge,
+        forwarder.CompactionForwardState(
+            last_seq=1,
+            deferred_precompacts=(
+                forwarder._DeferredPreCompact(
+                    event_cursor=1,
+                    claude_session_id="claude-1",
+                    stop_failure_cursor=2,
+                    seq=1,
+                ),
+            ),
+        ),
+    )
+    await forwarder._prescan_precompact_edges(
+        preassigned_bridge, preassigned_hook_state, session_id="conv_preassigned_deferred"
+    )
+    await forwarder._prescan_precompact_edges(
+        preassigned_bridge, preassigned_hook_state, session_id="conv_preassigned_deferred"
+    )
+    preassigned_after = forwarder._read_compaction_state(preassigned_bridge)
+    assert [
+        (entry.event_cursor, entry.stop_failure_cursor, entry.seq)
+        for entry in preassigned_after.deferred_precompacts
+    ] == [(1, 2, 1)]
+    assert preassigned_after.pending is not None
+    assert preassigned_after.pending.precompact_cursor == 3
+    assert preassigned_after.pending.seq == 2
+    assert preassigned_after.queued_precompacts == ()
+    assert preassigned_after.superseded_pendings == ()
+
+
+class _CountingRecordSequence(Sequence[ClaudeHookRecord]):
+    """Sequence proxy that counts element accesses to detect quadratic hook scans."""
+
+    def __init__(self, inner: Sequence[ClaudeHookRecord]) -> None:
+        self._inner = inner
+        self.accesses = 0
+
+    def __len__(self) -> int:
+        return len(self._inner)
+
+    @overload
+    def __getitem__(self, index: int) -> ClaudeHookRecord: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[ClaudeHookRecord]: ...
+
+    def __getitem__(self, index: int | slice) -> ClaudeHookRecord | Sequence[ClaudeHookRecord]:
+        if isinstance(index, slice):
+            sliced = self._inner[index]
+            self.accesses += len(sliced)
+            return sliced
+        self.accesses += 1
+        return self._inner[index]
+
+
+@pytest.mark.asyncio
+async def test_forward_status_events_stop_failure_correlation_scales_linearly(
+    tmp_path: Path,
+) -> None:
+    """
+    ``_forward_available_status_events`` correlates consecutive unmatched parent-session
+    ``StopFailure`` records in strictly O(N) record accesses (no backward O(N^2) scan),
+    and batch precomputation matches ``_preceding_precompact_cursor_for_stop_failure``.
+    """
+
+    async def _run_stop_failures(count: int, tag: str) -> int:
+        bridge_dir = tmp_path / f"sf_{tag}"
+        for _ in range(count):
+            record_hook_event(
+                bridge_dir,
+                {
+                    "hook_event_name": "StopFailure",
+                    "session_id": "claude-1",
+                    "error": "invalid_request",
+                    "message": "rate limited",
+                },
+            )
+        hook_state = await forwarder._ensure_hook_state(
+            bridge_dir, start_at_end=False, session_id=f"conv_sf_{tag}"
+        )
+        real_read = forwarder._read_hook_events_for_state
+        proxy: _CountingRecordSequence | None = None
+
+        def counting_read(bdir: Path, state: forwarder.HookForwardState) -> Any:
+            nonlocal proxy
+            res = real_read(bdir, state)
+            proxy = _CountingRecordSequence(res.records)
+            return replace(res, records=proxy)
+
+        tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+        dedupe = forwarder._ForwardDedupeState()
+        post_status = AsyncMock()
+        with (
+            patch.object(forwarder, "_read_hook_events_for_state", side_effect=counting_read),
+            patch.object(forwarder, "read_seen_claude_session_ids", return_value={"claude-1"}),
+            patch.object(forwarder, "post_external_session_status", post_status),
+        ):
+            updated = await forwarder._forward_available_status_events(
+                client=AsyncMock(),
+                session_id=f"conv_sf_{tag}",
+                bridge_dir=bridge_dir,
+                state=hook_state,
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+                dedupe=dedupe,
+                task_subjects={},
+                task_statuses={},
+                task_order=[],
+            )
+        assert updated.event_cursor == count
+        assert post_status.await_count == count
+        assert proxy is not None
+        return proxy.accesses
+
+    accesses_64 = await _run_stop_failures(64, "n64")
+    accesses_256 = await _run_stop_failures(256, "n256")
+    assert accesses_64 > 0
+    assert accesses_256 <= 6 * accesses_64
+    assert accesses_256 <= 8 * 256
+
+    # Verify exact semantic equivalence with _preceding_precompact_cursor_for_stop_failure
+    # across wildcards, distinct transcript paths, subagents, StopFailure, and completion.
+    equiv_bridge = tmp_path / "equiv_bridge"
+    equiv_events = [
+        {"hook_event_name": "PreCompact", "session_id": "claude-1"},
+        {
+            "hook_event_name": "PreCompact",
+            "session_id": "claude-1",
+            "transcript_path": str(tmp_path / "t1.jsonl"),
+        },
+        {
+            "hook_event_name": "PreCompact",
+            "session_id": "subagent-1",
+            "agent_id": "agent-1",
+        },
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "claude-1",
+            "transcript_path": str(tmp_path / "t2.jsonl"),
+            "error": "invalid_request",
+        },
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "claude-1",
+            "transcript_path": str(tmp_path / "t1.jsonl"),
+            "error": "invalid_request",
+        },
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": None,
+            "transcript_path": str(tmp_path / "t2.jsonl"),
+            "error": "invalid_request",
+        },
+        {
+            "hook_event_name": "SessionStart",
+            "source": "compact",
+            "session_id": "claude-1",
+        },
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "claude-1",
+            "error": "invalid_request",
+        },
+    ]
+    for ev in equiv_events:
+        record_hook_event(equiv_bridge, ev)
+    equiv_hs = await forwarder._ensure_hook_state(
+        equiv_bridge, start_at_end=False, session_id="conv_equiv"
+    )
+    equiv_read = forwarder._read_hook_events_for_state(equiv_bridge, equiv_hs)
+    batch_map = forwarder._preceding_precompact_cursors_for_stop_failures(
+        equiv_read.records, parent_claude_session_ids={"claude-1"}
+    )
+    for idx, rec in enumerate(equiv_read.records):
+        if rec.event_name == "StopFailure":
+            expected = forwarder._preceding_precompact_cursor_for_stop_failure(
+                equiv_read.records, idx, parent_claude_session_ids={"claude-1"}
+            )
+            assert batch_map.get(idx) == expected

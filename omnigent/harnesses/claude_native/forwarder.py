@@ -8378,16 +8378,40 @@ def _compaction_snapshot_message(
     return snapshot
 
 
+def _has_usable_compaction_summary_content(record: Mapping[str, object]) -> bool:
+    """Whether *record* carries non-empty usable ``message.content``."""
+    message = record.get("message")
+    if not isinstance(message, Mapping):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(
+            (isinstance(block, str) and bool(block.strip()))
+            or (
+                isinstance(block, Mapping)
+                and (
+                    (isinstance(block.get("text"), str) and bool(block["text"].strip()))
+                    or (block.get("type") not in (None, "text") and bool(block))
+                )
+            )
+            for block in content
+        )
+    return False
+
+
 def is_compaction_summary_for_boundary(
     records: Mapping[str, Mapping[str, object]],
     record: Mapping[str, object] | None,
     boundary: Mapping[str, object],
 ) -> bool:
-    """Whether *record* is the ``isCompactSummary`` user message for *boundary*."""
+    """Whether *record* is the usable ``isCompactSummary`` user message for *boundary*."""
     return (
         record is not None
         and record.get("type") == "user"
         and record.get("isCompactSummary") is True
+        and _has_usable_compaction_summary_content(record)
         and _compaction_summary_boundary(records, record) == boundary
     )
 
@@ -8450,7 +8474,7 @@ def _latest_compact_summary_uuid(
         (
             summary["uuid"]
             for summary in reversed(summaries)
-            if _compaction_summary_boundary(records, summary) == boundary
+            if is_compaction_summary_for_boundary(records, summary, boundary)
         ),
         None,
     )

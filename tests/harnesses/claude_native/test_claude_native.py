@@ -9565,6 +9565,7 @@ def test_clone_claude_transcript_trims_to_last_compact_boundary(
             "sessionId": source_uuid,
             "uuid": "live-1",
             "parentUuid": "cb-2",
+            "message": {"role": "user", "content": "Compacted summary."},
         },
         {
             "type": "assistant",
@@ -9669,6 +9670,7 @@ def test_clone_claude_transcript_keeps_compact_metadata_preserved_messages_objec
             "sessionId": source_uuid,
             "uuid": "live-1",
             "parentUuid": "cb-1",
+            "message": {"role": "user", "content": "Compacted summary."},
         },
     ]
     source_path.write_text(
@@ -9764,6 +9766,7 @@ def test_clone_claude_transcript_keeps_compact_metadata_preserved_segment(
             "sessionId": source_uuid,
             "uuid": "live-1",
             "parentUuid": "cb-1",
+            "message": {"role": "user", "content": "Compacted summary."},
         },
     ]
     source_path.write_text(
@@ -10045,6 +10048,7 @@ def test_clone_claude_transcript_keeps_pre_boundary_sidechain_referenced_after_b
             "sessionId": source_uuid,
             "uuid": "summary-1",
             "parentUuid": "cb-1",
+            "message": {"role": "user", "content": "Compacted summary."},
         },
         {
             "type": "user",
@@ -10182,7 +10186,7 @@ def test_clone_claude_transcript_falls_back_when_preserved_anchor_is_not_compact
             "cwd": str(source_workspace.resolve()),
             "sessionId": source_uuid,
             "uuid": "a",
-            "parentUuid": "old",
+            "parentUuid": None,
         },
         {
             "type": "system",
@@ -10218,6 +10222,85 @@ def test_clone_claude_transcript_falls_back_when_preserved_anchor_is_not_compact
     assert clone is not None
     cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
     assert [record.get("uuid") for record in cloned_records] == ["old", "a", "b", None]
+
+
+@pytest.mark.parametrize(
+    "summary_extra",
+    [
+        {},
+        {"message": {"role": "user", "content": ""}},
+        {"message": {"role": "user", "content": "   "}},
+        {"message": {"role": "user", "content": []}},
+        {"message": {"role": "user", "content": [{"type": "text", "text": "  "}]}},
+    ],
+)
+def test_clone_claude_transcript_falls_back_when_compact_summary_has_empty_content(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    summary_extra: dict[str, object],
+) -> None:
+    """
+    An ``isCompactSummary`` record with missing or empty ``message.content``
+    must not count as a usable summary; cloning falls back to a full copy.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "user-a",
+            "parentUuid": None,
+        },
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "boundary-b",
+            "parentUuid": None,
+            "compactMetadata": {},
+        },
+        {
+            "type": "user",
+            "isCompactSummary": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "summary-u",
+            "parentUuid": "boundary-b",
+            **summary_extra,
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record.get("uuid") for record in cloned_records] == [
+        "user-a",
+        "boundary-b",
+        "summary-u",
+    ]
 
 
 def test_clone_claude_transcript_clears_dropped_parent_uuid_on_preserved_pre_boundary_records(
@@ -10300,6 +10383,7 @@ def test_clone_claude_transcript_clears_dropped_parent_uuid_on_preserved_pre_bou
             "sessionId": source_uuid,
             "uuid": "summary-1",
             "parentUuid": "cb-1",
+            "message": {"role": "user", "content": "Compacted summary."},
         },
     ]
     source_path.write_text(

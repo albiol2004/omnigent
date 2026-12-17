@@ -963,6 +963,25 @@ def test_missing_sdk_snapshot_is_not_posted(
     assert posted == []
 
 
+def test_snapshot_reads_from_session_config_dir_when_process_env_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entries = _transcript()
+    bridge, _ = _write_transcript(tmp_path, monkeypatch, entries)
+    default_config = tmp_path / "default-claude"
+    (default_config / "projects").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_config))
+    posted: list[dict[str, Any]] = []
+
+    _persist(bridge, posted)
+
+    assert len(posted) == 1
+    assert posted[0]["type"] == "compaction"
+    assert [message["content"] for message in posted[0]["data"]["compacted_messages"]] == [
+        entries[i]["message"]["content"] for i in (5, 1, 2, 3)
+    ]
+
+
 def test_transcript_snapshot_is_bound_to_compact_summary_uuid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -8412,9 +8412,23 @@ def is_compaction_summary_for_boundary(
         record is not None
         and record.get("type") == "user"
         and record.get("isCompactSummary") is True
+        and _is_sdk_visible_record(record)
         and _has_usable_compaction_summary_content(record)
         and _compaction_summary_boundary(records, record) == boundary
     )
+
+
+def _is_sdk_visible_record(record: Mapping[str, object]) -> bool:
+    """Whether the Claude SDK would show *record* in the conversation.
+
+    Hidden (``isMeta``), sidechain and team records are skipped by the SDK,
+    as is a record without a usable uuid; such a summary cannot stand in for
+    the history a trim would drop.
+    """
+    uuid = record.get("uuid")
+    if not isinstance(uuid, str) or not uuid:
+        return False
+    return not (record.get("isMeta") or record.get("isSidechain") or record.get("teamName"))
 
 
 def _compaction_summary_boundary(
@@ -8598,7 +8612,7 @@ def _restore_preserved_compaction_messages(
             raise ValueError("Claude retained message is not available yet")
         included.add(uid)
         role, message = record.get("type"), record.get("message")
-        if record.get("isMeta") or record.get("isSidechain") or record.get("teamName"):
+        if not _is_sdk_visible_record(record):
             continue
         if role not in ("user", "assistant"):
             continue

@@ -10166,6 +10166,44 @@ def test_clone_claude_transcript_falls_back_when_summary_has_no_usable_text(
     tmp_path: Path,
     summary_content: list[dict[str, object]],
 ) -> None:
+    _assert_clone_keeps_history_for_summary(
+        monkeypatch, tmp_path, {"message": {"role": "user", "content": summary_content}}
+    )
+
+
+@pytest.mark.parametrize(
+    "summary_overrides",
+    [
+        {"isSidechain": True},
+        {"isMeta": True},
+        {"teamName": "team"},
+        {"uuid": None},
+    ],
+    ids=["sidechain", "meta", "team", "null_uuid"],
+)
+def test_clone_claude_transcript_falls_back_when_summary_is_not_sdk_visible(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    summary_overrides: dict[str, object],
+) -> None:
+    """
+    Bug: an ``isCompactSummary`` record the Claude SDK hides (sidechain, meta,
+    team, or without a uuid) was accepted as the summary for a boundary, so a
+    fork trimmed every visible pre-boundary message and the clone showed an
+    empty conversation. Such a record must not justify trimming.
+    """
+    _assert_clone_keeps_history_for_summary(
+        monkeypatch,
+        tmp_path,
+        {"message": {"role": "user", "content": "summary"}, **summary_overrides},
+    )
+
+
+def _assert_clone_keeps_history_for_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    summary_fields: dict[str, object],
+) -> None:
     """
     Bug: an ``isCompactSummary`` record whose content has no non-blank text
     block (image, unknown or empty tool_result blocks) was accepted as a usable
@@ -10204,7 +10242,7 @@ def test_clone_claude_transcript_falls_back_when_summary_has_no_usable_text(
             "uuid": "summary-u",
             "parentUuid": "boundary-b",
             "isCompactSummary": True,
-            "message": {"role": "user", "content": summary_content},
+            **summary_fields,
         },
     ]
     source_path.write_text(
@@ -10220,7 +10258,12 @@ def test_clone_claude_transcript_falls_back_when_summary_has_no_usable_text(
 
     assert clone is not None
     cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
-    assert [record.get("uuid") for record in cloned_records] == ["old", "boundary-b", "summary-u"]
+    expected_summary_uuid = summary_fields.get("uuid", "summary-u")
+    assert [record.get("uuid") for record in cloned_records] == [
+        "old",
+        "boundary-b",
+        expected_summary_uuid,
+    ]
 
 
 def test_clone_claude_transcript_falls_back_when_preserved_anchor_is_not_compact_summary(

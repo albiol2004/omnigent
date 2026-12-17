@@ -624,6 +624,11 @@ def resolve_pinned_launch_slot(
         )
 
     if explicit_slot is not None:
+        if has_pin:
+            raise CswapError(
+                f"Cannot switch already-pinned session {sid} to cswap slot #{explicit_slot}: "
+                "account changes are only allowed for new sessions."
+            )
         target = inventory.slot_by_number(explicit_slot)
         if target is None:
             raise CswapError(
@@ -636,7 +641,12 @@ def resolve_pinned_launch_slot(
             )
         return target
 
-    if has_pin and not force_rotate:
+    if has_pin:
+        if force_rotate:
+            raise CswapError(
+                f"Cannot rotate already-pinned session {sid}: "
+                "account changes are only allowed for new sessions."
+            )
         if pinned_slot is not None:
             target = inventory.slot_by_number(pinned_slot)
             if target is None:
@@ -740,21 +750,21 @@ def prepare_slot_config_dir(
 
     Invokes ``cswap``'s ``SessionManager.setup_session(slot, share=True,
     share_history=False)`` so the session uses the slot's canonical isolated
-    directory (``~/.local/share/claude-swap/sessions/<n>-<email>/``) whenever
-    available. If *slot* is currently ``cswap``'s active live login and has no
-    pre-existing valid session directory, ``setup_session`` refuses to duplicate
-    the live refresh token; in that case we fall back to *default_config_dir*
-    rather than copying the live grant or failing the launch.
+    directory (``~/.local/share/claude-swap/sessions/<n>-<email>/``). If *slot*
+    is currently ``cswap``'s active live login and has no pre-existing valid
+    session directory, ``setup_session`` refuses to duplicate the live refresh
+    token; we raise :class:`CswapError` with setup instructions rather than
+    falling back to the mutable shared default directory.
 
     :param slot: Target account slot.
     :param inventory: Inventory from which *slot* was selected.
-    :param default_config_dir: Default Claude config dir used only when
-        ``setup_session`` refuses to duplicate the active live login.
+    :param default_config_dir: Unused; retained for call-site compatibility.
     :param cswap_bin: Optional explicit path to ``cswap`` (tests).
     :param timeout_s: Subprocess timeout in seconds.
     :returns: :class:`PreparedCswapProfile` pointing at the slot's config dir.
     :raises CswapError: If ``cswap`` is missing or profile setup fails.
     """
+    _ = default_config_dir
     binary = resolve_cswap_binary(cswap_bin)
     if binary is None:
         raise CswapError("cswap executable was not found on PATH")
@@ -778,21 +788,10 @@ def prepare_slot_config_dir(
             and slot.number == inventory.active_account_number
         )
         if is_active_slot and "stored login is the live login right now" in detail.lower():
-            resolved_default = (
-                default_config_dir
-                or Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
-            ).expanduser()
-            _logger.warning(
-                "cswap setup_session refused to duplicate live login for active slot #%s (%s); "
-                "using default config dir %s instead of copying the live grant.",
-                slot.number,
-                slot.email,
-                resolved_default,
-            )
-            return PreparedCswapProfile(
-                slot=slot,
-                config_dir=resolved_default,
-                is_default_profile=True,
+            raise CswapError(
+                f"slot {slot.number} ({slot.email}) has no isolated profile; "
+                f"run `claude-swap session setup {slot.number}` once while it is active "
+                f"(or switch cswap to another slot first so slot {slot.number} is not live)."
             )
         raise CswapError(
             f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
@@ -885,11 +884,11 @@ def parse_pinned_account_identity(
     return email, org
 
 
-def read_config_dir_account_email(config_dir: Path) -> str | None:
-    """Read the OAuth account email configured inside *config_dir* (``.claude.json``).
+def read_config_dir_account_identity(config_dir: Path) -> tuple[str | None, str | None]:
+    """Read ``(email, organization_uuid)`` from *config_dir*'s ``.claude.json``.
 
     :param config_dir: Claude Code ``CLAUDE_CONFIG_DIR`` path.
-    :returns: Non-empty ``oauthAccount.emailAddress`` string, or ``None`` if
+    :returns: Tuple of ``(emailAddress, organizationUuid)``, each ``None`` if
         absent or unreadable.
     """
     claude_json = config_dir / ".claude.json"
@@ -897,44 +896,60 @@ def read_config_dir_account_email(config_dir: Path) -> str | None:
         raw = claude_json.read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, ValueError):
-        return None
+        return None, None
     if not isinstance(data, dict):
-        return None
+        return None, None
     oauth = data.get("oauthAccount")
     if not isinstance(oauth, dict):
-        return None
-    email = oauth.get("emailAddress")
-    if isinstance(email, str) and email.strip():
-        return email.strip()
-    return None
+        return None, None
+    raw_email = oauth.get("emailAddress")
+    raw_org = oauth.get("organizationUuid")
+    email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+    org = raw_org.strip() if isinstance(raw_org, str) and raw_org.strip() else None
+    return email, org
+
+
+def read_config_dir_account_email(config_dir: Path) -> str | None:
+    """Read the OAuth account email configured inside *config_dir* (``.claude.json``).
+
+    :param config_dir: Claude Code ``CLAUDE_CONFIG_DIR`` path.
+    :returns: Non-empty ``oauthAccount.emailAddress`` string, or ``None`` if
+        absent or unreadable.
+    """
+    email, _ = read_config_dir_account_identity(config_dir)
+    return email
 
 
 def verify_config_dir_account_email(
     config_dir: Path,
     expected_email: str,
     *,
+    expected_org: str | None = None,
     session_id: str | None = None,
 ) -> str | None:
-    """Verify that *config_dir*'s ``.claude.json`` matches *expected_email*.
+    """Verify that *config_dir*'s ``.claude.json`` matches the expected identity.
 
-    Logs a warning when the actual ``oauthAccount.emailAddress`` differs from
-    *expected_email* so label drift is caught immediately at startup.
+    Raises :class:`CswapError` when the actual ``oauthAccount.emailAddress`` or
+    ``oauthAccount.organizationUuid`` differs from the expected pin.
 
     :param config_dir: Prepared ``CLAUDE_CONFIG_DIR`` for the Claude process.
-    :param expected_email: Account email expected from the cswap slot metadata.
-    :param session_id: Optional Omnigent session ID for log context.
+    :param expected_email: Account email expected from the pin or cswap slot.
+    :param expected_org: Optional organization UUID expected from the pin or slot.
+    :param session_id: Optional Omnigent session ID for error context.
     :returns: Actual email read from *config_dir*, or ``None`` if not present.
+    :raises CswapError: When the profile's email or organization mismatches.
     """
-    actual_email = read_config_dir_account_email(config_dir)
+    actual_email, actual_org = read_config_dir_account_identity(config_dir)
     if actual_email and actual_email.lower() != expected_email.strip().lower():
-        _logger.warning(
-            "Claude account email mismatch at startup for session %s: "
-            "expected %s from cswap slot, but %s/.claude.json has %s",
-            session_id or "?",
-            expected_email,
-            config_dir,
-            actual_email,
-            extra={"session_id": session_id} if session_id else None,
+        raise CswapError(
+            f"Claude account email mismatch at startup for session {session_id or '?'}: "
+            f"expected {expected_email}, but {config_dir}/.claude.json has {actual_email}"
+        )
+    norm_expected_org = (expected_org or "").strip()
+    if norm_expected_org and actual_org and actual_org != norm_expected_org:
+        raise CswapError(
+            f"Claude account organization mismatch at startup for session {session_id or '?'}: "
+            f"expected {norm_expected_org}, but {config_dir}/.claude.json has {actual_org}"
         )
     return actual_email
 
@@ -944,23 +959,26 @@ def build_account_labels(
     *,
     rotated: bool = False,
     actual_email: str | None = None,
+    actual_org: str | None = None,
 ) -> dict[str, str]:
     """Build session labels identifying the pinned Claude account.
 
     :param slot: Pinned cswap slot.
     :param rotated: When ``True``, stamps ``omnigent.claude_account_rotated_at``.
     :param actual_email: Actual OAuth email read from the prepared config dir;
-        takes precedence over ``slot.email`` so ``omnigent.claude_account_email``
-        always reflects the account the process runs with.
+        takes precedence over ``slot.email`` when provided.
+    :param actual_org: Actual OAuth organization UUID; takes precedence over
+        ``slot.organization_uuid`` when provided.
     :returns: Dict of label keys and string values safe to PATCH onto a session.
     """
     effective_email = (actual_email or "").strip() or slot.email
+    effective_org = (actual_org or "").strip() or slot.organization_uuid
     labels: dict[str, str] = {
         CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str(slot.number),
         CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: effective_email,
     }
-    if slot.organization_uuid:
-        labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = slot.organization_uuid
+    if effective_org:
+        labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = effective_org
     if rotated:
         labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = (
             datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

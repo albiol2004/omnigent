@@ -702,9 +702,7 @@ async def _monitor_claude_cswap_rotation(
     while True:
         cfg = cswap_rotation_config()
         wait_s = (
-            _CLAUDE_CSWAP_IDLE_RETRY_S
-            if handle.pending_slot is not None
-            else cfg.poll_interval_s
+            _CLAUDE_CSWAP_IDLE_RETRY_S if handle.pending_slot is not None else cfg.poll_interval_s
         )
         try:
             await asyncio.wait_for(handle.wake_event.wait(), timeout=wait_s)
@@ -967,6 +965,7 @@ async def request_claude_cswap_rotation(
     if isinstance(result, dict):
         return (200, result)
     return (200, {"status": "rotated", "slot": target.number, "email": target.email})
+
 
 # Tool-relay starts that follow a Claude terminal launch, kept referenced
 # until they finish.
@@ -10763,6 +10762,7 @@ async def _auto_create_claude_terminal(
         parse_pinned_account_identity,
         parse_slot_label,
         prepare_slot_config_dir_async,
+        resolve_cswap_binary,
         resolve_pinned_launch_slot,
         verify_config_dir_account_email,
     )
@@ -10799,17 +10799,18 @@ async def _auto_create_claude_terminal(
         or cswap_previous_email is not None
         or cswap_previous_org is not None
     )
+    # A failed metadata read hides whether this session is pinned. Wherever
+    # cswap is installed, a pin may exist even with rotation disabled, so the
+    # guard runs before any eligibility check rather than inside it.
+    if launch_metadata.metadata_unavailable and resolve_cswap_binary() is not None:
+        raise CswapError(
+            f"Could not load session metadata for {session_id} "
+            f"({launch_metadata.metadata_error or 'unknown error'}); "
+            "refusing to launch without knowing whether the session is pinned"
+        )
     if (
-        cswap_override_slot is not None
-        or cswap_is_pinned
-        or cswap_rotation_enabled()
+        cswap_override_slot is not None or cswap_is_pinned or cswap_rotation_enabled()
     ) and _cswap_binding_for_harness(_cswap_load_inference_config(), "claude-native") is None:
-        if launch_metadata.metadata_unavailable:
-            raise CswapError(
-                f"Could not load session metadata for {session_id} "
-                f"({launch_metadata.metadata_error or 'unknown error'}); "
-                "refusing to launch without knowing whether the session is pinned"
-            )
         _cswap_cfg = cswap_rotation_config()
         _cswap_inventory = await load_cswap_inventory_async()
         if _cswap_inventory is None and not cswap_is_pinned and cswap_override_slot is None:

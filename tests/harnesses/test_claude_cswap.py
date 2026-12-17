@@ -358,9 +358,7 @@ async def test_monitor_does_not_rotate_live_session_over_threshold_and_sets_labe
         schedule_mock.assert_not_called()
         server_client.patch.assert_awaited_once()
         patch_json = server_client.patch.call_args.kwargs["json"]
-        assert patch_json == {
-            "labels": {cswap.CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: "true"}
-        }
+        assert patch_json == {"labels": {cswap.CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: "true"}}
     finally:
         orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_over_thresh", None)
 
@@ -1101,11 +1099,18 @@ async def test_monitor_retries_over_threshold_label_patch_after_failure(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_kind", ["http_500", "timeout"])
+@pytest.mark.parametrize("rotation_enabled", [True, False], ids=["rotation_on", "rotation_off"])
 async def test_legacy_metadata_failure_aborts_launch_without_picking_slot(
     tmp_path: Path,
     failure_kind: str,
+    rotation_enabled: bool,
 ) -> None:
-    """Round 5 Item 1: GET 500 or timeout on legacy resume must raise and not launch."""
+    """GET 500 or timeout on legacy resume must raise and not launch.
+
+    Bug: with rotation disabled the guard sat inside the rotation-eligibility
+    branch, so a failed metadata read launched a possibly pinned session on
+    the shared default account.
+    """
     from types import SimpleNamespace
 
     import httpx
@@ -1136,7 +1141,11 @@ async def test_legacy_metadata_failure_aborts_launch_without_picking_slot(
         ),
         patch(
             "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
-            return_value=True,
+            return_value=rotation_enabled,
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+            return_value="/usr/bin/cswap",
         ),
         patch(
             "omnigent.harnesses.claude_native.cswap.prepare_slot_config_dir_async",

@@ -8378,9 +8378,23 @@ def _compaction_snapshot_message(
     return snapshot
 
 
+def is_compaction_summary_for_boundary(
+    records: Mapping[str, Mapping[str, object]],
+    record: Mapping[str, object] | None,
+    boundary: Mapping[str, object],
+) -> bool:
+    """Whether *record* is the ``isCompactSummary`` user message for *boundary*."""
+    return (
+        record is not None
+        and record.get("type") == "user"
+        and record.get("isCompactSummary") is True
+        and _compaction_summary_boundary(records, record) == boundary
+    )
+
+
 def _compaction_summary_boundary(
-    records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
-) -> dict[str, object] | None:
+    records: Mapping[str, Mapping[str, object]], summary: Mapping[str, object]
+) -> Mapping[str, object] | None:
     """Find the summary's boundary through optional Claude attachment records."""
     parent_uuid = summary.get("parentUuid")
     seen: set[str] = set()
@@ -8545,12 +8559,7 @@ def _restore_preserved_compaction_messages(
     anchor, retained_ids = parsed
 
     summary = records.get(anchor)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or _compaction_summary_boundary(records, summary) != boundary
-    ):
+    if not is_compaction_summary_for_boundary(records, summary, boundary):
         raise ValueError("Claude compaction summary is not available yet")
     if anchor != expected_summary_uuid:
         raise ValueError("Claude compaction summary does not match the active item")

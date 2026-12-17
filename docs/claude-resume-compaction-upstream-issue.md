@@ -32,9 +32,14 @@ turn input tokens = 62,472).
 2. **Omnigent (fixed in `omnigent/harnesses/claude_native/main.py`)**:
    - Forking a session via `_clone_claude_transcript` previously byte-copied the
      entire 9.4 MB JSONL file into the clone's project directory. It now trims
-     cloned transcripts to the latest `compact_boundary` (preserving any
+     cloned transcripts to the latest `compact_boundary` when a valid
+     `isCompactSummary` record exists for that boundary, preserving any
      pre-boundary records referenced by `compactMetadata.preservedMessages` or
-     `compactMetadata.preservedSegment`).
+     `compactMetadata.preservedSegment` (and clearing `parentUuid` on preserved
+     pre-boundary records whose parent was dropped, matching cold
+     reconstruction). When `compactMetadata` is missing/malformed, the boundary
+     has no valid compaction summary or anchor, or a post-boundary record has a
+     dangling reference, cloning falls back to a full copy.
    - Omnigent's `SessionStart` hook on `source="resume"` adds only a one-line
      `additionalContext` and does not re-send accumulated attachments.
 3. **User-side MCP configuration**:

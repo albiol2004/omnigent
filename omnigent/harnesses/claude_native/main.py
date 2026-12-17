@@ -112,6 +112,7 @@ from omnigent.harnesses.claude_native.bridge import (
     validate_claude_hook_interpreter_compatibility,
 )
 from omnigent.harnesses.claude_native.forwarder import (
+    is_compaction_summary_for_boundary,
     parse_compact_metadata_preserved,
     reset_transcript_forward_state,
     supervise_forwarder,
@@ -2673,14 +2674,15 @@ def _plan_compact_boundary_trim(
     source: Path,
     *,
     drop_cost_state: bool,
-) -> tuple[int, set[str]] | None:
+) -> tuple[int, set[str], set[str]] | None:
     """
     Plan a safe trim to the last ``compact_boundary`` record.
 
-    Returns ``(boundary_line, preserved_uuids)`` when a safe cut can be
-    established, or ``None`` to fall back to a full copy (no boundary,
-    terminal boundary with no post-boundary records, missing or malformed
-    ``compactMetadata``, or referential integrity violation).
+    Returns ``(boundary_line, preserved_uuids, clear_parent_uuids)`` when a
+    safe cut can be established, or ``None`` to fall back to a full copy (no
+    boundary, terminal boundary with no post-boundary records, missing or
+    malformed ``compactMetadata``, missing compaction summary for the boundary,
+    invalid ``anchorUuid``, or referential integrity violation).
     """
     last_boundary_line: int | None = None
     last_boundary_record: dict[str, object] | None = None
@@ -2726,12 +2728,24 @@ def _plan_compact_boundary_trim(
     preserved_uuids: set[str] = set()
     if parsed is not None:
         anchor_uuid, retained_ids = parsed
+        if not is_compaction_summary_for_boundary(
+            records_by_uuid, records_by_uuid.get(anchor_uuid), last_boundary_record
+        ):
+            return None
         preserved_uuids.add(anchor_uuid)
         preserved_uuids.update(retained_ids)
         if any(uid not in records_by_uuid for uid in preserved_uuids):
             return None
+    else:
+        has_summary = any(
+            line_number > last_boundary_line
+            and is_compaction_summary_for_boundary(records_by_uuid, record, last_boundary_record)
+            for line_number, record in records_with_lines
+        )
+        if not has_summary:
+            return None
 
-    kept_records: list[dict[str, object]] = []
+    kept_records: list[tuple[int, dict[str, object]]] = []
     kept_uuids: set[str] = set()
     for line_number, record in records_with_lines:
         if drop_cost_state and record.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE:
@@ -2740,12 +2754,12 @@ def _plan_compact_boundary_trim(
         if line_number >= last_boundary_line or (
             isinstance(uuid, str) and uuid in preserved_uuids
         ):
-            kept_records.append(record)
+            kept_records.append((line_number, record))
             if isinstance(uuid, str) and uuid:
                 kept_uuids.add(uuid)
 
     # Pull in any pre-boundary sidechain referenced by kept records.
-    worklist = list(kept_records)
+    worklist = [record for _, record in kept_records]
     while worklist:
         record = worklist.pop()
         for ref_field in ("parentUuid", "logicalParentUuid"):
@@ -2756,18 +2770,38 @@ def _plan_compact_boundary_trim(
             if target is not None and target.get("isSidechain") is True:
                 kept_uuids.add(ref)
                 preserved_uuids.add(ref)
-                kept_records.append(target)
+                kept_records.append((0, target))
                 worklist.append(target)
 
     # Verify referential integrity: every kept record's parentUuid and
-    # logicalParentUuid must resolve to a kept record or be null.
-    for record in kept_records:
+    # logicalParentUuid must resolve to a kept record or be null. For
+    # pre-boundary preserved records whose parentUuid points into dropped
+    # pre-boundary history, clear parentUuid to null (matching cold
+    # reconstruction's root record).
+    clear_parent_uuids: set[str] = set()
+    for line_number, record in kept_records:
+        uuid = record.get("uuid")
+        is_preserved_pre_boundary = (
+            line_number < last_boundary_line and isinstance(uuid, str) and uuid in preserved_uuids
+        )
         for ref_field in ("parentUuid", "logicalParentUuid"):
             ref = record.get(ref_field)
-            if ref is not None and (not isinstance(ref, str) or ref not in kept_uuids):
-                return None
+            if ref is None:
+                continue
+            if isinstance(ref, str) and ref in kept_uuids:
+                continue
+            if (
+                is_preserved_pre_boundary
+                and ref_field == "parentUuid"
+                and isinstance(ref, str)
+                and ref in records_by_uuid
+            ):
+                assert isinstance(uuid, str)
+                clear_parent_uuids.add(uuid)
+                continue
+            return None
 
-    return last_boundary_line, preserved_uuids
+    return last_boundary_line, preserved_uuids, clear_parent_uuids
 
 
 def _copy_transcript_with_cwd(
@@ -2817,13 +2851,14 @@ def _copy_transcript_with_cwd(
         boundary_scan = _SideChatCloneBoundaryScan(side_chat_boundary, new_session_id)
     last_boundary_line: int | None = None
     preserved_uuids: set[str] = set()
+    clear_parent_uuids: set[str] = set()
     if trim_to_last_compact_boundary:
         trim_plan = _plan_compact_boundary_trim(
             source,
             drop_cost_state=new_session_id is not None,
         )
         if trim_plan is not None:
-            last_boundary_line, preserved_uuids = trim_plan
+            last_boundary_line, preserved_uuids, clear_parent_uuids = trim_plan
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):
@@ -2851,6 +2886,8 @@ def _copy_transcript_with_cwd(
                     and payload.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE
                 ):
                     continue
+                if isinstance(payload.get("uuid"), str) and payload["uuid"] in clear_parent_uuids:
+                    payload["parentUuid"] = None
                 if isinstance(payload.get("cwd"), str):
                     payload["cwd"] = current_text
                 if new_session_id is not None:

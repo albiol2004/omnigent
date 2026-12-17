@@ -8387,14 +8387,15 @@ def _has_usable_compaction_summary_content(record: Mapping[str, object]) -> bool
     if isinstance(content, str):
         return bool(content.strip())
     if isinstance(content, list):
+        # A compaction summary is prose: only a non-blank text block counts.
+        # Image, tool_result or unknown blocks never justify dropping history.
         return any(
             (isinstance(block, str) and bool(block.strip()))
             or (
                 isinstance(block, Mapping)
-                and (
-                    (isinstance(block.get("text"), str) and bool(block["text"].strip()))
-                    or (block.get("type") not in (None, "text") and bool(block))
-                )
+                and block.get("type") in (None, "text")
+                and isinstance(block.get("text"), str)
+                and bool(block["text"].strip())
             )
             for block in content
         )

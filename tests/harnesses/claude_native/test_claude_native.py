@@ -10151,6 +10151,78 @@ def test_clone_claude_transcript_falls_back_when_boundary_has_no_summary_or_pres
     assert [record.get("uuid") for record in cloned_records] == ["user-a", "boundary-b", None]
 
 
+@pytest.mark.parametrize(
+    "summary_content",
+    [
+        [{"type": "image"}],
+        [{"type": "bogus"}],
+        [{"type": "tool_result", "content": []}],
+        [{"type": "text", "text": "   "}],
+    ],
+    ids=["image", "bogus", "empty_tool_result", "blank_text"],
+)
+def test_clone_claude_transcript_falls_back_when_summary_has_no_usable_text(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    summary_content: list[dict[str, object]],
+) -> None:
+    """
+    Bug: an ``isCompactSummary`` record whose content has no non-blank text
+    block (image, unknown or empty tool_result blocks) was accepted as a usable
+    summary, so the fork trimmed away pre-boundary history. Such a record must
+    not justify trimming; the clone must be a full copy.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    cwd = str(source_workspace.resolve())
+    records = [
+        {"type": "user", "cwd": cwd, "sessionId": source_uuid, "uuid": "old", "parentUuid": None},
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": cwd,
+            "sessionId": source_uuid,
+            "uuid": "boundary-b",
+            "parentUuid": None,
+            "compactMetadata": {},
+        },
+        {
+            "type": "user",
+            "cwd": cwd,
+            "sessionId": source_uuid,
+            "uuid": "summary-u",
+            "parentUuid": "boundary-b",
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": summary_content},
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record.get("uuid") for record in cloned_records] == ["old", "boundary-b", "summary-u"]
+
+
 def test_clone_claude_transcript_falls_back_when_preserved_anchor_is_not_compact_summary(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

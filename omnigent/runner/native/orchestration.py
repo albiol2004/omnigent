@@ -10270,6 +10270,10 @@ class _ClaudeSessionLaunchMetadata:
     cswap_pinned_slot: int | None = None
     cswap_pinned_email: str | None = None
     cswap_pinned_org: str | None = None
+    #: True when the legacy metadata GET failed (non-200 or network error), so pin
+    #: state is unknown rather than confirmed unpinned.
+    metadata_unavailable: bool = dataclasses.field(default=False, compare=False)
+    metadata_error: str | None = dataclasses.field(default=None, compare=False)
 
 
 def _claude_launch_metadata_from_envelope(
@@ -10340,14 +10344,20 @@ async def _load_legacy_claude_launch_metadata(
             params=_SESSION_METADATA_PARAMS,
             timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
         )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         _logger.debug(
             "Could not fetch session launch config for %s; terminal will use Claude's defaults",
             session_id,
         )
-        return _ClaudeSessionLaunchMetadata()
+        return _ClaudeSessionLaunchMetadata(
+            metadata_unavailable=True,
+            metadata_error=str(exc),
+        )
     if response.status_code != 200:
-        return _ClaudeSessionLaunchMetadata()
+        return _ClaudeSessionLaunchMetadata(
+            metadata_unavailable=True,
+            metadata_error=f"HTTP {response.status_code}",
+        )
 
     snapshot = response.json()
     effort = snapshot.get("reasoning_effort")
@@ -10794,6 +10804,12 @@ async def _auto_create_claude_terminal(
         or cswap_is_pinned
         or cswap_rotation_enabled()
     ) and _cswap_binding_for_harness(_cswap_load_inference_config(), "claude-native") is None:
+        if launch_metadata.metadata_unavailable:
+            raise CswapError(
+                f"Could not load session metadata for {session_id} "
+                f"({launch_metadata.metadata_error or 'unknown error'}); "
+                "refusing to launch without knowing whether the session is pinned"
+            )
         _cswap_cfg = cswap_rotation_config()
         _cswap_inventory = await load_cswap_inventory_async()
         if _cswap_inventory is None and not cswap_is_pinned and cswap_override_slot is None:
@@ -10904,44 +10920,6 @@ async def _auto_create_claude_terminal(
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
                 resume_prefix_bytes = _measured_prefix_bytes(_transcript)
-            if cswap_account_changed and server_client is not None:
-                patch_body: dict[str, object] = {}
-                if resume_external_session_id is not None:
-                    patch_body["external_session_id"] = resume_external_session_id
-                if cswap_profile is not None:
-                    patch_body["labels"] = build_account_labels(
-                        cswap_profile.slot,
-                        rotated=True,
-                        actual_email=cswap_actual_email,
-                    )
-                if patch_body:
-                    label_names = (
-                        sorted(patch_body["labels"].keys())
-                        if isinstance(patch_body.get("labels"), dict)
-                        else []
-                    )
-                    try:
-                        resp = await server_client.patch(
-                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                            json=patch_body,
-                            params={"include_usage": "false"},
-                            timeout=10.0,
-                        )
-                        resp.raise_for_status()
-                    except httpx.HTTPError as exc:
-                        _logger.error(
-                            "Failed to persist Claude account labels %s for session %s: %s",
-                            label_names,
-                            session_id,
-                            exc,
-                            extra={"session_id": session_id},
-                        )
-                        raise CswapError(
-                            f"Failed to persist Claude account labels {label_names} "
-                            f"for session {session_id}: {exc}"
-                        ) from exc
-        except CswapError:
-            raise
         except Exception:  # best-effort; launch fresh on failure
             _logger.warning(
                 "Could not synthesize Claude resume transcript for %s; launching without --resume",
@@ -11686,13 +11664,14 @@ async def _auto_create_claude_terminal(
             selected_command=launch_command,
         )
 
-    # Persist pinned cswap account labels BEFORE launching the terminal so a
-    # failed PATCH never leaves a running session without a durable pin. Never
-    # overwrite an already persisted email or organization pin.
-    if cswap_profile is not None and not cswap_account_changed and server_client is not None:
+    # Persist pinned cswap account labels unconditionally BEFORE launching the
+    # terminal on every path that selected a slot, so a failed PATCH or
+    # transcript synthesis error never leaves a running session without a
+    # durable pin. Never overwrite an already persisted email or org pin.
+    if cswap_profile is not None and server_client is not None:
         pin_labels = build_account_labels(
             cswap_profile.slot,
-            rotated=False,
+            rotated=cswap_account_changed,
             actual_email=cswap_previous_email or cswap_actual_email,
             actual_org=cswap_previous_org,
         )
@@ -11700,12 +11679,17 @@ async def _auto_create_claude_terminal(
             pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
         if cswap_previous_org is not None:
             pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
+        patch_body: dict[str, object] = {}
+        if cswap_account_changed and resume_external_session_id is not None:
+            patch_body["external_session_id"] = resume_external_session_id
         if pin_labels:
+            patch_body["labels"] = pin_labels
+        if patch_body:
             label_names = sorted(pin_labels.keys())
             try:
                 resp = await server_client.patch(
                     f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"labels": pin_labels},
+                    json=patch_body,
                     params={"include_usage": "false"},
                     timeout=10.0,
                 )

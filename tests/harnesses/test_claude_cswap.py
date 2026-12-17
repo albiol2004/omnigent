@@ -1097,3 +1097,170 @@ async def test_monitor_retries_over_threshold_label_patch_after_failure(tmp_path
         assert patch_mock.await_count == 2
     finally:
         orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_retry", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["http_500", "timeout"])
+async def test_legacy_metadata_failure_aborts_launch_without_picking_slot(
+    tmp_path: Path,
+    failure_kind: str,
+) -> None:
+    """Round 5 Item 1: GET 500 or timeout on legacy resume must raise and not launch."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock()
+
+    req = httpx.Request("GET", "http://test/v1/sessions/conv_meta_err")
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+    if failure_kind == "http_500":
+        server_client.get = AsyncMock(return_value=httpx.Response(500, request=req))
+    else:
+        server_client.get = AsyncMock(side_effect=httpx.ReadTimeout("timed out", request=req))
+
+    prepare_mock = AsyncMock()
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_meta_err", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+            return_value=True,
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.prepare_slot_config_dir_async",
+            new=prepare_mock,
+        ),
+        pytest.raises(cswap.CswapError, match="Could not load session metadata"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_meta_err",
+            registry,
+            MagicMock(),
+            server_client=server_client,
+            session_init=None,
+        )
+
+    prepare_mock.assert_not_awaited()
+    registry.launch_required_terminal.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_slot_persists_pin_even_when_transcript_synthesis_raises_oserror(
+    tmp_path: Path,
+) -> None:
+    """Round 5 Item 2: OSError from transcript synthesis must not skip pin PATCH before launch."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    slot2 = inv.slot_by_number(2)
+    assert slot2 is not None
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    profile_dir = tmp_path / "slot2-profile"
+    profile_dir.mkdir()
+    (profile_dir / ".claude.json").write_text(
+        json.dumps(
+            {
+                "oauthAccount": {
+                    "emailAddress": "bob@org-b.com",
+                    "organizationUuid": "org-bbb",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    session_init = SimpleNamespace(
+        snapshot=SimpleNamespace(
+            workspace=str(workspace),
+            external_session_id=None,
+            labels={},
+            reasoning_effort=None,
+            model_override=None,
+            cost_control_mode_override=None,
+            harness_override=None,
+            own_cost_usd=None,
+            parent_session_id=None,
+            model_dump=dict,
+        ),
+        fork_source_external_id=None,
+    )
+
+    call_order: list[str] = []
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_oserr")
+
+    async def _record_patch(*args: object, **kwargs: object) -> httpx.Response:
+        call_order.append("patch")
+        return httpx.Response(200, request=req)
+
+    async def _stop_at_launch(*args: object, **kwargs: object) -> None:
+        call_order.append("launch")
+        raise RuntimeError("stop-at-launch")
+
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=_stop_at_launch)
+
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(side_effect=_record_patch)
+
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_oserr", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+            return_value=True,
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.prepare_slot_config_dir_async",
+            new=AsyncMock(
+                return_value=cswap.PreparedCswapProfile(
+                    slot=slot2, config_dir=profile_dir, is_default_profile=False
+                )
+            ),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+            new=AsyncMock(side_effect=OSError("disk full")),
+        ),
+        pytest.raises(RuntimeError, match="stop-at-launch"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_oserr",
+            registry,
+            MagicMock(),
+            server_client=server_client,
+            session_init=session_init,
+            cswap_override_slot=2,
+            cswap_force_new_external_session_id=True,
+        )
+
+    assert call_order == ["patch", "launch"]
+    assert server_client.patch.await_count == 1
+    patch_json = server_client.patch.await_args.kwargs["json"]
+    assert patch_json["labels"][cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "2"

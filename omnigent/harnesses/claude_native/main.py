@@ -2668,6 +2668,89 @@ def _redirect_claude_transcript_to_current_project(
     return target
 
 
+def _preserved_uuids_from_compact_metadata(
+    metadata: object,
+    parent_links: dict[str, str | None],
+) -> set[str]:
+    """Collect pre-boundary record uuids referenced by ``compactMetadata``."""
+    if not isinstance(metadata, dict):
+        return set()
+    preserved: set[str] = set()
+    messages = metadata.get("preservedMessages")
+    if isinstance(messages, list):
+        for entry in messages:
+            if isinstance(entry, str) and entry:
+                preserved.add(entry)
+            elif isinstance(entry, dict):
+                uuid = entry.get("uuid")
+                if isinstance(uuid, str) and uuid:
+                    preserved.add(uuid)
+    segment = metadata.get("preservedSegment")
+    if isinstance(segment, dict):
+        for key in ("headUuid", "tailUuid", "anchorUuid"):
+            value = segment.get(key)
+            if isinstance(value, str) and value:
+                preserved.add(value)
+        head = segment.get("headUuid")
+        tail = segment.get("tailUuid")
+        if isinstance(tail, str) and tail:
+            seen: set[str] = set()
+            current: str | None = tail
+            while current is not None and current not in seen:
+                seen.add(current)
+                preserved.add(current)
+                if isinstance(head, str) and current == head:
+                    break
+                current = parent_links.get(current)
+    elif isinstance(segment, list):
+        for entry in segment:
+            if isinstance(entry, str) and entry:
+                preserved.add(entry)
+            elif isinstance(entry, dict):
+                uuid = entry.get("uuid")
+                if isinstance(uuid, str) and uuid:
+                    preserved.add(uuid)
+    elif isinstance(segment, str) and segment:
+        preserved.add(segment)
+    return preserved
+
+
+def _scan_last_compact_boundary(source: Path) -> tuple[int | None, set[str]]:
+    """
+    Find the 1-based line number of the last ``compact_boundary`` record and
+    any pre-boundary uuids referenced by its ``compactMetadata``.
+    """
+    last_boundary_line: int | None = None
+    last_boundary_metadata: object = None
+    parent_links: dict[str, str | None] = {}
+    with source.open("r", encoding="utf-8") as src:
+        for line_number, line in enumerate(src, start=1):
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise click.ClickException(
+                    f"Cannot redirect malformed Claude transcript {source}: "
+                    f"line {line_number} is not valid JSON."
+                ) from exc
+            if not isinstance(payload, dict):
+                continue
+            uuid = payload.get("uuid")
+            if isinstance(uuid, str) and uuid:
+                parent = payload.get("parentUuid")
+                parent_links[uuid] = parent if isinstance(parent, str) and parent else None
+            if _is_claude_compact_boundary(payload):
+                last_boundary_line = line_number
+                last_boundary_metadata = payload.get("compactMetadata")
+    if last_boundary_line is None:
+        return None, set()
+    return last_boundary_line, _preserved_uuids_from_compact_metadata(
+        last_boundary_metadata,
+        parent_links,
+    )
+
+
 def _copy_transcript_with_cwd(
     *,
     source: Path,
@@ -2675,6 +2758,7 @@ def _copy_transcript_with_cwd(
     current: Path,
     new_session_id: str | None = None,
     side_chat_boundary: _SideChatCloneBoundary | None = None,
+    trim_to_last_compact_boundary: bool = False,
 ) -> None:
     """
     Copy *source* JSONL to *target* while rewriting top-level cwd.
@@ -2712,11 +2796,16 @@ def _copy_transcript_with_cwd(
                 "A cloned side-chat boundary requires the clone's session id."
             )
         boundary_scan = _SideChatCloneBoundaryScan(side_chat_boundary, new_session_id)
+    last_boundary_line: int | None = None
+    preserved_uuids: set[str] = set()
+    if trim_to_last_compact_boundary:
+        last_boundary_line, preserved_uuids = _scan_last_compact_boundary(source)
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):
             if not line.strip():
-                dst.write(line)
+                if last_boundary_line is None or line_number >= last_boundary_line:
+                    dst.write(line)
                 continue
             try:
                 payload = json.loads(line)
@@ -2725,6 +2814,13 @@ def _copy_transcript_with_cwd(
                     f"Cannot redirect malformed Claude transcript {source}: "
                     f"line {line_number} is not valid JSON."
                 ) from exc
+            if last_boundary_line is not None and line_number < last_boundary_line:
+                if not (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("uuid"), str)
+                    and payload["uuid"] in preserved_uuids
+                ):
+                    continue
             if isinstance(payload, dict):
                 if (
                     new_session_id is not None
@@ -3007,6 +3103,7 @@ def _clone_claude_transcript(
             current=clone_workspace,
             new_session_id=target_external_session_id,
             side_chat_boundary=side_chat_boundary,
+            trim_to_last_compact_boundary=True,
         )
         os.replace(tmp, target)
     except _SideChatCloneBoundaryDeclined as exc:

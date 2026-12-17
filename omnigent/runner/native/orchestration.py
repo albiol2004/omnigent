@@ -574,6 +574,7 @@ async def _execute_claude_cswap_rotation(
     :returns: Summary payload describing the completed rotation.
     """
     from omnigent.harnesses.claude_native.cswap import (
+        CswapError,
         format_rotation_note,
         prepare_slot_config_dir_async,
     )
@@ -581,6 +582,12 @@ async def _execute_claude_cswap_rotation(
     async with handle.rotation_lock:
         if _CLAUDE_CSWAP_SESSIONS.get(session_id) is not handle:
             return {"status": "superseded"}
+        if handle.pinned_slot is not None:
+            raise CswapError(
+                f"Cannot switch already-pinned session {session_id} from cswap slot "
+                f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}) to slot "
+                f"#{target_slot.number}: account changes are only allowed for new sessions."
+            )
         # Pre-flight the target slot profile BEFORE closing the live pane so a
         # cswap setup error leaves the user's current session intact.
         await prepare_slot_config_dir_async(target_slot, inventory)
@@ -677,16 +684,26 @@ async def _monitor_claude_cswap_rotation(
     session_id: str,
     handle: _ClaudeCswapSessionHandle,
 ) -> None:
-    """Watch pinned cswap account headroom and rotate cleanly at idle boundaries."""
+    """Watch pinned cswap account headroom; surface threshold status and execute manual rotations.
+
+    Automatic usage-threshold checks never rotate a live session (a session stays
+    pinned to its creation account for its entire lifetime). Instead, over-threshold
+    status is surfaced via the ``omnigent.claude_account_over_threshold`` label.
+    """
     from omnigent.harnesses.claude_native.cswap import (
+        CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY,
         cswap_rotation_config,
         load_cswap_inventory_async,
         select_launch_slot,
     )
 
+    over_threshold_reported: bool | None = None
+
     while True:
         cfg = cswap_rotation_config()
-        wait_s = _CLAUDE_CSWAP_IDLE_RETRY_S if handle.pending_slot is not None else cfg.poll_interval_s
+        wait_s = (
+            _CLAUDE_CSWAP_IDLE_RETRY_S if handle.pending_slot is not None else cfg.poll_interval_s
+        )
         try:
             await asyncio.wait_for(handle.wake_event.wait(), timeout=wait_s)
             handle.wake_event.clear()
@@ -711,6 +728,19 @@ async def _monitor_claude_cswap_rotation(
         current_live = inventory.slot_by_number(current_num) if current_num is not None else None
 
         if manual_slot is not None:
+            if current_num is not None:
+                _logger.error(
+                    "Refusing manual cswap slot switch to #%s for already-pinned session %s "
+                    "(pinned to slot #%s): account changes are only allowed for new sessions.",
+                    manual_slot,
+                    session_id,
+                    current_num,
+                    extra={"session_id": session_id},
+                )
+                handle.pending_slot = None
+                handle.pending_reason = None
+                handle.pending_force = False
+                continue
             target = select_launch_slot(
                 inventory,
                 explicit_slot=manual_slot if manual_slot > 0 else None,
@@ -723,21 +753,50 @@ async def _monitor_claude_cswap_rotation(
             )
             reason = handle.pending_reason or "manual request"
         else:
-            if current_live is None or not current_live.needs_rotation(
+            is_over_threshold = current_live is not None and current_live.needs_rotation(
                 threshold_5h_pct=cfg.threshold_5h_pct,
                 threshold_7d_pct=cfg.threshold_7d_pct,
-            ):
-                continue
-            target = select_launch_slot(
-                inventory,
-                preferred_slot=current_num,
-                exclude_slot=current_num,
-                threshold_5h_pct=cfg.threshold_5h_pct,
-                threshold_7d_pct=cfg.threshold_7d_pct,
-                hysteresis_pct=cfg.hysteresis_pct,
-                force_rotate=False,
             )
-            reason = "usage threshold"
+            if is_over_threshold != over_threshold_reported and (
+                is_over_threshold or over_threshold_reported is not None
+            ):
+                if is_over_threshold and current_live is not None:
+                    _logger.warning(
+                        "Pinned cswap slot #%s (%s) for session %s is over usage threshold; "
+                        "keeping session pinned (new sessions will select another slot).",
+                        current_live.number,
+                        current_live.email,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                if handle.server_client is not None:
+                    try:
+                        resp = await handle.server_client.patch(
+                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                            json={
+                                "labels": {
+                                    CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: (
+                                        "true" if is_over_threshold else "false"
+                                    )
+                                }
+                            },
+                            params={"include_usage": "false"},
+                            timeout=10.0,
+                        )
+                        resp.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        _logger.error(
+                            "Failed to update label %s for session %s: %s",
+                            CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY,
+                            session_id,
+                            exc,
+                            extra={"session_id": session_id},
+                        )
+                    else:
+                        over_threshold_reported = is_over_threshold
+                else:
+                    over_threshold_reported = is_over_threshold
+            continue
 
         if target is None or target.number == current_num:
             if manual_slot is not None:
@@ -812,7 +871,19 @@ async def request_claude_cswap_rotation(
         )
 
     cfg = cswap_rotation_config()
-    current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
+    if handle.pinned_slot is not None:
+        return (
+            409,
+            {
+                "error": "session_account_pinned",
+                "detail": (
+                    f"Session {session_id} is already pinned to cswap slot "
+                    f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}); "
+                    "account changes are only allowed for new sessions."
+                ),
+            },
+        )
+    current_num = None
     target = select_launch_slot(
         inventory,
         explicit_slot=target_slot,
@@ -894,6 +965,7 @@ async def request_claude_cswap_rotation(
     if isinstance(result, dict):
         return (200, result)
     return (200, {"status": "rotated", "slot": target.number, "email": target.email})
+
 
 # Tool-relay starts that follow a Claude terminal launch, kept referenced
 # until they finish.
@@ -10193,12 +10265,24 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: Persisted cswap account pin (slot number, email, org UUID) from session labels.
+    cswap_pinned_slot: int | None = None
+    cswap_pinned_email: str | None = None
+    cswap_pinned_org: str | None = None
+    #: True when the legacy metadata GET failed (non-200 or network error), so pin
+    #: state is unknown rather than confirmed unpinned.
+    metadata_unavailable: bool = dataclasses.field(default=False, compare=False)
+    metadata_error: str | None = dataclasses.field(default=None, compare=False)
 
 
 def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.harnesses.claude_native.cswap import (
+        parse_pinned_account_identity,
+        parse_slot_label,
+    )
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -10213,6 +10297,8 @@ def _claude_launch_metadata_from_envelope(
         harness_override=snapshot.harness_override,
         labels=snapshot.labels,
     )
+    cswap_pinned_slot = parse_slot_label(snapshot.labels)
+    cswap_pinned_email, cswap_pinned_org = parse_pinned_account_identity(snapshot.labels)
     return _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
@@ -10228,6 +10314,9 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        cswap_pinned_slot=cswap_pinned_slot,
+        cswap_pinned_email=cswap_pinned_email,
+        cswap_pinned_org=cswap_pinned_org,
     )
 
 
@@ -10236,6 +10325,10 @@ async def _load_legacy_claude_launch_metadata(
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
     """Fetch Claude launch metadata for servers predating the init envelope."""
+    from omnigent.harnesses.claude_native.cswap import (
+        parse_pinned_account_identity,
+        parse_slot_label,
+    )
     from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
@@ -10250,14 +10343,20 @@ async def _load_legacy_claude_launch_metadata(
             params=_SESSION_METADATA_PARAMS,
             timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
         )
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         _logger.debug(
             "Could not fetch session launch config for %s; terminal will use Claude's defaults",
             session_id,
         )
-        return _ClaudeSessionLaunchMetadata()
+        return _ClaudeSessionLaunchMetadata(
+            metadata_unavailable=True,
+            metadata_error=str(exc),
+        )
     if response.status_code != 200:
-        return _ClaudeSessionLaunchMetadata()
+        return _ClaudeSessionLaunchMetadata(
+            metadata_unavailable=True,
+            metadata_error=f"HTTP {response.status_code}",
+        )
 
     snapshot = response.json()
     effort = snapshot.get("reasoning_effort")
@@ -10269,11 +10368,14 @@ async def _load_legacy_claude_launch_metadata(
     fork_source = labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     cost_control_mode = snapshot.get("cost_control_mode_override")
     harness_override = snapshot.get("harness_override")
+    str_labels = {str(key): str(value) for key, value in labels.items()}
     routing_class = routing_class_from_snapshot(
         cost_control_mode=cost_control_mode if isinstance(cost_control_mode, str) else None,
         harness_override=harness_override if isinstance(harness_override, str) else None,
-        labels={str(key): str(value) for key, value in labels.items()},
+        labels=str_labels,
     )
+    cswap_pinned_slot = parse_slot_label(str_labels)
+    cswap_pinned_email, cswap_pinned_org = parse_pinned_account_identity(str_labels)
     metadata = _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
@@ -10299,6 +10401,9 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        cswap_pinned_slot=cswap_pinned_slot,
+        cswap_pinned_email=cswap_pinned_email,
+        cswap_pinned_org=cswap_pinned_org,
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -10646,73 +10751,120 @@ async def _auto_create_claude_terminal(
     # and synthesizes a clean verbatim transcript under a brand-new UUID whenever
     # the account changes so prior account thinking signatures never cross orgs.
     from omnigent.harnesses.claude_native.cswap import (
+        CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
+        CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+        CswapError,
         PreparedCswapProfile,
         build_account_labels,
         cswap_rotation_config,
         cswap_rotation_enabled,
         load_cswap_inventory_async,
+        parse_pinned_account_identity,
         parse_slot_label,
         prepare_slot_config_dir_async,
-        select_launch_slot,
+        resolve_cswap_binary,
+        resolve_pinned_launch_slot,
+        verify_config_dir_account_email,
     )
     from omnigent.inference_config import (
         binding_for_harness as _cswap_binding_for_harness,
+    )
+    from omnigent.inference_config import (
         load_runtime_inference_config as _cswap_load_inference_config,
     )
 
     cswap_profile: PreparedCswapProfile | None = None
+    cswap_actual_email: str | None = None
     cswap_account_changed = False
-    cswap_previous_slot: int | None = parse_slot_label(
-        session_init.snapshot.labels if session_init is not None else None
+    _init_labels = session_init.snapshot.labels if session_init is not None else None
+    cswap_previous_slot: int | None = (
+        launch_metadata.cswap_pinned_slot
+        if launch_metadata.cswap_pinned_slot is not None
+        else parse_slot_label(_init_labels)
     )
-    if cswap_previous_slot is None:
+    _init_email, _init_org = parse_pinned_account_identity(_init_labels)
+    cswap_previous_email: str | None = launch_metadata.cswap_pinned_email or _init_email
+    cswap_previous_org: str | None = launch_metadata.cswap_pinned_org or _init_org
+    if cswap_previous_slot is None or cswap_previous_email is None:
         existing_cswap_handle = _CLAUDE_CSWAP_SESSIONS.get(session_id)
         if existing_cswap_handle is not None and existing_cswap_handle.pinned_slot is not None:
-            cswap_previous_slot = existing_cswap_handle.pinned_slot.number
+            if cswap_previous_slot is None:
+                cswap_previous_slot = existing_cswap_handle.pinned_slot.number
+            if cswap_previous_email is None:
+                cswap_previous_email = existing_cswap_handle.pinned_slot.email
+            if cswap_previous_org is None:
+                cswap_previous_org = existing_cswap_handle.pinned_slot.organization_uuid
+    cswap_is_pinned = (
+        cswap_previous_slot is not None
+        or cswap_previous_email is not None
+        or cswap_previous_org is not None
+    )
+    # A failed metadata read hides whether this session is pinned. Wherever
+    # cswap is installed, a pin may exist even with rotation disabled, so the
+    # guard runs before any eligibility check rather than inside it.
+    if launch_metadata.metadata_unavailable and resolve_cswap_binary() is not None:
+        raise CswapError(
+            f"Could not load session metadata for {session_id} "
+            f"({launch_metadata.metadata_error or 'unknown error'}); "
+            "refusing to launch without knowing whether the session is pinned"
+        )
     if (
-        cswap_override_slot is not None or cswap_rotation_enabled()
+        cswap_override_slot is not None or cswap_is_pinned or cswap_rotation_enabled()
     ) and _cswap_binding_for_harness(_cswap_load_inference_config(), "claude-native") is None:
         _cswap_cfg = cswap_rotation_config()
         _cswap_inventory = await load_cswap_inventory_async()
-        if _cswap_inventory is not None:
-            _selected_slot = select_launch_slot(
+        if _cswap_inventory is None and not cswap_is_pinned and cswap_override_slot is None:
+            _logger.warning(
+                "cswap inventory unavailable for fresh claude-native session %s; "
+                "falling back to default launch",
+                session_id,
+                extra={"session_id": session_id},
+            )
+        else:
+            _selected_slot = resolve_pinned_launch_slot(
                 _cswap_inventory,
+                pinned_slot=cswap_previous_slot,
+                pinned_email=cswap_previous_email,
+                pinned_org=cswap_previous_org,
                 explicit_slot=cswap_override_slot,
-                preferred_slot=cswap_previous_slot,
                 threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
                 threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
                 hysteresis_pct=_cswap_cfg.hysteresis_pct,
                 force_rotate=cswap_force_new_external_session_id,
+                session_id=session_id,
             )
-            if _selected_slot is not None:
-                try:
-                    cswap_profile = await prepare_slot_config_dir_async(
-                        _selected_slot, _cswap_inventory
-                    )
-                    cswap_account_changed = cswap_force_new_external_session_id or (
-                        cswap_previous_slot is not None
-                        and cswap_previous_slot != _selected_slot.number
-                    )
-                    _logger.info(
-                        "Pinned claude-native session %s to cswap slot #%s (%s) "
-                        "config_dir=%s default=%s changed=%s",
-                        session_id,
-                        _selected_slot.number,
-                        _selected_slot.email,
-                        cswap_profile.config_dir,
-                        cswap_profile.is_default_profile,
-                        cswap_account_changed,
-                        extra={"session_id": session_id},
-                    )
-                except Exception:  # noqa: BLE001 — fall back to default Claude login on setup error
-                    _logger.warning(
-                        "Failed to prepare cswap profile for slot #%s on session %s; "
-                        "falling back to default Claude config dir",
-                        _selected_slot.number,
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
+            assert _cswap_inventory is not None
+            cswap_profile = await prepare_slot_config_dir_async(_selected_slot, _cswap_inventory)
+            expected_email = (
+                cswap_previous_email
+                if cswap_previous_email and not cswap_force_new_external_session_id
+                else cswap_profile.slot.email
+            )
+            expected_org = (
+                cswap_previous_org
+                if cswap_previous_org and not cswap_force_new_external_session_id
+                else cswap_profile.slot.organization_uuid
+            )
+            cswap_actual_email = verify_config_dir_account_email(
+                cswap_profile.config_dir,
+                expected_email,
+                expected_org=expected_org,
+                session_id=session_id,
+            )
+            cswap_account_changed = cswap_force_new_external_session_id or (
+                cswap_previous_slot is not None and cswap_previous_slot != _selected_slot.number
+            )
+            _logger.info(
+                "Pinned claude-native session %s to cswap slot #%s (%s) "
+                "config_dir=%s default=%s changed=%s",
+                session_id,
+                _selected_slot.number,
+                cswap_actual_email or _selected_slot.email,
+                cswap_profile.config_dir,
+                cswap_profile.is_default_profile,
+                cswap_account_changed,
+                extra={"session_id": session_id},
+            )
     cswap_config_dir: Path | None = cswap_profile.config_dir if cswap_profile is not None else None
 
     # Cold resume: when this session wraps a prior Claude session,
@@ -10748,7 +10900,8 @@ async def _auto_create_claude_terminal(
                 resume_session_id = str(uuid.uuid4())
             else:
                 assert session_external_id is not None
-                # If a background Claude job still holds this session, resume a copy under a fresh id.
+                # If a background Claude job still holds this session,
+                # resume a copy under a fresh id.
                 resume_session_id = _claude_resume_session_id(
                     session_external_id, session_id=session_id
                 )
@@ -10768,22 +10921,6 @@ async def _auto_create_claude_terminal(
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
                 resume_prefix_bytes = _measured_prefix_bytes(_transcript)
-            if cswap_account_changed and server_client is not None:
-                patch_body: dict[str, object] = {}
-                if resume_external_session_id is not None:
-                    patch_body["external_session_id"] = resume_external_session_id
-                if cswap_profile is not None:
-                    patch_body["labels"] = build_account_labels(
-                        cswap_profile.slot, rotated=True
-                    )
-                if patch_body:
-                    with contextlib.suppress(httpx.HTTPError):
-                        await server_client.patch(
-                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                            json=patch_body,
-                            params={"include_usage": "false"},
-                            timeout=10.0,
-                        )
         except Exception:  # best-effort; launch fresh on failure
             _logger.warning(
                 "Could not synthesize Claude resume transcript for %s; launching without --resume",
@@ -11528,6 +11665,50 @@ async def _auto_create_claude_terminal(
             selected_command=launch_command,
         )
 
+    # Persist pinned cswap account labels unconditionally BEFORE launching the
+    # terminal on every path that selected a slot, so a failed PATCH or
+    # transcript synthesis error never leaves a running session without a
+    # durable pin. Never overwrite an already persisted email or org pin.
+    if cswap_profile is not None and server_client is not None:
+        pin_labels = build_account_labels(
+            cswap_profile.slot,
+            rotated=cswap_account_changed,
+            actual_email=cswap_previous_email or cswap_actual_email,
+            actual_org=cswap_previous_org,
+        )
+        if cswap_previous_email is not None:
+            pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
+        if cswap_previous_org is not None:
+            pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
+        patch_body: dict[str, object] = {}
+        if cswap_account_changed and resume_external_session_id is not None:
+            patch_body["external_session_id"] = resume_external_session_id
+        if pin_labels:
+            patch_body["labels"] = pin_labels
+        if patch_body:
+            label_names = sorted(pin_labels.keys())
+            try:
+                resp = await server_client.patch(
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                    json=patch_body,
+                    params={"include_usage": "false"},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                release_offer()
+                _logger.error(
+                    "Failed to persist pinned Claude account labels %s for session %s: %s",
+                    label_names,
+                    session_id,
+                    exc,
+                    extra={"session_id": session_id},
+                )
+                raise CswapError(
+                    f"Failed to persist pinned Claude account labels {label_names} "
+                    f"for session {session_id}: {exc}"
+                ) from exc
+
     timings.mark("prepare_terminal")
     try:
         terminal_view = await resource_registry.launch_required_terminal(
@@ -11646,17 +11827,6 @@ async def _auto_create_claude_terminal(
     # mirrors the CLI client's ``prepared.cold_resumed`` handling in
     # ``claude_native.py``.
     from omnigent.harnesses.claude_native.forwarder import supervise_forwarder
-
-    # Mirror pinned cswap account labels onto the session when not already
-    # stamped during an account-change PATCH above.
-    if cswap_profile is not None and not cswap_account_changed and server_client is not None:
-        with contextlib.suppress(httpx.HTTPError):
-            await server_client.patch(
-                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                json={"labels": build_account_labels(cswap_profile.slot, rotated=False)},
-                params={"include_usage": "false"},
-                timeout=10.0,
-            )
 
     cswap_handle: _ClaudeCswapSessionHandle | None = None
     if cswap_profile is not None and server_client is not None:

@@ -6961,11 +6961,12 @@ async def _prescan_precompact_edges(
             heapq.heappushpop(finalized_non_deferred, heap_entry)
             dropped_non_deferred_count += 1
 
-    # Seed already-forwarded unconfirmed active/queued PreCompact tokens from
-    # prior polls (tokens with cursor > hook_state.event_cursor are still in
-    # result.records) so a split-poll StopFailure + PreCompact correlates
-    # chronologically without letting the newer PreCompact steal the summary.
-    seeded_tokens = [
+    # Collect already-minted unconfirmed active/queued PreCompact tokens from
+    # prior polls or prescans. Tokens already passed by hook_state.event_cursor
+    # are seeded directly into open_precompacts; unforwarded tokens still in
+    # result.records retain their existing seq when scanned so a subsequent
+    # StopFailure + newer PreCompact still correlates chronologically.
+    unconfirmed_tokens = [
         tok
         for tok in (
             *((pre_scan_state.pending,) if pre_scan_state.pending is not None else ()),
@@ -6975,9 +6976,15 @@ async def _prescan_precompact_edges(
         and not tok.summary_observed
         and tok.seq not in pre_scan_state.persisted_seqs
         and tok.precompact_cursor is not None
-        and (hook_state.event_cursor is None or tok.precompact_cursor <= hook_state.event_cursor)
         and tok.precompact_cursor not in active_confirmed_cursors
     ]
+    unconfirmed_token_seqs_by_cursor: dict[int, int] = {}
+    seeded_tokens: list[_PendingCompaction] = []
+    for tok in unconfirmed_tokens:
+        assert tok.precompact_cursor is not None
+        unconfirmed_token_seqs_by_cursor.setdefault(tok.precompact_cursor, tok.seq)
+        if hook_state.event_cursor is None or tok.precompact_cursor <= hook_state.event_cursor:
+            seeded_tokens.append(tok)
     seeded_tokens.sort(key=lambda tok: tok.precompact_cursor or 0)
     for tok in seeded_tokens:
         assert tok.precompact_cursor is not None
@@ -7020,6 +7027,7 @@ async def _prescan_precompact_edges(
                         claude_session_id=record.claude_session_id,
                         transcript_path=record_transcript,
                         recorded_at=record.recorded_at,
+                        existing_seq=unconfirmed_token_seqs_by_cursor.get(record.event_cursor),
                     ),
                 )
                 if evicted is not None:

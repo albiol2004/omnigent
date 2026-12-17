@@ -6993,6 +6993,242 @@ async def test_repeated_prescan_before_hook_advancement_preserves_deferred_bindi
     assert preassigned_after.superseded_pendings == ()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intermediate_prescan", [False, True])
+async def test_repeated_prescan_after_minted_precompact_preserves_deferred_and_boundaries(
+    tmp_path: Path,
+    intermediate_prescan: bool,
+) -> None:
+    """
+    Repeated prescans while ``hook_cursor == 0`` must preserve an already-minted
+    unconfirmed ``PreCompact(1)`` token's ``seq`` when ``StopFailure(2)`` and
+    ``PreCompact(3)`` arrive (both with and without an intermediate prescan after
+    ``StopFailure(2)``), binding ``(1, 2, seq=1)`` in ``deferred_precompacts``
+    without superseding cursor 1 so both boundaries persist in order ``(1, 2)``.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_repeated_minted_prescan"
+    )
+    assert hook_state.event_cursor == 0
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    persisted_summaries: list[str | None] = []
+    compaction_statuses: list[str] = []
+
+    async def record_persist(_client: Any, **kwargs: Any) -> None:
+        persisted_summaries.append(kwargs.get("summary_override"))
+
+    async def record_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    persist = AsyncMock(side_effect=record_persist)
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(
+            forwarder,
+            "_post_external_compaction_status",
+            AsyncMock(side_effect=record_status),
+        ),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        # First prescan mints PreCompact(1) as unconfirmed pending with seq=1.
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_minted_prescan"
+        )
+        after_first_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert after_first_prescan.pending is not None
+        assert after_first_prescan.pending.seq == 1
+        assert after_first_prescan.pending.precompact_cursor == 1
+        assert after_first_prescan.last_precompact_cursor == 1
+
+        # Append StopFailure(2), optionally running an intermediate prescan first.
+        record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "StopFailure",
+                "session_id": "claude-1",
+                "error": "invalid_request",
+            },
+        )
+        if intermediate_prescan:
+            await forwarder._prescan_precompact_edges(
+                bridge_dir, hook_state, session_id="conv_repeated_minted_prescan"
+            )
+            after_intermediate = forwarder._read_compaction_state(bridge_dir)
+            assert after_intermediate.pending is not None
+            assert after_intermediate.pending.seq == 1
+            assert after_intermediate.pending.precompact_cursor == 1
+            assert after_intermediate.superseded_pendings == ()
+
+        # Append PreCompact(3) and run prescan again with hook_cursor still at 0.
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_minted_prescan"
+        )
+        after_second_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert [
+            (entry.event_cursor, entry.stop_failure_cursor, entry.seq)
+            for entry in after_second_prescan.deferred_precompacts
+        ] == [(1, 2, 1)]
+        assert after_second_prescan.superseded_pendings == ()
+        assert after_second_prescan.pending is not None
+        assert after_second_prescan.pending.precompact_cursor == 3
+        assert after_second_prescan.pending.seq == 2
+        assert after_second_prescan.queued_precompacts == ()
+
+        # Summary A -> forward hooks -> Summary B.
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_repeated_minted_prescan",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("summary A"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_repeated_minted_prescan",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 3
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_repeated_minted_prescan",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("summary B"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+
+    assert persist.await_count == 2
+    assert persisted_summaries == ["summary A", "summary B"]
+    assert compaction_statuses == ["in_progress", "in_progress"]
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (1, 2)
+    assert final.pending is None
+    assert final.queued_precompacts == ()
+    assert final.superseded_pendings == ()
+    assert final.deferred_precompacts == ()
+    assert final.consumed_stop_failure_cursors == ()
+
+
+@pytest.mark.asyncio
+async def test_repeated_prescan_after_minted_precompact_aborts_cleanly_without_summary_a(
+    tmp_path: Path,
+) -> None:
+    """
+    When ``PreCompact(1)`` was already minted by a prior prescan (``hook_cursor == 0``)
+    and genuinely aborts (``[StopFailure(2), PreCompact(3)]`` with no Summary A),
+    forwarding hooks dismisses cursor 1 cleanly and preserves cursor 3 for Summary B.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+    hook_state = await forwarder._ensure_hook_state(
+        bridge_dir, start_at_end=False, session_id="conv_repeated_minted_abort"
+    )
+    assert hook_state.event_cursor == 0
+    tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
+    dedupe = forwarder._ForwardDedupeState()
+    persisted_summaries: list[str | None] = []
+    compaction_statuses: list[str] = []
+
+    async def record_persist(_client: Any, **kwargs: Any) -> None:
+        persisted_summaries.append(kwargs.get("summary_override"))
+
+    async def record_status(_client: Any, *, session_id: str, status: str) -> None:
+        compaction_statuses.append(status)
+
+    persist = AsyncMock(side_effect=record_persist)
+    with (
+        patch.object(forwarder, "_persist_native_compaction_item", persist),
+        patch.object(
+            forwarder,
+            "_post_external_compaction_status",
+            AsyncMock(side_effect=record_status),
+        ),
+        patch.object(forwarder, "post_external_session_status", AsyncMock()),
+    ):
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_minted_abort"
+        )
+        record_hook_event(
+            bridge_dir,
+            {
+                "hook_event_name": "StopFailure",
+                "session_id": "claude-1",
+                "error": "invalid_request",
+            },
+        )
+        record_hook_event(bridge_dir, {"hook_event_name": "PreCompact", "session_id": "claude-1"})
+        await forwarder._prescan_precompact_edges(
+            bridge_dir, hook_state, session_id="conv_repeated_minted_abort"
+        )
+        after_second_prescan = forwarder._read_compaction_state(bridge_dir)
+        assert [
+            (entry.event_cursor, entry.stop_failure_cursor, entry.seq)
+            for entry in after_second_prescan.deferred_precompacts
+        ] == [(1, 2, 1)]
+        assert after_second_prescan.superseded_pendings == ()
+
+        hook_state = await forwarder._forward_available_status_events(
+            client=AsyncMock(),
+            session_id="conv_repeated_minted_abort",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=tracker,
+            compaction_retry_tracker=tracker,
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        assert hook_state.event_cursor == 3
+        after_hooks = forwarder._read_compaction_state(bridge_dir)
+        assert after_hooks.pending is not None
+        assert after_hooks.pending.precompact_cursor == 3
+        assert after_hooks.pending.seq == 2
+        assert after_hooks.deferred_precompacts == ()
+        assert after_hooks.consumed_stop_failure_cursors == ()
+
+        assert (
+            await forwarder._handle_compact_summary_item(
+                AsyncMock(),
+                session_id="conv_repeated_minted_abort",
+                bridge_dir=bridge_dir,
+                item=_compact_summary_item("summary B"),
+                retry_tracker=tracker,
+                compaction_retry_tracker=tracker,
+            )
+            is True
+        )
+
+    assert persist.await_count == 1
+    assert persisted_summaries == ["summary B"]
+    assert compaction_statuses == ["in_progress", "failed", "in_progress"]
+    final = forwarder._read_compaction_state(bridge_dir)
+    assert final.persisted_seqs == (2,)
+    assert final.pending is None
+    assert final.queued_precompacts == ()
+    assert final.superseded_pendings == ()
+    assert final.deferred_precompacts == ()
+    assert final.consumed_stop_failure_cursors == ()
+
+
 class _CountingRecordSequence(Sequence[ClaudeHookRecord]):
     """Sequence proxy that counts element accesses to detect quadratic hook scans."""
 

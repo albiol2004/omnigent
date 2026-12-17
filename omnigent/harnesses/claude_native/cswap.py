@@ -790,8 +790,9 @@ def prepare_slot_config_dir(
         if is_active_slot and "stored login is the live login right now" in detail.lower():
             raise CswapError(
                 f"slot {slot.number} ({slot.email}) has no isolated profile; "
-                f"run `claude-swap session setup {slot.number}` once while it is active "
-                f"(or switch cswap to another slot first so slot {slot.number} is not live)."
+                f"switch claude-swap to another slot, then back "
+                f"(`claude-swap switch <other-slot>` then `claude-swap switch {slot.number}`) "
+                f"so slot {slot.number} is no longer the live login."
             )
         raise CswapError(
             f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
@@ -940,17 +941,35 @@ def verify_config_dir_account_email(
     :raises CswapError: When the profile's email or organization mismatches.
     """
     actual_email, actual_org = read_config_dir_account_identity(config_dir)
-    if actual_email and actual_email.lower() != expected_email.strip().lower():
-        raise CswapError(
-            f"Claude account email mismatch at startup for session {session_id or '?'}: "
-            f"expected {expected_email}, but {config_dir}/.claude.json has {actual_email}"
-        )
+    norm_expected_email = expected_email.strip()
+    if norm_expected_email:
+        if not actual_email:
+            raise CswapError(
+                f"Claude account email could not be confirmed at startup for session "
+                f"{session_id or '?'}: expected {norm_expected_email}, but "
+                f"{config_dir}/.claude.json is missing, malformed, or has no "
+                f"oauthAccount.emailAddress"
+            )
+        if actual_email.lower() != norm_expected_email.lower():
+            raise CswapError(
+                f"Claude account email mismatch at startup for session {session_id or '?'}: "
+                f"expected {expected_email}, but {config_dir}/.claude.json has {actual_email}"
+            )
     norm_expected_org = (expected_org or "").strip()
-    if norm_expected_org and actual_org and actual_org != norm_expected_org:
-        raise CswapError(
-            f"Claude account organization mismatch at startup for session {session_id or '?'}: "
-            f"expected {norm_expected_org}, but {config_dir}/.claude.json has {actual_org}"
-        )
+    if norm_expected_org:
+        if not actual_org:
+            raise CswapError(
+                f"Claude account organization could not be confirmed at startup for session "
+                f"{session_id or '?'}: expected {norm_expected_org}, but "
+                f"{config_dir}/.claude.json is missing, malformed, or has no "
+                f"oauthAccount.organizationUuid"
+            )
+        if actual_org != norm_expected_org:
+            raise CswapError(
+                f"Claude account organization mismatch at startup for session "
+                f"{session_id or '?'}: expected {norm_expected_org}, "
+                f"but {config_dir}/.claude.json has {actual_org}"
+            )
     return actual_email
 
 

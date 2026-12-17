@@ -762,7 +762,6 @@ async def _monitor_claude_cswap_rotation(
             if is_over_threshold != over_threshold_reported and (
                 is_over_threshold or over_threshold_reported is not None
             ):
-                over_threshold_reported = is_over_threshold
                 if is_over_threshold and current_live is not None:
                     _logger.warning(
                         "Pinned cswap slot #%s (%s) for session %s is over usage threshold; "
@@ -795,6 +794,10 @@ async def _monitor_claude_cswap_rotation(
                             exc,
                             extra={"session_id": session_id},
                         )
+                    else:
+                        over_threshold_reported = is_over_threshold
+                else:
+                    over_threshold_reported = is_over_threshold
             continue
 
         if target is None or target.number == current_num:
@@ -10263,12 +10266,20 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: Persisted cswap account pin (slot number, email, org UUID) from session labels.
+    cswap_pinned_slot: int | None = None
+    cswap_pinned_email: str | None = None
+    cswap_pinned_org: str | None = None
 
 
 def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.harnesses.claude_native.cswap import (
+        parse_pinned_account_identity,
+        parse_slot_label,
+    )
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -10283,6 +10294,8 @@ def _claude_launch_metadata_from_envelope(
         harness_override=snapshot.harness_override,
         labels=snapshot.labels,
     )
+    cswap_pinned_slot = parse_slot_label(snapshot.labels)
+    cswap_pinned_email, cswap_pinned_org = parse_pinned_account_identity(snapshot.labels)
     return _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
@@ -10298,6 +10311,9 @@ def _claude_launch_metadata_from_envelope(
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        cswap_pinned_slot=cswap_pinned_slot,
+        cswap_pinned_email=cswap_pinned_email,
+        cswap_pinned_org=cswap_pinned_org,
     )
 
 
@@ -10306,6 +10322,10 @@ async def _load_legacy_claude_launch_metadata(
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
     """Fetch Claude launch metadata for servers predating the init envelope."""
+    from omnigent.harnesses.claude_native.cswap import (
+        parse_pinned_account_identity,
+        parse_slot_label,
+    )
     from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
@@ -10339,11 +10359,14 @@ async def _load_legacy_claude_launch_metadata(
     fork_source = labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY)
     cost_control_mode = snapshot.get("cost_control_mode_override")
     harness_override = snapshot.get("harness_override")
+    str_labels = {str(key): str(value) for key, value in labels.items()}
     routing_class = routing_class_from_snapshot(
         cost_control_mode=cost_control_mode if isinstance(cost_control_mode, str) else None,
         harness_override=harness_override if isinstance(harness_override, str) else None,
-        labels={str(key): str(value) for key, value in labels.items()},
+        labels=str_labels,
     )
+    cswap_pinned_slot = parse_slot_label(str_labels)
+    cswap_pinned_email, cswap_pinned_org = parse_pinned_account_identity(str_labels)
     metadata = _ClaudeSessionLaunchMetadata(
         routing_enabled=routing_class.routing_enabled,
         auto_harness=routing_class.auto_harness,
@@ -10369,6 +10392,9 @@ async def _load_legacy_claude_launch_metadata(
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        cswap_pinned_slot=cswap_pinned_slot,
+        cswap_pinned_email=cswap_pinned_email,
+        cswap_pinned_org=cswap_pinned_org,
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -10741,8 +10767,14 @@ async def _auto_create_claude_terminal(
     cswap_actual_email: str | None = None
     cswap_account_changed = False
     _init_labels = session_init.snapshot.labels if session_init is not None else None
-    cswap_previous_slot: int | None = parse_slot_label(_init_labels)
-    cswap_previous_email, cswap_previous_org = parse_pinned_account_identity(_init_labels)
+    cswap_previous_slot: int | None = (
+        launch_metadata.cswap_pinned_slot
+        if launch_metadata.cswap_pinned_slot is not None
+        else parse_slot_label(_init_labels)
+    )
+    _init_email, _init_org = parse_pinned_account_identity(_init_labels)
+    cswap_previous_email: str | None = launch_metadata.cswap_pinned_email or _init_email
+    cswap_previous_org: str | None = launch_metadata.cswap_pinned_org or _init_org
     if cswap_previous_slot is None or cswap_previous_email is None:
         existing_cswap_handle = _CLAUDE_CSWAP_SESSIONS.get(session_id)
         if existing_cswap_handle is not None and existing_cswap_handle.pinned_slot is not None:
@@ -11654,6 +11686,44 @@ async def _auto_create_claude_terminal(
             selected_command=launch_command,
         )
 
+    # Persist pinned cswap account labels BEFORE launching the terminal so a
+    # failed PATCH never leaves a running session without a durable pin. Never
+    # overwrite an already persisted email or organization pin.
+    if cswap_profile is not None and not cswap_account_changed and server_client is not None:
+        pin_labels = build_account_labels(
+            cswap_profile.slot,
+            rotated=False,
+            actual_email=cswap_previous_email or cswap_actual_email,
+            actual_org=cswap_previous_org,
+        )
+        if cswap_previous_email is not None:
+            pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
+        if cswap_previous_org is not None:
+            pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
+        if pin_labels:
+            label_names = sorted(pin_labels.keys())
+            try:
+                resp = await server_client.patch(
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                    json={"labels": pin_labels},
+                    params={"include_usage": "false"},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                release_offer()
+                _logger.error(
+                    "Failed to persist pinned Claude account labels %s for session %s: %s",
+                    label_names,
+                    session_id,
+                    exc,
+                    extra={"session_id": session_id},
+                )
+                raise CswapError(
+                    f"Failed to persist pinned Claude account labels {label_names} "
+                    f"for session {session_id}: {exc}"
+                ) from exc
+
     timings.mark("prepare_terminal")
     try:
         terminal_view = await resource_registry.launch_required_terminal(
@@ -11772,43 +11842,6 @@ async def _auto_create_claude_terminal(
     # mirrors the CLI client's ``prepared.cold_resumed`` handling in
     # ``claude_native.py``.
     from omnigent.harnesses.claude_native.forwarder import supervise_forwarder
-
-    # Mirror pinned cswap account labels onto the session when not already
-    # stamped during an account-change PATCH above. Never overwrite an already
-    # persisted email or organization pin.
-    if cswap_profile is not None and not cswap_account_changed and server_client is not None:
-        pin_labels = build_account_labels(
-            cswap_profile.slot,
-            rotated=False,
-            actual_email=cswap_previous_email or cswap_actual_email,
-            actual_org=cswap_previous_org,
-        )
-        if cswap_previous_email is not None:
-            pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
-        if cswap_previous_org is not None:
-            pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
-        if pin_labels:
-            label_names = sorted(pin_labels.keys())
-            try:
-                resp = await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"labels": pin_labels},
-                    params={"include_usage": "false"},
-                    timeout=10.0,
-                )
-                resp.raise_for_status()
-            except httpx.HTTPError as exc:
-                _logger.error(
-                    "Failed to persist pinned Claude account labels %s for session %s: %s",
-                    label_names,
-                    session_id,
-                    exc,
-                    extra={"session_id": session_id},
-                )
-                raise CswapError(
-                    f"Failed to persist pinned Claude account labels {label_names} "
-                    f"for session {session_id}: {exc}"
-                ) from exc
 
     cswap_handle: _ClaudeCswapSessionHandle | None = None
     if cswap_profile is not None and server_client is not None:

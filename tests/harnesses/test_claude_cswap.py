@@ -130,23 +130,47 @@ def test_select_launch_slot_affinity_rotation_and_hysteresis() -> None:
     assert forced is not None and forced.number == 2
 
 
-def test_prepare_slot_config_dir_uses_default_for_active_and_setup_session_for_others(
+def test_prepare_slot_config_dir_uses_isolated_session_dir_even_for_active_slot(
     tmp_path: Path,
 ) -> None:
+    """Catches live-session account drift when the active slot reuses the shared default dir."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     default_dir = tmp_path / "default-claude"
     default_dir.mkdir()
 
-    # Active slot 1 returns default config dir without running a subprocess.
     slot1 = inv.slot_by_number(1)
-    assert slot1 is not None
-    with patch("subprocess.run") as run_mock:
-        profile1 = cswap.prepare_slot_config_dir(slot1, inv, default_config_dir=default_dir)
-    assert profile1.is_default_profile is True
-    assert profile1.config_dir == default_dir
-    run_mock.assert_not_called()
+    assert slot1 is not None and inv.active_account_number == 1
+    session_dir = tmp_path / "sessions" / "1-alice-org-a-com"
+    session_dir.mkdir(parents=True)
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
-    # Non-active slot 2 invokes cswap's setup_session and parses sentinel output.
+    stdout = (
+        cswap._SETUP_RESULT_PREFIX
+        + json.dumps({"session_dir": str(session_dir), "account_num": "1", "email": slot1.email})
+        + "\n"
+    )
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=""),
+    ) as run_mock:
+        profile1 = cswap.prepare_slot_config_dir(
+            slot1, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
+        )
+    assert profile1.is_default_profile is False
+    assert profile1.config_dir == session_dir
+    assert profile1.config_dir != default_dir
+    run_mock.assert_called_once()
+
+
+def test_prepare_slot_config_dir_uses_setup_session_for_non_active_slot(
+    tmp_path: Path,
+) -> None:
+    """Catches broken setup_session sentinel parsing for non-active cswap slots."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    default_dir = tmp_path / "default-claude"
+    default_dir.mkdir()
+
     slot2 = inv.slot_by_number(2)
     assert slot2 is not None
     session_dir = tmp_path / "sessions" / "2-bob-org-b-com"
@@ -170,6 +194,67 @@ def test_prepare_slot_config_dir_uses_default_for_active_and_setup_session_for_o
     assert profile2.is_default_profile is False
     assert profile2.config_dir == session_dir
     run_mock.assert_called_once()
+
+
+def test_resolve_pinned_launch_slot_keeps_pinned_slot_even_when_active_differs_or_over_threshold() -> (
+    None
+):
+    """Catches resume/fork silently switching accounts when active slot differs or slot is hot."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    # Slot 1 is over 90% 5h threshold, yet a session pinned to slot 1 must stay on slot 1.
+    resolved_hot = cswap.resolve_pinned_launch_slot(inv, pinned_slot=1, session_id="conv_hot")
+    assert resolved_hot.number == 1
+
+    # Slot 2 is not the global active slot (slot 1 is active), yet pinned slot 2 stays on slot 2.
+    resolved_non_active = cswap.resolve_pinned_launch_slot(
+        inv, pinned_slot=2, session_id="conv_non_active"
+    )
+    assert resolved_non_active.number == 2
+
+
+def test_resolve_pinned_launch_slot_raises_when_pinned_slot_logged_out_or_missing() -> None:
+    """Catches silent account switch when a session's pinned slot is logged out or removed."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+
+    with pytest.raises(cswap.CswapError, match="logged out or unavailable"):
+        cswap.resolve_pinned_launch_slot(inv, pinned_slot=3, session_id="conv_logged_out")
+
+    with pytest.raises(cswap.CswapError, match="does not exist"):
+        cswap.resolve_pinned_launch_slot(inv, pinned_slot=99, session_id="conv_missing")
+
+
+def test_resolve_pinned_launch_slot_raises_when_inventory_unavailable() -> None:
+    """Catches silent fallback to shared default config dir when cswap inventory is unavailable."""
+    with pytest.raises(cswap.CswapError, match="inventory is unavailable"):
+        cswap.resolve_pinned_launch_slot(None, pinned_slot=2, session_id="conv_no_inv")
+
+
+def test_verify_config_dir_account_email_warns_on_mismatch_and_labels_use_actual_email(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Catches stale omnigent.claude_account_email label diverging from .claude.json at startup."""
+    config_dir = tmp_path / "slot-3"
+    config_dir.mkdir()
+    (config_dir / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"emailAddress": "actual@example.com"}}),
+        encoding="utf-8",
+    )
+    slot = cswap.CswapAccountSlot(
+        number=3,
+        email="expected@example.com",
+        organization_uuid="org-3",
+    )
+
+    with caplog.at_level("WARNING", logger=cswap.__name__):
+        actual = cswap.verify_config_dir_account_email(
+            config_dir, slot.email, session_id="conv_drift"
+        )
+
+    assert actual == "actual@example.com"
+    assert any("mismatch at startup" in record.message for record in caplog.records)
+    labels = cswap.build_account_labels(slot, actual_email=actual)
+    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "actual@example.com"
 
 
 @pytest.mark.asyncio

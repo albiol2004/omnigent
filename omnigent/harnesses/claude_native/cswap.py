@@ -5,10 +5,10 @@ out-of-band ``cswap auto`` credential mutation with per-session isolated
 ``CLAUDE_CONFIG_DIR`` profiles:
 
 - Each ``claude-native`` launch picks the best healthy ``cswap`` slot and pins
-  the tmux pane to that slot's isolated config directory (the default profile
-  for ``cswap``'s active slot so refresh tokens are never duplicated, and
-  ``cswap``'s ``SessionManager.setup_session(..., share_history=False)`` profile
-  for every other slot so ``projects/`` transcripts stay isolated per account).
+  the tmux pane to that slot's own isolated config directory via ``cswap``'s
+  ``SessionManager.setup_session(..., share_history=False)`` — never the shared
+  default config directory — so global ``cswap`` switches never change a live
+  session's account and ``projects/`` transcripts stay isolated per account.
 - When the pinned slot nears its usage limit (or on explicit manual rotation),
   the runner waits for an idle turn boundary (no active turn, no background
   subagents), mints a fresh ``external_session_id`` UUID, synthesizes a clean
@@ -220,14 +220,14 @@ class PreparedCswapProfile:
 
     :param slot: Account slot bound to this config directory.
     :param config_dir: Resolved directory to pass as ``CLAUDE_CONFIG_DIR``.
-    :param is_default_profile: ``True`` when using the default Claude config
-        directory for cswap's currently active login (avoiding refresh-token
-        duplication).
+    :param is_default_profile: Legacy flag; always ``False`` because every slot
+        uses its own isolated session directory rather than the shared default
+        config directory.
     """
 
     slot: CswapAccountSlot
     config_dir: Path
-    is_default_profile: bool
+    is_default_profile: bool = False
 
 
 class CswapError(RuntimeError):
@@ -559,6 +559,96 @@ def select_launch_slot(
     return best
 
 
+def resolve_pinned_launch_slot(
+    inventory: CswapInventory | None,
+    *,
+    pinned_slot: int | None,
+    explicit_slot: int | None = None,
+    threshold_5h_pct: float = 90.0,
+    threshold_7d_pct: float = 95.0,
+    hysteresis_pct: float = 10.0,
+    force_rotate: bool = False,
+    session_id: str | None = None,
+) -> CswapAccountSlot:
+    """Resolve the cswap slot for a launch without silently switching a pinned session.
+
+    - When *explicit_slot* is requested (manual rotation), requires that exact
+      slot to exist and be usable.
+    - When *pinned_slot* is set and *force_rotate* is ``False`` (resume/restart
+      or fork of an existing pinned session), requires that exact pinned slot
+      even if the global active slot differs or the slot is over threshold;
+      raises :class:`CswapError` if it is missing or logged out/unavailable.
+    - Otherwise picks the best usable slot via :func:`select_launch_slot`.
+
+    :param inventory: Current cswap inventory, or ``None`` if unavailable.
+    :param pinned_slot: Slot number already pinned to this session, if any.
+    :param explicit_slot: Explicit target slot for manual rotation.
+    :param threshold_5h_pct: 5-hour utilization threshold for new/rotated launches.
+    :param threshold_7d_pct: 7-day utilization threshold for new/rotated launches.
+    :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
+    :param force_rotate: When ``True``, allows rotating away from *pinned_slot*.
+    :param session_id: Optional Omnigent session ID for error context.
+    :returns: Resolved :class:`CswapAccountSlot`.
+    :raises CswapError: If inventory is unavailable or the required slot cannot be used.
+    """
+    sid = session_id or "?"
+    if inventory is None:
+        if explicit_slot is not None:
+            raise CswapError(
+                f"Cannot switch session {sid} to cswap slot #{explicit_slot}: "
+                "cswap inventory is unavailable."
+            )
+        if pinned_slot is not None:
+            raise CswapError(
+                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
+                "cannot be verified because cswap inventory is unavailable."
+            )
+        raise CswapError(
+            f"Cannot pin Claude session {sid}: cswap inventory is unavailable."
+        )
+
+    if explicit_slot is not None:
+        target = inventory.slot_by_number(explicit_slot)
+        if target is None:
+            raise CswapError(
+                f"Cannot switch session {sid}: cswap slot #{explicit_slot} does not exist."
+            )
+        if not target.is_usable():
+            raise CswapError(
+                f"Cannot switch session {sid}: cswap slot #{explicit_slot} ({target.email}) "
+                f"is unavailable (status={target.usage_status or 'unusable'})."
+            )
+        return target
+
+    if pinned_slot is not None and not force_rotate:
+        target = inventory.slot_by_number(pinned_slot)
+        if target is None:
+            raise CswapError(
+                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
+                "does not exist in cswap inventory."
+            )
+        if not target.is_usable():
+            raise CswapError(
+                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} ({target.email}) "
+                f"is logged out or unavailable (status={target.usage_status or 'unusable'})."
+            )
+        return target
+
+    selected = select_launch_slot(
+        inventory,
+        preferred_slot=pinned_slot,
+        threshold_5h_pct=threshold_5h_pct,
+        threshold_7d_pct=threshold_7d_pct,
+        hysteresis_pct=hysteresis_pct,
+        force_rotate=force_rotate,
+    )
+    if selected is None:
+        raise CswapError(
+            f"Cannot launch Claude session {sid}: no usable cswap account slot is available."
+        )
+    return selected
+
+
 def _cswap_python_executable(cswap_binary: str) -> str:
     """Resolve the Python interpreter hosting the ``claude_swap`` package.
 
@@ -597,30 +687,21 @@ def prepare_slot_config_dir(
 ) -> PreparedCswapProfile:
     """Prepare an isolated ``CLAUDE_CONFIG_DIR`` for *slot*.
 
-    - When *slot* is ``cswap``'s active default login, returns the default
-      Claude config directory directly (honoring ``cswap``'s single-copy
-      refresh-token invariant so two copies of the active token cannot drift).
-    - For every other slot, invokes ``cswap``'s own
-      ``SessionManager.setup_session(slot, share=True, share_history=False)``
-      so cswap's locking, token refresh gate, shared config symlinks, and
-      per-account ``projects/`` isolation are all honored identically.
+    Always invokes ``cswap``'s ``SessionManager.setup_session(slot, share=True,
+    share_history=False)`` — even when *slot* is currently ``cswap``'s active
+    default login — so a live session is never pointed at the shared default
+    config directory that global ``cswap`` switches mutate in place.
 
     :param slot: Target account slot.
     :param inventory: Inventory from which *slot* was selected.
-    :param default_config_dir: Optional override for the default Claude config
-        directory (tests).
+    :param default_config_dir: Unused legacy parameter kept for signature
+        compatibility.
     :param cswap_bin: Optional explicit path to ``cswap`` (tests).
     :param timeout_s: Subprocess timeout in seconds.
-    :returns: :class:`PreparedCswapProfile` pointing at the slot's config dir.
+    :returns: :class:`PreparedCswapProfile` pointing at the slot's isolated dir.
     :raises CswapError: If ``cswap`` is missing or profile setup fails.
     """
-    if inventory.active_account_number == slot.number:
-        return PreparedCswapProfile(
-            slot=slot,
-            config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
-            is_default_profile=True,
-        )
-
+    _ = (inventory, default_config_dir)
     binary = resolve_cswap_binary(cswap_bin)
     if binary is None:
         raise CswapError("cswap executable was not found on PATH")
@@ -713,20 +794,79 @@ def parse_slot_label(labels: Mapping[str, str] | None) -> int | None:
     return slot if slot > 0 else None
 
 
+def read_config_dir_account_email(config_dir: Path) -> str | None:
+    """Read the OAuth account email configured inside *config_dir* (``.claude.json``).
+
+    :param config_dir: Claude Code ``CLAUDE_CONFIG_DIR`` path.
+    :returns: Non-empty ``oauthAccount.emailAddress`` string, or ``None`` if
+        absent or unreadable.
+    """
+    claude_json = config_dir / ".claude.json"
+    try:
+        raw = claude_json.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    oauth = data.get("oauthAccount")
+    if not isinstance(oauth, dict):
+        return None
+    email = oauth.get("emailAddress")
+    if isinstance(email, str) and email.strip():
+        return email.strip()
+    return None
+
+
+def verify_config_dir_account_email(
+    config_dir: Path,
+    expected_email: str,
+    *,
+    session_id: str | None = None,
+) -> str | None:
+    """Verify that *config_dir*'s ``.claude.json`` matches *expected_email*.
+
+    Logs a warning when the actual ``oauthAccount.emailAddress`` differs from
+    *expected_email* so label drift is caught immediately at startup.
+
+    :param config_dir: Prepared ``CLAUDE_CONFIG_DIR`` for the Claude process.
+    :param expected_email: Account email expected from the cswap slot metadata.
+    :param session_id: Optional Omnigent session ID for log context.
+    :returns: Actual email read from *config_dir*, or ``None`` if not present.
+    """
+    actual_email = read_config_dir_account_email(config_dir)
+    if actual_email and actual_email.lower() != expected_email.strip().lower():
+        _logger.warning(
+            "Claude account email mismatch at startup for session %s: "
+            "expected %s from cswap slot, but %s/.claude.json has %s",
+            session_id or "?",
+            expected_email,
+            config_dir,
+            actual_email,
+            extra={"session_id": session_id} if session_id else None,
+        )
+    return actual_email
+
+
 def build_account_labels(
     slot: CswapAccountSlot,
     *,
     rotated: bool = False,
+    actual_email: str | None = None,
 ) -> dict[str, str]:
     """Build session labels identifying the pinned Claude account.
 
     :param slot: Pinned cswap slot.
     :param rotated: When ``True``, stamps ``omnigent.claude_account_rotated_at``.
+    :param actual_email: Actual OAuth email read from the prepared config dir;
+        takes precedence over ``slot.email`` so ``omnigent.claude_account_email``
+        always reflects the account the process runs with.
     :returns: Dict of label keys and string values safe to PATCH onto a session.
     """
+    effective_email = (actual_email or "").strip() or slot.email
     labels: dict[str, str] = {
         CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str(slot.number),
-        CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: slot.email,
+        CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: effective_email,
     }
     if slot.organization_uuid:
         labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = slot.organization_uuid

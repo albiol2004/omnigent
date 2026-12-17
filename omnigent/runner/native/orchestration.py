@@ -10653,7 +10653,8 @@ async def _auto_create_claude_terminal(
         load_cswap_inventory_async,
         parse_slot_label,
         prepare_slot_config_dir_async,
-        select_launch_slot,
+        resolve_pinned_launch_slot,
+        verify_config_dir_account_email,
     )
     from omnigent.inference_config import (
         binding_for_harness as _cswap_binding_for_harness,
@@ -10661,6 +10662,7 @@ async def _auto_create_claude_terminal(
     )
 
     cswap_profile: PreparedCswapProfile | None = None
+    cswap_actual_email: str | None = None
     cswap_account_changed = False
     cswap_previous_slot: int | None = parse_slot_label(
         session_init.snapshot.labels if session_init is not None else None
@@ -10670,49 +10672,43 @@ async def _auto_create_claude_terminal(
         if existing_cswap_handle is not None and existing_cswap_handle.pinned_slot is not None:
             cswap_previous_slot = existing_cswap_handle.pinned_slot.number
     if (
-        cswap_override_slot is not None or cswap_rotation_enabled()
+        cswap_override_slot is not None
+        or cswap_previous_slot is not None
+        or cswap_rotation_enabled()
     ) and _cswap_binding_for_harness(_cswap_load_inference_config(), "claude-native") is None:
         _cswap_cfg = cswap_rotation_config()
         _cswap_inventory = await load_cswap_inventory_async()
-        if _cswap_inventory is not None:
-            _selected_slot = select_launch_slot(
-                _cswap_inventory,
-                explicit_slot=cswap_override_slot,
-                preferred_slot=cswap_previous_slot,
-                threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
-                threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
-                hysteresis_pct=_cswap_cfg.hysteresis_pct,
-                force_rotate=cswap_force_new_external_session_id,
-            )
-            if _selected_slot is not None:
-                try:
-                    cswap_profile = await prepare_slot_config_dir_async(
-                        _selected_slot, _cswap_inventory
-                    )
-                    cswap_account_changed = cswap_force_new_external_session_id or (
-                        cswap_previous_slot is not None
-                        and cswap_previous_slot != _selected_slot.number
-                    )
-                    _logger.info(
-                        "Pinned claude-native session %s to cswap slot #%s (%s) "
-                        "config_dir=%s default=%s changed=%s",
-                        session_id,
-                        _selected_slot.number,
-                        _selected_slot.email,
-                        cswap_profile.config_dir,
-                        cswap_profile.is_default_profile,
-                        cswap_account_changed,
-                        extra={"session_id": session_id},
-                    )
-                except Exception:  # noqa: BLE001 — fall back to default Claude login on setup error
-                    _logger.warning(
-                        "Failed to prepare cswap profile for slot #%s on session %s; "
-                        "falling back to default Claude config dir",
-                        _selected_slot.number,
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
+        _selected_slot = resolve_pinned_launch_slot(
+            _cswap_inventory,
+            pinned_slot=cswap_previous_slot,
+            explicit_slot=cswap_override_slot,
+            threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
+            threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
+            hysteresis_pct=_cswap_cfg.hysteresis_pct,
+            force_rotate=cswap_force_new_external_session_id,
+            session_id=session_id,
+        )
+        assert _cswap_inventory is not None
+        cswap_profile = await prepare_slot_config_dir_async(_selected_slot, _cswap_inventory)
+        cswap_actual_email = verify_config_dir_account_email(
+            cswap_profile.config_dir,
+            cswap_profile.slot.email,
+            session_id=session_id,
+        )
+        cswap_account_changed = cswap_force_new_external_session_id or (
+            cswap_previous_slot is not None and cswap_previous_slot != _selected_slot.number
+        )
+        _logger.info(
+            "Pinned claude-native session %s to cswap slot #%s (%s) "
+            "config_dir=%s default=%s changed=%s",
+            session_id,
+            _selected_slot.number,
+            cswap_actual_email or _selected_slot.email,
+            cswap_profile.config_dir,
+            cswap_profile.is_default_profile,
+            cswap_account_changed,
+            extra={"session_id": session_id},
+        )
     cswap_config_dir: Path | None = cswap_profile.config_dir if cswap_profile is not None else None
 
     # Cold resume: when this session wraps a prior Claude session,
@@ -10774,7 +10770,9 @@ async def _auto_create_claude_terminal(
                     patch_body["external_session_id"] = resume_external_session_id
                 if cswap_profile is not None:
                     patch_body["labels"] = build_account_labels(
-                        cswap_profile.slot, rotated=True
+                        cswap_profile.slot,
+                        rotated=True,
+                        actual_email=cswap_actual_email,
                     )
                 if patch_body:
                     with contextlib.suppress(httpx.HTTPError):
@@ -11653,7 +11651,13 @@ async def _auto_create_claude_terminal(
         with contextlib.suppress(httpx.HTTPError):
             await server_client.patch(
                 f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                json={"labels": build_account_labels(cswap_profile.slot, rotated=False)},
+                json={
+                    "labels": build_account_labels(
+                        cswap_profile.slot,
+                        rotated=False,
+                        actual_email=cswap_actual_email,
+                    )
+                },
                 params={"include_usage": "false"},
                 timeout=10.0,
             )

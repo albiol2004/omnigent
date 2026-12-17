@@ -112,6 +112,8 @@ from omnigent.harnesses.claude_native.bridge import (
     validate_claude_hook_interpreter_compatibility,
 )
 from omnigent.harnesses.claude_native.forwarder import (
+    is_compaction_summary_for_boundary,
+    parse_compact_metadata_preserved,
     reset_transcript_forward_state,
     supervise_forwarder,
 )
@@ -2668,6 +2670,140 @@ def _redirect_claude_transcript_to_current_project(
     return target
 
 
+def _plan_compact_boundary_trim(
+    source: Path,
+    *,
+    drop_cost_state: bool,
+) -> tuple[int, set[str], set[str]] | None:
+    """
+    Plan a safe trim to the last ``compact_boundary`` record.
+
+    Returns ``(boundary_line, preserved_uuids, clear_parent_uuids)`` when a
+    safe cut can be established, or ``None`` to fall back to a full copy (no
+    boundary, terminal boundary with no post-boundary records, missing or
+    malformed ``compactMetadata``, missing compaction summary for the boundary,
+    invalid ``anchorUuid``, or referential integrity violation).
+    """
+    last_boundary_line: int | None = None
+    last_boundary_record: dict[str, object] | None = None
+    post_boundary_records = 0
+    records_by_uuid: dict[str, dict[str, object]] = {}
+    records_with_lines: list[tuple[int, dict[str, object]]] = []
+    with source.open("r", encoding="utf-8") as src:
+        for line_number, line in enumerate(src, start=1):
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise click.ClickException(
+                    f"Cannot redirect malformed Claude transcript {source}: "
+                    f"line {line_number} is not valid JSON."
+                ) from exc
+            if not isinstance(payload, dict):
+                continue
+            records_with_lines.append((line_number, payload))
+            uuid = payload.get("uuid")
+            if isinstance(uuid, str) and uuid:
+                records_by_uuid[uuid] = payload
+            if _is_claude_compact_boundary(payload):
+                last_boundary_line = line_number
+                last_boundary_record = payload
+                post_boundary_records = 0
+            elif last_boundary_line is not None:
+                if not (drop_cost_state and payload.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE):
+                    post_boundary_records += 1
+
+    if last_boundary_line is None or last_boundary_record is None or post_boundary_records == 0:
+        return None
+
+    metadata = last_boundary_record.get("compactMetadata")
+    if not isinstance(metadata, dict):
+        return None
+    try:
+        parsed = parse_compact_metadata_preserved(metadata, records_by_uuid)
+    except ValueError:
+        return None
+
+    preserved_uuids: set[str] = set()
+    if parsed is not None:
+        anchor_uuid, retained_ids = parsed
+        if not is_compaction_summary_for_boundary(
+            records_by_uuid, records_by_uuid.get(anchor_uuid), last_boundary_record
+        ):
+            return None
+        preserved_uuids.add(anchor_uuid)
+        preserved_uuids.update(retained_ids)
+        if any(uid not in records_by_uuid for uid in preserved_uuids):
+            return None
+    else:
+        has_summary = any(
+            line_number > last_boundary_line
+            and is_compaction_summary_for_boundary(records_by_uuid, record, last_boundary_record)
+            for line_number, record in records_with_lines
+        )
+        if not has_summary:
+            return None
+
+    kept_records: list[tuple[int, dict[str, object]]] = []
+    kept_uuids: set[str] = set()
+    for line_number, record in records_with_lines:
+        if drop_cost_state and record.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE:
+            continue
+        uuid = record.get("uuid")
+        if line_number >= last_boundary_line or (
+            isinstance(uuid, str) and uuid in preserved_uuids
+        ):
+            kept_records.append((line_number, record))
+            if isinstance(uuid, str) and uuid:
+                kept_uuids.add(uuid)
+
+    # Pull in any pre-boundary sidechain referenced by kept records.
+    worklist = [record for _, record in kept_records]
+    while worklist:
+        record = worklist.pop()
+        for ref_field in ("parentUuid", "logicalParentUuid"):
+            ref = record.get(ref_field)
+            if not isinstance(ref, str) or not ref or ref in kept_uuids:
+                continue
+            target = records_by_uuid.get(ref)
+            if target is not None and target.get("isSidechain") is True:
+                kept_uuids.add(ref)
+                preserved_uuids.add(ref)
+                kept_records.append((0, target))
+                worklist.append(target)
+
+    # Verify referential integrity: every kept record's parentUuid and
+    # logicalParentUuid must resolve to a kept record or be null. For
+    # pre-boundary preserved records whose parentUuid points into dropped
+    # pre-boundary history, clear parentUuid to null (matching cold
+    # reconstruction's root record).
+    clear_parent_uuids: set[str] = set()
+    for line_number, record in kept_records:
+        uuid = record.get("uuid")
+        is_preserved_pre_boundary = (
+            line_number < last_boundary_line and isinstance(uuid, str) and uuid in preserved_uuids
+        )
+        for ref_field in ("parentUuid", "logicalParentUuid"):
+            ref = record.get(ref_field)
+            if ref is None:
+                continue
+            if isinstance(ref, str) and ref in kept_uuids:
+                continue
+            if (
+                is_preserved_pre_boundary
+                and ref_field == "parentUuid"
+                and isinstance(ref, str)
+                and ref in records_by_uuid
+            ):
+                assert isinstance(uuid, str)
+                clear_parent_uuids.add(uuid)
+                continue
+            return None
+
+    return last_boundary_line, preserved_uuids, clear_parent_uuids
+
+
 def _copy_transcript_with_cwd(
     *,
     source: Path,
@@ -2675,6 +2811,7 @@ def _copy_transcript_with_cwd(
     current: Path,
     new_session_id: str | None = None,
     side_chat_boundary: _SideChatCloneBoundary | None = None,
+    trim_to_last_compact_boundary: bool = False,
 ) -> None:
     """
     Copy *source* JSONL to *target* while rewriting top-level cwd.
@@ -2712,11 +2849,22 @@ def _copy_transcript_with_cwd(
                 "A cloned side-chat boundary requires the clone's session id."
             )
         boundary_scan = _SideChatCloneBoundaryScan(side_chat_boundary, new_session_id)
+    last_boundary_line: int | None = None
+    preserved_uuids: set[str] = set()
+    clear_parent_uuids: set[str] = set()
+    if trim_to_last_compact_boundary:
+        trim_plan = _plan_compact_boundary_trim(
+            source,
+            drop_cost_state=new_session_id is not None,
+        )
+        if trim_plan is not None:
+            last_boundary_line, preserved_uuids, clear_parent_uuids = trim_plan
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):
             if not line.strip():
-                dst.write(line)
+                if last_boundary_line is None or line_number >= last_boundary_line:
+                    dst.write(line)
                 continue
             try:
                 payload = json.loads(line)
@@ -2725,12 +2873,21 @@ def _copy_transcript_with_cwd(
                     f"Cannot redirect malformed Claude transcript {source}: "
                     f"line {line_number} is not valid JSON."
                 ) from exc
+            if last_boundary_line is not None and line_number < last_boundary_line:
+                if not (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("uuid"), str)
+                    and payload["uuid"] in preserved_uuids
+                ):
+                    continue
             if isinstance(payload, dict):
                 if (
                     new_session_id is not None
                     and payload.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE
                 ):
                     continue
+                if isinstance(payload.get("uuid"), str) and payload["uuid"] in clear_parent_uuids:
+                    payload["parentUuid"] = None
                 if isinstance(payload.get("cwd"), str):
                     payload["cwd"] = current_text
                 if new_session_id is not None:
@@ -3007,6 +3164,7 @@ def _clone_claude_transcript(
             current=clone_workspace,
             new_session_id=target_external_session_id,
             side_chat_boundary=side_chat_boundary,
+            trim_to_last_compact_boundary=True,
         )
         os.replace(tmp, target)
     except _SideChatCloneBoundaryDeclined as exc:

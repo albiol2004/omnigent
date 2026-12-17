@@ -249,8 +249,10 @@ class TestHarnessWiring:
             append_system_prompt="Agent startup prompt.",
             defer_inherited_mcp_discovery=True,
         )
-        idx = args.index("--append-system-prompt")
-        merged = args[idx + 1]
+        idx = args.index("--append-system-prompt-file")
+        prompt_path = Path(args[idx + 1])
+        assert prompt_path == bridge_dir / claude_bridge.CLAUDE_STARTUP_PROMPT_FILE
+        merged = prompt_path.read_text(encoding="utf-8")
         assert "Agent startup prompt." in merged
         assert "Suite project rules for Claude." in merged
         assert "Caller extra prompt." in merged

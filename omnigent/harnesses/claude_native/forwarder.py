@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import heapq
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mappi
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Generic, NotRequired, TypedDict, TypeVar
 
 import httpx
 
@@ -124,6 +125,7 @@ _TRUNCATABLE_SUBAGENT_FIELDS = frozenset(
 _MAX_PERSISTED_COMPACTION_SEQS = 16
 _MAX_DEFERRED_PRECOMPACTS = 16
 _MAX_QUEUED_PRECOMPACTS = 16
+_MAX_OPEN_PRECOMPACTS = _MAX_QUEUED_PRECOMPACTS + _MAX_DEFERRED_PRECOMPACTS
 _MAX_COMPLETION_ACK_SEQS = 16
 _MAX_CONSUMED_STOP_FAILURE_CURSORS = 64
 _MAX_RECONCILED_COMPLETION_KEYS = 64
@@ -680,6 +682,7 @@ class _DeferredPreCompact:
     transcript_path: str | None = None
     seen_at: float | None = None
     stop_failure_cursor: int | None = None
+    seq: int | None = None
 
 
 @dataclass(frozen=True, init=False)
@@ -6511,6 +6514,191 @@ def _precompact_stop_failure_cursor(
     return None
 
 
+_OpenPayloadT = TypeVar("_OpenPayloadT")
+
+
+@dataclass(frozen=True)
+class _PrescanOpenPreCompact:
+    """Open ``PreCompact`` candidate tracked during ``_prescan_precompact_edges``."""
+
+    event_cursor: int
+    claude_session_id: str | None
+    transcript_path: str | None
+    recorded_at: float | None
+    existing_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class _IndexedOpenEntry(Generic[_OpenPayloadT]):
+    """Internal entry stored in :class:`_OpenPreCompactIndex`."""
+
+    entry_id: int
+    claude_session_id: str | None
+    transcript_path: str | None
+    candidate: _PendingCompaction
+    payload: _OpenPayloadT
+
+
+class _OpenPreCompactIndex(Generic[_OpenPayloadT]):
+    """
+    Bounded, O(1)-amortized indexed store of open ``PreCompact`` entries.
+
+    Maintains chronological insertion order (for oldest-first eviction and
+    minimum-cursor queries) alongside exact-key and single-dimension indices
+    so concrete ``(claude_session_id, transcript_path)`` lookups probe at most
+    four buckets and wildcard queries pop only matching buckets.
+    """
+
+    def __init__(self, *, max_entries: int = _MAX_OPEN_PRECOMPACTS) -> None:
+        self._max_entries = max_entries
+        self._next_id = 0
+        self._entries: dict[int, _IndexedOpenEntry[_OpenPayloadT]] = {}
+        self._by_exact: dict[tuple[str | None, str | None], list[int]] = {}
+        self._keys_by_sid: dict[str | None, set[tuple[str | None, str | None]]] = {}
+        self._keys_by_tpath: dict[str | None, set[tuple[str | None, str | None]]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def min_entry(self) -> _OpenPayloadT | None:
+        if not self._entries:
+            return None
+        return next(iter(self._entries.values())).payload
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._by_exact.clear()
+        self._keys_by_sid.clear()
+        self._keys_by_tpath.clear()
+
+    def add(
+        self,
+        *,
+        claude_session_id: str | None,
+        transcript_path: str | None,
+        payload: _OpenPayloadT,
+    ) -> _OpenPayloadT | None:
+        evicted: _OpenPayloadT | None = None
+        if len(self._entries) >= self._max_entries:
+            oldest_id = next(iter(self._entries))
+            evicted = self._remove_entry(oldest_id)
+        entry_id = self._next_id
+        self._next_id += 1
+        key = (claude_session_id, transcript_path)
+        self._entries[entry_id] = _IndexedOpenEntry(
+            entry_id=entry_id,
+            claude_session_id=claude_session_id,
+            transcript_path=transcript_path,
+            candidate=_PendingCompaction(
+                seq=0,
+                claude_session_id=claude_session_id,
+                transcript_path=transcript_path,
+            ),
+            payload=payload,
+        )
+        bucket = self._by_exact.get(key)
+        if bucket is None:
+            self._by_exact[key] = [entry_id]
+            self._keys_by_sid.setdefault(claude_session_id, set()).add(key)
+            self._keys_by_tpath.setdefault(transcript_path, set()).add(key)
+        else:
+            bucket.append(entry_id)
+        return evicted
+
+    def _remove_entry(self, entry_id: int) -> _OpenPayloadT:
+        item = self._entries.pop(entry_id)
+        key = (item.claude_session_id, item.transcript_path)
+        bucket = self._by_exact[key]
+        bucket.remove(entry_id)
+        if not bucket:
+            del self._by_exact[key]
+            sid_keys = self._keys_by_sid[item.claude_session_id]
+            sid_keys.discard(key)
+            if not sid_keys:
+                del self._keys_by_sid[item.claude_session_id]
+            tpath_keys = self._keys_by_tpath[item.transcript_path]
+            tpath_keys.discard(key)
+            if not tpath_keys:
+                del self._keys_by_tpath[item.transcript_path]
+        return item.payload
+
+    def _pop_key(
+        self, key: tuple[str | None, str | None]
+    ) -> list[_IndexedOpenEntry[_OpenPayloadT]]:
+        entry_ids = self._by_exact.pop(key, None)
+        if not entry_ids:
+            return []
+        sid, tpath = key
+        sid_keys = self._keys_by_sid.get(sid)
+        if sid_keys is not None:
+            sid_keys.discard(key)
+            if not sid_keys:
+                del self._keys_by_sid[sid]
+        tpath_keys = self._keys_by_tpath.get(tpath)
+        if tpath_keys is not None:
+            tpath_keys.discard(key)
+            if not tpath_keys:
+                del self._keys_by_tpath[tpath]
+        return [self._entries.pop(eid) for eid in entry_ids]
+
+    def pop_matching(
+        self,
+        *,
+        claude_session_id: str | None,
+        transcript_path: str | None,
+    ) -> list[_OpenPayloadT]:
+        if not self._entries:
+            return []
+        if claude_session_id is not None and transcript_path is not None:
+            candidate_keys = [
+                key
+                for key in (
+                    (claude_session_id, transcript_path),
+                    (claude_session_id, None),
+                    (None, transcript_path),
+                    (None, None),
+                )
+                if key in self._by_exact
+            ]
+        elif claude_session_id is not None:
+            candidate_keys = [
+                *self._keys_by_sid.get(claude_session_id, ()),
+                *self._keys_by_sid.get(None, ()),
+            ]
+        elif transcript_path is not None:
+            candidate_keys = [
+                *self._keys_by_tpath.get(transcript_path, ()),
+                *self._keys_by_tpath.get(None, ()),
+            ]
+        else:
+            candidate_keys = list(self._by_exact.keys())
+
+        matched_entries: list[_IndexedOpenEntry[_OpenPayloadT]] = []
+        for key in candidate_keys:
+            matched_entries.extend(self._pop_key(key))
+        if len(matched_entries) > 1:
+            matched_entries.sort(key=lambda entry: entry.entry_id)
+        return [
+            entry.payload
+            for entry in matched_entries
+            if _compaction_identifiers_match(
+                entry.candidate,
+                claude_session_id=claude_session_id,
+                transcript_path=transcript_path,
+            )
+        ]
+
+    def drain_all(self) -> list[_OpenPayloadT]:
+        if not self._entries:
+            return []
+        items = [entry.payload for entry in self._entries.values()]
+        self.clear()
+        return items
+
+
 def _precompact_stop_failure_cursors(
     records: Sequence[ClaudeHookRecord],
     *,
@@ -6518,7 +6706,7 @@ def _precompact_stop_failure_cursors(
 ) -> dict[int, int]:
     """Map each aborted ``PreCompact`` index in ``records`` to its ``StopFailure`` cursor."""
     matches: dict[int, int] = {}
-    open_precompacts: list[tuple[int, _PendingCompaction]] = []
+    open_precompacts: _OpenPreCompactIndex[int] = _OpenPreCompactIndex()
     for index, record in enumerate(records):
         if _compaction_status_for_record(record) == "completed":
             open_precompacts.clear()
@@ -6531,40 +6719,24 @@ def _precompact_stop_failure_cursors(
                 str(record.transcript_path) if record.transcript_path is not None else None
             )
             if not is_subagent and open_precompacts:
-                open_precompacts = [
-                    (open_idx, open_cand)
-                    for open_idx, open_cand in open_precompacts
-                    if not _compaction_identifiers_match(
-                        open_cand,
-                        claude_session_id=record.claude_session_id,
-                        transcript_path=record_transcript,
-                    )
-                ]
-            open_precompacts.append(
-                (
-                    index,
-                    _PendingCompaction(
-                        seq=0,
-                        claude_session_id=record.claude_session_id,
-                        transcript_path=record_transcript,
-                    ),
+                open_precompacts.pop_matching(
+                    claude_session_id=record.claude_session_id,
+                    transcript_path=record_transcript,
                 )
+            open_precompacts.add(
+                claude_session_id=record.claude_session_id,
+                transcript_path=record_transcript,
+                payload=index,
             )
         elif record.event_name == "StopFailure" and not is_subagent and open_precompacts:
             record_transcript = (
                 str(record.transcript_path) if record.transcript_path is not None else None
             )
-            remaining_open: list[tuple[int, _PendingCompaction]] = []
-            for open_idx, open_cand in open_precompacts:
-                if _compaction_identifiers_match(
-                    open_cand,
-                    claude_session_id=record.claude_session_id,
-                    transcript_path=record_transcript,
-                ):
-                    matches[open_idx] = record.event_cursor
-                else:
-                    remaining_open.append((open_idx, open_cand))
-            open_precompacts = remaining_open
+            for open_idx in open_precompacts.pop_matching(
+                claude_session_id=record.claude_session_id,
+                transcript_path=record_transcript,
+            ):
+                matches[open_idx] = record.event_cursor
     return matches
 
 
@@ -6683,10 +6855,16 @@ async def _prescan_precompact_edges(
         entry.event_cursor for entry in pre_scan_state.deferred_precompacts
     }
     active_confirmed_cursors = _active_confirmed_precompact_cursors(pre_scan_state)
+    consumed_stop_failure_cursors = set(pre_scan_state.consumed_stop_failure_cursors)
+    existing_deferred_stop_failure_cursors = {
+        entry.stop_failure_cursor
+        for entry in pre_scan_state.deferred_precompacts
+        if entry.stop_failure_cursor is not None
+    }
 
     # Single-pass O(N) scan up to the first unforwarded ``SessionStart(source=compact)``,
-    # bounding both deferred and non-deferred candidate buffers while retaining earliest
-    # deferred entries and latest non-deferred tail.
+    # bounding open, finalized, deferred, and non-deferred candidate buffers while
+    # retaining earliest deferred entries and latest non-deferred tail.
     deferred_candidates: list[_DeferredPreCompact] = []
     for entry in pre_scan_state.deferred_precompacts:
         if entry.event_cursor in active_confirmed_cursors:
@@ -6702,24 +6880,75 @@ async def _prescan_precompact_edges(
         maxlen=_MAX_QUEUED_PRECOMPACTS + 1
     )
     dropped_non_deferred_count = 0
-    open_precompacts: list[tuple[ClaudeHookRecord, _PendingCompaction, str | None]] = []
-    finalized_non_deferred: list[tuple[ClaudeHookRecord, str | None]] = []
+    open_precompacts: _OpenPreCompactIndex[_PrescanOpenPreCompact] = _OpenPreCompactIndex()
+    finalized_non_deferred: list[tuple[int, int, _PrescanOpenPreCompact]] = []
+    finalized_tiebreak = 0
+    seeded_deferred_candidates: list[_DeferredPreCompact] = []
+    max_scanned_precompact_cursor = 0
 
-    def _push_non_deferred(rec: ClaudeHookRecord, tpath: str | None) -> None:
+    def _push_non_deferred(item: _PrescanOpenPreCompact) -> None:
         nonlocal dropped_non_deferred_count
-        if rec.event_cursor <= pre_scan_last_precompact_cursor:
+        if item.event_cursor <= pre_scan_last_precompact_cursor:
             return
         if (
             non_deferred_tail.maxlen is not None
             and len(non_deferred_tail) >= non_deferred_tail.maxlen
         ):
             dropped_non_deferred_count += 1
-        non_deferred_tail.append((rec.event_cursor, rec.claude_session_id, tpath, rec.recorded_at))
+        non_deferred_tail.append(
+            (item.event_cursor, item.claude_session_id, item.transcript_path, item.recorded_at)
+        )
+
+    def _push_finalized(item: _PrescanOpenPreCompact) -> None:
+        nonlocal dropped_non_deferred_count, finalized_tiebreak
+        if item.event_cursor <= pre_scan_last_precompact_cursor:
+            return
+        finalized_tiebreak += 1
+        heap_entry = (item.event_cursor, finalized_tiebreak, item)
+        if len(finalized_non_deferred) < _MAX_QUEUED_PRECOMPACTS + 1:
+            heapq.heappush(finalized_non_deferred, heap_entry)
+        else:
+            heapq.heappushpop(finalized_non_deferred, heap_entry)
+            dropped_non_deferred_count += 1
+
+    # Seed already-forwarded unconfirmed active/queued PreCompact tokens from
+    # prior polls (tokens with cursor > hook_state.event_cursor are still in
+    # result.records) so a split-poll StopFailure + PreCompact correlates
+    # chronologically without letting the newer PreCompact steal the summary.
+    seeded_tokens = [
+        tok
+        for tok in (
+            *((pre_scan_state.pending,) if pre_scan_state.pending is not None else ()),
+            *pre_scan_state.queued_precompacts,
+        )
+        if not _is_standalone_pending(tok)
+        and not tok.summary_observed
+        and tok.seq not in pre_scan_state.persisted_seqs
+        and tok.precompact_cursor is not None
+        and (hook_state.event_cursor is None or tok.precompact_cursor <= hook_state.event_cursor)
+        and tok.precompact_cursor not in active_confirmed_cursors
+    ]
+    seeded_tokens.sort(key=lambda tok: tok.precompact_cursor or 0)
+    for tok in seeded_tokens:
+        assert tok.precompact_cursor is not None
+        open_precompacts.add(
+            claude_session_id=tok.claude_session_id,
+            transcript_path=tok.transcript_path,
+            payload=_PrescanOpenPreCompact(
+                event_cursor=tok.precompact_cursor,
+                claude_session_id=tok.claude_session_id,
+                transcript_path=tok.transcript_path,
+                recorded_at=tok.seen_at,
+                existing_seq=tok.seq,
+            ),
+        )
 
     for record in result.records:
         if _compaction_status_for_record(record) == "completed":
             break
         if record.event_name == "PreCompact":
+            if record.event_cursor > max_scanned_precompact_cursor:
+                max_scanned_precompact_cursor = record.event_cursor
             record_transcript = (
                 str(record.transcript_path) if record.transcript_path is not None else None
             )
@@ -6727,31 +6956,28 @@ async def _prescan_precompact_edges(
                 record, parent_claude_session_ids=parent_claude_session_ids
             )
             if not is_subagent and open_precompacts:
-                still_open: list[tuple[ClaudeHookRecord, _PendingCompaction, str | None]] = []
-                for open_rec, open_cand, open_tpath in open_precompacts:
-                    if _compaction_identifiers_match(
-                        open_cand,
-                        claude_session_id=record.claude_session_id,
-                        transcript_path=record_transcript,
-                    ):
-                        finalized_non_deferred.append((open_rec, open_tpath))
-                    else:
-                        still_open.append((open_rec, open_cand, open_tpath))
-                open_precompacts = still_open
-            open_precompacts.append(
-                (
-                    record,
-                    _PendingCompaction(
-                        seq=0,
-                        claude_session_id=record.claude_session_id,
-                        transcript_path=record_transcript,
-                    ),
-                    record_transcript,
-                )
+                for finalized in open_precompacts.pop_matching(
+                    claude_session_id=record.claude_session_id,
+                    transcript_path=record_transcript,
+                ):
+                    _push_finalized(finalized)
+            evicted = open_precompacts.add(
+                claude_session_id=record.claude_session_id,
+                transcript_path=record_transcript,
+                payload=_PrescanOpenPreCompact(
+                    event_cursor=record.event_cursor,
+                    claude_session_id=record.claude_session_id,
+                    transcript_path=record_transcript,
+                    recorded_at=record.recorded_at,
+                ),
             )
+            if evicted is not None:
+                _push_finalized(evicted)
         elif (
             record.event_name == "StopFailure"
             and open_precompacts
+            and record.event_cursor not in consumed_stop_failure_cursors
+            and record.event_cursor not in existing_deferred_stop_failure_cursors
             and not _is_subagent_hook_record(
                 record, parent_claude_session_ids=parent_claude_session_ids
             )
@@ -6759,54 +6985,69 @@ async def _prescan_precompact_edges(
             record_transcript = (
                 str(record.transcript_path) if record.transcript_path is not None else None
             )
-            still_open = []
-            for open_rec, open_cand, open_tpath in open_precompacts:
-                if _compaction_identifiers_match(
-                    open_cand,
-                    claude_session_id=record.claude_session_id,
-                    transcript_path=record_transcript,
-                ):
-                    if open_rec.event_cursor not in active_confirmed_cursors and (
-                        open_rec.event_cursor > pre_scan_last_precompact_cursor
-                        or open_rec.event_cursor in existing_deferred_cursors
-                    ):
-                        _insert_bounded_deferred(
-                            deferred_candidates,
-                            _DeferredPreCompact(
-                                event_cursor=open_rec.event_cursor,
-                                claude_session_id=open_rec.claude_session_id,
-                                transcript_path=open_tpath,
-                                seen_at=open_rec.recorded_at,
-                                stop_failure_cursor=record.event_cursor,
-                            ),
-                        )
-                else:
-                    still_open.append((open_rec, open_cand, open_tpath))
-            open_precompacts = still_open
-        if finalized_non_deferred:
-            if len(finalized_non_deferred) > 1:
-                finalized_non_deferred.sort(key=lambda item: item[0].event_cursor)
-            min_open_cursor = open_precompacts[0][0].event_cursor if open_precompacts else None
-            drain_idx = 0
-            while drain_idx < len(finalized_non_deferred) and (
-                min_open_cursor is None
-                or finalized_non_deferred[drain_idx][0].event_cursor < min_open_cursor
+            for matched in open_precompacts.pop_matching(
+                claude_session_id=record.claude_session_id,
+                transcript_path=record_transcript,
             ):
-                rec, tpath = finalized_non_deferred[drain_idx]
-                _push_non_deferred(rec, tpath)
-                drain_idx += 1
-            if drain_idx:
-                del finalized_non_deferred[:drain_idx]
+                if matched.event_cursor in active_confirmed_cursors:
+                    continue
+                if matched.existing_seq is not None:
+                    if (
+                        pre_scan_last_precompact_cursor > 0
+                        and matched.event_cursor
+                        < pre_scan_last_precompact_cursor
+                        < record.event_cursor
+                    ):
+                        continue
+                    seeded_deferred_candidates.append(
+                        _DeferredPreCompact(
+                            event_cursor=matched.event_cursor,
+                            claude_session_id=matched.claude_session_id,
+                            transcript_path=matched.transcript_path,
+                            seen_at=matched.recorded_at,
+                            stop_failure_cursor=record.event_cursor,
+                            seq=matched.existing_seq,
+                        )
+                    )
+                elif (
+                    matched.event_cursor > pre_scan_last_precompact_cursor
+                    or matched.event_cursor in existing_deferred_cursors
+                ):
+                    _insert_bounded_deferred(
+                        deferred_candidates,
+                        _DeferredPreCompact(
+                            event_cursor=matched.event_cursor,
+                            claude_session_id=matched.claude_session_id,
+                            transcript_path=matched.transcript_path,
+                            seen_at=matched.recorded_at,
+                            stop_failure_cursor=record.event_cursor,
+                        ),
+                    )
+        if finalized_non_deferred:
+            min_open = open_precompacts.min_entry()
+            min_open_cursor = min_open.event_cursor if min_open is not None else None
+            while finalized_non_deferred and (
+                min_open_cursor is None or finalized_non_deferred[0][0] < min_open_cursor
+            ):
+                _, _, item = heapq.heappop(finalized_non_deferred)
+                _push_non_deferred(item)
+
+    for entry in seeded_deferred_candidates:
+        if (
+            entry.stop_failure_cursor is not None
+            and max_scanned_precompact_cursor > entry.stop_failure_cursor
+        ):
+            _insert_bounded_deferred(deferred_candidates, entry)
 
     if open_precompacts or finalized_non_deferred:
         remaining = [
-            *finalized_non_deferred,
-            *((open_rec, open_tpath) for open_rec, _, open_tpath in open_precompacts),
+            *(item for _, _, item in finalized_non_deferred),
+            *open_precompacts.drain_all(),
         ]
         if len(remaining) > 1:
-            remaining.sort(key=lambda item: item[0].event_cursor)
-        for rec, tpath in remaining:
-            _push_non_deferred(rec, tpath)
+            remaining.sort(key=lambda item: item.event_cursor)
+        for item in remaining:
+            _push_non_deferred(item)
 
     await _apply_prescan_compaction_updates(
         bridge_dir,
@@ -9100,6 +9341,7 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
             tpath = entry_raw.get("transcript_path")
             seen_at = entry_raw.get("seen_at")
             sf_cursor = entry_raw.get("stop_failure_cursor")
+            deferred_seq = entry_raw.get("seq")
             deferred_precompacts.append(
                 _DeferredPreCompact(
                     event_cursor=cursor,
@@ -9115,6 +9357,13 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
                         if isinstance(sf_cursor, int)
                         and not isinstance(sf_cursor, bool)
                         and sf_cursor >= 0
+                        else None
+                    ),
+                    seq=(
+                        deferred_seq
+                        if isinstance(deferred_seq, int)
+                        and not isinstance(deferred_seq, bool)
+                        and deferred_seq > 0
                         else None
                     ),
                 )
@@ -9192,6 +9441,8 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
                 entry_payload["seen_at"] = entry.seen_at
             if entry.stop_failure_cursor is not None:
                 entry_payload["stop_failure_cursor"] = entry.stop_failure_cursor
+            if entry.seq is not None:
+                entry_payload["seq"] = entry.seq
             deferred_payload.append(entry_payload)
         payload["deferred_precompacts"] = deferred_payload
     if state.consumed_stop_failure_cursors:
@@ -9458,7 +9709,11 @@ def _merge_deferred_precompacts(
     for entry in deferred:
         if entry.event_cursor in active_confirmed_cursors:
             continue
-        if entry.event_cursor <= new_cursor_floor and entry.event_cursor not in existing_cursors:
+        if (
+            entry.event_cursor <= new_cursor_floor
+            and entry.event_cursor not in existing_cursors
+            and entry.seq is None
+        ):
             continue
         combined[entry.event_cursor] = entry
     ordered = sorted(combined.values(), key=lambda entry: entry.event_cursor)
@@ -9486,6 +9741,50 @@ async def _apply_prescan_compaction_updates(
         original_state = _read_compaction_state(bridge_dir)
         state = original_state
         entries = [entry for entry in non_deferred if entry[0] > state.last_precompact_cursor]
+        deferred_by_cursor = {
+            entry.event_cursor: entry
+            for entry in deferred
+            if entry.stop_failure_cursor is not None
+            and entry.stop_failure_cursor not in state.consumed_stop_failure_cursors
+        }
+        updated_deferred = list(deferred)
+        if entries and deferred_by_cursor:
+            # When a newer non-deferred PreCompact arrives after a StopFailure
+            # bound an already-minted unconfirmed token, move that token solely
+            # to deferred_precompacts (preserving its seq) instead of putting it
+            # into superseded_pendings or leaving it queued ahead of the new edge.
+            def _attach_seq(cursor: int, seq: int) -> None:
+                for idx, item in enumerate(updated_deferred):
+                    if item.event_cursor == cursor and item.seq is None:
+                        updated_deferred[idx] = replace(item, seq=seq)
+                        break
+
+            next_queued: list[_PendingCompaction] = []
+            for tok in state.queued_precompacts:
+                if (
+                    not tok.summary_observed
+                    and tok.seq not in state.persisted_seqs
+                    and tok.precompact_cursor is not None
+                    and tok.precompact_cursor in deferred_by_cursor
+                ):
+                    _attach_seq(tok.precompact_cursor, tok.seq)
+                else:
+                    next_queued.append(tok)
+            next_pending = state.pending
+            if (
+                next_pending is not None
+                and not next_pending.summary_observed
+                and next_pending.seq not in state.persisted_seqs
+                and next_pending.precompact_cursor is not None
+                and next_pending.precompact_cursor in deferred_by_cursor
+            ):
+                _attach_seq(next_pending.precompact_cursor, next_pending.seq)
+                next_pending = next_queued.pop(0) if next_queued else None
+            state = replace(
+                state,
+                pending=next_pending,
+                queued_precompacts=tuple(next_queued),
+            )
         if (
             dropped_non_deferred_count > 0
             and entries
@@ -9502,7 +9801,7 @@ async def _apply_prescan_compaction_updates(
             )
         filtered_deferred, remaining_consumed = _merge_deferred_precompacts(
             state,
-            deferred,
+            tuple(updated_deferred),
             hook_cursor=hook_cursor,
             min_new_cursor=min_new_cursor,
         )
@@ -9563,19 +9862,30 @@ async def _promote_deferred_precompact(bridge_dir: Path) -> int | None:
 
     def _mutate() -> int | None:
         state = _read_compaction_state(bridge_dir)
-        remaining = [
-            entry
-            for entry in state.deferred_precompacts
-            if entry.stop_failure_cursor is not None
-            or entry.event_cursor > state.last_precompact_cursor
-        ]
+        consumed_sf = set(state.consumed_stop_failure_cursors)
+        consumed_retained: list[_DeferredPreCompact] = []
+        promotable: list[_DeferredPreCompact] = []
+        for entry in state.deferred_precompacts:
+            if entry.stop_failure_cursor is not None and entry.stop_failure_cursor in consumed_sf:
+                # Keep consumed deferred bindings durable until hook_cursor advances
+                # past their StopFailure for replay cleanup, but never promote them.
+                consumed_retained.append(entry)
+            elif (
+                entry.stop_failure_cursor is not None
+                or entry.event_cursor > state.last_precompact_cursor
+            ):
+                promotable.append(entry)
+        retained_tuple = tuple(consumed_retained)
         pending = state.pending
         has_unpersisted_pending = pending is not None and pending.seq not in state.persisted_seqs
-        if not remaining:
-            if state.deferred_precompacts and not has_unpersisted_pending:
-                _write_compaction_state(bridge_dir, replace(state, deferred_precompacts=()))
+        if not promotable:
+            if state.deferred_precompacts != retained_tuple and not has_unpersisted_pending:
+                _write_compaction_state(
+                    bridge_dir,
+                    replace(state, deferred_precompacts=retained_tuple),
+                )
             return None
-        chosen = remaining[0]
+        chosen = promotable[0]
         preempting_newer_pending = False
         if has_unpersisted_pending:
             assert pending is not None
@@ -9587,42 +9897,80 @@ async def _promote_deferred_precompact(bridge_dir: Path) -> int | None:
                 return None
             preempting_newer_pending = True
 
+        used_seqs = set(state.persisted_seqs) | set(state.expect_completion_ack_seqs)
+        if state.last_standalone_seq > 0:
+            used_seqs.add(state.last_standalone_seq)
+
         if preempting_newer_pending:
             assert pending is not None
             active_tokens = (pending, *state.queued_precompacts, *state.superseded_pendings)
-            can_order_seqs = all(
-                not tok.summary_observed
-                and tok.seq not in state.persisted_seqs
-                and tok.seq not in state.expect_completion_ack_seqs
-                and not _is_standalone_pending(tok)
-                and tok.precompact_cursor is not None
-                and tok.precompact_cursor > chosen.event_cursor
-                for tok in active_tokens
+            later_tokens = (pending, *state.queued_precompacts)
+            can_reuse_chosen_seq = (
+                chosen.seq is not None
+                and chosen.seq > 0
+                and chosen.seq not in used_seqs
+                and all(tok.seq != chosen.seq for tok in active_tokens)
+                and all(chosen.seq < tok.seq for tok in later_tokens)
             )
-            if can_order_seqs:
-                chosen_seq = min(tok.seq for tok in active_tokens)
-                shifted_pending = replace(pending, seq=pending.seq + 1)
-                shifted_queued = tuple(
-                    replace(tok, seq=tok.seq + 1) for tok in state.queued_precompacts
-                )
-                shifted_superseded = tuple(
-                    replace(tok, seq=tok.seq + 1) for tok in state.superseded_pendings
-                )
-                next_last_seq = max(state.last_seq + 1, *(tok.seq + 1 for tok in active_tokens))
-            else:
-                chosen_seq = state.last_seq + 1
+            if can_reuse_chosen_seq:
+                assert chosen.seq is not None
+                chosen_seq = chosen.seq
                 shifted_pending = pending
                 shifted_queued = state.queued_precompacts
                 shifted_superseded = state.superseded_pendings
-                next_last_seq = chosen_seq
+                next_last_seq = max(state.last_seq, chosen_seq)
+            else:
+                can_order_seqs = all(
+                    not tok.summary_observed
+                    and tok.seq not in state.persisted_seqs
+                    and tok.seq not in state.expect_completion_ack_seqs
+                    and not _is_standalone_pending(tok)
+                    and tok.precompact_cursor is not None
+                    and tok.precompact_cursor > chosen.event_cursor
+                    for tok in active_tokens
+                )
+                if can_order_seqs:
+                    chosen_seq = min(tok.seq for tok in active_tokens)
+                    shifted_pending = replace(pending, seq=pending.seq + 1)
+                    shifted_queued = tuple(
+                        replace(tok, seq=tok.seq + 1) for tok in state.queued_precompacts
+                    )
+                    shifted_superseded = tuple(
+                        replace(tok, seq=tok.seq + 1) for tok in state.superseded_pendings
+                    )
+                    next_last_seq = max(
+                        state.last_seq + 1, *(tok.seq + 1 for tok in active_tokens)
+                    )
+                else:
+                    chosen_seq = state.last_seq + 1
+                    shifted_pending = pending
+                    shifted_queued = state.queued_precompacts
+                    shifted_superseded = state.superseded_pendings
+                    next_last_seq = chosen_seq
             queued_after = (shifted_pending, *shifted_queued)[:_MAX_QUEUED_PRECOMPACTS]
             superseded_after = shifted_superseded
         else:
-            chosen_seq = state.last_seq + 1
-            next_last_seq = chosen_seq
+            can_reuse_chosen_seq = (
+                chosen.seq is not None
+                and chosen.seq > 0
+                and chosen.seq not in used_seqs
+                and all(
+                    tok.seq != chosen.seq
+                    for tok in (*state.queued_precompacts, *state.superseded_pendings)
+                )
+            )
+            chosen_seq = chosen.seq if can_reuse_chosen_seq else state.last_seq + 1
+            assert chosen_seq is not None
+            next_last_seq = max(state.last_seq, chosen_seq)
             queued_after = state.queued_precompacts
             superseded_after = ()
 
+        next_deferred = tuple(
+            sorted(
+                (*consumed_retained, *promotable[1:]),
+                key=lambda entry: entry.event_cursor,
+            )
+        )
         _write_compaction_state(
             bridge_dir,
             replace(
@@ -9637,7 +9985,7 @@ async def _promote_deferred_precompact(bridge_dir: Path) -> int | None:
                 ),
                 last_seq=next_last_seq,
                 last_precompact_cursor=max(state.last_precompact_cursor, chosen.event_cursor),
-                deferred_precompacts=tuple(remaining[1:]),
+                deferred_precompacts=next_deferred,
                 queued_precompacts=queued_after,
                 superseded_pendings=superseded_after,
             ),

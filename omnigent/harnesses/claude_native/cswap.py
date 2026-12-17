@@ -39,6 +39,7 @@ CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str = "omnigent.claude_account_slot"
 CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
 CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
 CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
+CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: str = "omnigent.claude_account_over_threshold"
 
 # Environment variables configuring Omnigent-managed cswap rotation.
 CSWAP_ROTATION_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_ROTATION"
@@ -563,6 +564,8 @@ def resolve_pinned_launch_slot(
     inventory: CswapInventory | None,
     *,
     pinned_slot: int | None,
+    pinned_email: str | None = None,
+    pinned_org: str | None = None,
     explicit_slot: int | None = None,
     threshold_5h_pct: float = 90.0,
     threshold_7d_pct: float = 95.0,
@@ -574,14 +577,16 @@ def resolve_pinned_launch_slot(
 
     - When *explicit_slot* is requested (manual rotation), requires that exact
       slot to exist and be usable.
-    - When *pinned_slot* is set and *force_rotate* is ``False`` (resume/restart
-      or fork of an existing pinned session), requires that exact pinned slot
-      even if the global active slot differs or the slot is over threshold;
-      raises :class:`CswapError` if it is missing or logged out/unavailable.
+    - When a session is pinned (via *pinned_slot* and/or *(pinned_email,
+      pinned_org)*) and *force_rotate* is ``False``, requires the matching
+      account identity to exist and be usable; raises :class:`CswapError` if
+      the slot now holds a different account, is missing, or is logged out.
     - Otherwise picks the best usable slot via :func:`select_launch_slot`.
 
     :param inventory: Current cswap inventory, or ``None`` if unavailable.
     :param pinned_slot: Slot number already pinned to this session, if any.
+    :param pinned_email: Persisted account email pinned to this session, if any.
+    :param pinned_org: Persisted organization UUID pinned to this session, if any.
     :param explicit_slot: Explicit target slot for manual rotation.
     :param threshold_5h_pct: 5-hour utilization threshold for new/rotated launches.
     :param threshold_7d_pct: 7-day utilization threshold for new/rotated launches.
@@ -592,15 +597,26 @@ def resolve_pinned_launch_slot(
     :raises CswapError: If inventory is unavailable or the required slot cannot be used.
     """
     sid = session_id or "?"
+    norm_pinned_email = (pinned_email or "").strip().lower() or None
+    norm_pinned_org = (pinned_org or "").strip() or None
+    has_pin = (
+        pinned_slot is not None or norm_pinned_email is not None or norm_pinned_org is not None
+    )
+
     if inventory is None:
         if explicit_slot is not None:
             raise CswapError(
                 f"Cannot switch session {sid} to cswap slot #{explicit_slot}: "
                 "cswap inventory is unavailable."
             )
-        if pinned_slot is not None:
+        if has_pin:
+            pin_desc = (
+                f"slot #{pinned_slot}"
+                if pinned_slot is not None
+                else (norm_pinned_email or "pinned account")
+            )
             raise CswapError(
-                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
+                f"Cannot resume session {sid}: pinned cswap {pin_desc} "
                 "cannot be verified because cswap inventory is unavailable."
             )
         raise CswapError(
@@ -620,17 +636,52 @@ def resolve_pinned_launch_slot(
             )
         return target
 
-    if pinned_slot is not None and not force_rotate:
-        target = inventory.slot_by_number(pinned_slot)
-        if target is None:
-            raise CswapError(
-                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
-                "does not exist in cswap inventory."
+    if has_pin and not force_rotate:
+        if pinned_slot is not None:
+            target = inventory.slot_by_number(pinned_slot)
+            if target is None:
+                raise CswapError(
+                    f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
+                    "does not exist in cswap inventory."
+                )
+            if norm_pinned_email is not None and target.email.strip().lower() != norm_pinned_email:
+                raise CswapError(
+                    f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
+                    f"{target.email} instead of pinned account {pinned_email}."
+                )
+            if norm_pinned_org is not None and (target.organization_uuid or "") != norm_pinned_org:
+                raise CswapError(
+                    f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
+                    f"organization {target.organization_uuid or '<none>'} instead of "
+                    f"pinned organization {norm_pinned_org}."
+                )
+        else:
+            target = next(
+                (
+                    acct
+                    for acct in inventory.accounts
+                    if (
+                        norm_pinned_email is None
+                        or acct.email.strip().lower() == norm_pinned_email
+                    )
+                    and (
+                        norm_pinned_org is None
+                        or (acct.organization_uuid or "") == norm_pinned_org
+                    )
+                ),
+                None,
             )
+            if target is None:
+                raise CswapError(
+                    f"Cannot resume session {sid}: pinned account "
+                    f"({pinned_email or '?'}, org={norm_pinned_org or '?'}) "
+                    "does not exist in cswap inventory."
+                )
         if not target.is_usable():
             raise CswapError(
-                f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} ({target.email}) "
-                f"is logged out or unavailable (status={target.usage_status or 'unusable'})."
+                f"Cannot resume session {sid}: pinned cswap slot #{target.number} "
+                f"({target.email}) is logged out or unavailable "
+                f"(status={target.usage_status or 'unusable'})."
             )
         return target
 
@@ -685,23 +736,25 @@ def prepare_slot_config_dir(
     cswap_bin: str | None = None,
     timeout_s: float = 30.0,
 ) -> PreparedCswapProfile:
-    """Prepare an isolated ``CLAUDE_CONFIG_DIR`` for *slot*.
+    """Prepare a ``CLAUDE_CONFIG_DIR`` for *slot*.
 
-    Always invokes ``cswap``'s ``SessionManager.setup_session(slot, share=True,
-    share_history=False)`` — even when *slot* is currently ``cswap``'s active
-    default login — so a live session is never pointed at the shared default
-    config directory that global ``cswap`` switches mutate in place.
+    Invokes ``cswap``'s ``SessionManager.setup_session(slot, share=True,
+    share_history=False)`` so the session uses the slot's canonical isolated
+    directory (``~/.local/share/claude-swap/sessions/<n>-<email>/``) whenever
+    available. If *slot* is currently ``cswap``'s active live login and has no
+    pre-existing valid session directory, ``setup_session`` refuses to duplicate
+    the live refresh token; in that case we fall back to *default_config_dir*
+    rather than copying the live grant or failing the launch.
 
     :param slot: Target account slot.
     :param inventory: Inventory from which *slot* was selected.
-    :param default_config_dir: Unused legacy parameter kept for signature
-        compatibility.
+    :param default_config_dir: Default Claude config dir used only when
+        ``setup_session`` refuses to duplicate the active live login.
     :param cswap_bin: Optional explicit path to ``cswap`` (tests).
     :param timeout_s: Subprocess timeout in seconds.
-    :returns: :class:`PreparedCswapProfile` pointing at the slot's isolated dir.
+    :returns: :class:`PreparedCswapProfile` pointing at the slot's config dir.
     :raises CswapError: If ``cswap`` is missing or profile setup fails.
     """
-    _ = (inventory, default_config_dir)
     binary = resolve_cswap_binary(cswap_bin)
     if binary is None:
         raise CswapError("cswap executable was not found on PATH")
@@ -720,6 +773,27 @@ def prepare_slot_config_dir(
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        is_active_slot = slot.active or (
+            inventory.active_account_number is not None
+            and slot.number == inventory.active_account_number
+        )
+        if is_active_slot and "stored login is the live login right now" in detail.lower():
+            resolved_default = (
+                default_config_dir
+                or Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+            ).expanduser()
+            _logger.warning(
+                "cswap setup_session refused to duplicate live login for active slot #%s (%s); "
+                "using default config dir %s instead of copying the live grant.",
+                slot.number,
+                slot.email,
+                resolved_default,
+            )
+            return PreparedCswapProfile(
+                slot=slot,
+                config_dir=resolved_default,
+                is_default_profile=True,
+            )
         raise CswapError(
             f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
         )
@@ -792,6 +866,23 @@ def parse_slot_label(labels: Mapping[str, str] | None) -> int | None:
         return None
     slot = int(raw.strip())
     return slot if slot > 0 else None
+
+
+def parse_pinned_account_identity(
+    labels: Mapping[str, str] | None,
+) -> tuple[str | None, str | None]:
+    """Parse ``(email, organization_uuid)`` from persisted session labels.
+
+    :param labels: Session label mapping, or ``None``.
+    :returns: Tuple of ``(email, organization_uuid)``, each ``None`` if absent.
+    """
+    if not labels:
+        return None, None
+    raw_email = labels.get(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY)
+    raw_org = labels.get(CLAUDE_ACCOUNT_ORG_LABEL_KEY)
+    email = raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+    org = raw_org.strip() if isinstance(raw_org, str) and raw_org.strip() else None
+    return email, org
 
 
 def read_config_dir_account_email(config_dir: Path) -> str | None:

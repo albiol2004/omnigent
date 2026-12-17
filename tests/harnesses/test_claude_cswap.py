@@ -196,9 +196,36 @@ def test_prepare_slot_config_dir_uses_setup_session_for_non_active_slot(
     run_mock.assert_called_once()
 
 
-def test_resolve_pinned_launch_slot_keeps_pinned_slot_even_when_active_differs_or_over_threshold() -> (
-    None
-):
+def test_prepare_slot_config_dir_falls_back_to_default_on_live_login_refusal(
+    tmp_path: Path,
+) -> None:
+    """Catches active-slot launch crash when setup_session refuses to duplicate the live login."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    default_dir = tmp_path / "default-claude"
+    default_dir.mkdir()
+
+    slot1 = inv.slot_by_number(1)
+    assert slot1 is not None and inv.active_account_number == 1
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    stderr = (
+        "claude_swap.session.SessionError: Account-1's stored login is the live login right now, "
+        "so a session would be a second copy of the same login.\n"
+    )
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=stderr),
+    ) as run_mock:
+        profile1 = cswap.prepare_slot_config_dir(
+            slot1, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
+        )
+    assert profile1.is_default_profile is True
+    assert profile1.config_dir == default_dir
+    run_mock.assert_called_once()
+
+
+def test_resolve_pinned_slot_keeps_pin_when_active_differs_or_over_threshold() -> None:
     """Catches resume/fork silently switching accounts when active slot differs or slot is hot."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     # Slot 1 is over 90% 5h threshold, yet a session pinned to slot 1 must stay on slot 1.
@@ -223,10 +250,113 @@ def test_resolve_pinned_launch_slot_raises_when_pinned_slot_logged_out_or_missin
         cswap.resolve_pinned_launch_slot(inv, pinned_slot=99, session_id="conv_missing")
 
 
+def test_resolve_pinned_launch_slot_raises_on_email_or_org_mismatch() -> None:
+    """Catches silent account switch when a pinned slot number now holds a different account."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+
+    with pytest.raises(cswap.CswapError, match="instead of pinned account"):
+        cswap.resolve_pinned_launch_slot(
+            inv,
+            pinned_slot=1,
+            pinned_email="other@org-x.com",
+            pinned_org="org-aaa",
+            session_id="conv_email_mismatch",
+        )
+
+    with pytest.raises(cswap.CswapError, match="instead of pinned organization"):
+        cswap.resolve_pinned_launch_slot(
+            inv,
+            pinned_slot=1,
+            pinned_email="alice@org-a.com",
+            pinned_org="org-different",
+            session_id="conv_org_mismatch",
+        )
+
+    # Matching (email, org) succeeds.
+    matched = cswap.resolve_pinned_launch_slot(
+        inv,
+        pinned_slot=1,
+        pinned_email="alice@org-a.com",
+        pinned_org="org-aaa",
+        session_id="conv_match",
+    )
+    assert matched.number == 1
+
+
 def test_resolve_pinned_launch_slot_raises_when_inventory_unavailable() -> None:
     """Catches silent fallback to shared default config dir when cswap inventory is unavailable."""
     with pytest.raises(cswap.CswapError, match="inventory is unavailable"):
         cswap.resolve_pinned_launch_slot(None, pinned_slot=2, session_id="conv_no_inv")
+
+    # Fresh session has no pin labels (orchestration falls back to default launch).
+    assert cswap.parse_slot_label({}) is None
+    assert cswap.parse_pinned_account_identity({}) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_monitor_does_not_rotate_live_session_over_threshold_and_sets_label(
+    tmp_path: Path,
+) -> None:
+    """Catches live-session mid-flight rotation when pinned slot exceeds usage threshold."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    slot1 = inv.slot_by_number(1)
+    assert slot1 is not None and slot1.needs_rotation(threshold_5h_pct=90.0, threshold_7d_pct=95.0)
+
+    server_client = MagicMock()
+    server_client.patch = AsyncMock()
+    handle = orchestration._ClaudeCswapSessionHandle(
+        session_id="conv_over_thresh",
+        resource_registry=MagicMock(),
+        publish_event=MagicMock(),
+        server_client=server_client,
+        event_dispatcher=None,
+        bundle_dir=None,
+        agent_name=None,
+        agent_spec=None,
+        skills_filter="all",
+        auth_token_factory=None,
+        resolve_launch_config=None,
+        record_launch_config=None,
+        rebind_bridge=None,
+        bridge_dir=tmp_path,
+        terminal_id="term-claude-main",
+        pinned_slot=slot1,
+        config_dir=tmp_path / "slot1",
+        rotation_lock=asyncio.Lock(),
+        wake_event=asyncio.Event(),
+    )
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_over_thresh"] = handle
+
+    async def _load_once() -> cswap.CswapInventory:
+        # Remove handle after first poll so the monitor loop exits cleanly on next iteration.
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_over_thresh", None)
+        return inv
+
+    try:
+        handle.wake_event.set()
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_config",
+                return_value=cswap.CswapRotationConfig(enabled=True, poll_interval_s=0.01),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=_load_once,
+            ),
+            patch(
+                "omnigent.runner.native.orchestration._schedule_claude_cswap_rotation"
+            ) as schedule_mock,
+        ):
+            await orchestration._monitor_claude_cswap_rotation("conv_over_thresh", handle)
+
+        schedule_mock.assert_not_called()
+        server_client.patch.assert_awaited_once()
+        patch_json = server_client.patch.call_args.kwargs["json"]
+        assert patch_json == {
+            "labels": {cswap.CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: "true"}
+        }
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_over_thresh", None)
 
 
 def test_verify_config_dir_account_email_warns_on_mismatch_and_labels_use_actual_email(

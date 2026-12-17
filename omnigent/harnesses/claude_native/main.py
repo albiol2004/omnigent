@@ -112,6 +112,7 @@ from omnigent.harnesses.claude_native.bridge import (
     validate_claude_hook_interpreter_compatibility,
 )
 from omnigent.harnesses.claude_native.forwarder import (
+    parse_compact_metadata_preserved,
     reset_transcript_forward_state,
     supervise_forwarder,
 )
@@ -2668,61 +2669,24 @@ def _redirect_claude_transcript_to_current_project(
     return target
 
 
-def _preserved_uuids_from_compact_metadata(
-    metadata: object,
-    parent_links: dict[str, str | None],
-) -> set[str]:
-    """Collect pre-boundary record uuids referenced by ``compactMetadata``."""
-    if not isinstance(metadata, dict):
-        return set()
-    preserved: set[str] = set()
-    messages = metadata.get("preservedMessages")
-    if isinstance(messages, list):
-        for entry in messages:
-            if isinstance(entry, str) and entry:
-                preserved.add(entry)
-            elif isinstance(entry, dict):
-                uuid = entry.get("uuid")
-                if isinstance(uuid, str) and uuid:
-                    preserved.add(uuid)
-    segment = metadata.get("preservedSegment")
-    if isinstance(segment, dict):
-        for key in ("headUuid", "tailUuid", "anchorUuid"):
-            value = segment.get(key)
-            if isinstance(value, str) and value:
-                preserved.add(value)
-        head = segment.get("headUuid")
-        tail = segment.get("tailUuid")
-        if isinstance(tail, str) and tail:
-            seen: set[str] = set()
-            current: str | None = tail
-            while current is not None and current not in seen:
-                seen.add(current)
-                preserved.add(current)
-                if isinstance(head, str) and current == head:
-                    break
-                current = parent_links.get(current)
-    elif isinstance(segment, list):
-        for entry in segment:
-            if isinstance(entry, str) and entry:
-                preserved.add(entry)
-            elif isinstance(entry, dict):
-                uuid = entry.get("uuid")
-                if isinstance(uuid, str) and uuid:
-                    preserved.add(uuid)
-    elif isinstance(segment, str) and segment:
-        preserved.add(segment)
-    return preserved
-
-
-def _scan_last_compact_boundary(source: Path) -> tuple[int | None, set[str]]:
+def _plan_compact_boundary_trim(
+    source: Path,
+    *,
+    drop_cost_state: bool,
+) -> tuple[int, set[str]] | None:
     """
-    Find the 1-based line number of the last ``compact_boundary`` record and
-    any pre-boundary uuids referenced by its ``compactMetadata``.
+    Plan a safe trim to the last ``compact_boundary`` record.
+
+    Returns ``(boundary_line, preserved_uuids)`` when a safe cut can be
+    established, or ``None`` to fall back to a full copy (no boundary,
+    terminal boundary with no post-boundary records, missing or malformed
+    ``compactMetadata``, or referential integrity violation).
     """
     last_boundary_line: int | None = None
-    last_boundary_metadata: object = None
-    parent_links: dict[str, str | None] = {}
+    last_boundary_record: dict[str, object] | None = None
+    post_boundary_records = 0
+    records_by_uuid: dict[str, dict[str, object]] = {}
+    records_with_lines: list[tuple[int, dict[str, object]]] = []
     with source.open("r", encoding="utf-8") as src:
         for line_number, line in enumerate(src, start=1):
             if not line.strip():
@@ -2736,19 +2700,74 @@ def _scan_last_compact_boundary(source: Path) -> tuple[int | None, set[str]]:
                 ) from exc
             if not isinstance(payload, dict):
                 continue
+            records_with_lines.append((line_number, payload))
             uuid = payload.get("uuid")
             if isinstance(uuid, str) and uuid:
-                parent = payload.get("parentUuid")
-                parent_links[uuid] = parent if isinstance(parent, str) and parent else None
+                records_by_uuid[uuid] = payload
             if _is_claude_compact_boundary(payload):
                 last_boundary_line = line_number
-                last_boundary_metadata = payload.get("compactMetadata")
-    if last_boundary_line is None:
-        return None, set()
-    return last_boundary_line, _preserved_uuids_from_compact_metadata(
-        last_boundary_metadata,
-        parent_links,
-    )
+                last_boundary_record = payload
+                post_boundary_records = 0
+            elif last_boundary_line is not None:
+                if not (drop_cost_state and payload.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE):
+                    post_boundary_records += 1
+
+    if last_boundary_line is None or last_boundary_record is None or post_boundary_records == 0:
+        return None
+
+    metadata = last_boundary_record.get("compactMetadata")
+    if not isinstance(metadata, dict):
+        return None
+    try:
+        parsed = parse_compact_metadata_preserved(metadata, records_by_uuid)
+    except ValueError:
+        return None
+
+    preserved_uuids: set[str] = set()
+    if parsed is not None:
+        anchor_uuid, retained_ids = parsed
+        preserved_uuids.add(anchor_uuid)
+        preserved_uuids.update(retained_ids)
+        if any(uid not in records_by_uuid for uid in preserved_uuids):
+            return None
+
+    kept_records: list[dict[str, object]] = []
+    kept_uuids: set[str] = set()
+    for line_number, record in records_with_lines:
+        if drop_cost_state and record.get("type") == _CLAUDE_COST_STATE_RECORD_TYPE:
+            continue
+        uuid = record.get("uuid")
+        if line_number >= last_boundary_line or (
+            isinstance(uuid, str) and uuid in preserved_uuids
+        ):
+            kept_records.append(record)
+            if isinstance(uuid, str) and uuid:
+                kept_uuids.add(uuid)
+
+    # Pull in any pre-boundary sidechain referenced by kept records.
+    worklist = list(kept_records)
+    while worklist:
+        record = worklist.pop()
+        for ref_field in ("parentUuid", "logicalParentUuid"):
+            ref = record.get(ref_field)
+            if not isinstance(ref, str) or not ref or ref in kept_uuids:
+                continue
+            target = records_by_uuid.get(ref)
+            if target is not None and target.get("isSidechain") is True:
+                kept_uuids.add(ref)
+                preserved_uuids.add(ref)
+                kept_records.append(target)
+                worklist.append(target)
+
+    # Verify referential integrity: every kept record's parentUuid and
+    # logicalParentUuid must resolve to a kept record or be null.
+    for record in kept_records:
+        for ref_field in ("parentUuid", "logicalParentUuid"):
+            ref = record.get(ref_field)
+            if ref is not None and (not isinstance(ref, str) or ref not in kept_uuids):
+                return None
+
+    return last_boundary_line, preserved_uuids
 
 
 def _copy_transcript_with_cwd(
@@ -2799,7 +2818,12 @@ def _copy_transcript_with_cwd(
     last_boundary_line: int | None = None
     preserved_uuids: set[str] = set()
     if trim_to_last_compact_boundary:
-        last_boundary_line, preserved_uuids = _scan_last_compact_boundary(source)
+        trim_plan = _plan_compact_boundary_trim(
+            source,
+            drop_cost_state=new_session_id is not None,
+        )
+        if trim_plan is not None:
+            last_boundary_line, preserved_uuids = trim_plan
     current_text = str(current)
     with source.open("r", encoding="utf-8") as src, target.open("w", encoding="utf-8") as dst:
         for line_number, line in enumerate(src, start=1):

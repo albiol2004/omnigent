@@ -8445,6 +8445,61 @@ def _latest_compact_summary_uuid(
     return summary_uuid
 
 
+def parse_compact_metadata_preserved(
+    metadata: Mapping[str, object],
+    records: Mapping[str, Mapping[str, object]],
+) -> tuple[str, list[str]] | None:
+    """Parse ``compactMetadata.preservedMessages`` or ``preservedSegment``.
+
+    Returns ``(anchor_uuid, retained_uuids)`` when preservation metadata is
+    present, or ``None`` when neither field is present. Raises ``ValueError``
+    when the metadata is malformed or a ``preservedSegment`` chain is
+    incomplete.
+    """
+    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
+        return None
+    preserved = metadata.get("preservedMessages")
+    segment = metadata.get("preservedSegment")
+    primary_is_valid = (
+        isinstance(preserved, dict)
+        and isinstance(preserved.get("anchorUuid"), str)
+        and isinstance(preserved.get("uuids"), list)
+        and all(isinstance(uid, str) for uid in preserved["uuids"])
+    )
+    segment_is_valid = (
+        isinstance(segment, dict)
+        and isinstance(segment.get("anchorUuid"), str)
+        and isinstance(segment.get("headUuid"), str)
+        and isinstance(segment.get("tailUuid"), str)
+    )
+    if not primary_is_valid and not segment_is_valid:
+        raise ValueError("Invalid Claude preserved compaction metadata")
+
+    if primary_is_valid:
+        assert isinstance(preserved, dict)
+        anchor = preserved["anchorUuid"]
+        retained_ids = list(preserved["uuids"])
+    else:
+        assert isinstance(segment, dict)
+        anchor = segment["anchorUuid"]
+        head, cursor = segment["headUuid"], segment["tailUuid"]
+        retained_ids = []
+        seen: set[str] = set()
+        while isinstance(cursor, str) and cursor not in seen:
+            seen.add(cursor)
+            retained_ids.append(cursor)
+            if cursor == head:
+                break
+            retained = records.get(cursor)
+            cursor = retained.get("parentUuid") if retained else None
+        else:
+            raise ValueError("Incomplete Claude preserved segment")
+        retained_ids.reverse()
+
+    assert isinstance(anchor, str)
+    return anchor, retained_ids
+
+
 def _restore_preserved_compaction_messages(
     transcript_path: Path,
     messages: list[tuple[str, dict[str, object]]],
@@ -8484,53 +8539,11 @@ def _restore_preserved_compaction_messages(
     metadata = boundary.get("compactMetadata")
     if not isinstance(metadata, dict):
         return messages
-    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
+    parsed = parse_compact_metadata_preserved(metadata, records)
+    if parsed is None:
         return messages
-    preserved = metadata.get("preservedMessages")
-    segment = metadata.get("preservedSegment")
-    primary_is_valid = (
-        isinstance(preserved, dict)
-        and isinstance(preserved.get("anchorUuid"), str)
-        and isinstance(preserved.get("uuids"), list)
-        and all(isinstance(uid, str) for uid in preserved["uuids"])
-    )
-    segment_is_valid = (
-        isinstance(segment, dict)
-        and isinstance(segment.get("anchorUuid"), str)
-        and isinstance(segment.get("headUuid"), str)
-        and isinstance(segment.get("tailUuid"), str)
-    )
-    if not primary_is_valid and not segment_is_valid:
-        raise ValueError("Invalid Claude preserved compaction metadata")
+    anchor, retained_ids = parsed
 
-    if primary_is_valid:
-        assert isinstance(preserved, dict)
-        anchor = preserved.get("anchorUuid")
-        retained_ids_value = preserved.get("uuids")
-        if not isinstance(retained_ids_value, list) or not all(
-            isinstance(uid, str) for uid in retained_ids_value
-        ):
-            raise ValueError("Invalid Claude preserved-message references")
-        retained_ids = retained_ids_value
-    else:
-        assert isinstance(segment, dict)
-        anchor = segment.get("anchorUuid")
-        head, cursor = segment.get("headUuid"), segment.get("tailUuid")
-        retained_ids = []
-        seen: set[str] = set()
-        while isinstance(cursor, str) and cursor not in seen:
-            seen.add(cursor)
-            retained_ids.append(cursor)
-            if cursor == head:
-                break
-            retained = records.get(cursor)
-            cursor = retained.get("parentUuid") if retained else None
-        else:
-            raise ValueError("Incomplete Claude preserved segment")
-        retained_ids.reverse()
-
-    if not isinstance(anchor, str):
-        raise ValueError("Invalid Claude compaction summary reference")
     summary = records.get(anchor)
     if (
         summary is None

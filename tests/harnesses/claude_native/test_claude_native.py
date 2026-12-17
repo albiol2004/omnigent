@@ -9540,6 +9540,7 @@ def test_clone_claude_transcript_trims_to_last_compact_boundary(
             "sessionId": source_uuid,
             "uuid": "cb-1",
             "parentUuid": None,
+            "compactMetadata": {"trigger": "auto", "preTokens": 1000},
         },
         {
             "type": "user",
@@ -9555,6 +9556,7 @@ def test_clone_claude_transcript_trims_to_last_compact_boundary(
             "sessionId": source_uuid,
             "uuid": "cb-2",
             "parentUuid": None,
+            "compactMetadata": {"trigger": "auto", "preTokens": 2000},
         },
         {
             "type": "user",
@@ -9600,13 +9602,14 @@ def test_clone_claude_transcript_trims_to_last_compact_boundary(
     ]
 
 
-def test_clone_claude_transcript_keeps_compact_metadata_preserved_records(
+def test_clone_claude_transcript_keeps_compact_metadata_preserved_messages_object(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """
-    Pre-boundary records named in ``compactMetadata.preservedMessages`` or
-    ``compactMetadata.preservedSegment`` survive clone trimming.
+    Pre-boundary records named in Claude's object-shaped
+    ``compactMetadata.preservedMessages`` (``{"anchorUuid", "uuids"}``)
+    survive clone trimming without leaving dangling parent links.
     """
     projects_dir = tmp_path / ".claude" / "projects"
     source_workspace = tmp_path / "source"
@@ -9633,15 +9636,96 @@ def test_clone_claude_transcript_keeps_compact_metadata_preserved_records(
             "type": "user",
             "cwd": str(source_workspace.resolve()),
             "sessionId": source_uuid,
-            "uuid": "keep-msg",
-            "parentUuid": "drop-1",
+            "uuid": "keep-1",
+            "parentUuid": None,
+        },
+        {
+            "type": "assistant",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "keep-2",
+            "parentUuid": "keep-1",
+        },
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "cb-1",
+            "parentUuid": None,
+            "logicalParentUuid": "keep-2",
+            "compactMetadata": {
+                "preservedMessages": {
+                    "anchorUuid": "live-1",
+                    "uuids": ["keep-1", "keep-2"],
+                },
+            },
+        },
+        {
+            "type": "user",
+            "isCompactSummary": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "live-1",
+            "parentUuid": "cb-1",
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record["uuid"] for record in cloned_records] == [
+        "keep-1",
+        "keep-2",
+        "cb-1",
+        "live-1",
+    ]
+
+
+def test_clone_claude_transcript_keeps_compact_metadata_preserved_segment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Pre-boundary records in ``compactMetadata.preservedSegment`` survive clone
+    trimming when their parent chain is intact.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "drop-1",
+            "parentUuid": None,
         },
         {
             "type": "user",
             "cwd": str(source_workspace.resolve()),
             "sessionId": source_uuid,
             "uuid": "seg-head",
-            "parentUuid": "keep-msg",
+            "parentUuid": None,
         },
         {
             "type": "assistant",
@@ -9665,10 +9749,150 @@ def test_clone_claude_transcript_keeps_compact_metadata_preserved_records(
             "uuid": "cb-1",
             "parentUuid": None,
             "compactMetadata": {
-                "preservedMessages": ["keep-msg"],
-                "preservedSegment": {"headUuid": "seg-head", "tailUuid": "seg-tail"},
+                "preservedSegment": {
+                    "anchorUuid": "live-1",
+                    "headUuid": "seg-head",
+                    "tailUuid": "seg-tail",
+                },
             },
         },
+        {
+            "type": "user",
+            "isCompactSummary": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "live-1",
+            "parentUuid": "cb-1",
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record["uuid"] for record in cloned_records] == [
+        "seg-head",
+        "seg-mid",
+        "seg-tail",
+        "cb-1",
+        "live-1",
+    ]
+
+
+def test_clone_claude_transcript_falls_back_to_full_copy_on_terminal_compact_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A ``compact_boundary`` as the final record has no post-compaction history,
+    so cloning falls back to copying the full transcript instead of dropping
+    everything before it.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "u1",
+            "parentUuid": None,
+        },
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "cb-1",
+            "parentUuid": None,
+            "compactMetadata": {"trigger": "auto", "preTokens": 1000},
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record["uuid"] for record in cloned_records] == ["u1", "cb-1"]
+
+
+@pytest.mark.parametrize(
+    "compact_metadata",
+    [
+        None,
+        "not-a-dict",
+        {"preservedMessages": ["legacy-list-not-object"]},
+        {"preservedSegment": {"headUuid": "only-head"}},
+    ],
+)
+def test_clone_claude_transcript_falls_back_to_full_copy_on_malformed_compact_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    compact_metadata: object,
+) -> None:
+    """
+    Missing or malformed ``compactMetadata`` cannot establish a safe cut, so
+    cloning falls back to copying the full transcript.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    boundary: dict[str, object] = {
+        "type": "system",
+        "subtype": "compact_boundary",
+        "cwd": str(source_workspace.resolve()),
+        "sessionId": source_uuid,
+        "uuid": "cb-1",
+        "parentUuid": None,
+    }
+    if compact_metadata is not None:
+        boundary["compactMetadata"] = compact_metadata
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "u1",
+            "parentUuid": None,
+        },
+        boundary,
         {
             "type": "user",
             "cwd": str(source_workspace.resolve()),
@@ -9690,14 +9914,152 @@ def test_clone_claude_transcript_keeps_compact_metadata_preserved_records(
 
     assert clone is not None
     cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
-    assert [record["uuid"] for record in cloned_records] == [
-        "keep-msg",
-        "seg-head",
-        "seg-mid",
-        "seg-tail",
-        "cb-1",
-        "live-1",
+    assert [record["uuid"] for record in cloned_records] == ["u1", "cb-1", "live-1"]
+
+
+@pytest.mark.parametrize("ref_field", ["parentUuid", "logicalParentUuid"])
+def test_clone_claude_transcript_falls_back_to_full_copy_on_dangling_references(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ref_field: str,
+) -> None:
+    """
+    If trimming would leave a kept record with a dangling ``parentUuid`` or
+    ``logicalParentUuid``, cloning falls back to a full copy.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    live_record: dict[str, object] = {
+        "type": "user",
+        "cwd": str(source_workspace.resolve()),
+        "sessionId": source_uuid,
+        "uuid": "live-1",
+        "parentUuid": "cb-1",
+    }
+    live_record[ref_field] = "dropped-pre-1"
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "dropped-pre-1",
+            "parentUuid": None,
+        },
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "cb-1",
+            "parentUuid": None,
+            "compactMetadata": {"trigger": "auto", "preTokens": 1000},
+        },
+        live_record,
     ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record["uuid"] for record in cloned_records] == ["dropped-pre-1", "cb-1", "live-1"]
+
+
+def test_clone_claude_transcript_keeps_pre_boundary_sidechain_referenced_after_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A post-boundary record referencing a pre-boundary sidechain keeps that
+    sidechain intact while still trimming unrelated pre-boundary history.
+    """
+    projects_dir = tmp_path / ".claude" / "projects"
+    source_workspace = tmp_path / "source"
+    source_workspace.mkdir()
+    clone_workspace = tmp_path / "clone"
+    clone_workspace.mkdir()
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    target_uuid = "22222222-2222-2222-2222-222222222222"
+    source_path = (
+        projects_dir
+        / claude_native._sanitize_claude_project_name(str(source_workspace.resolve()))
+        / f"{source_uuid}.jsonl"
+    )
+    source_path.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "user",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "drop-main-1",
+            "parentUuid": None,
+        },
+        {
+            "type": "user",
+            "isSidechain": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "side-1",
+            "parentUuid": None,
+        },
+        {
+            "type": "assistant",
+            "isSidechain": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "side-2",
+            "parentUuid": "side-1",
+        },
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "cb-1",
+            "parentUuid": None,
+            "compactMetadata": {"trigger": "auto", "preTokens": 1000},
+        },
+        {
+            "type": "user",
+            "isSidechain": True,
+            "cwd": str(source_workspace.resolve()),
+            "sessionId": source_uuid,
+            "uuid": "side-3",
+            "parentUuid": "side-2",
+        },
+    ]
+    source_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+
+    clone = claude_native._clone_claude_transcript(
+        source_external_session_id=source_uuid,
+        target_external_session_id=target_uuid,
+        clone_workspace=clone_workspace.resolve(),
+    )
+
+    assert clone is not None
+    cloned_records = [json.loads(line) for line in clone.read_text().splitlines()]
+    assert [record["uuid"] for record in cloned_records] == ["side-1", "side-2", "cb-1", "side-3"]
 
 
 def test_clone_claude_transcript_without_compact_boundary_keeps_all_records(

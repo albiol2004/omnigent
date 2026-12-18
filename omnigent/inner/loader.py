@@ -282,6 +282,11 @@ def _parse_agent_def(
         agent.cancellable = bool(data["cancellable"])
     agent.runtime = data.get("runtime", False)
     agent.timers = data.get("timers", True)
+    raw_mcp_registry = data.get("mcp_registry")
+    if raw_mcp_registry is not None:
+        if not isinstance(raw_mcp_registry, bool):
+            raise ValueError("mcp_registry must be a boolean")
+        agent.mcp_registry = raw_mcp_registry
     agent.spawn = data.get("spawn", False)
     agent.agent_session_sharing = data.get("agent_session_sharing", "none")
     agent.os_env = _parse_os_env_spec(data.get("os_env"))

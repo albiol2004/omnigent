@@ -156,3 +156,56 @@ def test_mcp_registry_opt_out_strips_registry_selections_and_refuses_explicit(tm
     )
     with pytest.raises(OmnigentError, match="mcp_registry must be a boolean"):
         load(tmp_path, expand_env=False)
+
+
+def test_legacy_loader_preserves_mcp_registry_opt_out(tmp_path):
+    from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
+
+    legacy_path = tmp_path / "contained.yaml"
+    legacy_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "contained",
+                "prompt": "Stay contained.",
+                "mcp_registry": False,
+                "executor": {"model": "test-model", "harness": "claude-native"},
+            }
+        )
+    )
+    spec = load(legacy_path, expand_env=False)
+    assert spec.mcp_registry is False
+    assert selected_mcp_spec(spec, {"omnigent.mcp_service.docs": "1"}).mcp_servers == []
+    with pytest.raises(OmnigentError, match="does not use the MCP registry"):
+        registry_selection_labels(spec, ["docs"])
+
+
+@pytest.mark.parametrize("mcp_registry", [False, True])
+def test_mcp_registry_flag_round_trips_both_directions(mcp_registry: bool):
+    from omnigent.inner.datamodel import AgentDef
+    from omnigent.inner.datamodel import ExecutorSpec as OmniExecutorSpec
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    native = AgentSpec(
+        spec_version=1,
+        name="roundtrip",
+        instructions="Follow rules.",
+        mcp_registry=mcp_registry,
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+    agent_def = agent_spec_to_agent_def(native)
+    assert agent_def.mcp_registry is mcp_registry
+    assert agent_def_to_agent_spec(agent_def).mcp_registry is mcp_registry
+
+    legacy_def = AgentDef(
+        name="roundtrip",
+        prompt="Follow rules.",
+        mcp_registry=mcp_registry,
+        executor=OmniExecutorSpec(model="test-model", harness="claude-native"),
+    )
+    translated_spec = agent_def_to_agent_spec(legacy_def)
+    assert translated_spec.mcp_registry is mcp_registry
+    assert agent_spec_to_agent_def(translated_spec).mcp_registry is mcp_registry

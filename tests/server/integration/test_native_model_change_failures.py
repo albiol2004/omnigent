@@ -35,6 +35,7 @@ from omnigent.runner.transports.ws_tunnel.serve import dispatch_via_asgi
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.runtime import session_stream
 from omnigent.server.routes.sessions import routes_core
+from omnigent.stores.conversation_store import MODEL_OVERRIDE_EXPECTED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.terminals.registry import TerminalRegistry
@@ -413,6 +414,11 @@ async def test_claude_model_confirmation_controls_public_patch_and_rollback(
         assert refused["error"] == "claude_native_model_unconfirmed"
         assert "did not confirm" in refused["detail"]
         assert "did not confirm" in session.errors[0]["message"]
+    # A rolled-back pick must not leave an expectation that hides later model reports.
+    expected = session.store.get_conversation(session.session_id).labels.get(
+        MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+    )
+    assert expected == (session.requested_model if confirmed else None)
 
 
 @pytest.mark.parametrize(
@@ -484,8 +490,10 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
 
     assert refused.status_code == 503, refused.text
     saved = session.store.get_conversation(session.session_id)
+    # A model report that is not the pending pick is ignored (its order against the
+    # pick is unknown), so the refusal restores the previous override.
     assert saved.model_override == session.previous_model
-    assert saved.reported_model == ("claude-sonnet-4-6" if reported_setting == "model" else None)
+    assert saved.reported_model is None
     assert saved.reasoning_effort == ("low" if reported_setting == "effort" else "high")
 
 

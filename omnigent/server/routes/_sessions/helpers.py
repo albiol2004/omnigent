@@ -359,6 +359,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     ConversationNotFoundError,
@@ -2928,6 +2929,23 @@ def _coerce_cumulative_field(
     return value
 
 
+def _model_override_change_labels(conv: Conversation, new_override: str | None) -> dict[str, str]:
+    """
+    Labels recording the model a user's ``model_override`` change expects the harness to report.
+
+    While the label is set, :func:`_persist_external_model_change` ignores reports
+    of any other model, so a replayed report of an earlier model cannot revert
+    the pick. Same-value writes record nothing; clearing the override clears it.
+
+    :param conv: Conversation before the change.
+    :param new_override: Requested override, ``None`` when clearing it.
+    :returns: Label updates (empty value = no expectation), empty when unchanged.
+    """
+    if new_override == conv.model_override:
+        return {}
+    return {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: new_override or ""}
+
+
 async def _persist_external_model_change(
     session_id: str,
     conv: Conversation,
@@ -2942,16 +2960,22 @@ async def _persist_external_model_change(
     writes ``reported_model`` VERBATIM (the harness's own spelling,
     never collapsed to a picker alias) so the value survives reload,
     and publishes a ``session.model`` SSE event so every surface
-    re-renders from it. The user's request (``model_override``) is
-    deliberately untouched: requests and reports are separate roles,
-    and only reports are ever displayed. Unlike the PATCH path
+    re-renders from it. ``model_override`` is synced to the reported model
+    too, so a relaunch (resume, rotation, bind to another host) starts the
+    harness on the model actually in use instead of the stale request;
+    display still reads only ``reported_model``. Unlike the PATCH path
     (:func:`update_session`), this does NOT forward a ``model_change``
     back to the runner — the terminal is already on the model, so
     re-injecting ``/model`` would loop.
 
+    While the user's last model pick is unconfirmed (the
+    ``MODEL_OVERRIDE_EXPECTED_LABEL_KEY`` label), reports of any other model
+    are ignored entirely; the first report of the expected model clears it.
+
     No-ops (no write, no event) when the reported model already equals
-    the persisted ``reported_model`` — the steady state between real
-    changes, since forwarders re-observe on every poll.
+    both the persisted ``reported_model`` and ``model_override`` — the
+    steady state between real changes, since forwarders re-observe on
+    every poll.
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -2990,13 +3014,12 @@ async def _persist_external_model_change(
                 ),
                 model,
             )
-    if model is None or conv.reported_model == model:
+    if model is None:
         return
-    await asyncio.to_thread(
-        conversation_store.update_conversation,
-        session_id,
-        reported_model=model,
-    )
+    # Decided under the row lock: a snapshot read earlier could hold a stale expectation.
+    outcome = await asyncio.to_thread(conversation_store.apply_reported_model, session_id, model)
+    if not outcome.applied or not outcome.report_changed:
+        return
     event = SessionModelEvent(
         type="session.model",
         conversation_id=session_id,
@@ -8445,6 +8468,20 @@ class _NativeTerminalEnsureOutcome:
     error: ErrorData | None
     policy_notice: str | None = None
     failure_context: FailureContext | None = None
+
+
+def _native_terminal_unavailable_error(error: ErrorData) -> OmnigentError:
+    """Raise-ready error for a definitive terminal-ensure failure on a recovery path.
+
+    A runner's ``session_account_pinned`` (the pinned Claude account moved) stays a
+    409 so the client can re-pin; every other failure is a 503 runner_unavailable.
+    """
+    code = (
+        ErrorCode.SESSION_ACCOUNT_PINNED
+        if error.code == ErrorCode.SESSION_ACCOUNT_PINNED
+        else ErrorCode.RUNNER_UNAVAILABLE
+    )
+    return OmnigentError(error.message, code=code)
 
 
 def _policy_notice_from_ensure_response(resp: httpx.Response) -> str | None:

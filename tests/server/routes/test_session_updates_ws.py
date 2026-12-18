@@ -446,7 +446,7 @@ def test_external_model_change_pushes_changed_frame(
         changed = _recv_until(ws, {"changed"})
         item = {item["id"]: item for item in changed["items"]}[session_id]
         assert item["llm_model"] == "reported-model[1m]"
-        assert item["model_override"] == "requested-model"
+        assert item["model_override"] == "reported-model[1m]"
 
 
 def test_no_change_emits_no_changed_frame(app: FastAPI, stores, fast_rescan: None) -> None:

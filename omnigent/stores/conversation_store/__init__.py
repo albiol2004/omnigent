@@ -281,6 +281,9 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
+# Written with a user ``model_override`` change: the model the harness has yet to
+# report. Reports naming another model are ignored until it reports this one.
+MODEL_OVERRIDE_EXPECTED_LABEL_KEY = "omnigent.model_override.expected"
 # A receipt or pending destination for one item, never for a later call.
 STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
 
@@ -381,6 +384,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CLOSED_LABEL_KEY,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -420,6 +424,19 @@ class SessionTodosUpdate:
 
     id: str
     previous: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class ReportedModelOutcome:
+    """Result of applying a harness model report under the row lock.
+
+    :param applied: ``False`` when the report was ignored (a different model
+        is still expected, or the conversation is missing).
+    :param report_changed: Whether the persisted ``reported_model`` changed.
+    """
+
+    applied: bool
+    report_changed: bool
 
 
 @dataclass(frozen=True)
@@ -1579,6 +1596,26 @@ class ConversationStore(ABC):
         :param restore_effort: Whether the refused effort needs rollback; false when
             a newer write already replaced it.
         :param restore_model: Whether the unforwarded model change also needs rollback.
+        """
+        ...
+
+    @abstractmethod
+    def apply_reported_model(
+        self,
+        conversation_id: str,
+        model: str,
+    ) -> ReportedModelOutcome:
+        """Apply a harness-reported model, honouring the pending user pick atomically.
+
+        Under one row lock: while ``MODEL_OVERRIDE_EXPECTED_LABEL_KEY`` holds a
+        model other than ``model`` the report is ignored; a matching report
+        clears the expectation; then ``reported_model`` and ``model_override``
+        take ``model``. The expectation is read in the same transaction, never
+        from an earlier snapshot.
+
+        :param conversation_id: Conversation the harness reported for.
+        :param model: Concrete model the harness reports, e.g. ``"claude-opus-4-8"``.
+        :returns: Whether the report was applied and whether it changed ``reported_model``.
         """
         ...
 

@@ -518,6 +518,8 @@ class _ClaudeCswapSessionHandle:
     rotation_lock: asyncio.Lock
     wake_event: asyncio.Event
     pending_slot: int | None = None
+    # Identity of the queued target: its email when it had one, else only the slot.
+    pending_email: str | None = None
     pending_reason: str | None = None
     pending_force: bool = False
 
@@ -574,7 +576,6 @@ async def _execute_claude_cswap_rotation(
     :returns: Summary payload describing the completed rotation.
     """
     from omnigent.harnesses.claude_native.cswap import (
-        CswapError,
         format_rotation_note,
         prepare_slot_config_dir_async,
     )
@@ -582,12 +583,6 @@ async def _execute_claude_cswap_rotation(
     async with handle.rotation_lock:
         if _CLAUDE_CSWAP_SESSIONS.get(session_id) is not handle:
             return {"status": "superseded"}
-        if handle.pinned_slot is not None:
-            raise CswapError(
-                f"Cannot switch already-pinned session {session_id} from cswap slot "
-                f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}) to slot "
-                f"#{target_slot.number}: account changes are only allowed for new sessions."
-            )
         # Pre-flight the target slot profile BEFORE closing the live pane so a
         # cswap setup error leaves the user's current session intact.
         await prepare_slot_config_dir_async(target_slot, inventory)
@@ -626,6 +621,7 @@ async def _execute_claude_cswap_rotation(
             record_launch_config=handle.record_launch_config,
             rebind_bridge=handle.rebind_bridge,
             cswap_override_slot=target_slot.number,
+            cswap_override_email=target_slot.email,
             cswap_force_new_external_session_id=True,
         )
         note = format_rotation_note(
@@ -686,14 +682,18 @@ async def _monitor_claude_cswap_rotation(
 ) -> None:
     """Watch pinned cswap account headroom; surface threshold status and execute manual rotations.
 
-    Automatic usage-threshold checks never rotate a live session (a session stays
-    pinned to its creation account for its entire lifetime). Instead, over-threshold
-    status is surfaced via the ``omnigent.claude_account_over_threshold`` label.
+    Automatic usage-threshold checks never rotate a live session. Instead,
+    over-threshold status is surfaced via the ``omnigent.claude_account_over_threshold``
+    label. Only an explicit manual request moves a pinned session to another
+    account, and that re-pins it.
     """
     from omnigent.harnesses.claude_native.cswap import (
         CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY,
+        CswapPinnedAccountError,
         cswap_rotation_config,
         load_cswap_inventory_async,
+        resolve_account_identity,
+        same_account,
         select_launch_slot,
     )
 
@@ -728,24 +728,30 @@ async def _monitor_claude_cswap_rotation(
         current_live = inventory.slot_by_number(current_num) if current_num is not None else None
 
         if manual_slot is not None:
-            if current_num is not None:
-                _logger.error(
-                    "Refusing manual cswap slot switch to #%s for already-pinned session %s "
-                    "(pinned to slot #%s): account changes are only allowed for new sessions.",
-                    manual_slot,
+            # Re-resolve the queued identity now: the slot may have been reassigned.
+            try:
+                queued_target = resolve_account_identity(
+                    inventory,
+                    slot=manual_slot,
+                    email=handle.pending_email,
+                    slot_must_be_emailless=handle.pending_email is None,
+                )
+            except CswapPinnedAccountError as exc:
+                _logger.warning(
+                    "Dropping queued Claude account rotation for session %s: %s",
                     session_id,
-                    current_num,
+                    exc,
                     extra={"session_id": session_id},
                 )
                 handle.pending_slot = None
+                handle.pending_email = None
                 handle.pending_reason = None
                 handle.pending_force = False
                 continue
             target = select_launch_slot(
                 inventory,
-                explicit_slot=manual_slot if manual_slot > 0 else None,
+                explicit_slot=queued_target.number,
                 preferred_slot=current_num,
-                exclude_slot=current_num if manual_slot <= 0 else None,
                 threshold_5h_pct=cfg.threshold_5h_pct,
                 threshold_7d_pct=cfg.threshold_7d_pct,
                 hysteresis_pct=cfg.hysteresis_pct,
@@ -798,9 +804,10 @@ async def _monitor_claude_cswap_rotation(
                     over_threshold_reported = is_over_threshold
             continue
 
-        if target is None or target.number == current_num:
+        if target is None or same_account(target, handle.pinned_slot):
             if manual_slot is not None:
                 handle.pending_slot = None
+                handle.pending_email = None
                 handle.pending_reason = None
                 handle.pending_force = False
             continue
@@ -815,6 +822,7 @@ async def _monitor_claude_cswap_rotation(
             continue
 
         handle.pending_slot = None
+        handle.pending_email = None
         handle.pending_reason = None
         handle.pending_force = False
         _schedule_claude_cswap_rotation(
@@ -831,20 +839,26 @@ async def request_claude_cswap_rotation(
     session_id: str,
     *,
     target_slot: int | None = None,
+    target_email: str | None = None,
     force: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Handle an explicit request to rotate a claude-native session's account.
 
     :param session_id: Omnigent conversation identifier.
     :param target_slot: Optional 1-based cswap slot number; ``None`` picks the
-        best alternate usable account.
+        best alternate usable account. Secondary to ``target_email``.
+    :param target_email: Optional account email; identifies the target even when
+        slot numbers were reassigned since the client listed them.
     :param force: When ``True``, rotates immediately even if a turn appears active.
     :returns: ``(http_status_code, json_payload)`` for the runner control route.
     """
     from omnigent.harnesses.claude_native.cswap import (
         CswapError,
+        CswapPinnedAccountError,
         cswap_rotation_config,
         load_cswap_inventory_async,
+        resolve_account_identity,
+        same_account,
         select_launch_slot,
     )
 
@@ -871,24 +885,25 @@ async def request_claude_cswap_rotation(
         )
 
     cfg = cswap_rotation_config()
-    if handle.pinned_slot is not None:
-        return (
-            409,
-            {
-                "error": "session_account_pinned",
-                "detail": (
-                    f"Session {session_id} is already pinned to cswap slot "
-                    f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}); "
-                    "account changes are only allowed for new sessions."
-                ),
-            },
-        )
-    current_num = None
+    # An explicit rotation request is allowed on a pinned session; the relaunch
+    # re-pins the session to the chosen account.
+    current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
+    pinned_email = handle.pinned_slot.email if handle.pinned_slot is not None else None
+    explicit_slot: int | None = None
+    if target_slot is not None or target_email is not None:
+        try:
+            explicit_slot = resolve_account_identity(
+                inventory, slot=target_slot, email=target_email
+            ).number
+        except CswapPinnedAccountError as exc:
+            return (409, {"error": ErrorCode.SESSION_ACCOUNT_PINNED, "detail": str(exc)})
     target = select_launch_slot(
         inventory,
-        explicit_slot=target_slot,
+        explicit_slot=explicit_slot,
         preferred_slot=current_num,
-        exclude_slot=current_num if target_slot is None else None,
+        # A slot number may now hold another account; the pinned email is the identity.
+        exclude_slot=current_num if explicit_slot is None and pinned_email is None else None,
+        exclude_email=pinned_email if explicit_slot is None else None,
         threshold_5h_pct=cfg.threshold_5h_pct,
         threshold_7d_pct=cfg.threshold_7d_pct,
         hysteresis_pct=cfg.hysteresis_pct,
@@ -902,7 +917,7 @@ async def request_claude_cswap_rotation(
                 "detail": "No usable alternate Claude account is available in cswap.",
             },
         )
-    if target.number == current_num:
+    if same_account(target, handle.pinned_slot):
         return (
             200,
             {
@@ -916,6 +931,7 @@ async def request_claude_cswap_rotation(
         handle.resource_registry, session_id, handle.bridge_dir
     ):
         handle.pending_slot = target.number
+        handle.pending_email = target.email
         handle.pending_reason = "manual request"
         handle.pending_force = False
         handle.wake_event.set()
@@ -946,6 +962,8 @@ async def request_claude_cswap_rotation(
                 "email": target.email,
             },
         )
+    except CswapPinnedAccountError as exc:
+        return (409, {"error": ErrorCode.SESSION_ACCOUNT_PINNED, "detail": str(exc)})
     except CswapError as exc:
         return (
             503,
@@ -9839,12 +9857,16 @@ def _native_terminal_start_error_payload(
         JSON error responses. Known actionable configuration errors surface
         their safe message directly; other causes point to the runner log.
     """
+    from omnigent.harnesses.claude_native.cswap import CswapPinnedAccountError
+
     error_id = f"err_{uuid.uuid4().hex}"
     lifecycle_code = (
         exc.code
         if isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES
         else None
     )
+    if isinstance(exc, CswapPinnedAccountError):
+        lifecycle_code = ErrorCode.SESSION_ACCOUNT_PINNED
     configuration_message = _native_terminal_configuration_message(exc)
     os_error = _os_error_with_errno(exc)
     extra = debug_event(
@@ -9903,6 +9925,12 @@ def _native_terminal_start_error_payload(
             exc,
             extra=extra,
         )
+        if lifecycle_code == ErrorCode.SESSION_ACCOUNT_PINNED:
+            return {
+                "code": ErrorCode.SESSION_ACCOUNT_PINNED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         if lifecycle_code == ErrorCode.WORKSPACE_MISSING:
             return {
                 "code": ErrorCode.WORKSPACE_MISSING,
@@ -10070,11 +10098,15 @@ def _native_terminal_start_error_response(
         agent or workspace, else 500,
         with an ``error`` object carrying the real failure message.
     """
+    from omnigent.harnesses.claude_native.cswap import CswapPinnedAccountError
+
     status_code = 500
     if _native_terminal_configuration_message(exc) is not None:
         status_code = 412
     elif isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES:
         status_code = exc.http_status
+    elif isinstance(exc, CswapPinnedAccountError):
+        status_code = 409
     error = _native_terminal_start_error_payload(exc, runtime_name, session_id=session_id)
     return JSONResponse(
         status_code=status_code,
@@ -10519,6 +10551,7 @@ async def _auto_create_claude_terminal(
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
     cswap_override_slot: int | None = None,
+    cswap_override_email: str | None = None,
     cswap_force_new_external_session_id: bool = False,
 ) -> SessionResourceView:
     """
@@ -10776,6 +10809,7 @@ async def _auto_create_claude_terminal(
     cswap_profile: PreparedCswapProfile | None = None
     cswap_actual_email: str | None = None
     cswap_account_changed = False
+    cswap_explicit_rotation = False
     _init_labels = session_init.snapshot.labels if session_init is not None else None
     cswap_previous_slot: int | None = (
         launch_metadata.cswap_pinned_slot
@@ -10827,6 +10861,9 @@ async def _auto_create_claude_terminal(
                 pinned_email=cswap_previous_email,
                 pinned_org=cswap_previous_org,
                 explicit_slot=cswap_override_slot,
+                explicit_email=cswap_override_email,
+                # A rotation hands over the identity it resolved; the slot may have moved since.
+                verify_explicit_identity=cswap_override_slot is not None,
                 threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
                 threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
                 hysteresis_pct=_cswap_cfg.hysteresis_pct,
@@ -10835,14 +10872,19 @@ async def _auto_create_claude_terminal(
             )
             assert _cswap_inventory is not None
             cswap_profile = await prepare_slot_config_dir_async(_selected_slot, _cswap_inventory)
+            # An explicit rotation (slot override or forced rotate) re-pins to the
+            # chosen account, so the old pinned identity no longer applies.
+            cswap_explicit_rotation = (
+                cswap_override_slot is not None or cswap_force_new_external_session_id
+            )
             expected_email = (
                 cswap_previous_email
-                if cswap_previous_email and not cswap_force_new_external_session_id
+                if cswap_previous_email and not cswap_explicit_rotation
                 else cswap_profile.slot.email
             )
             expected_org = (
                 cswap_previous_org
-                if cswap_previous_org and not cswap_force_new_external_session_id
+                if cswap_previous_org and not cswap_explicit_rotation
                 else cswap_profile.slot.organization_uuid
             )
             cswap_actual_email = verify_config_dir_account_email(
@@ -10854,6 +10896,11 @@ async def _auto_create_claude_terminal(
             cswap_account_changed = cswap_force_new_external_session_id or (
                 cswap_previous_slot is not None and cswap_previous_slot != _selected_slot.number
             )
+            if cswap_explicit_rotation:
+                # Drop the old identity so the pin labels written below describe
+                # the new account instead of preserving the previous one.
+                cswap_previous_email = None
+                cswap_previous_org = None
             _logger.info(
                 "Pinned claude-native session %s to cswap slot #%s (%s) "
                 "config_dir=%s default=%s changed=%s",
@@ -11680,6 +11727,11 @@ async def _auto_create_claude_terminal(
             pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
         if cswap_previous_org is not None:
             pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
+        if cswap_explicit_rotation:
+            # Re-pin replaces the whole identity: an empty value deletes a label the
+            # new account lacks, so a stale org cannot block the next resume.
+            for identity_key in (CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, CLAUDE_ACCOUNT_ORG_LABEL_KEY):
+                pin_labels.setdefault(identity_key, "")
         patch_body: dict[str, object] = {}
         if cswap_account_changed and resume_external_session_id is not None:
             patch_body["external_session_id"] = resume_external_session_id

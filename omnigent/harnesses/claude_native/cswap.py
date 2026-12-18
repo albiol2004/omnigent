@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,9 @@ CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
 CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
 CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
 CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: str = "omnigent.claude_account_over_threshold"
+# Every account-pin label shares this prefix; a fork drops all of them so it
+# starts unpinned (see ``fork_session``).
+CLAUDE_ACCOUNT_LABEL_PREFIX: str = "omnigent.claude_account_"
 
 # Environment variables configuring Omnigent-managed cswap rotation.
 CSWAP_ROTATION_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_ROTATION"
@@ -121,7 +125,8 @@ class CswapAccountSlot:
     """One Claude account slot reported by ``cswap list --json``.
 
     :param number: 1-based cswap slot number, e.g. ``1``.
-    :param email: Account email or label, e.g. ``"alice@example.com"``.
+    :param email: Account email, e.g. ``"alice@example.com"``; ``None`` when the
+        inventory entry carries none (such a slot is identified by number only).
     :param organization_uuid: Anthropic organization UUID when known.
     :param active: Whether this slot is currently cswap's default active login.
     :param plan: Subscription tier string when known, e.g. ``"max"``.
@@ -133,7 +138,7 @@ class CswapAccountSlot:
     """
 
     number: int
-    email: str
+    email: str | None
     organization_uuid: str | None = None
     active: bool = False
     plan: str | None = None
@@ -141,6 +146,11 @@ class CswapAccountSlot:
     five_hour_pct: float | None = None
     seven_day_pct: float | None = None
     is_api_key: bool = False
+
+    @property
+    def display_name(self) -> str:
+        """Return the email, or ``account-<slot>`` for human-readable text only."""
+        return self.email or f"account-{self.number}"
 
     def is_usable(self) -> bool:
         """Return whether this slot can run an isolated Claude Code session.
@@ -233,6 +243,10 @@ class PreparedCswapProfile:
 
 class CswapError(RuntimeError):
     """Raised when cswap inventory or session profile preparation fails."""
+
+
+class CswapPinnedAccountError(CswapError):
+    """Raised when a session's pinned slot now holds a different account."""
 
 
 def _parse_float_env(
@@ -370,9 +384,9 @@ def parse_cswap_list_json(raw_json: str) -> CswapInventory:
             num = int(raw_num)
         else:
             continue
+        # No synthetic placeholder: an entry without an email is identified by slot only.
         email = entry.get("email")
-        if not isinstance(email, str) or not email.strip():
-            email = f"account-{num}"
+        email = email.strip() if isinstance(email, str) and email.strip() else None
         org_uuid = entry.get("organizationUuid")
         if not isinstance(org_uuid, str) or not org_uuid.strip():
             org_uuid = None
@@ -390,12 +404,12 @@ def parse_cswap_list_json(raw_json: str) -> CswapInventory:
         is_api_key = (
             account_type == "api_key"
             or (plan is not None and plan.strip().lower() == "api_key")
-            or email.startswith("api-key-")
+            or (email or "").startswith("api-key-")
         )
         slots.append(
             CswapAccountSlot(
                 number=num,
-                email=email.strip(),
+                email=email,
                 organization_uuid=org_uuid,
                 active=active,
                 plan=plan,
@@ -478,6 +492,7 @@ def select_launch_slot(
     explicit_slot: int | None = None,
     preferred_slot: int | None = None,
     exclude_slot: int | None = None,
+    exclude_email: str | None = None,
     threshold_5h_pct: float = 90.0,
     threshold_7d_pct: float = 95.0,
     hysteresis_pct: float = 10.0,
@@ -500,6 +515,8 @@ def select_launch_slot(
     :param explicit_slot: Explicit slot number chosen by the user.
     :param preferred_slot: Currently pinned slot number for the session.
     :param exclude_slot: Slot number to exclude from candidate selection.
+    :param exclude_email: Account email to exclude (case-insensitive); identifies the
+        account when slot numbers may have been reassigned.
     :param threshold_5h_pct: 5-hour utilization threshold.
     :param threshold_7d_pct: 7-day utilization threshold.
     :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
@@ -526,10 +543,13 @@ def select_launch_slot(
     ):
         return current
 
+    excluded_email = (exclude_email or "").strip().lower() or None
     candidates = [
         slot
         for slot in inventory.accounts
-        if slot.is_usable() and (exclude_slot is None or slot.number != exclude_slot)
+        if slot.is_usable()
+        and (exclude_slot is None or slot.number != exclude_slot)
+        and (excluded_email is None or (slot.email or "").strip().lower() != excluded_email)
     ]
     if not candidates:
         return None
@@ -567,16 +587,22 @@ def resolve_pinned_launch_slot(
     pinned_email: str | None = None,
     pinned_org: str | None = None,
     explicit_slot: int | None = None,
+    explicit_email: str | None = None,
+    verify_explicit_identity: bool = False,
     threshold_5h_pct: float = 90.0,
     threshold_7d_pct: float = 95.0,
     hysteresis_pct: float = 10.0,
     force_rotate: bool = False,
     session_id: str | None = None,
 ) -> CswapAccountSlot:
-    """Resolve the cswap slot for a launch without silently switching a pinned session.
+    """Resolve the cswap slot for a launch without implicitly switching a pinned session.
+
+    Only an explicit, user-requested rotation (*explicit_slot* or *force_rotate*)
+    may move a pinned session to another account; the caller then re-pins the
+    session to the returned slot. Resume and other implicit launches stay on the pin.
 
     - When *explicit_slot* is requested (manual rotation), requires that exact
-      slot to exist and be usable.
+      slot to exist and be usable, even on a pinned session.
     - When a session is pinned (via *pinned_slot* and/or *(pinned_email,
       pinned_org)*) and *force_rotate* is ``False``, requires the matching
       account identity to exist and be usable; raises :class:`CswapError` if
@@ -588,10 +614,14 @@ def resolve_pinned_launch_slot(
     :param pinned_email: Persisted account email pinned to this session, if any.
     :param pinned_org: Persisted organization UUID pinned to this session, if any.
     :param explicit_slot: Explicit target slot for manual rotation.
+    :param explicit_email: Email of the account the rotation resolved to, when it had one.
+    :param verify_explicit_identity: Require *explicit_slot* to still hold the account the
+        rotation resolved (*explicit_email*, or an email-less slot when ``None``).
     :param threshold_5h_pct: 5-hour utilization threshold for new/rotated launches.
     :param threshold_7d_pct: 7-day utilization threshold for new/rotated launches.
     :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
-    :param force_rotate: When ``True``, allows rotating away from *pinned_slot*.
+    :param force_rotate: When ``True``, explicitly rotates away from *pinned_slot*
+        to the best other usable slot.
     :param session_id: Optional Omnigent session ID for error context.
     :returns: Resolved :class:`CswapAccountSlot`.
     :raises CswapError: If inventory is unavailable or the required slot cannot be used.
@@ -619,34 +649,39 @@ def resolve_pinned_launch_slot(
                 f"Cannot resume session {sid}: pinned cswap {pin_desc} "
                 "cannot be verified because cswap inventory is unavailable."
             )
-        raise CswapError(
-            f"Cannot pin Claude session {sid}: cswap inventory is unavailable."
-        )
+        raise CswapError(f"Cannot pin Claude session {sid}: cswap inventory is unavailable.")
 
     if explicit_slot is not None:
-        if has_pin:
-            raise CswapError(
-                f"Cannot switch already-pinned session {sid} to cswap slot #{explicit_slot}: "
-                "account changes are only allowed for new sessions."
-            )
+        # An explicit slot is a user-requested rotation: allowed on a pinned
+        # session too (the caller re-pins the session to the returned slot).
         target = inventory.slot_by_number(explicit_slot)
         if target is None:
             raise CswapError(
                 f"Cannot switch session {sid}: cswap slot #{explicit_slot} does not exist."
             )
+        if verify_explicit_identity:
+            # The slot was resolved from an earlier inventory read and may have been reassigned.
+            if explicit_email is not None:
+                held = (target.email or "").strip().lower()
+                if held != explicit_email.strip().lower():
+                    raise CswapPinnedAccountError(
+                        f"Cannot switch session {sid}: cswap slot #{explicit_slot} now holds "
+                        f"{target.display_name} instead of {explicit_email}."
+                    )
+            elif target.email is not None:
+                raise CswapPinnedAccountError(
+                    f"Cannot switch session {sid}: cswap slot #{explicit_slot} now holds "
+                    f"{target.email}, a different account than requested."
+                )
         if not target.is_usable():
             raise CswapError(
-                f"Cannot switch session {sid}: cswap slot #{explicit_slot} ({target.email}) "
-                f"is unavailable (status={target.usage_status or 'unusable'})."
+                f"Cannot switch session {sid}: cswap slot #{explicit_slot} "
+                f"({target.display_name}) is unavailable "
+                f"(status={target.usage_status or 'unusable'})."
             )
         return target
 
-    if has_pin:
-        if force_rotate:
-            raise CswapError(
-                f"Cannot rotate already-pinned session {sid}: "
-                "account changes are only allowed for new sessions."
-            )
+    if has_pin and not force_rotate:
         if pinned_slot is not None:
             target = inventory.slot_by_number(pinned_slot)
             if target is None:
@@ -654,13 +689,16 @@ def resolve_pinned_launch_slot(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
                     "does not exist in cswap inventory."
                 )
-            if norm_pinned_email is not None and target.email.strip().lower() != norm_pinned_email:
-                raise CswapError(
+            if (
+                norm_pinned_email is not None
+                and (target.email or "").strip().lower() != norm_pinned_email
+            ):
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
-                    f"{target.email} instead of pinned account {pinned_email}."
+                    f"{target.display_name} instead of pinned account {pinned_email}."
                 )
             if norm_pinned_org is not None and (target.organization_uuid or "") != norm_pinned_org:
-                raise CswapError(
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
                     f"organization {target.organization_uuid or '<none>'} instead of "
                     f"pinned organization {norm_pinned_org}."
@@ -672,7 +710,7 @@ def resolve_pinned_launch_slot(
                     for acct in inventory.accounts
                     if (
                         norm_pinned_email is None
-                        or acct.email.strip().lower() == norm_pinned_email
+                        or (acct.email or "").strip().lower() == norm_pinned_email
                     )
                     and (
                         norm_pinned_org is None
@@ -690,7 +728,7 @@ def resolve_pinned_launch_slot(
         if not target.is_usable():
             raise CswapError(
                 f"Cannot resume session {sid}: pinned cswap slot #{target.number} "
-                f"({target.email}) is logged out or unavailable "
+                f"({target.display_name}) is logged out or unavailable "
                 f"(status={target.usage_status or 'unusable'})."
             )
         return target
@@ -698,6 +736,12 @@ def resolve_pinned_launch_slot(
     selected = select_launch_slot(
         inventory,
         preferred_slot=pinned_slot,
+        # A forced rotation of a pinned session must land on another account. The
+        # email identifies it; a slot number may now hold someone else.
+        exclude_slot=(
+            pinned_slot if (has_pin and force_rotate and norm_pinned_email is None) else None
+        ),
+        exclude_email=norm_pinned_email if force_rotate else None,
         threshold_5h_pct=threshold_5h_pct,
         threshold_7d_pct=threshold_7d_pct,
         hysteresis_pct=hysteresis_pct,
@@ -789,7 +833,7 @@ def prepare_slot_config_dir(
         )
         if is_active_slot and "stored login is the live login right now" in detail.lower():
             raise CswapError(
-                f"slot {slot.number} ({slot.email}) has no isolated profile; "
+                f"slot {slot.number} ({slot.display_name}) has no isolated profile; "
                 f"switch claude-swap to another slot, then back "
                 f"(`claude-swap switch <other-slot>` then `claude-swap switch {slot.number}`) "
                 f"so slot {slot.number} is no longer the live login."
@@ -923,7 +967,7 @@ def read_config_dir_account_email(config_dir: Path) -> str | None:
 
 def verify_config_dir_account_email(
     config_dir: Path,
-    expected_email: str,
+    expected_email: str | None,
     *,
     expected_org: str | None = None,
     session_id: str | None = None,
@@ -934,14 +978,15 @@ def verify_config_dir_account_email(
     ``oauthAccount.organizationUuid`` differs from the expected pin.
 
     :param config_dir: Prepared ``CLAUDE_CONFIG_DIR`` for the Claude process.
-    :param expected_email: Account email expected from the pin or cswap slot.
+    :param expected_email: Account email expected from the pin or cswap slot; ``None``
+        skips the email check (an inventory entry without an email).
     :param expected_org: Optional organization UUID expected from the pin or slot.
     :param session_id: Optional Omnigent session ID for error context.
     :returns: Actual email read from *config_dir*, or ``None`` if not present.
     :raises CswapError: When the profile's email or organization mismatches.
     """
     actual_email, actual_org = read_config_dir_account_identity(config_dir)
-    norm_expected_email = expected_email.strip()
+    norm_expected_email = (expected_email or "").strip()
     if norm_expected_email:
         if not actual_email:
             raise CswapError(
@@ -973,6 +1018,121 @@ def verify_config_dir_account_email(
     return actual_email
 
 
+def find_account_slot(
+    inventory: CswapInventory,
+    selector: int | str,
+) -> CswapAccountSlot | None:
+    """Look up an account slot by slot number or account email.
+
+    :param inventory: Current cswap inventory.
+    :param selector: Slot number (``2``, or ``"2"``) or account email
+        (case-insensitive), e.g. ``"alice@example.com"``.
+    :returns: Matching slot, or ``None`` when nothing matches.
+    """
+    if isinstance(selector, int):
+        return inventory.slot_by_number(selector)
+    if re.fullmatch(r"[0-9]+", selector):
+        return inventory.slot_by_number(int(selector))
+    wanted = selector.lower()
+    return next(
+        (slot for slot in inventory.accounts if (slot.email or "").strip().lower() == wanted),
+        None,
+    )
+
+
+def parse_account_selector(value: object) -> int | str:
+    """Validate a client-supplied Claude account selector.
+
+    Accepts a positive JSON integer, an ASCII-digit string (``"2"``, ``>= 1``) or an
+    email (exactly one ``@``, non-blank sides, no whitespace). The raw string is matched
+    without trimming. Booleans, floats (``2.0`` too), ``0``, negatives, non-ASCII digits
+    and other strings are rejected.
+
+    :param value: Raw ``claude_account`` value from the request.
+    :returns: A slot number, or the email string.
+    :raises ValueError: When the value is not a slot number or an email.
+    """
+    invalid = ValueError("claude_account must be a cswap slot number or an account email")
+    if isinstance(value, bool):
+        raise invalid
+    if isinstance(value, int):
+        if value <= 0:
+            raise invalid
+        return value
+    if not isinstance(value, str):
+        raise invalid
+    if re.fullmatch(r"[0-9]+", value):
+        if int(value) <= 0:
+            raise invalid
+        return int(value)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", value):
+        raise invalid
+    return value
+
+
+def same_account(left: CswapAccountSlot | None, right: CswapAccountSlot | None) -> bool:
+    """Return whether two slots are the same account: by email when both have one, else by slot."""
+    if left is None or right is None:
+        return False
+    if left.email and right.email:
+        return left.email.strip().lower() == right.email.strip().lower()
+    return left.email is None and right.email is None and left.number == right.number
+
+
+def resolve_account_identity(
+    inventory: CswapInventory,
+    *,
+    slot: int | None,
+    email: str | None,
+    slot_must_be_emailless: bool = False,
+) -> CswapAccountSlot:
+    """Resolve a requested account identity (email when known, else slot) to its current slot.
+
+    :param inventory: Current cswap inventory.
+    :param slot: Requested slot number; secondary to ``email``.
+    :param email: Requested account email; wins over ``slot`` when present.
+    :param slot_must_be_emailless: Re-checking a queued slot-only request: the slot
+        had no email when requested, so one appearing now means it was reassigned.
+    :returns: The slot currently holding the requested account.
+    :raises CswapPinnedAccountError: When the account is no longer in the inventory
+        or its slot now holds a different account.
+    """
+    if email:
+        target = find_account_slot(inventory, email)
+        if target is None:
+            raise CswapPinnedAccountError(
+                f"Claude account {email} is no longer in the cswap inventory."
+            )
+        return target
+    target = inventory.slot_by_number(slot) if slot is not None else None
+    if target is None:
+        raise CswapPinnedAccountError(f"cswap slot #{slot} is no longer in the inventory.")
+    if slot_must_be_emailless and target.email is not None:
+        raise CswapPinnedAccountError(
+            f"cswap slot #{slot} now holds {target.email}, a different account than requested."
+        )
+    return target
+
+
+def account_to_wire(slot: CswapAccountSlot) -> dict[str, object]:
+    """Serialize a slot for API clients, without any credential material.
+
+    :param slot: Account slot from the cswap inventory.
+    :returns: Dict with ``slot``, ``email``, ``organization``, ``plan``,
+        ``usable``, ``usage_status``, ``five_hour_pct`` and ``seven_day_pct``.
+    """
+    return {
+        "slot": slot.number,
+        "email": slot.email,
+        "organization": slot.organization_uuid,
+        "plan": slot.plan,
+        "usable": slot.is_usable(),
+        "usage_status": slot.usage_status,
+        "five_hour_pct": slot.five_hour_pct,
+        "seven_day_pct": slot.seven_day_pct,
+    }
+
+
 def build_account_labels(
     slot: CswapAccountSlot,
     *,
@@ -992,15 +1152,14 @@ def build_account_labels(
     """
     effective_email = (actual_email or "").strip() or slot.email
     effective_org = (actual_org or "").strip() or slot.organization_uuid
-    labels: dict[str, str] = {
-        CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str(slot.number),
-        CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: effective_email,
-    }
+    labels: dict[str, str] = {CLAUDE_ACCOUNT_SLOT_LABEL_KEY: str(slot.number)}
+    if effective_email:
+        labels[CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] = effective_email
     if effective_org:
         labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = effective_org
     if rotated:
-        labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = (
-            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = datetime.now(UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
         )
     return labels
 
@@ -1021,10 +1180,10 @@ def format_rotation_note(
     """
     if from_slot is not None and from_slot.number != to_slot.number:
         return (
-            f"Switched Claude account from #{from_slot.number} ({from_slot.email}) "
-            f"to #{to_slot.number} ({to_slot.email}) ({reason}; fresh session transcript)."
+            f"Switched Claude account from #{from_slot.number} ({from_slot.display_name}) "
+            f"to #{to_slot.number} ({to_slot.display_name}) ({reason}; fresh session transcript)."
         )
     return (
-        f"Switched Claude account to #{to_slot.number} ({to_slot.email}) "
+        f"Switched Claude account to #{to_slot.number} ({to_slot.display_name}) "
         f"({reason}; fresh session transcript)."
     )

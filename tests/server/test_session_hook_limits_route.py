@@ -90,3 +90,55 @@ async def test_limits_require_authentication() -> None:
     with pytest.raises(OmnigentError) as caught:
         await _limits({})
     assert caught.value.code == ErrorCode.UNAUTHORIZED
+
+
+async def test_claude_accounts_lists_cswap_inventory_for_fork_picker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches the fork picker having no way to learn which accounts it may choose."""
+    from omnigent.harnesses.claude_native import cswap
+
+    inventory = cswap.CswapInventory(
+        active_account_number=1,
+        accounts=(
+            cswap.CswapAccountSlot(number=1, email="alice@org-a.com", organization_uuid="org-a"),
+            cswap.CswapAccountSlot(
+                number=2, email="bob@org-b.com", usage_status="re-login needed"
+            ),
+        ),
+    )
+
+    async def _inventory() -> cswap.CswapInventory:
+        return inventory
+
+    monkeypatch.setattr(cswap, "load_cswap_inventory_async", _inventory)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://test") as client:
+        resp = await client.get(
+            "/v1/claude-accounts", headers={"X-Test-User": "alice@example.com"}
+        )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["available"] is True
+    assert body["active_slot"] == 1
+    assert [(a["slot"], a["email"], a["usable"]) for a in body["data"]] == [
+        (1, "alice@org-a.com", True),
+        (2, "bob@org-b.com", False),
+    ]
+
+
+async def test_claude_accounts_empty_without_cswap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a 500 for servers on machines without cswap instead of an empty picker."""
+    from omnigent.harnesses.claude_native import cswap
+
+    async def _no_inventory() -> None:
+        return None
+
+    monkeypatch.setattr(cswap, "load_cswap_inventory_async", _no_inventory)
+    async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://test") as client:
+        resp = await client.get(
+            "/v1/claude-accounts", headers={"X-Test-User": "alice@example.com"}
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"available": False, "active_slot": None, "data": []}

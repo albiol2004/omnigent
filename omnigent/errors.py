@@ -270,6 +270,8 @@ class ErrorCode:
     LOGIN_UNSUPPORTED = "login_unsupported"
     WORKSPACE_MISSING = "workspace_missing"
     SESSION_AGENT_MISSING = "session_agent_missing"
+    INVALID_CLAUDE_ACCOUNT = "invalid_claude_account"
+    SESSION_ACCOUNT_PINNED = "session_account_pinned"
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
@@ -329,6 +331,10 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 410 Gone, like WORKSPACE_MISSING: a valid request whose bound agent was
     # deleted; a retry cannot recreate it.
     ErrorCode.SESSION_AGENT_MISSING: 410,
+    # 422: a well-formed request naming a Claude account that cannot be selected.
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: 422,
+    # 409: the session is pinned to an account the host no longer offers at that slot.
+    ErrorCode.SESSION_ACCOUNT_PINNED: 409,
     # 499, not 5xx: the peer cancelling an in-flight backing call is expected
     # and retryable, so it must not read as a server fault (see the cvar).
     ErrorCode.UPSTREAM_CANCELLED: 499,
@@ -383,6 +389,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # The session's agent was deleted or rebound; the caller must recreate the
     # agent or start a new session. Not a runner/server fault.
     ErrorCode.SESSION_AGENT_MISSING: ErrorCategory.USER,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorCategory.USER,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorCategory.USER,
     # A dependency tore down the in-flight call; the fix (if any) is upstream.
     ErrorCode.UPSTREAM_CANCELLED: ErrorCategory.UPSTREAM,
     # A dependency refused the call; whether the user lacks access there or
@@ -422,6 +430,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorImpact.BENIGN,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
     # artifact the client re-addresses, and an upstream cancellation a retry
     # outlives. No progress is lost.
@@ -482,6 +492,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.WORKSPACE_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorPhase.REQUEST,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,

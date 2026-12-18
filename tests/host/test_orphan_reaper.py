@@ -505,6 +505,23 @@ def test_hangup_signals_live_runners_but_not_the_zygote(
     assert 4007 not in [pid for pid, _ in sent]  # the reused PID was never signalled
 
 
+@contextlib.contextmanager
+def _live_process() -> Iterator[subprocess.Popen[bytes]]:
+    """Run a child that stays alive until its stdin closes."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield proc
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        proc.wait(timeout=5.0)
+
+
 def _admission_host(load: float | None, cores: int = 8) -> HostProcess:
     return HostProcess(
         identity=HostIdentity(host_id="host_admission_test", name="admission-test"),
@@ -523,7 +540,7 @@ async def test_launch_is_refused_with_host_overloaded_at_the_runner_limit(
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
     monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
     host = _admission_host(load=0.0)
-    with _exited_process(0) as proc:
+    with _live_process() as proc:
         host._runners["runner_busy"] = _RunnerHandle(
             proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
         )
@@ -538,6 +555,27 @@ async def test_launch_is_refused_with_host_overloaded_at_the_runner_limit(
 
     assert result.status == "failed"
     assert result.error_code == "host_overloaded"
+
+
+def test_exited_runner_awaiting_cleanup_does_not_count_against_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: a runner that already exited but was not yet cleaned up blocked a new session.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
+    host = _admission_host(load=0.0)
+    frame = HostLaunchRunnerFrame(
+        request_id="req_exited",
+        binding_token="tok-exited",
+        workspace=str(tmp_path),
+        session_id="sess_new",
+    )
+    with _exited_process(0) as proc:
+        host._runners["runner_exited"] = _RunnerHandle(
+            proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
+        )
+
+        assert host._launch_admission_refusal(frame) is None
 
 
 def test_launch_is_refused_when_load_is_too_high_but_relaunch_is_not_counted(

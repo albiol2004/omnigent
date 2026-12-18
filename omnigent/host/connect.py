@@ -2135,11 +2135,18 @@ class HostProcess:
         if limits is None:
             return None
         replaced = set(frame.superseded_runner_ids or ())
+        # An exited runner awaiting watcher cleanup holds no capacity.
         active = sum(
             1
             for runner_id, handle in self._runners.items()
             if runner_id not in replaced
             and not (frame.session_id and handle.session_id == frame.session_id)
+            and (
+                handle.proc.returncode
+                if isinstance(handle.proc, ZygoteRunnerProc)
+                else handle.proc.poll()
+            )
+            is None
         )
         return admission_refusal(active, limits, load_1m=self._load_reader())
 

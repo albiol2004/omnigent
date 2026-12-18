@@ -28,7 +28,9 @@ def test_admission_overrides_and_off_switch() -> None:
 
 
 def test_admission_ignores_unparseable_factor_and_unreadable_load() -> None:
-    limits = admission_limits({"OMNIGENT_HOST_MAX_LOAD_FACTOR": "lots"}, cores=8)
-    assert limits is not None
-    assert limits.max_load == 16.0
+    # Bug: NaN/inf/0 factors produced a zero or infinite ceiling (refuse or admit everything).
+    for bad in ("lots", "nan", "NaN", "inf", "-inf", "0", "-2"):
+        limits = admission_limits({"OMNIGENT_HOST_MAX_LOAD_FACTOR": bad}, cores=8)
+        assert limits is not None
+        assert limits.max_load == 16.0, bad
     assert admission_refusal(limits, load_1m=None) is None

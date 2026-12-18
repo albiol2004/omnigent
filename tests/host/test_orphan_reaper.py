@@ -537,6 +537,7 @@ async def test_launch_is_refused_with_host_overloaded_when_load_is_too_high(
 ) -> None:
     # Bug: a loaded host kept accepting runners until it fell over.
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
     host = _admission_host(load=17.0)  # 8 cores: the default limit is 16
 
     result = await host._handle_launch(_launch_frame(tmp_path))
@@ -549,6 +550,7 @@ def test_admission_admits_at_or_below_the_limit_when_unreadable_or_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
     assert _admission_host(load=16.0)._launch_admission_refusal() is None
     assert _admission_host(load=None)._launch_admission_refusal() is None
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "0")
@@ -561,6 +563,7 @@ def test_admission_never_touches_runner_handles(
     # Bug: admission polled runner handles, so a stuck zygote poll could turn a
     # refusal into an HTTP 504.
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
     host = _admission_host(load=17.0)
     host._runners["runner_stuck"] = _RunnerHandle(
         proc=_BlockingProc(),  # type: ignore[arg-type]

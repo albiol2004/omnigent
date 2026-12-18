@@ -14,6 +14,7 @@ level so tests can replace them and never depend on real host load.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -60,7 +61,10 @@ def admission_limits(environ: Mapping[str, str], *, cores: int) -> AdmissionLimi
         return None
     factor = DEFAULT_LOAD_FACTOR
     with contextlib.suppress(ValueError):
-        factor = max(0.0, float(environ.get(MAX_LOAD_FACTOR_ENV_VAR, factor)))
+        parsed = float(environ.get(MAX_LOAD_FACTOR_ENV_VAR, factor))
+        # A non-finite or non-positive factor would refuse (or admit) everything.
+        if math.isfinite(parsed) and parsed > 0:
+            factor = parsed
     return AdmissionLimits(max_load=factor * cores)
 
 

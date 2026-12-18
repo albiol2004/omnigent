@@ -224,3 +224,71 @@ async def test_delayed_matching_report_cannot_clear_a_newer_expectation(
 
     snapshot = await client.get(f"/v1/sessions/{session_id}")
     assert snapshot.json()["model_override"] == "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize("silent_value", ["default", "claude-haiku-4-5"])
+async def test_silent_model_write_clears_the_pending_expectation(
+    client: httpx.AsyncClient, silent_value: str
+) -> None:
+    """Catches a silent write leaving an old pick's expectation to block the harness's report."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    silent = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": silent_value, "silent": True}
+    )
+    assert silent.status_code == 200, silent.text
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_repeating_a_user_pick_keeps_its_expectation(client: httpx.AsyncClient) -> None:
+    """Catches a same-value user PATCH dropping the guard so a replayed old report reverts it."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    await _pick_model(client, session_id, "claude-opus-4-8")
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-opus-4-8"
+
+
+async def test_confirmed_codex_model_with_refused_effort_is_a_503_keeping_only_the_model(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a refused effort fallback (500, empty body) being reported as a full 200."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": "codex-native-ui"},
+            "model_override": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    async def forward(_session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
+        # An older runner applies the model alone, then fails the separate effort step.
+        status = 200 if event["type"] == "model_change" else 500
+        return routes_core._RunnerForwardResult(status_code=status, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "gpt-6-sol", "reasoning_effort": "max"},
+    )
+
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == "runner_unavailable"
+    assert "reasoning effort" in error["message"]
+    assert "model and reasoning effort" not in error["message"]
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["model_override"] == "gpt-6-sol"
+    assert snapshot["reasoning_effort"] == "xhigh"

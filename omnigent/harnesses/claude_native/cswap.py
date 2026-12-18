@@ -587,6 +587,8 @@ def resolve_pinned_launch_slot(
     pinned_email: str | None = None,
     pinned_org: str | None = None,
     explicit_slot: int | None = None,
+    explicit_email: str | None = None,
+    verify_explicit_identity: bool = False,
     threshold_5h_pct: float = 90.0,
     threshold_7d_pct: float = 95.0,
     hysteresis_pct: float = 10.0,
@@ -612,6 +614,9 @@ def resolve_pinned_launch_slot(
     :param pinned_email: Persisted account email pinned to this session, if any.
     :param pinned_org: Persisted organization UUID pinned to this session, if any.
     :param explicit_slot: Explicit target slot for manual rotation.
+    :param explicit_email: Email of the account the rotation resolved to, when it had one.
+    :param verify_explicit_identity: Require *explicit_slot* to still hold the account the
+        rotation resolved (*explicit_email*, or an email-less slot when ``None``).
     :param threshold_5h_pct: 5-hour utilization threshold for new/rotated launches.
     :param threshold_7d_pct: 7-day utilization threshold for new/rotated launches.
     :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
@@ -654,6 +659,20 @@ def resolve_pinned_launch_slot(
             raise CswapError(
                 f"Cannot switch session {sid}: cswap slot #{explicit_slot} does not exist."
             )
+        if verify_explicit_identity:
+            # The slot was resolved from an earlier inventory read and may have been reassigned.
+            if explicit_email is not None:
+                held = (target.email or "").strip().lower()
+                if held != explicit_email.strip().lower():
+                    raise CswapPinnedAccountError(
+                        f"Cannot switch session {sid}: cswap slot #{explicit_slot} now holds "
+                        f"{target.display_name} instead of {explicit_email}."
+                    )
+            elif target.email is not None:
+                raise CswapPinnedAccountError(
+                    f"Cannot switch session {sid}: cswap slot #{explicit_slot} now holds "
+                    f"{target.email}, a different account than requested."
+                )
         if not target.is_usable():
             raise CswapError(
                 f"Cannot switch session {sid}: cswap slot #{explicit_slot} "
@@ -1012,10 +1031,9 @@ def find_account_slot(
     """
     if isinstance(selector, int):
         return inventory.slot_by_number(selector)
-    text = selector.strip()
-    if re.fullmatch(r"[0-9]+", text):
-        return inventory.slot_by_number(int(text))
-    wanted = text.lower()
+    if re.fullmatch(r"[0-9]+", selector):
+        return inventory.slot_by_number(int(selector))
+    wanted = selector.lower()
     return next(
         (slot for slot in inventory.accounts if (slot.email or "").strip().lower() == wanted),
         None,
@@ -1025,13 +1043,13 @@ def find_account_slot(
 def parse_account_selector(value: object) -> int | str:
     """Validate a client-supplied Claude account selector.
 
-    Accepts a positive JSON integer, an
-    ASCII-digit string (``"2"``, trimmed, ``>= 1``) or an email (exactly one ``@``,
-    non-blank sides, no whitespace). Booleans, floats (``2.0`` too), ``0``, negatives,
-    non-ASCII digits and other strings are rejected.
+    Accepts a positive JSON integer, an ASCII-digit string (``"2"``, ``>= 1``) or an
+    email (exactly one ``@``, non-blank sides, no whitespace). The raw string is matched
+    without trimming. Booleans, floats (``2.0`` too), ``0``, negatives, non-ASCII digits
+    and other strings are rejected.
 
     :param value: Raw ``claude_account`` value from the request.
-    :returns: A slot number, or the trimmed email string.
+    :returns: A slot number, or the email string.
     :raises ValueError: When the value is not a slot number or an email.
     """
     invalid = ValueError("claude_account must be a cswap slot number or an account email")
@@ -1043,14 +1061,13 @@ def parse_account_selector(value: object) -> int | str:
         return value
     if not isinstance(value, str):
         raise invalid
-    text = value.strip()
-    if re.fullmatch(r"[0-9]+", text):
-        if int(text) <= 0:
+    if re.fullmatch(r"[0-9]+", value):
+        if int(value) <= 0:
             raise invalid
-        return int(text)
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+", text):
+        return int(value)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", value):
         raise invalid
-    return text
+    return value
 
 
 def same_account(left: CswapAccountSlot | None, right: CswapAccountSlot | None) -> bool:

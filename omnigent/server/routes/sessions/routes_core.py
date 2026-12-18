@@ -329,6 +329,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -5048,8 +5049,10 @@ def register_core_routes(
                     None if clear_model else model_override,
                     agent_store,
                 )
-            if not body.silent:
-                # Silent writes mirror what the harness already runs; only a user pick awaits it.
+            if body.silent:
+                # Silent writes mirror what the harness already runs: they retire any pending pick.
+                model_override_change_labels = {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: ""}
+            else:
                 model_override_change_labels = _model_override_change_labels(
                     conv_for_model, None if clear_model else model_override
                 )
@@ -5646,6 +5649,8 @@ def register_core_routes(
                     and not _codex_update_unconfirmed(effort_forward)
                     and (
                         (combined_model_forward and not model_applied)
+                        # The confirmed model stays; only the refused effort is restored.
+                        or model_applied
                         or _runner_reply_field(effort_forward.body, "rollback_on_refusal") is True
                     )
                 )

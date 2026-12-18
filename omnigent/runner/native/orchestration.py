@@ -621,6 +621,7 @@ async def _execute_claude_cswap_rotation(
             record_launch_config=handle.record_launch_config,
             rebind_bridge=handle.rebind_bridge,
             cswap_override_slot=target_slot.number,
+            cswap_override_email=target_slot.email,
             cswap_force_new_external_session_id=True,
         )
         note = format_rotation_note(
@@ -961,6 +962,8 @@ async def request_claude_cswap_rotation(
                 "email": target.email,
             },
         )
+    except CswapPinnedAccountError as exc:
+        return (409, {"error": ErrorCode.SESSION_ACCOUNT_PINNED, "detail": str(exc)})
     except CswapError as exc:
         return (
             503,
@@ -10548,6 +10551,7 @@ async def _auto_create_claude_terminal(
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
     cswap_override_slot: int | None = None,
+    cswap_override_email: str | None = None,
     cswap_force_new_external_session_id: bool = False,
 ) -> SessionResourceView:
     """
@@ -10857,6 +10861,9 @@ async def _auto_create_claude_terminal(
                 pinned_email=cswap_previous_email,
                 pinned_org=cswap_previous_org,
                 explicit_slot=cswap_override_slot,
+                explicit_email=cswap_override_email,
+                # A rotation hands over the identity it resolved; the slot may have moved since.
+                verify_explicit_identity=cswap_override_slot is not None,
                 threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
                 threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
                 hysteresis_pct=_cswap_cfg.hysteresis_pct,

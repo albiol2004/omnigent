@@ -5600,6 +5600,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
                 row.archived = archived
                 ap_changed = True
+            if model_override_changed and MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in (
+                label_updates or {}
+            ):
+                # Only a user pick sets an expectation; any other change retires the old one.
+                _delete_expected_model_label(ap_sess, conversation_id)
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)

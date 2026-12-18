@@ -2045,7 +2045,7 @@ async def test_fork_starts_unpinned_by_dropping_claude_account_labels() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", [2, "2", " 2 ", "BOB@org-b.com"])
+@pytest.mark.parametrize("selector", [2, "2", "BOB@org-b.com"])
 async def test_fork_claude_account_pins_fork_to_chosen_account(
     monkeypatch: pytest.MonkeyPatch, selector: int | str
 ) -> None:
@@ -2099,6 +2099,7 @@ async def test_fork_claude_account_rejects_invalid_choice(
         "²", "٢", "2.5", 2.5, 2.0, 0, "0", -1, -2.0, True, "", "not-an-email", "a@b@c",
         "account-3",  # slot-looking but neither digits nor an email
         "nobody@example.com",  # well-formed email absent from the inventory
+        " 2 ", "2\n", " bob@org-b.com",  # the grammar matches the raw string, no trimming
     ],
 )  # fmt: skip
 async def test_fork_claude_account_rejects_malformed_selector_with_422(

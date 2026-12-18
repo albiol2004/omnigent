@@ -564,8 +564,7 @@ def test_find_account_slot_treats_non_ascii_digits_as_no_match() -> None:
     """Catches ``"²"`` (``str.isdigit()`` true) raising ValueError from ``int()``."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     assert cswap.find_account_slot(inv, "²") is None
-    found = cswap.find_account_slot(inv, " 2 ")
-    assert found is not None and found.number == 2
+    assert cswap.find_account_slot(inv, " 2 ") is None
 
 
 def test_resolve_pinned_launch_slot_allows_only_explicit_account_changes() -> None:
@@ -1318,6 +1317,7 @@ async def test_explicit_slot_persists_pin_even_when_transcript_synthesis_raises_
             server_client=server_client,
             session_init=session_init,
             cswap_override_slot=2,
+            cswap_override_email=slot2.email,
             cswap_force_new_external_session_id=True,
         )
 
@@ -1432,6 +1432,7 @@ async def test_explicit_rotation_repins_session_labels_to_new_account(
             server_client=server_client,
             session_init=session_init,
             cswap_override_slot=slot_number,
+            cswap_override_email=email,
             cswap_force_new_external_session_id=True,
         )
 
@@ -1459,7 +1460,10 @@ def test_inventory_entry_without_email_exposes_null_email_not_a_synthetic_one() 
     assert cswap.find_account_slot(inv, 3) is slot
 
 
-@pytest.mark.parametrize("selector", [2.0, 2.5, True, "account-3", "٢"])
+@pytest.mark.parametrize(
+    "selector",
+    [2.0, 2.5, True, "account-3", "٢", " 2 ", "2\n", " bob@org-b.com", "bob@org-b.com "],
+)
 def test_account_selector_rejects_floats_and_non_selectors(selector: object) -> None:
     """Catches a JSON float such as 2.0 being accepted as slot 2."""
     with pytest.raises(ValueError):
@@ -1626,3 +1630,94 @@ def test_runner_409_session_account_pinned_stays_a_409_on_the_rotation_event() -
         _rotate_claude_account_runner_ack(runner_result)
 
     assert raised.value.code == ErrorCode.SESSION_ACCOUNT_PINNED
+
+
+@pytest.mark.parametrize(
+    ("slot2_email", "requested_email"),
+    [
+        ("carol@org-c.com", "bob@org-b.com"),  # reassigned to another account
+        ("alice@org-a.com", "bob@org-b.com"),  # reassigned to the currently pinned account
+        ("bob@org-b.com", None),  # requested as an email-less slot, now holds an email
+    ],
+)
+def test_explicit_rotation_handoff_rejects_a_slot_that_changed_account(
+    slot2_email: str, requested_email: str | None
+) -> None:
+    """Catches the final launch reloading the inventory and switching to whoever holds the slot."""
+    inventory = _reassigned_inventory(bob_slot=None, slot2_email=slot2_email)
+
+    with pytest.raises(cswap.CswapPinnedAccountError):
+        cswap.resolve_pinned_launch_slot(
+            inventory,
+            pinned_slot=1,
+            pinned_email="alice@org-a.com",
+            explicit_slot=2,
+            explicit_email=requested_email,
+            verify_explicit_identity=True,
+            force_rotate=True,
+        )
+
+
+def test_explicit_rotation_handoff_accepts_the_account_it_resolved() -> None:
+    """Catches the identity check rejecting the unchanged target (case-insensitive email)."""
+    with_email = cswap.resolve_pinned_launch_slot(
+        _reassigned_inventory(bob_slot=None, slot2_email="Bob@Org-B.com"),
+        pinned_slot=1,
+        explicit_slot=2,
+        explicit_email="bob@org-b.com",
+        verify_explicit_identity=True,
+        force_rotate=True,
+    )
+    emailless = cswap.resolve_pinned_launch_slot(
+        _reassigned_inventory(bob_slot=None, slot2_email=None),
+        pinned_slot=1,
+        explicit_slot=2,
+        verify_explicit_identity=True,
+        force_rotate=True,
+    )
+
+    assert with_email.number == 2 and emailless.number == 2
+
+
+@pytest.mark.asyncio
+async def test_rotation_request_is_a_409_when_the_slot_moves_before_the_relaunch(
+    tmp_path: Path,
+) -> None:
+    """Catches the relaunch's pinned-account refusal surfacing as a 503 rotation failure."""
+    inventory = _reassigned_inventory(bob_slot=None, slot2_email="bob@org-b.com")
+    slot2 = inventory.slot_by_number(2)
+    assert slot2 is not None
+    handle = _rotation_handle(
+        tmp_path, "conv_handoff", cswap.CswapAccountSlot(number=1, email="alice@org-a.com")
+    )
+    handle.resource_registry.session_turn_is_active.return_value = False
+    handle.resource_registry.close_terminal = AsyncMock(return_value=True)
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_handoff"] = handle
+    try:
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inventory),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.prepare_slot_config_dir_async",
+                new=AsyncMock(
+                    return_value=cswap.PreparedCswapProfile(
+                        slot=slot2, config_dir=tmp_path / "slot2", is_default_profile=False
+                    )
+                ),
+            ),
+            patch(
+                "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+                new=AsyncMock(side_effect=cswap.CswapPinnedAccountError("slot #2 moved")),
+            ) as relaunch,
+        ):
+            code, payload = await orchestration.request_claude_cswap_rotation(
+                "conv_handoff", target_slot=2, target_email="bob@org-b.com"
+            )
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_handoff", None)
+
+    assert (code, payload["error"]) == (409, "session_account_pinned"), payload
+    # The relaunch receives the resolved identity, not just the slot number.
+    assert relaunch.call_args.kwargs["cswap_override_email"] == "bob@org-b.com"

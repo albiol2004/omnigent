@@ -54,6 +54,7 @@ from omnigent.host.frames import (
     CAP_SESSION_ENV,
     CAP_SESSION_HOOKS,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+    HOST_OVERLOADED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
     HostCreateDirFrame,
@@ -1785,6 +1786,11 @@ def create_hosts_router(
                 raise OmnigentError(
                     f"host failed to launch runner: {result.get('error')}",
                     code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                )
+            if result.get("error_code") == HOST_OVERLOADED_ERROR_CODE:
+                raise OmnigentError(
+                    f"host failed to launch runner: {result.get('error')}",
+                    code=ErrorCode.HOST_OVERLOADED,
                 )
             if refusal_code == WORKSPACE_MISSING_ERROR_CODE:
                 # Rebuild the message from the authorized, canonical

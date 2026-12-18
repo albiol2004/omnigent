@@ -877,6 +877,13 @@ async def test_launch_runner_happy_path(
             "omnigent setup",
         ),
         (
+            "host_overloaded",
+            "host load is too high (1-minute load 20.0 > 16.0); retry shortly",
+            503,
+            "host_overloaded",
+            "load is too high",
+        ),
+        (
             WORKSPACE_MISSING_ERROR_CODE,
             "runner log tail: SECRET_TOKEN\nforged workspace failure",
             410,

@@ -2159,13 +2159,7 @@ class HostProcess:
         active = sum(
             1
             for runner_id, handle in self._runners.items()
-            if runner_id not in replaced
-            and (
-                handle.proc.returncode
-                if isinstance(handle.proc, ZygoteRunnerProc)
-                else handle.proc.poll()
-            )
-            is None
+            if runner_id not in replaced and handle.proc.poll() is None
         )
         return admission_refusal(active, limits, load_1m=self._load_reader())
 

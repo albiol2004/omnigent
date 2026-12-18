@@ -578,6 +578,31 @@ def test_exited_runner_awaiting_cleanup_does_not_count_against_the_limit(
         assert host._launch_admission_refusal(frame) is None
 
 
+def test_unpolled_exited_zygote_runner_does_not_count_against_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: admission read a zygote runner's cached returncode, so one that had
+    # exited but was never polled kept holding capacity.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
+    manager = ZygoteManager()
+    monkeypatch.setattr(manager, "poll", lambda *a, **k: 0)
+    proc = ZygoteRunnerProc(4010, manager)
+    assert proc.returncode is None
+    host = _admission_host(load=0.0)
+    host._runners["runner_zygote"] = _RunnerHandle(
+        proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
+    )
+    frame = HostLaunchRunnerFrame(
+        request_id="req_zygote",
+        binding_token="tok-zygote",
+        workspace=str(tmp_path),
+        session_id="sess_new",
+    )
+
+    assert host._launch_admission_refusal(frame) is None
+
+
 def test_launch_is_refused_when_load_is_too_high_but_relaunch_is_not_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

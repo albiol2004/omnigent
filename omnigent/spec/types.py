@@ -1689,6 +1689,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
     agent_session_sharing: SharePolicy = SharePolicy.NONE
+    mcp_registry: bool = True
     source_rel_dir: str | None = field(default=None, compare=False)
 
     @property

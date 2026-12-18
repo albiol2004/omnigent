@@ -231,15 +231,7 @@ def register_agent_routes(
                 runner_router=runner_router or get_server_runner_router(),
             )
             terminals_override = normalized or None
-        result = _to_agent_object(
-            agent,
-            agent_cache,
-            terminals_override=terminals_override,
-            mcp_servers_editable=mcp_servers_editable,
-            mcp_selection=conv.labels,
-            sub_agent_name=conv.sub_agent_name,
-        )
-        result.mcp_registry_editable = not conv.sub_agent_name and (
+        mcp_registry_editable = not conv.sub_agent_name and (
             mcp_servers_editable
             or permission_store is None
             or await asyncio.to_thread(
@@ -252,7 +244,15 @@ def register_agent_routes(
                 conversation=conv,
             )
         )
-        return result
+        return _to_agent_object(
+            agent,
+            agent_cache,
+            terminals_override=terminals_override,
+            mcp_servers_editable=mcp_servers_editable,
+            mcp_registry_editable=mcp_registry_editable,
+            mcp_selection=conv.labels,
+            sub_agent_name=conv.sub_agent_name,
+        )
 
     @router.get(
         "/sessions/{session_id}/agent/contents",
@@ -386,13 +386,29 @@ def register_agent_routes(
 
         selection_headers = {}
         if request.headers.get(MCP_SELECTION_HEADER) == "1":
+            allow_registry = True
+            if agent_cache is not None:
+                try:
+                    loaded = await asyncio.to_thread(
+                        agent_cache.load,
+                        agent.id,
+                        agent.bundle_location,
+                        expand_env=agent.operator_authored,
+                    )
+                    allow_registry = loaded.spec.mcp_registry
+                except Exception:
+                    allow_registry = True
             # Only the server selects the Factory service, for a session whose gate is open.
-            selection = {
-                key: value
-                for key, value in conv.labels.items()
-                if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
-            }
-            if await _factory_tools_on(request, conv, session_owner):
+            selection = (
+                {
+                    key: value
+                    for key, value in conv.labels.items()
+                    if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
+                }
+                if allow_registry
+                else {}
+            )
+            if allow_registry and await _factory_tools_on(request, conv, session_owner):
                 selection[FACTORY_MCP_SELECTION] = "1"
             selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)
         automations_available = getattr(request.app.state, "automations_available", None)

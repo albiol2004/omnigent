@@ -13728,7 +13728,12 @@ async def _inherited_mcp_labels(
     state = request.app.state
     deployment = getattr(state, "sandbox_config", None)
     services = session_mcp_services(deployment, created_by.labels)
-    if not services or session_mcp_services(deployment, body.labels or {}) or spec is None:
+    if (
+        not services
+        or session_mcp_services(deployment, body.labels or {})
+        or spec is None
+        or not spec.mcp_registry
+    ):
         return {}
     new_sandbox = body.host_type == "managed"
     host_id = body.host_id
@@ -14544,6 +14549,10 @@ async def _create_session_from_existing_agent(
         if selection_spec is None:
             raise OmnigentError(
                 "Cannot load the agent's MCP configuration", code=ErrorCode.INVALID_INPUT
+            )
+        if not selection_spec.mcp_registry:
+            raise OmnigentError(
+                "This agent does not use the MCP registry", code=ErrorCode.INVALID_INPUT
             )
         for service_id in body.mcp_registry_services:
             _require_registry_service(request, service_id, user_id)

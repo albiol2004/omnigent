@@ -34,6 +34,7 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.mcp_selection import selected_mcp_spec
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -120,7 +121,7 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
                 command=srv.command,
                 args=srv.args,
             )
-            for srv in loaded.spec.mcp_servers
+            for srv in selected_mcp_spec(loaded.spec, {}).mcp_servers
         ]
         # Kind for the Add Agent picker (Codex vs Claude). Stays None
         # when the bundle can't be loaded (the except below).

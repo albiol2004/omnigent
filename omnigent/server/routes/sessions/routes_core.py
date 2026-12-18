@@ -2693,6 +2693,11 @@ def register_core_routes(
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
             from omnigent.server.routes.session_mcp_servers import _require_registry_service
 
+            if not spec.mcp_registry:
+                raise OmnigentError(
+                    "This agent does not use the MCP registry",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             for service_id in parsed_metadata.mcp_registry_services:
                 _require_registry_service(request, service_id, user_id)
             labels = {

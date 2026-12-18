@@ -359,8 +359,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
-    MODEL_OVERRIDE_REPLACED_LABEL_KEY,
-    MODEL_OVERRIDE_SET_AT_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     ConversationNotFoundError,
@@ -2932,53 +2931,19 @@ def _coerce_cumulative_field(
 
 def _model_override_change_labels(conv: Conversation, new_override: str | None) -> dict[str, str]:
     """
-    Labels recording a user/explicit ``model_override`` change.
+    Labels recording the model a user's ``model_override`` change expects the harness to report.
 
-    A later harness model report is compared against them by
-    :func:`_report_is_stale_for_override`. Same-value writes record nothing.
+    While the label is set, :func:`_persist_external_model_change` ignores reports
+    of any other model, so a replayed report of an earlier model cannot revert
+    the pick. Same-value writes record nothing; clearing the override clears it.
 
     :param conv: Conversation before the change.
     :param new_override: Requested override, ``None`` when clearing it.
-    :returns: Label updates, empty when the override does not change.
+    :returns: Label updates (empty value = no expectation), empty when unchanged.
     """
     if new_override == conv.model_override:
         return {}
-    return {
-        MODEL_OVERRIDE_SET_AT_LABEL_KEY: str(int(time.time() * 1000)),
-        # The model in use before the change; a default-model session has no override.
-        MODEL_OVERRIDE_REPLACED_LABEL_KEY: conv.model_override or conv.reported_model or "",
-    }
-
-
-def _report_is_stale_for_override(conv: Conversation, model: str, observed_at_ms: object) -> bool:
-    """
-    Whether a harness model report must not move ``model_override``.
-
-    Ordering rule (reports carry no sequence, so server-side state decides):
-
-    1. A report with an integer ``observed_at_ms`` is stale when it is not
-       after the last user/explicit override change (``observed_at_ms <=`` the
-       stored set-at time).
-    2. Without ``observed_at_ms``, a report is stale when it names the model
-       the user's change replaced and ``reported_model`` still equals that
-       model, i.e. the harness has reported nothing newer since the change.
-
-    Only user/explicit changes record the labels, so sessions without a
-    recorded change are never stale. ``model_override`` itself is never
-    compared, so a report equal to it is not stale.
-
-    :param conv: Conversation row read at the route boundary.
-    :param model: Normalized reported model.
-    :param observed_at_ms: ``data.observed_at_ms`` from the report, if any.
-    :returns: ``True`` when the report may only update ``reported_model``.
-    """
-    set_at_raw = conv.labels.get(MODEL_OVERRIDE_SET_AT_LABEL_KEY)
-    if set_at_raw is None:
-        return False
-    if isinstance(observed_at_ms, int) and not isinstance(observed_at_ms, bool):
-        return set_at_raw.isdigit() and observed_at_ms <= int(set_at_raw)
-    replaced = conv.labels.get(MODEL_OVERRIDE_REPLACED_LABEL_KEY) or None
-    return replaced is not None and model == replaced and conv.reported_model == replaced
+    return {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: new_override or ""}
 
 
 async def _persist_external_model_change(
@@ -3003,8 +2968,9 @@ async def _persist_external_model_change(
     back to the runner — the terminal is already on the model, so
     re-injecting ``/model`` would loop.
 
-    A report that predates the user's last model pick is ignored (see
-    :func:`_report_is_stale_for_override`).
+    While the user's last model pick is unconfirmed (the
+    ``MODEL_OVERRIDE_EXPECTED_LABEL_KEY`` label), reports of any other model
+    are ignored entirely; the first report of the expected model clears it.
 
     No-ops (no write, no event) when the reported model already equals
     both the persisted ``reported_model`` and ``model_override`` — the
@@ -3050,10 +3016,13 @@ async def _persist_external_model_change(
             )
     if model is None:
         return
-    if conv.model_override != model and _report_is_stale_for_override(
-        conv, model, body.data.get("observed_at_ms")
-    ):
-        return
+    expected_model = conv.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) or None
+    if expected_model is not None:
+        if model != expected_model:
+            return
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+        )
     report_changed = conv.reported_model != model
     if not report_changed and conv.model_override == model:
         return

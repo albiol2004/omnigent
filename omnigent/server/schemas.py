@@ -3345,19 +3345,22 @@ class SessionForkRequest(_SandboxProfileSelection):
         ``null`` gives the fork an empty sandbox. Only valid with
         ``host_type: "managed"``.
     :param claude_account: Claude (cswap) account the fork starts pinned to,
-        as a slot number (``2``) or account email (``"bob@example.com"``).
+        as the account email (``"bob@example.com"``, preferred: slot numbers
+        are positional and may be reassigned) or a slot number (``2``).
         Send only when ``GET /v1/info`` reports ``fork_account_selection``;
         selectable accounts are listed by ``GET /v1/claude-accounts``.
         **Omitting** it starts the fork unpinned (the source's account pin is
         never inherited), so the runner picks an account at first launch. An
-        unknown or unusable account is a 400. Only valid for a claude-native
-        fork target.
+        malformed selector or an email absent from the inventory is a 422
+        ``invalid_claude_account``; an unknown or unusable slot is a 400. Only
+        valid for a claude-native fork target.
     """
 
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     agent_id: str | None = None
     up_to_response_id: str | None = None
-    claude_account: int | str | None = None
+    # Any: the route validates it (422 ``invalid_claude_account``), not the schema.
+    claude_account: Any = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -3373,42 +3376,6 @@ class SessionForkRequest(_SandboxProfileSelection):
     side_chat: bool = False
 
     model_config = ConfigDict(extra="forbid")
-
-    @field_validator("claude_account", mode="before")
-    @classmethod
-    def _check_claude_account(cls, value: object) -> object:
-        """
-        Accept only a positive slot number or a syntactically valid email.
-
-        Slot numbers: JSON integer ``2``, an integral float ``2.0`` (read as
-        ``2``), or an ASCII-digit string ``"2"`` (whitespace trimmed). Other
-        numbers (``2.5``, ``NaN``), booleans, zero or negatives, non-ASCII
-        digits (``"²"``) and strings that are neither digits nor an email
-        (exactly one ``@``, non-blank sides, no whitespace) are rejected (422).
-        """
-        if value is None:
-            return None
-        invalid = ValueError("claude_account must be a cswap slot number or an account email")
-        if isinstance(value, bool):
-            raise invalid
-        if isinstance(value, float):
-            if not value.is_integer():
-                raise invalid
-            value = int(value)
-        if isinstance(value, int):
-            if value <= 0:
-                raise ValueError("claude_account slot number must be positive")
-            return value
-        if not isinstance(value, str):
-            raise invalid
-        text = value.strip()
-        if re.fullmatch(r"[0-9]+", text):
-            if int(text) <= 0:
-                raise ValueError("claude_account slot number must be positive")
-            return text
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+", text):
-            raise invalid
-        return value
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:

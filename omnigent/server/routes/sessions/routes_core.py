@@ -328,6 +328,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -741,6 +742,17 @@ async def _restore_refused_settings(
         restore_effort=restore["reasoning_effort"],
         restore_model=restore["model_override"],
     )
+    if restore["model_override"]:
+        # The refused pick will never be reported; a newer pick keeps its own expectation.
+        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if (
+            current is not None
+            and (current.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) or None)
+            == attempted.model_override
+        ):
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+            )
 
 
 def _codex_update_unconfirmed(result: _RunnerForwardResult) -> bool:
@@ -5047,9 +5059,11 @@ def register_core_routes(
                     None if clear_model else model_override,
                     agent_store,
                 )
-            model_override_change_labels = _model_override_change_labels(
-                conv_for_model, None if clear_model else model_override
-            )
+            if not body.silent:
+                # Silent writes mirror what the harness already runs; only a user pick awaits it.
+                model_override_change_labels = _model_override_change_labels(
+                    conv_for_model, None if clear_model else model_override
+                )
 
         # Cost-control switch: ``"off"`` is a real stored value here,
         # so the clear signal is an explicit JSON null (field present,
@@ -6439,6 +6453,12 @@ def register_core_routes(
         # unpinned default, and validated against the cswap inventory here so a
         # typo or logged-out slot fails the fork instead of its first launch.
         if body.claude_account is not None:
+            from omnigent.harnesses.claude_native.cswap import parse_account_selector
+
+            try:
+                account_selector = parse_account_selector(body.claude_account)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_CLAUDE_ACCOUNT) from exc
             target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
             if target_native is None or target_native.harness != "claude-native":
                 raise OmnigentError(
@@ -6457,7 +6477,12 @@ def register_core_routes(
                     "claude_account cannot be validated: cswap inventory is unavailable",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            chosen_account = find_account_slot(inventory, body.claude_account)
+            chosen_account = find_account_slot(inventory, account_selector)
+            if chosen_account is None and isinstance(account_selector, str):
+                raise OmnigentError(
+                    f"claude_account {account_selector!r} is not an account in the cswap inventory",
+                    code=ErrorCode.INVALID_CLAUDE_ACCOUNT,
+                )
             if chosen_account is None or not chosen_account.is_usable():
                 raise OmnigentError(
                     f"claude_account {body.claude_account!r} is not a usable cswap account",

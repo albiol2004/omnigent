@@ -239,6 +239,10 @@ class CswapError(RuntimeError):
     """Raised when cswap inventory or session profile preparation fails."""
 
 
+class CswapPinnedAccountError(CswapError):
+    """Raised when a session's pinned slot now holds a different account."""
+
+
 def _parse_float_env(
     env: Mapping[str, str],
     name: str,
@@ -482,6 +486,7 @@ def select_launch_slot(
     explicit_slot: int | None = None,
     preferred_slot: int | None = None,
     exclude_slot: int | None = None,
+    exclude_email: str | None = None,
     threshold_5h_pct: float = 90.0,
     threshold_7d_pct: float = 95.0,
     hysteresis_pct: float = 10.0,
@@ -504,6 +509,8 @@ def select_launch_slot(
     :param explicit_slot: Explicit slot number chosen by the user.
     :param preferred_slot: Currently pinned slot number for the session.
     :param exclude_slot: Slot number to exclude from candidate selection.
+    :param exclude_email: Account email to exclude (case-insensitive); identifies the
+        account when slot numbers may have been reassigned.
     :param threshold_5h_pct: 5-hour utilization threshold.
     :param threshold_7d_pct: 7-day utilization threshold.
     :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
@@ -530,10 +537,13 @@ def select_launch_slot(
     ):
         return current
 
+    excluded_email = (exclude_email or "").strip().lower() or None
     candidates = [
         slot
         for slot in inventory.accounts
-        if slot.is_usable() and (exclude_slot is None or slot.number != exclude_slot)
+        if slot.is_usable()
+        and (exclude_slot is None or slot.number != exclude_slot)
+        and (excluded_email is None or slot.email.strip().lower() != excluded_email)
     ]
     if not candidates:
         return None
@@ -654,12 +664,12 @@ def resolve_pinned_launch_slot(
                     "does not exist in cswap inventory."
                 )
             if norm_pinned_email is not None and target.email.strip().lower() != norm_pinned_email:
-                raise CswapError(
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
                     f"{target.email} instead of pinned account {pinned_email}."
                 )
             if norm_pinned_org is not None and (target.organization_uuid or "") != norm_pinned_org:
-                raise CswapError(
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} now holds "
                     f"organization {target.organization_uuid or '<none>'} instead of "
                     f"pinned organization {norm_pinned_org}."
@@ -697,8 +707,12 @@ def resolve_pinned_launch_slot(
     selected = select_launch_slot(
         inventory,
         preferred_slot=pinned_slot,
-        # A forced rotation of a pinned session must land on another account.
-        exclude_slot=pinned_slot if (has_pin and force_rotate) else None,
+        # A forced rotation of a pinned session must land on another account. The
+        # email identifies it; a slot number may now hold someone else.
+        exclude_slot=(
+            pinned_slot if (has_pin and force_rotate and norm_pinned_email is None) else None
+        ),
+        exclude_email=norm_pinned_email if force_rotate else None,
         threshold_5h_pct=threshold_5h_pct,
         threshold_7d_pct=threshold_7d_pct,
         hysteresis_pct=hysteresis_pct,
@@ -995,6 +1009,41 @@ def find_account_slot(
         (slot for slot in inventory.accounts if slot.email.strip().lower() == wanted),
         None,
     )
+
+
+def parse_account_selector(value: object) -> int | str:
+    """Validate a client-supplied Claude account selector.
+
+    Accepts a positive JSON integer, an integral float (``2.0`` is slot 2), an
+    ASCII-digit string (``"2"``, trimmed, ``>= 1``) or an email (exactly one ``@``,
+    non-blank sides, no whitespace). Booleans, ``2.5``, ``0``, negatives,
+    non-ASCII digits and other strings are rejected.
+
+    :param value: Raw ``claude_account`` value from the request.
+    :returns: A slot number, or the trimmed email string.
+    :raises ValueError: When the value is not a slot number or an email.
+    """
+    invalid = ValueError("claude_account must be a cswap slot number or an account email")
+    if isinstance(value, bool):
+        raise invalid
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise invalid
+        value = int(value)
+    if isinstance(value, int):
+        if value <= 0:
+            raise invalid
+        return value
+    if not isinstance(value, str):
+        raise invalid
+    text = value.strip()
+    if re.fullmatch(r"[0-9]+", text):
+        if int(text) <= 0:
+            raise invalid
+        return int(text)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", text):
+        raise invalid
+    return text
 
 
 def account_to_wire(slot: CswapAccountSlot) -> dict[str, object]:

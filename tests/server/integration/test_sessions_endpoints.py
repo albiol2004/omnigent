@@ -10210,61 +10210,42 @@ async def test_external_model_change_overrides_stale_model_override(
     assert snapshot["llm_model"] == "claude-opus-4-8"
 
 
-async def test_replayed_report_of_replaced_model_does_not_revert_user_override(
+async def test_replayed_report_cannot_revert_user_model_pick_until_harness_confirms(
     client: httpx.AsyncClient,
 ) -> None:
-    """Catches a delayed harness report of the replaced model undoing a user's later model pick."""
+    """Catches a replayed Sonnet report reverting the user's Haiku (Sonnet, Opus, Haiku)."""
     agent = await create_test_agent(client)
     sid = (await _create_session(client, agent["id"]))["id"]
 
-    async def report(model: str, **extra: Any) -> None:
+    async def report(model: str) -> None:
         resp = await client.post(
             f"/v1/sessions/{sid}/events",
-            json={"type": "external_model_change", "data": {"model": model, **extra}},
+            json={"type": "external_model_change", "data": {"model": model}},
         )
         assert resp.status_code == 202, resp.text
+
+    async def pick(model: str) -> None:
+        resp = await client.patch(f"/v1/sessions/{sid}", json={"model_override": model})
+        assert resp.status_code == 200, resp.text
 
     async def override() -> str | None:
         return (await client.get(f"/v1/sessions/{sid}")).json()["model_override"]
 
     await report("claude-sonnet-4-6")
-    patch = await client.patch(
-        f"/v1/sessions/{sid}", json={"model_override": "claude-opus-4-8", "silent": True}
-    )
-    assert patch.status_code == 200, patch.text
+    await pick("claude-opus-4-8")
+    await pick("claude-haiku-4-5")
 
-    # Replay of the replaced model before the harness confirmed the pick: ignored.
+    # Replays of earlier models while the harness has not switched to Haiku: ignored.
     await report("claude-sonnet-4-6")
-    assert await override() == "claude-opus-4-8"
-
-    # The harness confirms the pick; a later Sonnet report is a real in-pane switch.
     await report("claude-opus-4-8")
+    assert await override() == "claude-haiku-4-5"
+
+    # The harness confirms Haiku, which clears the expectation ...
+    await report("claude-haiku-4-5")
+    assert await override() == "claude-haiku-4-5"
+    # ... so a later different report is a real in-CLI ``/model`` switch.
     await report("claude-sonnet-4-6")
     assert await override() == "claude-sonnet-4-6"
-
-
-async def test_report_older_than_user_override_change_is_ignored(
-    client: httpx.AsyncClient,
-) -> None:
-    """Catches a harness report stamped before the user's pick overwriting it."""
-    agent = await create_test_agent(client)
-    sid = (await _create_session(client, agent["id"]))["id"]
-    patch = await client.patch(
-        f"/v1/sessions/{sid}", json={"model_override": "claude-opus-4-8", "silent": True}
-    )
-    assert patch.status_code == 200, patch.text
-
-    for observed_at_ms, expected in ((1, "claude-opus-4-8"), (2**62, "claude-sonnet-4-6")):
-        resp = await client.post(
-            f"/v1/sessions/{sid}/events",
-            json={
-                "type": "external_model_change",
-                "data": {"model": "claude-sonnet-4-6", "observed_at_ms": observed_at_ms},
-            },
-        )
-        assert resp.status_code == 202, resp.text
-        snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
-        assert snapshot["model_override"] == expected
 
 
 @pytest.mark.parametrize("sentinel", ["<synthetic>", " <synthetic> "])

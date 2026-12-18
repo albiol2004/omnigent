@@ -2072,7 +2072,6 @@ async def test_fork_claude_account_pins_fork_to_chosen_account(
     ("selector", "target_harness"),
     [
         (99, "claude-native"),  # unknown slot
-        ("nobody@example.com", "claude-native"),  # unknown email
         (3, "claude-native"),  # logged-out slot
         (2, "codex-native"),  # not a claude target
     ],
@@ -2095,12 +2094,17 @@ async def test_fork_claude_account_rejects_invalid_choice(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selector", ["²", "٢", "2.5", 2.5, 0, -1, True, "", "not-an-email", "a@b@c"]
-)
+    "selector",
+    [
+        "²", "٢", "2.5", 2.5, 0, "0", -1, -2.0, True, "", "not-an-email", "a@b@c",
+        "account-3",  # slot-looking but neither digits nor an email
+        "nobody@example.com",  # well-formed email absent from the inventory
+    ],
+)  # fmt: skip
 async def test_fork_claude_account_rejects_malformed_selector_with_422(
     monkeypatch: pytest.MonkeyPatch, selector: object
 ) -> None:
-    """Catches a unicode digit or non-integer number crashing the fork (500) instead of 422."""
+    """Catches a bad selector (unicode digit, non-integer, unknown email) not being a 422."""
     conv_store = _pinned_source_store()
     client = _claude_native_fork_client(monkeypatch, conv_store)
 
@@ -2110,6 +2114,7 @@ async def test_fork_claude_account_rejects_malformed_selector_with_422(
     )
 
     assert resp.status_code == 422, resp.text
+    assert resp.json()["error"]["code"] == "invalid_claude_account"
     assert conv_store.fork_calls == []
 
 

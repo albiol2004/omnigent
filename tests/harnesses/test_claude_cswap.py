@@ -260,7 +260,7 @@ def test_resolve_pinned_launch_slot_raises_on_email_or_org_mismatch() -> None:
     """Catches silent account switch when a pinned slot number now holds a different account."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
 
-    with pytest.raises(cswap.CswapError, match="instead of pinned account"):
+    with pytest.raises(cswap.CswapPinnedAccountError, match="instead of pinned account"):
         cswap.resolve_pinned_launch_slot(
             inv,
             pinned_slot=1,
@@ -269,7 +269,7 @@ def test_resolve_pinned_launch_slot_raises_on_email_or_org_mismatch() -> None:
             session_id="conv_email_mismatch",
         )
 
-    with pytest.raises(cswap.CswapError, match="instead of pinned organization"):
+    with pytest.raises(cswap.CswapPinnedAccountError, match="instead of pinned organization"):
         cswap.resolve_pinned_launch_slot(
             inv,
             pinned_slot=1,
@@ -595,6 +595,28 @@ def test_resolve_pinned_launch_slot_allows_only_explicit_account_changes() -> No
         inv, pinned_slot=1, pinned_email="alice@org-a.com", session_id="conv_pinned"
     )
     assert implicit.number == 1
+
+
+@pytest.mark.parametrize(
+    ("pinned_slot", "pinned_email"),
+    [(None, "bob@org-b.com"), (1, "bob@org-b.com"), (2, "BOB@org-b.com")],
+    ids=["email-only", "slot-reassigned", "slot-and-email-differ-in-case"],
+)
+def test_force_rotate_never_selects_the_pinned_account(
+    pinned_slot: int | None, pinned_email: str
+) -> None:
+    """Catches rotation re-picking the pinned account on an email-only or stale-slot pin."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+
+    forced = cswap.resolve_pinned_launch_slot(
+        inv,
+        pinned_slot=pinned_slot,
+        pinned_email=pinned_email,
+        force_rotate=True,
+        session_id="conv_pinned",
+    )
+
+    assert forced.email.lower() != pinned_email.lower()
 
 
 @pytest.mark.asyncio

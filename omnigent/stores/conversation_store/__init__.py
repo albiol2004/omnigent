@@ -281,10 +281,9 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
-# Written with a user/explicit ``model_override`` change so a delayed harness
-# model report cannot revert it: epoch ms of the change, and the model it replaced.
-MODEL_OVERRIDE_SET_AT_LABEL_KEY = "omnigent.model_override.set_at_ms"
-MODEL_OVERRIDE_REPLACED_LABEL_KEY = "omnigent.model_override.replaced"
+# Written with a user ``model_override`` change: the model the harness has yet to
+# report. Reports naming another model are ignored until it reports this one.
+MODEL_OVERRIDE_EXPECTED_LABEL_KEY = "omnigent.model_override.expected"
 # A receipt or pending destination for one item, never for a later call.
 STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
 
@@ -385,8 +384,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CLOSED_LABEL_KEY,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
-    MODEL_OVERRIDE_SET_AT_LABEL_KEY,
-    MODEL_OVERRIDE_REPLACED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,

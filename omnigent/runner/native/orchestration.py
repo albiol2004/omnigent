@@ -860,6 +860,11 @@ async def request_claude_cswap_rotation(
         explicit_slot=target_slot,
         preferred_slot=current_num,
         exclude_slot=current_num if target_slot is None else None,
+        exclude_email=(
+            handle.pinned_slot.email
+            if target_slot is None and handle.pinned_slot is not None
+            else None
+        ),
         threshold_5h_pct=cfg.threshold_5h_pct,
         threshold_7d_pct=cfg.threshold_7d_pct,
         hysteresis_pct=cfg.hysteresis_pct,
@@ -9810,12 +9815,16 @@ def _native_terminal_start_error_payload(
         JSON error responses. Known actionable configuration errors surface
         their safe message directly; other causes point to the runner log.
     """
+    from omnigent.harnesses.claude_native.cswap import CswapPinnedAccountError
+
     error_id = f"err_{uuid.uuid4().hex}"
     lifecycle_code = (
         exc.code
         if isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES
         else None
     )
+    if isinstance(exc, CswapPinnedAccountError):
+        lifecycle_code = ErrorCode.SESSION_ACCOUNT_PINNED
     configuration_message = _native_terminal_configuration_message(exc)
     os_error = _os_error_with_errno(exc)
     extra = debug_event(
@@ -9874,6 +9883,12 @@ def _native_terminal_start_error_payload(
             exc,
             extra=extra,
         )
+        if lifecycle_code == ErrorCode.SESSION_ACCOUNT_PINNED:
+            return {
+                "code": ErrorCode.SESSION_ACCOUNT_PINNED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         if lifecycle_code == ErrorCode.WORKSPACE_MISSING:
             return {
                 "code": ErrorCode.WORKSPACE_MISSING,
@@ -10041,11 +10056,15 @@ def _native_terminal_start_error_response(
         agent or workspace, else 500,
         with an ``error`` object carrying the real failure message.
     """
+    from omnigent.harnesses.claude_native.cswap import CswapPinnedAccountError
+
     status_code = 500
     if _native_terminal_configuration_message(exc) is not None:
         status_code = 412
     elif isinstance(exc, OmnigentError) and exc.code in _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES:
         status_code = exc.http_status
+    elif isinstance(exc, CswapPinnedAccountError):
+        status_code = 409
     error = _native_terminal_start_error_payload(exc, runtime_name, session_id=session_id)
     return JSONResponse(
         status_code=status_code,

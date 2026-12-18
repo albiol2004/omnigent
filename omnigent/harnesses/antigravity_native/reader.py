@@ -253,6 +253,7 @@ _StepKey = tuple[str | None, int | None, str | None]
 # Telemetry event types (design §10.3 + §10.4).
 _EXTERNAL_SESSION_USAGE = "external_session_usage"
 _EXTERNAL_MODEL_CHANGE = "external_model_change"
+_EXTERNAL_REASONING_EFFORT_CHANGE = "external_reasoning_effort_change"
 
 # Event that WITHDRAWS a surfaced elicitation whose WAITING step left WAITING
 # out-of-band (answered directly in the agy TUI, or agy timed out / auto-resolved
@@ -3102,6 +3103,17 @@ async def _maybe_emit_session_usage(
     )
 
 
+def _resolve_reported_model(display_name: str) -> tuple[str, str | None]:
+    """Map an agy display label to ``(family_id, effort)`` so reports store CLI ids."""
+    from omnigent.harnesses.antigravity_native.models import resolve_agy_launch_model
+
+    try:
+        model_id, effort = resolve_agy_launch_model(display_name, None)
+    except ValueError:
+        return display_name, None
+    return model_id or display_name, effort
+
+
 async def _maybe_emit_model_change(
     step: dict[str, object],
     *,
@@ -3114,8 +3126,10 @@ async def _maybe_emit_model_change(
 
     Tracks the per-run ``state.posted_model_enum`` baseline; emits only when the
     turn's requested model differs from the last-emitted enum (design §10.4).
-    Effort is encoded in the model enum (no separate field), so one change event
-    covers both. The catalog is fetched once per run and cached in ``state``.
+    Normalizes agy's display label to ``(family_id, effort)`` so the broker
+    stores a launchable CLI model id in ``model_override`` (and emits
+    ``external_reasoning_effort_change`` when the label encodes an effort).
+    The catalog is fetched once per run and cached in ``state``.
 
     De-dup: this function is only called inside the ``key not in state.seen``
     branch, so a replayed USER_INPUT (already in ``seen``) never reaches here.
@@ -3134,16 +3148,27 @@ async def _maybe_emit_model_change(
         return
     catalog = await _ensure_catalog(state)
     display_name = _resolve_display_name(model_enum, catalog)
+    reported_model, effort = await asyncio.to_thread(_resolve_reported_model, display_name)
     step_idx = _step_index(step) or 0
     await _post_event(
         client,
         session_id,
         OutboundEvent(
             event_type=_EXTERNAL_MODEL_CHANGE,
-            data={"model": display_name},
+            data={"model": reported_model},
             step_index=step_idx,
         ),
     )
+    if effort is not None:
+        await _post_event(
+            client,
+            session_id,
+            OutboundEvent(
+                event_type=_EXTERNAL_REASONING_EFFORT_CHANGE,
+                data={"reasoning_effort": effort},
+                step_index=step_idx,
+            ),
+        )
     state.posted_model_enum = model_enum
 
 

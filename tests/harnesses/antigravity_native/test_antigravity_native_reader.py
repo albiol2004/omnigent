@@ -2920,6 +2920,53 @@ async def test_unknown_model_enum_posts_raw_enum(
     assert model_change_events[0][1]["model"] == unknown_enum
 
 
+@pytest.mark.asyncio
+async def test_model_change_reports_cli_id_and_effort_instead_of_display_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """external_model_change must not write agy display labels into model_override."""
+    from omnigent.harnesses.antigravity_native import models
+
+    monkeypatch.setattr(
+        models,
+        "list_agy_cli_model_options",
+        lambda: models.parse_agy_models(
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)"
+        ),
+    )
+    catalog: dict[str, object] = {
+        "models": {
+            "neon-high": {
+                "model": "MODEL_NEON_HIGH",
+                "displayName": "Gemini 4 Neon (High)",
+                "recommended": True,
+            }
+        }
+    }
+    user = _user_input_with_model("MODEL_NEON_HIGH")
+    frames = [_frame([user])]
+    sink = _PostSink()
+
+    await _run_with_telemetry(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=_FrameScript(frames),
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+        catalog=catalog,
+    )
+
+    model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
+    effort_events = [(et, d) for et, d in sink.posts if et == "external_reasoning_effort_change"]
+    assert model_change_events == [("external_model_change", {"model": "gemini-4-neon"})]
+    assert effort_events == [("external_reasoning_effort_change", {"reasoning_effort": "high"})]
+
+
 def test_requested_model_enum_from_step_falls_back_to_requested_model() -> None:
     """A legacy ``requestedModel.model`` (dict) shape is read when ``planModel`` is absent.
 

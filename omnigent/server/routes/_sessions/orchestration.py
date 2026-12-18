@@ -343,6 +343,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_terminal_ensure_transport_error,
     _native_terminal_failure_from_runner_response,
     _native_terminal_name_for_harness,
+    _native_terminal_unavailable_error,
     _NativeTerminalEnsureOutcome,
     _optional_error_text,
     _owner_from_grants,
@@ -10079,7 +10080,7 @@ async def _dispatch_session_event_to_runner_impl(
         )
         if ensure_outcome.error is not None:
             if startup_input is not None:
-                raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
+                raise _native_terminal_unavailable_error(ensure_outcome.error)
             item_id = await _persist_native_terminal_failure(
                 session_id,
                 conv,

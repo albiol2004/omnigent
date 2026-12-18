@@ -2045,9 +2045,9 @@ async def test_fork_starts_unpinned_by_dropping_claude_account_labels() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", [2, "2", 2.0, " 2 ", "BOB@org-b.com"])
+@pytest.mark.parametrize("selector", [2, "2", " 2 ", "BOB@org-b.com"])
 async def test_fork_claude_account_pins_fork_to_chosen_account(
-    monkeypatch: pytest.MonkeyPatch, selector: int | float | str
+    monkeypatch: pytest.MonkeyPatch, selector: int | str
 ) -> None:
     """Catches a fork that ignores the chosen account (slot number or email)."""
     conv_store = _pinned_source_store()
@@ -2096,7 +2096,7 @@ async def test_fork_claude_account_rejects_invalid_choice(
 @pytest.mark.parametrize(
     "selector",
     [
-        "²", "٢", "2.5", 2.5, 0, "0", -1, -2.0, True, "", "not-an-email", "a@b@c",
+        "²", "٢", "2.5", 2.5, 2.0, 0, "0", -1, -2.0, True, "", "not-an-email", "a@b@c",
         "account-3",  # slot-looking but neither digits nor an email
         "nobody@example.com",  # well-formed email absent from the inventory
     ],

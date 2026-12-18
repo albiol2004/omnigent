@@ -9760,10 +9760,15 @@ def create_runner_app(
                 if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot > 0
                 else None
             )
+            raw_email = body.get("email") if isinstance(body, dict) else None
+            target_email = (
+                raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
+            )
             force = bool(body.get("force", False)) if isinstance(body, dict) else False
             status_code, payload = await request_claude_cswap_rotation(
                 conversation_id,
                 target_slot=target_slot,
+                target_email=target_email,
                 force=force,
             )
             return JSONResponse(status_code=status_code, content=payload)

@@ -300,6 +300,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
+    _native_terminal_unavailable_error,
     _opens_codex_side_chat,
     _persist_external_antigravity_subagent_start,
     _persist_external_codex_subagent_start,
@@ -532,6 +533,10 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
+        if body.get("error") == ErrorCode.SESSION_ACCOUNT_PINNED:
+            raise OmnigentError(
+                f"Claude account rotation refused{suffix}", code=ErrorCode.SESSION_ACCOUNT_PINNED
+            )
         raise OmnigentError(
             f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT
         )
@@ -1014,10 +1019,7 @@ async def _recover_retry_session(
                 runner_router=runner_router,
             )
             if terminal_outcome.error is not None:
-                raise OmnigentError(
-                    terminal_outcome.error.message,
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
-                )
+                raise _native_terminal_unavailable_error(terminal_outcome.error)
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
@@ -2774,6 +2776,21 @@ def register_events_routes(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 slot_arg = raw_slot
+            email_arg: str | None = None
+            raw_email = raw_data.get("email")
+            if raw_email is not None:
+                # The account's email is its identity; slot numbers may be reassigned.
+                from omnigent.harnesses.claude_native.cswap import parse_account_selector
+
+                try:
+                    parsed_email = parse_account_selector(raw_email)
+                except ValueError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.INVALID_CLAUDE_ACCOUNT) from exc
+                if not isinstance(parsed_email, str) or "@" not in parsed_email:
+                    raise OmnigentError(
+                        "email must be an account email.", code=ErrorCode.INVALID_CLAUDE_ACCOUNT
+                    )
+                email_arg = parsed_email
             force_arg = bool(raw_data.get("force", False))
             forward_payload: dict[str, object] = {
                 "type": _ROTATE_CLAUDE_ACCOUNT_TYPE,
@@ -2781,6 +2798,8 @@ def register_events_routes(
             }
             if slot_arg is not None:
                 forward_payload["slot"] = slot_arg
+            if email_arg is not None:
+                forward_payload["email"] = email_arg
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,

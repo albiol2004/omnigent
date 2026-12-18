@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _native_terminal_unavailable_error,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -328,7 +329,6 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
-    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -599,7 +599,7 @@ async def _wake_runner_for_model_change(
             runner_router=runner_router,
         )
         if outcome.error is not None:
-            raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
+            raise _native_terminal_unavailable_error(outcome.error)
     await _ensure_runner_relay_ready(
         conv.id, conv.runner_id, runner_client, conversation_store, conversation=conv
     )
@@ -742,17 +742,6 @@ async def _restore_refused_settings(
         restore_effort=restore["reasoning_effort"],
         restore_model=restore["model_override"],
     )
-    if restore["model_override"]:
-        # The refused pick will never be reported; a newer pick keeps its own expectation.
-        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if (
-            current is not None
-            and (current.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) or None)
-            == attempted.model_override
-        ):
-            await asyncio.to_thread(
-                conversation_store.delete_label, session_id, MODEL_OVERRIDE_EXPECTED_LABEL_KEY
-            )
 
 
 def _codex_update_unconfirmed(result: _RunnerForwardResult) -> bool:

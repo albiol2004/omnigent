@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.server.routes._sessions.helpers import _persist_external_model_change
 from omnigent.server.routes.sessions import routes_core
+from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
@@ -170,3 +172,55 @@ async def test_conditional_reset_requires_an_existing_agent_bound_session(
         conversation = store.get_conversation(session_id)
         assert conversation is not None
         assert conversation.model_override == _REJECTED_PICK
+
+
+async def _pick_model(client: httpx.AsyncClient, session_id: str, model: str) -> None:
+    response = await client.patch(f"/v1/sessions/{session_id}", json={"model_override": model})
+    assert response.status_code == 200, response.text
+
+
+async def _report_model(client: httpx.AsyncClient, session_id: str, model: str) -> None:
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_model_change", "data": {"model": model}},
+    )
+    assert response.status_code == 202, response.text
+
+
+async def test_reset_of_rejected_pick_clears_its_expectation(client: httpx.AsyncClient) -> None:
+    """Catches a retired pick leaving an expectation that ignores the fallback's report."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, _NEW_PICK)
+    reset = await client.post(
+        f"/v1/sessions/{session_id}/model-override/reset",
+        json={"expected_model_override": _NEW_PICK},
+    )
+    assert reset.json() == {"reset": True}
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_delayed_matching_report_cannot_clear_a_newer_expectation(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a report deciding from a stale snapshot and deleting a newer pick's expectation."""
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    stale_snapshot = store.get_conversation(session_id)
+    assert stale_snapshot is not None
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    await _persist_external_model_change(
+        session_id,
+        stale_snapshot,
+        SessionEventInput(type="external_model_change", data={"model": "claude-opus-4-8"}),
+        store,
+    )
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-haiku-4-5"

@@ -284,6 +284,9 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
             return original
 
         def execute(self, statement: Update) -> SimpleNamespace:
+            if not isinstance(statement, Update):
+                # The expectation label is cleared in the same transaction.
+                return SimpleNamespace(rowcount=0)
             statements.append(statement)
             return SimpleNamespace(rowcount=1)
 

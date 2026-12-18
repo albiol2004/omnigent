@@ -129,6 +129,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -157,6 +158,7 @@ from omnigent.stores.conversation_store import (
     DeliveryClaim,
     LoopSessionSupersededError,
     ProfileHostBinding,
+    ReportedModelOutcome,
     SessionActivity,
     SessionConnectivity,
     SessionTodosUpdate,
@@ -619,6 +621,17 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     reject_recovery_labels(updates)
     # Clamp by characters, matching PostgreSQL ``VARCHAR(n)`` semantics.
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
+
+
+def _delete_expected_model_label(session: Session, conversation_id: str) -> None:
+    """Drop the pending-model expectation inside the caller's transaction."""
+    session.execute(
+        delete(SqlConversationLabel).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+        )
+    )
 
 
 def _upsert_labels(
@@ -5825,6 +5838,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             if changed:
                 row.session_overrides = _encode_session_overrides(overrides)
                 row.updated_at = now_epoch()
+                if "model_override" in settings and (
+                    overrides.get("model_override") == settings["model_override"][1]
+                ):
+                    # The refused pick will never be reported.
+                    _delete_expected_model_label(session, conversation_id)
 
         run_write_transaction(
             self._conv_session_immediate, "restore_session_settings_if_matches", restore
@@ -5868,7 +5886,46 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .values(session_overrides=encoded, updated_at=now_epoch())
                 ),
             )
-            return result.rowcount == 1
+            if result.rowcount != 1:
+                return False
+            # A retired pick leaves no expectation behind to block fallback reports.
+            _delete_expected_model_label(session, conversation_id)
+            return True
+
+    def apply_reported_model(self, conversation_id: str, model: str) -> ReportedModelOutcome:
+        """Apply a harness model report, clearing a matching expectation under the row lock."""
+
+        def write(session: Session) -> ReportedModelOutcome:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = session.scalar(query)
+            if row is None:
+                return ReportedModelOutcome(applied=False, report_changed=False)
+            expected = session.scalar(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+                )
+            )
+            if expected:
+                if expected != model:
+                    return ReportedModelOutcome(applied=False, report_changed=False)
+                _delete_expected_model_label(session, conversation_id)
+            overrides = _decode_session_overrides(row.session_overrides)
+            report_changed = overrides.get("reported_model") != model
+            if report_changed or overrides.get("model_override") != model:
+                overrides["reported_model"] = model
+                overrides["model_override"] = model
+                row.session_overrides = _encode_session_overrides(overrides)
+                row.updated_at = now_epoch()
+            return ReportedModelOutcome(applied=True, report_changed=report_changed)
+
+        return run_write_transaction(self._conv_session_immediate, "apply_reported_model", write)
 
     def rename_conversation_if_title_matches(
         self,

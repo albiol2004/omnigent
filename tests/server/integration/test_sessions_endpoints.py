@@ -12337,6 +12337,56 @@ async def test_retry_session_ensures_dead_required_native_terminal_once(
         await runner_client.aclose()
 
 
+async def test_retry_session_keeps_the_runner_409_for_a_reassigned_pinned_account(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches the runner's 409 session_account_pinned being flattened into a 503."""
+    from omnigent.server.routes.sessions import routes_events
+
+    agent = await create_test_agent(
+        client,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    session = await _create_session(client, agent["id"], initial_message="Keep this once")
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.replace_runner_id(session["id"], "native-runner")
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                201, json={"session_init_protocol_version": 2, "terminal_ready": False}
+            )
+        ),
+        base_url="http://runner",
+    )
+    await app.state.runner_session_initializer.initialize(conv, runner_client, timeout=10)
+    pinned_error = ErrorData(
+        source="execution",
+        code="session_account_pinned",
+        message="pinned cswap slot #1 now holds bob@example.com",
+    )
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner_client))
+    monkeypatch.setattr(
+        routes_events,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=pinned_error)),
+    )
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock(return_value=None))
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={"type": "retry_session", "data": {}},
+        )
+    finally:
+        await runner_client.aclose()
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+
+
 async def test_retry_session_retries_native_terminal_ensure_after_runner_reconnects(
     client: httpx.AsyncClient,
     app: Any,

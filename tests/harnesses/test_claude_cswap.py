@@ -1441,3 +1441,188 @@ async def test_explicit_rotation_repins_session_labels_to_new_account(
     assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == email
     # An empty value deletes the label; the old org must not outlive the rotation.
     assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == (org or "")
+
+
+def test_inventory_entry_without_email_exposes_null_email_not_a_synthetic_one() -> None:
+    """Catches an email-less slot surfacing as ``account-N``, which no selector accepts."""
+    inv = cswap.parse_cswap_list_json(
+        json.dumps({"accounts": [{"number": 3, "usageStatus": "ok", "usage": {}}]})
+    )
+    slot = inv.slot_by_number(3)
+    assert slot is not None
+
+    wire = cswap.account_to_wire(slot)
+
+    assert wire["email"] is None
+    assert wire["slot"] == 3
+    assert cswap.find_account_slot(inv, "account-3") is None
+    assert cswap.find_account_slot(inv, 3) is slot
+
+
+@pytest.mark.parametrize("selector", [2.0, 2.5, True, "account-3", "٢"])
+def test_account_selector_rejects_floats_and_non_selectors(selector: object) -> None:
+    """Catches a JSON float such as 2.0 being accepted as slot 2."""
+    with pytest.raises(ValueError):
+        cswap.parse_account_selector(selector)
+
+
+def _rotation_handle(
+    tmp_path: Path, session_id: str, pinned: cswap.CswapAccountSlot | None
+) -> orchestration._ClaudeCswapSessionHandle:
+    return orchestration._ClaudeCswapSessionHandle(
+        session_id=session_id,
+        resource_registry=MagicMock(),
+        publish_event=MagicMock(),
+        server_client=MagicMock(),
+        event_dispatcher=None,
+        bundle_dir=None,
+        agent_name=None,
+        agent_spec=None,
+        skills_filter="all",
+        auth_token_factory=None,
+        resolve_launch_config=None,
+        record_launch_config=None,
+        rebind_bridge=None,
+        bridge_dir=tmp_path,
+        terminal_id="term-claude-main",
+        pinned_slot=pinned,
+        config_dir=tmp_path / "slot1",
+        rotation_lock=asyncio.Lock(),
+        wake_event=asyncio.Event(),
+    )
+
+
+def _reassigned_inventory(
+    *, bob_slot: int | None, slot2_email: str | None
+) -> cswap.CswapInventory:
+    """Alice on 1, ``slot2_email`` (or none) on 2, and optionally Bob moved to ``bob_slot``."""
+    accounts: list[dict[str, object]] = [
+        {"number": 1, "email": "alice@org-a.com", "usageStatus": "ok", "usage": {}},
+        {"number": 2, "usageStatus": "ok", "usage": {}}
+        if slot2_email is None
+        else {"number": 2, "email": slot2_email, "usageStatus": "ok", "usage": {}},
+    ]
+    if bob_slot is not None:
+        accounts.append(
+            {"number": bob_slot, "email": "bob@org-b.com", "usageStatus": "ok", "usage": {}}
+        )
+    return cswap.parse_cswap_list_json(json.dumps({"accounts": accounts}))
+
+
+async def _run_monitor_once(
+    handle: orchestration._ClaudeCswapSessionHandle, inventory: cswap.CswapInventory
+) -> MagicMock:
+    async def _load_once() -> cswap.CswapInventory:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(handle.session_id, None)
+        return inventory
+
+    orchestration._CLAUDE_CSWAP_SESSIONS[handle.session_id] = handle
+    handle.wake_event.set()
+    try:
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_config",
+                return_value=cswap.CswapRotationConfig(enabled=True, poll_interval_s=0.01),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async", new=_load_once
+            ),
+            patch(
+                "omnigent.runner.native.orchestration._schedule_claude_cswap_rotation"
+            ) as schedule,
+        ):
+            await orchestration._monitor_claude_cswap_rotation(handle.session_id, handle)
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(handle.session_id, None)
+    return schedule
+
+
+@pytest.mark.asyncio
+async def test_queued_rotation_follows_the_requested_account_after_slot_reassignment(
+    tmp_path: Path,
+) -> None:
+    """Catches a queued rotation to Bob switching to whoever now holds Bob's old slot."""
+    handle = _rotation_handle(
+        tmp_path, "conv_queued_email", cswap.CswapAccountSlot(number=1, email="alice@org-a.com")
+    )
+    handle.pending_slot, handle.pending_email, handle.pending_force = 2, "bob@org-b.com", True
+
+    schedule = await _run_monitor_once(
+        handle, _reassigned_inventory(bob_slot=5, slot2_email="carol@org-c.com")
+    )
+
+    schedule.assert_called_once()
+    assert schedule.call_args.kwargs["target_slot"].email == "bob@org-b.com"
+
+
+@pytest.mark.asyncio
+async def test_queued_slot_only_rotation_is_dropped_when_the_slot_gains_another_account(
+    tmp_path: Path,
+) -> None:
+    """Catches an email-less queued slot rotating into a different account assigned later."""
+    handle = _rotation_handle(
+        tmp_path, "conv_queued_slot", cswap.CswapAccountSlot(number=1, email="alice@org-a.com")
+    )
+    handle.pending_slot, handle.pending_email, handle.pending_force = 2, None, True
+
+    schedule = await _run_monitor_once(
+        handle, _reassigned_inventory(bob_slot=None, slot2_email="carol@org-c.com")
+    )
+
+    schedule.assert_not_called()
+    assert handle.pending_slot is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("inventory", "expected_code", "expected"),
+    [
+        (_reassigned_inventory(bob_slot=5, slot2_email="carol@org-c.com"), 200, 5),
+        (_reassigned_inventory(bob_slot=None, slot2_email="carol@org-c.com"), 409, None),
+    ],
+    ids=["account-moved", "account-gone"],
+)
+async def test_rotation_request_resolves_the_account_by_email(
+    tmp_path: Path, inventory: cswap.CswapInventory, expected_code: int, expected: int | None
+) -> None:
+    """Catches a rotation request landing on the stale slot, or hiding that the account is gone."""
+    handle = _rotation_handle(
+        tmp_path, "conv_by_email", cswap.CswapAccountSlot(number=1, email="alice@org-a.com")
+    )
+    handle.resource_registry.session_turn_is_active.return_value = True
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_by_email"] = handle
+    try:
+        with patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inventory),
+        ):
+            code, payload = await orchestration.request_claude_cswap_rotation(
+                "conv_by_email", target_slot=2, target_email="bob@org-b.com"
+            )
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_by_email", None)
+
+    assert code == expected_code, payload
+    if expected is None:
+        assert payload["error"] == "session_account_pinned"
+    else:
+        assert payload["status"] == "queued" and payload["slot"] == expected
+        assert handle.pending_email == "bob@org-b.com"
+
+
+def test_runner_409_session_account_pinned_stays_a_409_on_the_rotation_event() -> None:
+    """Catches the pinned-account refusal collapsing into a generic conflict/500."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes.sessions.routes_events import _rotate_claude_account_runner_ack
+
+    runner_result = SimpleNamespace(
+        status_code=409,
+        body=json.dumps({"error": "session_account_pinned", "detail": "slot moved"}),
+    )
+
+    with pytest.raises(OmnigentError) as raised:
+        _rotate_claude_account_runner_ack(runner_result)
+
+    assert raised.value.code == ErrorCode.SESSION_ACCOUNT_PINNED

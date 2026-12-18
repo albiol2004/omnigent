@@ -3016,23 +3016,9 @@ async def _persist_external_model_change(
             )
     if model is None:
         return
-    expected_model = conv.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) or None
-    if expected_model is not None:
-        if model != expected_model:
-            return
-        await asyncio.to_thread(
-            conversation_store.delete_label, session_id, MODEL_OVERRIDE_EXPECTED_LABEL_KEY
-        )
-    report_changed = conv.reported_model != model
-    if not report_changed and conv.model_override == model:
-        return
-    await asyncio.to_thread(
-        conversation_store.update_conversation,
-        session_id,
-        reported_model=model,
-        model_override=model,
-    )
-    if not report_changed:
+    # Decided under the row lock: a snapshot read earlier could hold a stale expectation.
+    outcome = await asyncio.to_thread(conversation_store.apply_reported_model, session_id, model)
+    if not outcome.applied or not outcome.report_changed:
         return
     event = SessionModelEvent(
         type="session.model",
@@ -8482,6 +8468,20 @@ class _NativeTerminalEnsureOutcome:
     error: ErrorData | None
     policy_notice: str | None = None
     failure_context: FailureContext | None = None
+
+
+def _native_terminal_unavailable_error(error: ErrorData) -> OmnigentError:
+    """Raise-ready error for a definitive terminal-ensure failure on a recovery path.
+
+    A runner's ``session_account_pinned`` (the pinned Claude account moved) stays a
+    409 so the client can re-pin; every other failure is a 503 runner_unavailable.
+    """
+    code = (
+        ErrorCode.SESSION_ACCOUNT_PINNED
+        if error.code == ErrorCode.SESSION_ACCOUNT_PINNED
+        else ErrorCode.RUNNER_UNAVAILABLE
+    )
+    return OmnigentError(error.message, code=code)
 
 
 def _policy_notice_from_ensure_response(resp: httpx.Response) -> str | None:

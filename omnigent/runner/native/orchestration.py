@@ -518,6 +518,8 @@ class _ClaudeCswapSessionHandle:
     rotation_lock: asyncio.Lock
     wake_event: asyncio.Event
     pending_slot: int | None = None
+    # Identity of the queued target: its email when it had one, else only the slot.
+    pending_email: str | None = None
     pending_reason: str | None = None
     pending_force: bool = False
 
@@ -686,8 +688,11 @@ async def _monitor_claude_cswap_rotation(
     """
     from omnigent.harnesses.claude_native.cswap import (
         CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY,
+        CswapPinnedAccountError,
         cswap_rotation_config,
         load_cswap_inventory_async,
+        resolve_account_identity,
+        same_account,
         select_launch_slot,
     )
 
@@ -722,11 +727,30 @@ async def _monitor_claude_cswap_rotation(
         current_live = inventory.slot_by_number(current_num) if current_num is not None else None
 
         if manual_slot is not None:
+            # Re-resolve the queued identity now: the slot may have been reassigned.
+            try:
+                queued_target = resolve_account_identity(
+                    inventory,
+                    slot=manual_slot,
+                    email=handle.pending_email,
+                    slot_must_be_emailless=handle.pending_email is None,
+                )
+            except CswapPinnedAccountError as exc:
+                _logger.warning(
+                    "Dropping queued Claude account rotation for session %s: %s",
+                    session_id,
+                    exc,
+                    extra={"session_id": session_id},
+                )
+                handle.pending_slot = None
+                handle.pending_email = None
+                handle.pending_reason = None
+                handle.pending_force = False
+                continue
             target = select_launch_slot(
                 inventory,
-                explicit_slot=manual_slot if manual_slot > 0 else None,
+                explicit_slot=queued_target.number,
                 preferred_slot=current_num,
-                exclude_slot=current_num if manual_slot <= 0 else None,
                 threshold_5h_pct=cfg.threshold_5h_pct,
                 threshold_7d_pct=cfg.threshold_7d_pct,
                 hysteresis_pct=cfg.hysteresis_pct,
@@ -779,9 +803,10 @@ async def _monitor_claude_cswap_rotation(
                     over_threshold_reported = is_over_threshold
             continue
 
-        if target is None or target.number == current_num:
+        if target is None or same_account(target, handle.pinned_slot):
             if manual_slot is not None:
                 handle.pending_slot = None
+                handle.pending_email = None
                 handle.pending_reason = None
                 handle.pending_force = False
             continue
@@ -796,6 +821,7 @@ async def _monitor_claude_cswap_rotation(
             continue
 
         handle.pending_slot = None
+        handle.pending_email = None
         handle.pending_reason = None
         handle.pending_force = False
         _schedule_claude_cswap_rotation(
@@ -812,20 +838,26 @@ async def request_claude_cswap_rotation(
     session_id: str,
     *,
     target_slot: int | None = None,
+    target_email: str | None = None,
     force: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Handle an explicit request to rotate a claude-native session's account.
 
     :param session_id: Omnigent conversation identifier.
     :param target_slot: Optional 1-based cswap slot number; ``None`` picks the
-        best alternate usable account.
+        best alternate usable account. Secondary to ``target_email``.
+    :param target_email: Optional account email; identifies the target even when
+        slot numbers were reassigned since the client listed them.
     :param force: When ``True``, rotates immediately even if a turn appears active.
     :returns: ``(http_status_code, json_payload)`` for the runner control route.
     """
     from omnigent.harnesses.claude_native.cswap import (
         CswapError,
+        CswapPinnedAccountError,
         cswap_rotation_config,
         load_cswap_inventory_async,
+        resolve_account_identity,
+        same_account,
         select_launch_slot,
     )
 
@@ -855,16 +887,22 @@ async def request_claude_cswap_rotation(
     # An explicit rotation request is allowed on a pinned session; the relaunch
     # re-pins the session to the chosen account.
     current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
+    pinned_email = handle.pinned_slot.email if handle.pinned_slot is not None else None
+    explicit_slot: int | None = None
+    if target_slot is not None or target_email is not None:
+        try:
+            explicit_slot = resolve_account_identity(
+                inventory, slot=target_slot, email=target_email
+            ).number
+        except CswapPinnedAccountError as exc:
+            return (409, {"error": ErrorCode.SESSION_ACCOUNT_PINNED, "detail": str(exc)})
     target = select_launch_slot(
         inventory,
-        explicit_slot=target_slot,
+        explicit_slot=explicit_slot,
         preferred_slot=current_num,
-        exclude_slot=current_num if target_slot is None else None,
-        exclude_email=(
-            handle.pinned_slot.email
-            if target_slot is None and handle.pinned_slot is not None
-            else None
-        ),
+        # A slot number may now hold another account; the pinned email is the identity.
+        exclude_slot=current_num if explicit_slot is None and pinned_email is None else None,
+        exclude_email=pinned_email if explicit_slot is None else None,
         threshold_5h_pct=cfg.threshold_5h_pct,
         threshold_7d_pct=cfg.threshold_7d_pct,
         hysteresis_pct=cfg.hysteresis_pct,
@@ -878,7 +916,7 @@ async def request_claude_cswap_rotation(
                 "detail": "No usable alternate Claude account is available in cswap.",
             },
         )
-    if target.number == current_num:
+    if same_account(target, handle.pinned_slot):
         return (
             200,
             {
@@ -892,6 +930,7 @@ async def request_claude_cswap_rotation(
         handle.resource_registry, session_id, handle.bridge_dir
     ):
         handle.pending_slot = target.number
+        handle.pending_email = target.email
         handle.pending_reason = "manual request"
         handle.pending_force = False
         handle.wake_event.set()

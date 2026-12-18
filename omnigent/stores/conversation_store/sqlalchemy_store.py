@@ -5897,7 +5897,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             _delete_expected_model_label(session, conversation_id)
             return True
 
-    def apply_reported_model(self, conversation_id: str, model: str) -> ReportedModelOutcome:
+    def apply_reported_model(
+        self, conversation_id: str, model: str, *, sync_override: bool = True
+    ) -> ReportedModelOutcome:
         """Apply a harness model report, clearing a matching expectation under the row lock."""
 
         def write(session: Session) -> ReportedModelOutcome:
@@ -5923,9 +5925,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _delete_expected_model_label(session, conversation_id)
             overrides = _decode_session_overrides(row.session_overrides)
             report_changed = overrides.get("reported_model") != model
-            if report_changed or overrides.get("model_override") != model:
+            override_changed = sync_override and overrides.get("model_override") != model
+            if report_changed or override_changed:
                 overrides["reported_model"] = model
-                overrides["model_override"] = model
+                if sync_override:
+                    overrides["model_override"] = model
                 row.session_overrides = _encode_session_overrides(overrides)
                 row.updated_at = now_epoch()
             return ReportedModelOutcome(applied=True, report_changed=report_changed)

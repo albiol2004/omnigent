@@ -523,6 +523,24 @@ class _ClaudeCswapSessionHandle:
     pending_reason: str | None = None
     pending_force: bool = False
 
+    def queue_rotation(self, target: Any, *, reason: str, force: bool) -> None:
+        """Queue a rotation to *target*; the slot and its email always change together."""
+        self.pending_slot = target.number
+        self.pending_email = target.email
+        self.pending_reason = reason
+        self.pending_force = force
+
+    def pending_snapshot(self) -> tuple[int | None, str | None, str | None, bool]:
+        """The queued rotation as one value: ``(slot, email, reason, force)``."""
+        return (self.pending_slot, self.pending_email, self.pending_reason, self.pending_force)
+
+    def clear_pending(self) -> None:
+        """Drop the queued rotation."""
+        self.pending_slot = None
+        self.pending_email = None
+        self.pending_reason = None
+        self.pending_force = False
+
 
 _CLAUDE_CSWAP_SESSIONS: dict[str, _ClaudeCswapSessionHandle] = {}
 _CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
@@ -715,13 +733,18 @@ async def _monitor_claude_cswap_rotation(
         if handle.rotation_lock.locked():
             continue
 
-        manual_slot = handle.pending_slot
-        manual_force = handle.pending_force
+        # One read of the queued identity: a request landing while the inventory loads
+        # must never be combined with this one's slot or email.
+        queued = handle.pending_snapshot()
+        manual_slot, manual_email, manual_reason, manual_force = queued
         if manual_slot is None and not cfg.enabled:
             continue
 
         inventory = await load_cswap_inventory_async()
         if inventory is None:
+            continue
+        if handle.pending_snapshot() != queued:
+            # Replaced or cleared meanwhile; the next pass handles whatever is queued now.
             continue
 
         current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
@@ -733,8 +756,8 @@ async def _monitor_claude_cswap_rotation(
                 queued_target = resolve_account_identity(
                     inventory,
                     slot=manual_slot,
-                    email=handle.pending_email,
-                    slot_must_be_emailless=handle.pending_email is None,
+                    email=manual_email,
+                    slot_must_be_emailless=manual_email is None,
                 )
             except CswapPinnedAccountError as exc:
                 _logger.warning(
@@ -743,10 +766,7 @@ async def _monitor_claude_cswap_rotation(
                     exc,
                     extra={"session_id": session_id},
                 )
-                handle.pending_slot = None
-                handle.pending_email = None
-                handle.pending_reason = None
-                handle.pending_force = False
+                handle.clear_pending()
                 continue
             target = select_launch_slot(
                 inventory,
@@ -757,7 +777,7 @@ async def _monitor_claude_cswap_rotation(
                 hysteresis_pct=cfg.hysteresis_pct,
                 force_rotate=True,
             )
-            reason = handle.pending_reason or "manual request"
+            reason = manual_reason or "manual request"
         else:
             is_over_threshold = current_live is not None and current_live.needs_rotation(
                 threshold_5h_pct=cfg.threshold_5h_pct,
@@ -805,26 +825,16 @@ async def _monitor_claude_cswap_rotation(
             continue
 
         if target is None or same_account(target, handle.pinned_slot):
-            if manual_slot is not None:
-                handle.pending_slot = None
-                handle.pending_email = None
-                handle.pending_reason = None
-                handle.pending_force = False
+            handle.clear_pending()
             continue
 
         if not manual_force and not _is_claude_session_safe_to_rotate(
             handle.resource_registry, session_id, handle.bridge_dir
         ):
-            # Stay queued until the current turn and background agents finish.
-            if handle.pending_slot is None:
-                handle.pending_slot = target.number
-                handle.pending_reason = reason
+            # Stay queued, with its identity, until the current turn and background agents finish.
             continue
 
-        handle.pending_slot = None
-        handle.pending_email = None
-        handle.pending_reason = None
-        handle.pending_force = False
+        handle.clear_pending()
         _schedule_claude_cswap_rotation(
             session_id,
             handle,
@@ -930,10 +940,7 @@ async def request_claude_cswap_rotation(
     if not force and not _is_claude_session_safe_to_rotate(
         handle.resource_registry, session_id, handle.bridge_dir
     ):
-        handle.pending_slot = target.number
-        handle.pending_email = target.email
-        handle.pending_reason = "manual request"
-        handle.pending_force = False
+        handle.queue_rotation(target, reason="manual request", force=False)
         handle.wake_event.set()
         return (
             200,

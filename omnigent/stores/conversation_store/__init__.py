@@ -1604,6 +1604,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         model: str,
+        *,
+        sync_override: bool = True,
     ) -> ReportedModelOutcome:
         """Apply a harness-reported model, honouring the pending user pick atomically.
 
@@ -1615,6 +1617,8 @@ class ConversationStore(ABC):
 
         :param conversation_id: Conversation the harness reported for.
         :param model: Concrete model the harness reports, e.g. ``"claude-opus-4-8"``.
+        :param sync_override: Also move ``model_override`` to ``model``; ``False`` for a
+            report that only describes what ran (an SDK turn's usage).
         :returns: Whether the report was applied and whether it changed ``reported_model``.
         """
         ...

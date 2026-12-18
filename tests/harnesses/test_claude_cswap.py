@@ -1721,3 +1721,112 @@ async def test_rotation_request_is_a_409_when_the_slot_moves_before_the_relaunch
     assert (code, payload["error"]) == (409, "session_account_pinned"), payload
     # The relaunch receives the resolved identity, not just the slot number.
     assert relaunch.call_args.kwargs["cswap_override_email"] == "bob@org-b.com"
+
+
+@pytest.mark.asyncio
+async def test_queued_rotation_is_not_replaced_by_a_request_that_lands_during_inventory_load(
+    tmp_path: Path,
+) -> None:
+    """Catches the monitor pairing the old queued slot with the identity of a newer request."""
+    handle = _rotation_handle(
+        tmp_path, "conv_queue_race", cswap.CswapAccountSlot(number=1, email="alice@org-a.com")
+    )
+    handle.pending_slot, handle.pending_email, handle.pending_force = 2, "bob@org-b.com", True
+    inventory = cswap.parse_cswap_list_json(
+        json.dumps(
+            {
+                "accounts": [
+                    {"number": 1, "email": "alice@org-a.com", "usageStatus": "ok", "usage": {}},
+                    {"number": 2, "email": "bob@org-b.com", "usageStatus": "ok", "usage": {}},
+                    {"number": 3, "usageStatus": "ok", "usage": {}},
+                ]
+            }
+        )
+    )
+
+    async def _load_while_a_newer_request_queues() -> cswap.CswapInventory:
+        # The newer explicit request replaces the queued rotation while the monitor awaits.
+        handle.pending_slot, handle.pending_email, handle.pending_force = 3, None, True
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(handle.session_id, None)
+        return inventory
+
+    orchestration._CLAUDE_CSWAP_SESSIONS[handle.session_id] = handle
+    handle.wake_event.set()
+    try:
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_config",
+                return_value=cswap.CswapRotationConfig(enabled=True, poll_interval_s=0.01),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=_load_while_a_newer_request_queues,
+            ),
+            patch(
+                "omnigent.runner.native.orchestration._schedule_claude_cswap_rotation"
+            ) as schedule,
+        ):
+            await orchestration._monitor_claude_cswap_rotation(handle.session_id, handle)
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(handle.session_id, None)
+
+    assert not any(call.kwargs["target_slot"].number == 2 for call in schedule.call_args_list), (
+        "scheduled the stale slot 2"
+    )
+    # The newer request survives intact for the next pass.
+    assert (handle.pending_slot, handle.pending_email) == (3, None)
+
+
+def test_explicit_rotation_handoff_is_a_pinned_account_error_when_the_slot_vanished() -> None:
+    """Catches a vanished rotation target surfacing as a generic 503 instead of a 409."""
+    inventory = _reassigned_inventory(bob_slot=None, slot2_email=None)
+
+    with pytest.raises(cswap.CswapPinnedAccountError):
+        cswap.resolve_pinned_launch_slot(
+            inventory,
+            pinned_slot=1,
+            pinned_email="alice@org-a.com",
+            explicit_slot=9,
+            explicit_email="bob@org-b.com",
+            verify_explicit_identity=True,
+            force_rotate=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        {"pinned_slot": 9, "pinned_email": "bob@org-b.com"},  # pinned slot vanished
+        {"pinned_slot": None, "pinned_email": "bob@org-b.com"},  # pinned account vanished
+    ],
+    ids=["slot-gone", "account-gone"],
+)
+def test_resume_is_a_pinned_account_error_when_the_pinned_account_vanished(
+    pin: dict[str, object],
+) -> None:
+    """Catches a resume of a vanished pinned account surfacing as a 503 instead of a 409."""
+    with pytest.raises(cswap.CswapPinnedAccountError):
+        cswap.resolve_pinned_launch_slot(
+            _reassigned_inventory(bob_slot=None, slot2_email="carol@org-c.com"), **pin
+        )
+
+
+@pytest.mark.parametrize(
+    ("expected_email", "expected_org"),
+    [("bob@org-b.com", None), (None, "org-bbb")],
+    ids=["email", "organization"],
+)
+def test_prepared_config_holding_another_account_is_a_pinned_account_error(
+    tmp_path: Path, expected_email: str | None, expected_org: str | None
+) -> None:
+    """Catches a prepared config for a different account failing as a generic cswap error."""
+    (tmp_path / ".claude.json").write_text(
+        json.dumps(
+            {"oauthAccount": {"emailAddress": "carol@org-c.com", "organizationUuid": "org-ccc"}}
+        )
+    )
+
+    with pytest.raises(cswap.CswapPinnedAccountError):
+        cswap.verify_config_dir_account_email(
+            tmp_path, expected_email, expected_org=expected_org, session_id="conv"
+        )

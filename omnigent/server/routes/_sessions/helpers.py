@@ -295,6 +295,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import pinned_account_refusal
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -8386,6 +8387,13 @@ def _native_terminal_failure_from_runner_response(
         body = resp.json()
     except ValueError:
         body = None
+    pinned = pinned_account_refusal(resp.status_code, body)
+    if pinned is not None:
+        return _NativeTerminalEnsureOutcome(
+            error=ErrorData(
+                source="execution", code=ErrorCode.SESSION_ACCOUNT_PINNED, message=pinned
+            ),
+        )
     if isinstance(body, dict):
         raw_error = body.get("error")
         if isinstance(raw_error, dict):

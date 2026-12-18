@@ -918,3 +918,69 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+_PINNED_409_BODIES = [
+    {"error": {"code": "session_account_pinned", "message": "slot moved"}},
+    {"error": "session_account_pinned", "detail": "slot moved"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_success", [False, True])
+@pytest.mark.parametrize("body", _PINNED_409_BODIES, ids=["nested", "flat"])
+async def test_init_handshake_keeps_a_runner_409_session_account_pinned(
+    body: dict[str, Any], require_success: bool
+) -> None:
+    """Catches the init handshake turning the runner's pinned-account 409 into a 503."""
+    from omnigent.server.routes import sessions as sessions_routes
+
+    client = _Client()
+    client.release.set()
+    client.status_code = 409
+    client.response_json = body
+    initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    conversation = replace(_conversation(), inference_snapshot={"runtime_config": {}})
+
+    with pytest.raises(OmnigentError) as error:
+        await sessions_routes._ensure_runner_session_initialized(
+            conversation.id,
+            conversation,
+            client,  # type: ignore[arg-type]
+            Mock(),
+            initializer=initializer,
+            require_success=require_success,
+        )
+
+    assert error.value.code == ErrorCode.SESSION_ACCOUNT_PINNED
+
+
+@pytest.mark.parametrize("body", _PINNED_409_BODIES, ids=["nested", "flat"])
+def test_rotation_ack_keeps_a_runner_409_session_account_pinned(body: dict[str, Any]) -> None:
+    """Catches the rotation ack reading only the flat shape and answering `conflict`."""
+    import json
+
+    from omnigent.server.routes.sessions.routes_events import _rotate_claude_account_runner_ack
+
+    with pytest.raises(OmnigentError) as error:
+        _rotate_claude_account_runner_ack(SimpleNamespace(status_code=409, body=json.dumps(body)))
+
+    assert error.value.code == ErrorCode.SESSION_ACCOUNT_PINNED
+
+
+@pytest.mark.parametrize("body", _PINNED_409_BODIES, ids=["nested", "flat"])
+def test_terminal_ensure_keeps_a_runner_409_session_account_pinned(body: dict[str, Any]) -> None:
+    """Catches the ensure-terminal parser reporting a flat pinned-account 409 as malformed."""
+    from omnigent.server.routes._sessions.helpers import (
+        _native_terminal_failure_from_runner_response,
+        _native_terminal_unavailable_error,
+    )
+
+    outcome = _native_terminal_failure_from_runner_response(
+        httpx.Response(409, json=body), display_name="Claude"
+    )
+
+    assert outcome.error is not None
+    assert (
+        _native_terminal_unavailable_error(outcome.error).code == ErrorCode.SESSION_ACCOUNT_PINNED
+    )

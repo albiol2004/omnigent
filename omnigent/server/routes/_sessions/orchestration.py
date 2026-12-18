@@ -415,7 +415,10 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
-from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runner_session_init import (
+    RunnerSessionInitializer,
+    pinned_account_refusal_from_response,
+)
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -2493,13 +2496,14 @@ async def _persist_relay_reported_model(
     if model is None:
         return None
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if conv is None or conv.reported_model == model:
+    if conv is None:
         return conv
-    await asyncio.to_thread(
-        conversation_store.update_conversation,
-        session_id,
-        reported_model=model,
+    # Same atomic gate as a native report: a pending user pick ignores any other model.
+    outcome = await asyncio.to_thread(
+        conversation_store.apply_reported_model, session_id, model, sync_override=False
     )
+    if not outcome.applied or not outcome.report_changed:
+        return conv
     session_stream.publish(
         session_id,
         SessionModelEvent(
@@ -7806,6 +7810,10 @@ async def _ensure_runner_session_initialized(
             runner_inference_verified,
         )
 
+        pinned_refusal = pinned_account_refusal_from_response(resp)
+        if pinned_refusal is not None:
+            # The pinned Claude account moved: a definitive 409 the client can re-pin from.
+            raise OmnigentError(pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.

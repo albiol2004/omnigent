@@ -292,3 +292,71 @@ async def test_confirmed_codex_model_with_refused_effort_is_a_503_keeping_only_t
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["model_override"] == "gpt-6-sol"
     assert snapshot["reasoning_effort"] == "xhigh"
+
+
+async def test_stale_relay_usage_model_is_not_persisted_while_another_pick_is_expected(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a late SDK usage report of the old model overwriting `reported_model` mid-pick."""
+    from omnigent.server.routes._sessions.orchestration import _persist_relay_reported_model
+
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    stale = await _persist_relay_reported_model(
+        {"usage": {"model": "claude-sonnet-4-6"}}, session_id, store
+    )
+
+    assert stale is not None
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None
+    assert persisted.reported_model is None
+    assert persisted.model_override == "claude-haiku-4-5"
+
+    await _persist_relay_reported_model(
+        {"usage": {"model": "claude-haiku-4-5"}}, session_id, store
+    )
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.reported_model == "claude-haiku-4-5"
+    # The matching report retired the expectation without touching the user's override.
+    await _persist_relay_reported_model(
+        {"usage": {"model": "claude-sonnet-4-6"}}, session_id, store
+    )
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.reported_model == "claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize("runner_body", ["{}", '{"error": "codex_native_model_refused"}'])
+async def test_refused_hostless_codex_model_change_is_a_503_that_restores_the_pick(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, runner_body: str
+) -> None:
+    """Catches a runner 500 on a hostless Codex PATCH answering 200 with the pick kept."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": "codex-native-ui"},
+            "model_override": "gpt-5.4",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(status_code=500, body=runner_body)
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "gpt-6-sol"}
+    )
+
+    assert response.status_code == 503, response.text
+    store = SqlAlchemyConversationStore(db_uri)
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "gpt-5.4"
+    # The refused pick left no expectation behind to block the terminal's own report.
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"

@@ -252,7 +252,7 @@ async def default_enabled_registry_labels(
     """
     if explicit_selection_provided or sub_agent_name or spec is None:
         return {}
-    if not spec.loads_user_settings:
+    if not spec.loads_user_settings or not spec.mcp_registry:
         return {}
     registry = getattr(request.app.state, "mcp_registry", None)
     if registry is None:

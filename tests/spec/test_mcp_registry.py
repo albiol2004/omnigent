@@ -104,3 +104,55 @@ def test_registry_selection_is_isolated_and_preserves_authored_restrictions(tmp_
             mcp_servers=[MCPServerConfig(name="custom", transport=transport)],
         )
         assert not registry_services(plain)
+
+
+def test_mcp_registry_opt_out_strips_registry_selections_and_refuses_explicit(tmp_path):
+    from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
+    from omnigent.server.runtime_compatibility import registry_services
+    from omnigent.spec.types import AgentSpec, MCPServerConfig
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "spec_version": 1,
+                "name": "contained",
+                "mcp_registry": False,
+                "executor": {"model": "test-model", "config": {"harness": "claude-native"}},
+                "tools": {
+                    "context": {
+                        "type": "mcp",
+                        "command": "/bin/true",
+                        "args": [],
+                        "tools": ["search_items"],
+                    }
+                },
+            }
+        )
+    )
+    spec = load(tmp_path, expand_env=False)
+    assert spec.mcp_registry is False
+    assert spec.loads_user_settings is True
+
+    selected = selected_mcp_spec(spec, {"omnigent.mcp_service.brainy": "1"})
+    assert [s.name for s in selected.mcp_servers] == ["context"]
+
+    with pytest.raises(OmnigentError, match="does not use the MCP registry"):
+        registry_selection_labels(spec, ["brainy"])
+
+    mixed = AgentSpec(
+        spec_version=1,
+        name="contained",
+        mcp_registry=False,
+        mcp_servers=[
+            MCPServerConfig(name="context", transport="stdio"),
+            MCPServerConfig(name="brainy", transport="registry"),
+        ],
+    )
+    assert [s.name for s in selected_mcp_spec(mixed, {}).mcp_servers] == ["context"]
+    assert registry_services(mixed) == set()
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"spec_version": 1, "name": "bad", "mcp_registry": "no"})
+    )
+    with pytest.raises(OmnigentError, match="mcp_registry must be a boolean"):
+        load(tmp_path, expand_env=False)

@@ -329,6 +329,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # granting named users; ``public`` also allows ``__public__``
     # anonymous read.
     agent_session_sharing = _parse_share_policy(raw.get("agent_session_sharing"))
+    mcp_registry = _parse_mcp_registry(raw.get("mcp_registry"))
 
     # Honor ``prompt:`` as the legacy alias for ``instructions:`` (per
     # ``_OMNIGENT_SYSTEM_PROMPT_KEYS``); ``instructions:`` wins if both set.
@@ -380,6 +381,7 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
         spawn=spawn,
         tool_groups=tool_groups,
         agent_session_sharing=agent_session_sharing,
+        mcp_registry=mcp_registry,
     )
 
 
@@ -595,6 +597,18 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
 
 
 _LEGACY_HINDSIGHT_TOOLS = frozenset({"hindsight_retain", "hindsight_recall", "hindsight_reflect"})
+
+
+def _parse_mcp_registry(raw: object) -> bool:
+    """Parse top-level ``mcp_registry:`` opt-out flag (defaults to ``True``)."""
+    if raw is None:
+        return True
+    if not isinstance(raw, bool):
+        raise OmnigentError(
+            "mcp_registry must be a boolean",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return raw
 
 
 def resolve_memory_tool_group(

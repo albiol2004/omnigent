@@ -35,6 +35,11 @@ def mcp_selection_revision(bundle_location: str, labels: dict[str, str]) -> str:
 
 def selected_mcp_spec(spec: AgentSpec, labels: dict[str, str]) -> AgentSpec:
     """Apply per-service overrides without changing the shared cached spec."""
+    if not spec.mcp_registry:
+        filtered = [server for server in spec.mcp_servers if server.transport != "registry"]
+        return (
+            spec if len(filtered) == len(spec.mcp_servers) else replace(spec, mcp_servers=filtered)
+        )
     if not any(key.startswith(MCP_SELECTION_PREFIX) for key in labels):
         return spec
     servers = {server.name: server for server in spec.mcp_servers}
@@ -60,6 +65,11 @@ def selected_mcp_spec(spec: AgentSpec, labels: dict[str, str]) -> AgentSpec:
 
 def registry_selection_labels(spec: AgentSpec, services: list[str]) -> dict[str, str]:
     """Keep each selection within the existing label key/value size limits."""
+    if services and not spec.mcp_registry:
+        raise OmnigentError(
+            "This agent does not use the MCP registry",
+            code=ErrorCode.INVALID_INPUT,
+        )
     labels = {MCP_SELECTION_PREFIX + name: "1" for name in services}
     selected_mcp_spec(spec, labels)
     return labels

@@ -966,3 +966,52 @@ async def test_reattach_uses_new_connection_without_disrupting_shared_requests()
             handler.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
         pending_approvals.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_proxy_mcp_manager_ignores_registry_when_opted_out() -> None:
+    transport = _StubTransport(
+        [
+            _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "context__search_items",
+                                "description": "search",
+                                "inputSchema": {"type": "object"},
+                            }
+                        ]
+                    },
+                }
+            ),
+            _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+            ),
+        ]
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="contained",
+        mcp_registry=False,
+        mcp_servers=[
+            MCPServerConfig(name="context", transport="stdio"),
+            MCPServerConfig(name="brainy", transport="registry"),
+        ],
+    )
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        manager = ProxyMcpManager("conv_test", client)
+        result = await manager.schemas_for(spec)
+        assert result.tool_names == {"context__search_items"}
+        await manager.call_tool(spec, "brainy__search", {})
+
+    assert [call.url for call in transport.calls] == [
+        "http://broker/v1/sessions/conv_test/mcp",
+        "http://broker/v1/sessions/conv_test/mcp",
+    ]

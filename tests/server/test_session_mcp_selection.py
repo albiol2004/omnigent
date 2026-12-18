@@ -374,3 +374,78 @@ async def test_worker_on_a_connected_host_gets_the_registry_form_of_a_usable_ser
     assert await _inherit(
         _PerServiceSelection(), {}, worker_host_id="laptop", registry_services={"source-only"}
     ) == {"omnigent.mcp_service.source-only": "1"}
+
+
+@pytest.mark.asyncio
+async def test_default_enabled_registry_labels_skips_agent_with_mcp_registry_false() -> None:
+    from omnigent.server.session_mcp_selection import default_enabled_registry_labels
+
+    req = _request({"brainy"})
+    req.app.state.mcp_registry.services["brainy"] = SimpleNamespace(
+        id="brainy",
+        default_enabled=True,
+        permits=lambda _owner: True,
+    )
+    opted_out = AgentSpec(spec_version=1, name="contained", mcp_registry=False)
+    assert opted_out.loads_user_settings is True
+    assert await default_enabled_registry_labels(req, opted_out, "alice") == {}
+
+    normal = AgentSpec(spec_version=1, name="normal", mcp_registry=True)
+    assert await default_enabled_registry_labels(req, normal, "alice") == {
+        "omnigent.mcp_service.brainy": "1"
+    }
+
+
+def test_agent_object_clears_registry_servers_and_editable_when_opted_out() -> None:
+    from omnigent.server.routes.sessions.routes_permissions import _to_agent_object
+
+    class _FakeCache:
+        def __init__(self, spec: AgentSpec) -> None:
+            self._spec = spec
+
+        def load(self, *_args, **_kwargs):
+            return SimpleNamespace(spec=self._spec)
+
+    agent = SimpleNamespace(
+        id="ag_1",
+        name="contained",
+        version=1,
+        description=None,
+        created_at=1,
+        updated_at=1,
+        bundle_location="loc",
+        operator_authored=True,
+        session_id=None,
+    )
+    labels = {"omnigent.mcp_service.brainy": "1"}
+    opted_out = AgentSpec(
+        spec_version=1,
+        name="contained",
+        mcp_registry=False,
+        mcp_servers=[MCPServerConfig(name="context", transport="stdio")],
+    )
+    out_obj = _to_agent_object(
+        agent,  # type: ignore[arg-type]
+        _FakeCache(opted_out),  # type: ignore[arg-type]
+        mcp_selection=labels,
+        mcp_servers_editable=False,
+        mcp_registry_editable=True,
+    )
+    assert [s.name for s in out_obj.mcp_servers] == ["context"]
+    assert out_obj.mcp_registry_editable is False
+
+    normal = AgentSpec(
+        spec_version=1,
+        name="contained",
+        mcp_registry=True,
+        mcp_servers=[MCPServerConfig(name="context", transport="stdio")],
+    )
+    norm_obj = _to_agent_object(
+        agent,  # type: ignore[arg-type]
+        _FakeCache(normal),  # type: ignore[arg-type]
+        mcp_selection=labels,
+        mcp_servers_editable=False,
+        mcp_registry_editable=True,
+    )
+    assert {s.name for s in norm_obj.mcp_servers} == {"context", "brainy"}
+    assert norm_obj.mcp_registry_editable is True

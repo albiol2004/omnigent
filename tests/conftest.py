@@ -36,6 +36,11 @@ except OSError:
     _TEST_HARNESS_TMP_PARENT = Path(tempfile.mkdtemp(prefix="omni-h-"))
 os.environ["OMNIGENT_HARNESS_TMP_PARENT"] = str(_TEST_HARNESS_TMP_PARENT)
 
+# Host admission control reads the machine's core count and load, so a busy dev
+# box would refuse launches in unrelated tests (including subprocess hosts).
+# Admission tests turn it back on and inject their own readers.
+os.environ["OMNIGENT_HOST_ADMISSION"] = "0"
+
 # Tests and their subprocesses must not ship logs through the caller's sink.
 # Sink tests configure their own credentials or sender explicitly.
 for _test_env_name in tuple(os.environ):

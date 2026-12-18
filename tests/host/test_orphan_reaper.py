@@ -503,3 +503,69 @@ def test_hangup_signals_live_runners_but_not_the_zygote(
         (4005, RUNNER_FINISH_WORK_SIGNAL),
     ]
     assert 4007 not in [pid for pid, _ in sent]  # the reused PID was never signalled
+
+
+def _admission_host(load: float | None, cores: int = 8) -> HostProcess:
+    return HostProcess(
+        identity=HostIdentity(host_id="host_admission_test", name="admission-test"),
+        server_url="http://localhost:8000",
+        interactive_shells=["bash"],
+        load_reader=lambda: load,
+        cpu_reader=lambda: cores,
+    )
+
+
+@pytest.mark.asyncio
+async def test_launch_is_refused_with_host_overloaded_at_the_runner_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: a loaded host kept accepting runners until it fell over.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
+    host = _admission_host(load=0.0)
+    with _exited_process(0) as proc:
+        host._runners["runner_busy"] = _RunnerHandle(
+            proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
+        )
+        frame = HostLaunchRunnerFrame(
+            request_id="req_full",
+            binding_token="tok-full",
+            workspace=str(tmp_path),
+            session_id="sess_new",
+        )
+
+        result = await host._handle_launch(frame)
+
+    assert result.status == "failed"
+    assert result.error_code == "host_overloaded"
+
+
+def test_launch_is_refused_when_load_is_too_high_but_relaunch_is_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
+    same_session = HostLaunchRunnerFrame(
+        request_id="r1", binding_token="t1", workspace=str(tmp_path), session_id="sess_same"
+    )
+    with _exited_process(0) as proc:
+        calm = _admission_host(load=0.0)
+        calm._runners["runner_a"] = _RunnerHandle(
+            proc=proc, log_path=tmp_path / "r.log", session_id="sess_same"
+        )
+        assert calm._launch_admission_refusal(same_session) is None  # replaces, not adds
+
+        # 8 cores: the default limit is 2 * 8 = 16.
+        busy = _admission_host(load=17.0)
+        busy._runners["runner_a"] = calm._runners["runner_a"]
+        assert "load" in (busy._launch_admission_refusal(same_session) or "")
+
+
+def test_admission_off_admits_regardless_of_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "0")
+    frame = HostLaunchRunnerFrame(
+        request_id="r2", binding_token="t2", workspace=str(tmp_path), session_id="sess_x"
+    )
+    assert _admission_host(load=10_000.0)._launch_admission_refusal(frame) is None

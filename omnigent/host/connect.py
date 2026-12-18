@@ -71,11 +71,18 @@ from omnigent.harness_aliases import (
 )
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
+from omnigent.host.admission import (
+    admission_limits,
+    admission_refusal,
+    cpu_count,
+    load_average_1m,
+)
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
+    HOST_OVERLOADED_ERROR_CODE,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
     SERVER_CAP_DISK_STATUS,
@@ -1458,6 +1465,8 @@ class HostProcess:
         interactive_shells: list[str] | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
+        load_reader: Callable[[], float | None] = load_average_1m,
+        cpu_reader: Callable[[], int] = cpu_count,
     ) -> None:
         """Initialize the host process.
 
@@ -1473,8 +1482,13 @@ class HostProcess:
             it is ``False`` each attempt is treated as refused instead of dialing.
         :param chrome_browser: The Chrome this host owns for the Chrome browser
             tab, or ``None`` when host-owned Chrome is off.
+        :param load_reader: Returns the 1-minute load average (``None`` when
+            unknown) for admission control; tests inject a fixed value.
+        :param cpu_reader: Returns the CPU core count for admission control.
         """
         self._chrome_browser = chrome_browser
+        self._load_reader = load_reader
+        self._cpu_reader = cpu_reader
         self._chrome_profile_setup: ChromeProfileSetup | None = None
         if chrome_browser is not None:
             from omnigent.host.chrome_profile_setup import ChromeProfileSetup
@@ -2108,6 +2122,27 @@ class HostProcess:
             "Check the server URL and your access."
         )
 
+    def _launch_admission_refusal(self, frame: HostLaunchRunnerFrame) -> str | None:
+        """Refuse a new runner while the host is full or overloaded.
+
+        A relaunch of a session that already has a runner here replaces it, so
+        it does not count against the runner limit.
+
+        :param frame: The launch request.
+        :returns: A human-readable refusal, or ``None`` to admit the launch.
+        """
+        limits = admission_limits(os.environ, cores=self._cpu_reader())
+        if limits is None:
+            return None
+        replaced = set(frame.superseded_runner_ids or ())
+        active = sum(
+            1
+            for runner_id, handle in self._runners.items()
+            if runner_id not in replaced
+            and not (frame.session_id and handle.session_id == frame.session_id)
+        )
+        return admission_refusal(active, limits, load_1m=self._load_reader())
+
     def _launch_failed(
         self,
         frame: HostLaunchRunnerFrame,
@@ -2273,6 +2308,8 @@ class HostProcess:
             return self._launch_failed(
                 frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
             )
+        if (refusal := self._launch_admission_refusal(frame)) is not None:
+            return self._launch_failed(frame, refusal, error_code=HOST_OVERLOADED_ERROR_CODE)
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
         # first turn dies confusingly inside the executor. ``None`` (an

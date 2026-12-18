@@ -484,7 +484,11 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
 
     assert refused.status_code == 503, refused.text
     saved = session.store.get_conversation(session.session_id)
-    assert saved.model_override == session.previous_model
+    # A newer terminal model report wins over the rolled-back request: the
+    # override follows the model actually in use so a relaunch keeps it.
+    assert saved.model_override == (
+        "claude-sonnet-4-6" if reported_setting == "model" else session.previous_model
+    )
     assert saved.reported_model == ("claude-sonnet-4-6" if reported_setting == "model" else None)
     assert saved.reasoning_effort == ("low" if reported_setting == "effort" else "high")
 

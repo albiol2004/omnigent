@@ -10132,9 +10132,8 @@ async def test_post_external_model_change_publishes_session_model(
     A native forwarder posts this with the model the harness is actually
     on — the launch's own report, or an in-pane switch — in the
     harness's own spelling. The value must land VERBATIM on the
-    snapshot's ``llm_model`` (the display authority) while the user's
-    request (``model_override``) stays untouched: reports and requests
-    are separate roles.
+    snapshot's ``llm_model`` (the display authority) and also sync
+    ``model_override`` so a relaunch uses the model actually in use.
     """
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
@@ -10152,11 +10151,35 @@ async def test_post_external_model_change_publishes_session_model(
     assert published[0][1]["conversation_id"] == session["id"]
     assert published[0][1]["model"] == "claude-opus-4-8[1m]"
 
-    # Persisted verbatim so a reload restores the display; the request
-    # slot is untouched.
+    # Persisted verbatim so a reload restores the display, and the request
+    # slot follows the harness so a relaunch does not revert the model.
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
     assert snapshot["llm_model"] == "claude-opus-4-8[1m]"
-    assert snapshot["model_override"] is None
+    assert snapshot["model_override"] == "claude-opus-4-8[1m]"
+
+
+async def test_external_model_change_overrides_stale_model_override(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a relaunch reverting an in-pane ``/model`` switch to the stale requested model."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    patch = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"model_override": "claude-sonnet-4-6", "silent": True},
+    )
+    assert patch.status_code == 200, patch.text
+
+    resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={"type": "external_model_change", "data": {"model": "claude-opus-4-8"}},
+    )
+    assert resp.status_code == 202, resp.text
+
+    snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert snapshot["model_override"] == "claude-opus-4-8"
+    assert snapshot["llm_model"] == "claude-opus-4-8"
 
 
 @pytest.mark.parametrize("sentinel", ["<synthetic>", " <synthetic> "])
@@ -10186,7 +10209,8 @@ async def test_external_synthetic_model_preserves_report(
     assert published == []
     snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
     assert snapshot["llm_model"] == "gateway-claude-model"
-    assert snapshot["model_override"] is None
+    # The sentinel must not overwrite the synced override either.
+    assert snapshot["model_override"] == "gateway-claude-model"
 
 
 @pytest.mark.parametrize("sentinel", ["<synthetic>", " <synthetic> "])

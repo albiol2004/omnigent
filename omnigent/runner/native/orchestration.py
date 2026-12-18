@@ -574,7 +574,6 @@ async def _execute_claude_cswap_rotation(
     :returns: Summary payload describing the completed rotation.
     """
     from omnigent.harnesses.claude_native.cswap import (
-        CswapError,
         format_rotation_note,
         prepare_slot_config_dir_async,
     )
@@ -582,12 +581,6 @@ async def _execute_claude_cswap_rotation(
     async with handle.rotation_lock:
         if _CLAUDE_CSWAP_SESSIONS.get(session_id) is not handle:
             return {"status": "superseded"}
-        if handle.pinned_slot is not None:
-            raise CswapError(
-                f"Cannot switch already-pinned session {session_id} from cswap slot "
-                f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}) to slot "
-                f"#{target_slot.number}: account changes are only allowed for new sessions."
-            )
         # Pre-flight the target slot profile BEFORE closing the live pane so a
         # cswap setup error leaves the user's current session intact.
         await prepare_slot_config_dir_async(target_slot, inventory)
@@ -686,9 +679,10 @@ async def _monitor_claude_cswap_rotation(
 ) -> None:
     """Watch pinned cswap account headroom; surface threshold status and execute manual rotations.
 
-    Automatic usage-threshold checks never rotate a live session (a session stays
-    pinned to its creation account for its entire lifetime). Instead, over-threshold
-    status is surfaced via the ``omnigent.claude_account_over_threshold`` label.
+    Automatic usage-threshold checks never rotate a live session. Instead,
+    over-threshold status is surfaced via the ``omnigent.claude_account_over_threshold``
+    label. Only an explicit manual request moves a pinned session to another
+    account, and that re-pins it.
     """
     from omnigent.harnesses.claude_native.cswap import (
         CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY,
@@ -728,19 +722,6 @@ async def _monitor_claude_cswap_rotation(
         current_live = inventory.slot_by_number(current_num) if current_num is not None else None
 
         if manual_slot is not None:
-            if current_num is not None:
-                _logger.error(
-                    "Refusing manual cswap slot switch to #%s for already-pinned session %s "
-                    "(pinned to slot #%s): account changes are only allowed for new sessions.",
-                    manual_slot,
-                    session_id,
-                    current_num,
-                    extra={"session_id": session_id},
-                )
-                handle.pending_slot = None
-                handle.pending_reason = None
-                handle.pending_force = False
-                continue
             target = select_launch_slot(
                 inventory,
                 explicit_slot=manual_slot if manual_slot > 0 else None,
@@ -871,19 +852,9 @@ async def request_claude_cswap_rotation(
         )
 
     cfg = cswap_rotation_config()
-    if handle.pinned_slot is not None:
-        return (
-            409,
-            {
-                "error": "session_account_pinned",
-                "detail": (
-                    f"Session {session_id} is already pinned to cswap slot "
-                    f"#{handle.pinned_slot.number} ({handle.pinned_slot.email}); "
-                    "account changes are only allowed for new sessions."
-                ),
-            },
-        )
-    current_num = None
+    # An explicit rotation request is allowed on a pinned session; the relaunch
+    # re-pins the session to the chosen account.
+    current_num = handle.pinned_slot.number if handle.pinned_slot is not None else None
     target = select_launch_slot(
         inventory,
         explicit_slot=target_slot,
@@ -10835,14 +10806,19 @@ async def _auto_create_claude_terminal(
             )
             assert _cswap_inventory is not None
             cswap_profile = await prepare_slot_config_dir_async(_selected_slot, _cswap_inventory)
+            # An explicit rotation (slot override or forced rotate) re-pins to the
+            # chosen account, so the old pinned identity no longer applies.
+            cswap_explicit_rotation = (
+                cswap_override_slot is not None or cswap_force_new_external_session_id
+            )
             expected_email = (
                 cswap_previous_email
-                if cswap_previous_email and not cswap_force_new_external_session_id
+                if cswap_previous_email and not cswap_explicit_rotation
                 else cswap_profile.slot.email
             )
             expected_org = (
                 cswap_previous_org
-                if cswap_previous_org and not cswap_force_new_external_session_id
+                if cswap_previous_org and not cswap_explicit_rotation
                 else cswap_profile.slot.organization_uuid
             )
             cswap_actual_email = verify_config_dir_account_email(
@@ -10854,6 +10830,11 @@ async def _auto_create_claude_terminal(
             cswap_account_changed = cswap_force_new_external_session_id or (
                 cswap_previous_slot is not None and cswap_previous_slot != _selected_slot.number
             )
+            if cswap_explicit_rotation:
+                # Drop the old identity so the pin labels written below describe
+                # the new account instead of preserving the previous one.
+                cswap_previous_email = None
+                cswap_previous_org = None
             _logger.info(
                 "Pinned claude-native session %s to cswap slot #%s (%s) "
                 "config_dir=%s default=%s changed=%s",

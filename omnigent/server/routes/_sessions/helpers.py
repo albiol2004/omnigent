@@ -2942,16 +2942,18 @@ async def _persist_external_model_change(
     writes ``reported_model`` VERBATIM (the harness's own spelling,
     never collapsed to a picker alias) so the value survives reload,
     and publishes a ``session.model`` SSE event so every surface
-    re-renders from it. The user's request (``model_override``) is
-    deliberately untouched: requests and reports are separate roles,
-    and only reports are ever displayed. Unlike the PATCH path
+    re-renders from it. ``model_override`` is synced to the reported model
+    too, so a relaunch (resume, rotation, bind to another host) starts the
+    harness on the model actually in use instead of the stale request;
+    display still reads only ``reported_model``. Unlike the PATCH path
     (:func:`update_session`), this does NOT forward a ``model_change``
     back to the runner — the terminal is already on the model, so
     re-injecting ``/model`` would loop.
 
     No-ops (no write, no event) when the reported model already equals
-    the persisted ``reported_model`` — the steady state between real
-    changes, since forwarders re-observe on every poll.
+    both the persisted ``reported_model`` and ``model_override`` — the
+    steady state between real changes, since forwarders re-observe on
+    every poll.
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -2990,13 +2992,19 @@ async def _persist_external_model_change(
                 ),
                 model,
             )
-    if model is None or conv.reported_model == model:
+    if model is None:
+        return
+    report_changed = conv.reported_model != model
+    if not report_changed and conv.model_override == model:
         return
     await asyncio.to_thread(
         conversation_store.update_conversation,
         session_id,
         reported_model=model,
+        model_override=model,
     )
+    if not report_changed:
+        return
     event = SessionModelEvent(
         type="session.model",
         conversation_id=session_id,

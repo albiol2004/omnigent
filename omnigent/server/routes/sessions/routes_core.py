@@ -6376,6 +6376,15 @@ def register_core_routes(
             dropped_label_keys_set |= (
                 BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS & source.labels.keys()
             )
+            # An independent fork starts unpinned: the source's Claude account
+            # pin (slot/email/org and rotation status) never carries over, so
+            # the fork can pick its own account. A continuation (clear) is the
+            # same conversation and keeps its account.
+            from omnigent.harnesses.claude_native.cswap import CLAUDE_ACCOUNT_LABEL_PREFIX
+
+            dropped_label_keys_set.update(
+                key for key in source.labels if key.startswith(CLAUDE_ACCOUNT_LABEL_PREFIX)
+            )
         dropped_label_keys: frozenset[str] = frozenset(dropped_label_keys_set)
 
         # DANGEROUS codex full-bypass. The source's bypass label is always
@@ -6402,6 +6411,36 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             extra_labels[_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+        # An explicit account pick pins the fork to that cswap account. Stamped
+        # via extra_labels (applied after the drop above) so it replaces the
+        # unpinned default, and validated against the cswap inventory here so a
+        # typo or logged-out slot fails the fork instead of its first launch.
+        if body.claude_account is not None:
+            target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
+            if target_native is None or target_native.harness != "claude-native":
+                raise OmnigentError(
+                    "claude_account is only valid for a claude-native fork target",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            from omnigent.harnesses.claude_native.cswap import (
+                build_account_labels,
+                find_account_slot,
+                load_cswap_inventory_async,
+            )
+
+            inventory = await load_cswap_inventory_async()
+            if inventory is None:
+                raise OmnigentError(
+                    "claude_account cannot be validated: cswap inventory is unavailable",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            chosen_account = find_account_slot(inventory, body.claude_account)
+            if chosen_account is None or not chosen_account.is_usable():
+                raise OmnigentError(
+                    f"claude_account {body.claude_account!r} is not a usable cswap account",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            extra_labels.update(build_account_labels(chosen_account))
         # The dialog's Claude mode pick becomes the fork's recorded mode, so a
         # later bind to another host, which keeps only that mode, keeps the pick.
         if (

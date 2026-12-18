@@ -1934,6 +1934,165 @@ async def test_fork_codex_bypass_rejected_on_non_codex_target(
     assert conv_store.fork_calls == [], "no fork should happen on an invalid bypass opt-in"
 
 
+_CLAUDE_ACCOUNT_LIST_JSON = json.dumps(
+    {
+        "schemaVersion": 1,
+        "activeAccountNumber": 1,
+        "accounts": [
+            {
+                "number": 1,
+                "email": "alice@org-a.com",
+                "organizationUuid": "org-aaa",
+                "active": True,
+                "usageStatus": "ok",
+                "usage": {},
+            },
+            {
+                "number": 2,
+                "email": "bob@org-b.com",
+                "organizationUuid": "org-bbb",
+                "active": False,
+                "usageStatus": "ok",
+                "usage": {},
+            },
+            {
+                "number": 3,
+                "email": "stale@org-c.com",
+                "organizationUuid": "org-ccc",
+                "active": False,
+                "usageStatus": "re-login needed",
+                "usage": {},
+            },
+        ],
+    }
+)
+
+
+def _claude_native_fork_client(
+    monkeypatch: pytest.MonkeyPatch,
+    conv_store: _ConversationStore,
+    *,
+    target_harness: str = "claude-native",
+) -> TestClient:
+    """Build a fork client whose switch target ``280d725b…`` reports *target_harness*.
+
+    Also patches the cswap inventory the route validates ``claude_account`` against.
+    """
+    from omnigent.harnesses.claude_native import cswap
+
+    inventory = cswap.parse_cswap_list_json(_CLAUDE_ACCOUNT_LIST_JSON)
+
+    async def _inventory() -> object:
+        return inventory
+
+    monkeypatch.setattr(cswap, "load_cswap_inventory_async", _inventory)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.get_agent_cache",
+        lambda: _StubAgentCache(
+            {
+                "087b7cb7ac30abf4debfaa578d052ec6": "claude_sdk",
+                "280d725b404d2915f9e9d6cccce91303": target_harness,
+            }
+        ),
+    )
+    return TestClient(_build_app(conv_store, agent_store=_switch_agent_store()))
+
+
+def _pinned_source_store() -> _ConversationStore:
+    """A source session pinned to cswap slot 1, plus one unrelated label."""
+    conv = _make_conversation(
+        labels={
+            "team": "ml",
+            "omnigent.claude_account_slot": "1",
+            "omnigent.claude_account_email": "alice@org-a.com",
+            "omnigent.claude_account_org": "org-aaa",
+            "omnigent.claude_account_rotated_at": "2026-12-01T00:00:00Z",
+            "omnigent.claude_account_over_threshold": "true",
+        }
+    )
+    return _ConversationStore(
+        conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
+        items_by_conv={
+            "e9f8f58523cec9a57d3bdf93be543e8c": [
+                _make_item("9980c8a9248139f14f4165e5d53088aa", "Hi")
+            ]
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_fork_starts_unpinned_by_dropping_claude_account_labels() -> None:
+    """Catches a fork inheriting the source's cswap pin and being stuck on that account."""
+    conv_store = _pinned_source_store()
+    client = TestClient(_build_app(conv_store))
+
+    resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
+
+    assert resp.status_code == 201, resp.text
+    dropped = conv_store.fork_calls[0]["dropped_label_keys"]
+    assert {
+        "omnigent.claude_account_slot",
+        "omnigent.claude_account_email",
+        "omnigent.claude_account_org",
+        "omnigent.claude_account_rotated_at",
+        "omnigent.claude_account_over_threshold",
+    } <= set(dropped)
+    assert "team" not in dropped
+    assert not any(
+        key.startswith("omnigent.claude_account_")
+        for key in conv_store.fork_calls[0]["extra_labels"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", [2, "2", "BOB@org-b.com"])
+async def test_fork_claude_account_pins_fork_to_chosen_account(
+    monkeypatch: pytest.MonkeyPatch, selector: int | str
+) -> None:
+    """Catches a fork that ignores the chosen account (slot number or email)."""
+    conv_store = _pinned_source_store()
+    client = _claude_native_fork_client(monkeypatch, conv_store)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"agent_id": "280d725b404d2915f9e9d6cccce91303", "claude_account": selector},
+    )
+
+    assert resp.status_code == 201, resp.text
+    extra = conv_store.fork_calls[0]["extra_labels"]
+    assert extra["omnigent.claude_account_slot"] == "2"
+    assert extra["omnigent.claude_account_email"] == "bob@org-b.com"
+    assert extra["omnigent.claude_account_org"] == "org-bbb"
+    # The chosen pin is applied after the drop of the source's pin.
+    assert "omnigent.claude_account_slot" in conv_store.fork_calls[0]["dropped_label_keys"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selector", "target_harness"),
+    [
+        (99, "claude-native"),  # unknown slot
+        ("nobody@example.com", "claude-native"),  # unknown email
+        (3, "claude-native"),  # logged-out slot
+        (2, "codex-native"),  # not a claude target
+    ],
+)
+async def test_fork_claude_account_rejects_invalid_choice(
+    monkeypatch: pytest.MonkeyPatch, selector: int | str, target_harness: str
+) -> None:
+    """Catches a typo or logged-out account silently producing a fork that can't launch."""
+    conv_store = _pinned_source_store()
+    client = _claude_native_fork_client(monkeypatch, conv_store, target_harness=target_harness)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"agent_id": "280d725b404d2915f9e9d6cccce91303", "claude_account": selector},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert conv_store.fork_calls == []
+
+
 @pytest.mark.asyncio
 async def test_fork_switch_binds_session_scoped_target() -> None:
     """Without auth (one user), forking into a session-scoped agent shares its row."""

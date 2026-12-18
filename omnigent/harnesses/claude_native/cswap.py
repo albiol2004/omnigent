@@ -40,6 +40,9 @@ CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
 CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
 CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
 CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: str = "omnigent.claude_account_over_threshold"
+# Every account-pin label shares this prefix; a fork drops all of them so it
+# starts unpinned (see ``fork_session``).
+CLAUDE_ACCOUNT_LABEL_PREFIX: str = "omnigent.claude_account_"
 
 # Environment variables configuring Omnigent-managed cswap rotation.
 CSWAP_ROTATION_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_ROTATION"
@@ -573,10 +576,14 @@ def resolve_pinned_launch_slot(
     force_rotate: bool = False,
     session_id: str | None = None,
 ) -> CswapAccountSlot:
-    """Resolve the cswap slot for a launch without silently switching a pinned session.
+    """Resolve the cswap slot for a launch without implicitly switching a pinned session.
+
+    Only an explicit, user-requested rotation (*explicit_slot* or *force_rotate*)
+    may move a pinned session to another account; the caller then re-pins the
+    session to the returned slot. Resume and other implicit launches stay on the pin.
 
     - When *explicit_slot* is requested (manual rotation), requires that exact
-      slot to exist and be usable.
+      slot to exist and be usable, even on a pinned session.
     - When a session is pinned (via *pinned_slot* and/or *(pinned_email,
       pinned_org)*) and *force_rotate* is ``False``, requires the matching
       account identity to exist and be usable; raises :class:`CswapError` if
@@ -591,7 +598,8 @@ def resolve_pinned_launch_slot(
     :param threshold_5h_pct: 5-hour utilization threshold for new/rotated launches.
     :param threshold_7d_pct: 7-day utilization threshold for new/rotated launches.
     :param hysteresis_pct: Minimum headroom gain when both accounts are hot.
-    :param force_rotate: When ``True``, allows rotating away from *pinned_slot*.
+    :param force_rotate: When ``True``, explicitly rotates away from *pinned_slot*
+        to the best other usable slot.
     :param session_id: Optional Omnigent session ID for error context.
     :returns: Resolved :class:`CswapAccountSlot`.
     :raises CswapError: If inventory is unavailable or the required slot cannot be used.
@@ -619,16 +627,11 @@ def resolve_pinned_launch_slot(
                 f"Cannot resume session {sid}: pinned cswap {pin_desc} "
                 "cannot be verified because cswap inventory is unavailable."
             )
-        raise CswapError(
-            f"Cannot pin Claude session {sid}: cswap inventory is unavailable."
-        )
+        raise CswapError(f"Cannot pin Claude session {sid}: cswap inventory is unavailable.")
 
     if explicit_slot is not None:
-        if has_pin:
-            raise CswapError(
-                f"Cannot switch already-pinned session {sid} to cswap slot #{explicit_slot}: "
-                "account changes are only allowed for new sessions."
-            )
+        # An explicit slot is a user-requested rotation: allowed on a pinned
+        # session too (the caller re-pins the session to the returned slot).
         target = inventory.slot_by_number(explicit_slot)
         if target is None:
             raise CswapError(
@@ -641,12 +644,7 @@ def resolve_pinned_launch_slot(
             )
         return target
 
-    if has_pin:
-        if force_rotate:
-            raise CswapError(
-                f"Cannot rotate already-pinned session {sid}: "
-                "account changes are only allowed for new sessions."
-            )
+    if has_pin and not force_rotate:
         if pinned_slot is not None:
             target = inventory.slot_by_number(pinned_slot)
             if target is None:
@@ -698,6 +696,8 @@ def resolve_pinned_launch_slot(
     selected = select_launch_slot(
         inventory,
         preferred_slot=pinned_slot,
+        # A forced rotation of a pinned session must land on another account.
+        exclude_slot=pinned_slot if (has_pin and force_rotate) else None,
         threshold_5h_pct=threshold_5h_pct,
         threshold_7d_pct=threshold_7d_pct,
         hysteresis_pct=hysteresis_pct,
@@ -973,6 +973,48 @@ def verify_config_dir_account_email(
     return actual_email
 
 
+def find_account_slot(
+    inventory: CswapInventory,
+    selector: int | str,
+) -> CswapAccountSlot | None:
+    """Look up an account slot by slot number or account email.
+
+    :param inventory: Current cswap inventory.
+    :param selector: Slot number (``2``, or ``"2"``) or account email
+        (case-insensitive), e.g. ``"alice@example.com"``.
+    :returns: Matching slot, or ``None`` when nothing matches.
+    """
+    if isinstance(selector, int):
+        return inventory.slot_by_number(selector)
+    text = selector.strip()
+    if text.isdigit():
+        return inventory.slot_by_number(int(text))
+    wanted = text.lower()
+    return next(
+        (slot for slot in inventory.accounts if slot.email.strip().lower() == wanted),
+        None,
+    )
+
+
+def account_to_wire(slot: CswapAccountSlot) -> dict[str, object]:
+    """Serialize a slot for API clients, without any credential material.
+
+    :param slot: Account slot from the cswap inventory.
+    :returns: Dict with ``slot``, ``email``, ``organization``, ``plan``,
+        ``usable``, ``usage_status``, ``five_hour_pct`` and ``seven_day_pct``.
+    """
+    return {
+        "slot": slot.number,
+        "email": slot.email,
+        "organization": slot.organization_uuid,
+        "plan": slot.plan,
+        "usable": slot.is_usable(),
+        "usage_status": slot.usage_status,
+        "five_hour_pct": slot.five_hour_pct,
+        "seven_day_pct": slot.seven_day_pct,
+    }
+
+
 def build_account_labels(
     slot: CswapAccountSlot,
     *,
@@ -999,8 +1041,8 @@ def build_account_labels(
     if effective_org:
         labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = effective_org
     if rotated:
-        labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = (
-            datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = datetime.now(UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
         )
     return labels
 

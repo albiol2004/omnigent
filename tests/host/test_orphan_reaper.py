@@ -599,6 +599,33 @@ def test_launch_is_refused_when_load_is_too_high_but_relaunch_is_not_counted(
         assert "load" in (busy._launch_admission_refusal(same_session) or "")
 
 
+def test_admission_counts_only_runners_the_launch_will_not_supersede(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: an explicit empty superseded list keeps the session's live runner, but
+    # admission exempted it anyway, leaving two live runners at a limit of one.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
+    host = _admission_host(load=0.0)
+
+    def frame(**extra: object) -> HostLaunchRunnerFrame:
+        return HostLaunchRunnerFrame(
+            request_id="r3",
+            binding_token="t3",
+            workspace=str(tmp_path),
+            session_id="sess_same",
+            **extra,
+        )
+
+    with _live_process() as proc:
+        host._runners["runner_a"] = _RunnerHandle(
+            proc=proc, log_path=tmp_path / "r.log", session_id="sess_same"
+        )
+        assert "runner" in (host._launch_admission_refusal(frame(superseded_runner_ids=())) or "")
+        assert host._launch_admission_refusal(frame(superseded_runner_ids=("runner_a",))) is None
+        assert host._launch_admission_refusal(frame()) is None
+
+
 def test_admission_off_admits_regardless_of_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

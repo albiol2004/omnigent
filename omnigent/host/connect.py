@@ -2122,11 +2122,31 @@ class HostProcess:
             "Check the server URL and your access."
         )
 
+    def _superseded_runners(self, frame: HostLaunchRunnerFrame) -> list[tuple[str, _RunnerHandle]]:
+        """Return the runners a launch replaces.
+
+        A server that names the superseded runners is authoritative, even when
+        the list is empty; otherwise the session's own runners are replaced.
+
+        :param frame: The launch request.
+        :returns: ``(runner_id, handle)`` pairs the launch supersedes.
+        """
+        if frame.superseded_runner_ids is not None:
+            named = set(frame.superseded_runner_ids)
+            return [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+        if frame.session_id:
+            return [
+                (rid, handle)
+                for rid, handle in self._runners.items()
+                if handle.session_id == frame.session_id
+            ]
+        return []
+
     def _launch_admission_refusal(self, frame: HostLaunchRunnerFrame) -> str | None:
         """Refuse a new runner while the host is full or overloaded.
 
-        A relaunch of a session that already has a runner here replaces it, so
-        it does not count against the runner limit.
+        Runners the launch supersedes (see ``_superseded_runners``) do not
+        count against the runner limit.
 
         :param frame: The launch request.
         :returns: A human-readable refusal, or ``None`` to admit the launch.
@@ -2134,13 +2154,12 @@ class HostProcess:
         limits = admission_limits(os.environ, cores=self._cpu_reader())
         if limits is None:
             return None
-        replaced = set(frame.superseded_runner_ids or ())
+        replaced = {runner_id for runner_id, _ in self._superseded_runners(frame)}
         # An exited runner awaiting watcher cleanup holds no capacity.
         active = sum(
             1
             for runner_id, handle in self._runners.items()
             if runner_id not in replaced
-            and not (frame.session_id and handle.session_id == frame.session_id)
             and (
                 handle.proc.returncode
                 if isinstance(handle.proc, ZygoteRunnerProc)
@@ -2551,18 +2570,7 @@ class HostProcess:
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
-        if frame.superseded_runner_ids is not None:
-            named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
-        elif frame.session_id:
-            superseded = [
-                (rid, handle)
-                for rid, handle in self._runners.items()
-                if handle.session_id == frame.session_id
-            ]
-        else:
-            superseded = []
-        for rid, handle in superseded:
+        for rid, handle in self._superseded_runners(frame):
             self._runners.pop(rid, None)
             handle.stop_requested = True
             self._spawn_superseded_stop(rid, handle, frame.session_id or "")

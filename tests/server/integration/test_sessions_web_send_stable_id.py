@@ -126,14 +126,15 @@ def _stub_runner(
     forwarded: list[dict[str, Any]] | None = None,
     *,
     status: int = 202,
+    refusal: dict[str, Any] | None = None,
 ) -> httpx.AsyncClient:
-    """Answer every forwarded turn with ``status``, recording each body in ``forwarded``."""
+    """Answer each forwarded turn with ``status``/``refusal``, recording bodies."""
 
     def accept(request: httpx.Request) -> httpx.Response:
         if forwarded is not None:
             forwarded.append(json.loads(request.content))
         if status >= 400:
-            return httpx.Response(status, json={"error": "no process manager"})
+            return httpx.Response(status, json=refusal or {"error": "no process manager"})
         return httpx.Response(status, json={"queued": True})
 
     fake_runner = httpx.AsyncClient(
@@ -372,3 +373,32 @@ async def test_seeded_user_message_keeps_a_store_assigned_id(client: httpx.Async
     message_ids = [it["id"] for it in items if it["type"] == "message"]
     assert len(message_ids) == 1
     assert message_ids != [_STABLE_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        {"error": "session_account_pinned", "detail": "moved"},
+        {"error": {"code": "session_account_pinned", "message": "moved"}},
+    ],
+    ids=["flat", "nested"],
+)
+async def test_send_refused_by_a_pinned_account_is_a_409(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, refusal: dict[str, Any]
+) -> None:
+    """Catches a pinned-account 409 on a forwarded turn becoming a 503 runner_unavailable."""
+    fake_runner = _stub_runner(monkeypatch, status=409, refusal=refusal)
+    try:
+        agent = await create_test_agent(client)
+        create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        session_id = create.json()["id"]
+        refused = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "message", "data": _user_message()},
+        )
+    finally:
+        await fake_runner.aclose()
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == ErrorCode.SESSION_ACCOUNT_PINNED

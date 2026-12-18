@@ -264,6 +264,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_session_superseded,
     _publish_status,
     _query_host_runner_status,
+    _raise_if_pinned_account_refusal,
     _remove_session_worktree_best_effort,
     _require_external_status_forward,
     _require_filesystem_attachment_harness,
@@ -2933,6 +2934,7 @@ def register_events_routes(
                                 "Couldn't reach this session's runner to run /clear. Try again.",
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
+                    _raise_if_pinned_account_refusal(release)
                     if release is not None and release.status_code == 409:
                         raise OmnigentError(
                             "Stop the current turn before running /clear.",
@@ -2974,6 +2976,7 @@ def register_events_routes(
                     {"type": _CLEAR_TYPE},
                     timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                 )
+            _raise_if_pinned_account_refusal(clear_result)
             if clear_result is not None and clear_result.status_code == 200:
                 return {"queued": False}
             if clear_result is not None and clear_result.status_code != 204:

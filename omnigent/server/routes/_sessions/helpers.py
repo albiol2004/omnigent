@@ -2936,14 +2936,15 @@ def _model_override_change_labels(conv: Conversation, new_override: str | None) 
 
     While the label is set, :func:`_persist_external_model_change` ignores reports
     of any other model, so a replayed report of an earlier model cannot revert
-    the pick. Same-value writes record nothing; clearing the override clears it.
+    the pick. Every user pick records it, including one equal to the stored or
+    last reported model; clearing the override clears it.
 
-    :param conv: Conversation before the change.
+    :param conv: Conversation before the change; kept so every caller passes the same
+        context to the one place that decides what a user pick expects.
     :param new_override: Requested override, ``None`` when clearing it.
-    :returns: Label updates (empty value = no expectation), empty when unchanged.
+    :returns: Label updates (empty value = no expectation).
     """
-    if new_override == conv.model_override:
-        return {}
+    del conv
     return {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: new_override or ""}
 
 
@@ -5408,6 +5409,32 @@ class _RunnerForwardResult:
     status_code: int
     body: str
 
+    def pinned_account_refusal(self) -> str | None:
+        """Detail of a ``session_account_pinned`` refusal this answer carries, else ``None``."""
+        from omnigent.server.runner_session_init import pinned_account_refusal
+
+        try:
+            payload = json.loads(self.body)
+        except (TypeError, ValueError):
+            return None
+        return pinned_account_refusal(self.status_code, payload)
+
+
+def _raise_if_pinned_account_refusal(runner_result: _RunnerForwardResult | None) -> None:
+    """
+    Turn a runner's ``session_account_pinned`` refusal (flat or nested) into the 409.
+
+    Every route that relays a runner answer to its caller calls this before it
+    maps the status, so the pin refusal never becomes a 200, 500 or 503.
+
+    :param runner_result: HTTP result returned by the runner, or ``None`` when no
+        runner could be reached.
+    :raises OmnigentError: ``SESSION_ACCOUNT_PINNED`` when the runner refused for that reason.
+    """
+    refusal = runner_result.pinned_account_refusal() if runner_result is not None else None
+    if refusal is not None:
+        raise OmnigentError(refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
+
 
 def _require_external_status_forward(
     session_id: str,
@@ -5469,6 +5496,7 @@ def _require_collaboration_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected
         the live Plan-mode update.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     action = "enter Plan mode" if enabled else "exit Plan mode"
     if runner_result is None:
         raise OmnigentError(
@@ -5508,6 +5536,7 @@ def _require_permission_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner could
         not switch the session into *mode*.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} mode: no live Claude runner is available "
@@ -5619,6 +5648,7 @@ def _require_codex_approval_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected the
         live approval-mode update.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} approval mode: no live Codex runner is "
@@ -14366,6 +14396,7 @@ __all__ = [
     "_publish_status",
     "_publish_terminal_pending",
     "_query_host_runner_status",
+    "_raise_if_pinned_account_refusal",
     "_read_state_entry",
     "_read_upload_capped",
     "_record_daily_cost",

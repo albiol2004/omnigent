@@ -91,7 +91,9 @@ async def _create_session(client: httpx.AsyncClient, agent_id: str) -> str:
     return resp.json()["id"]
 
 
-def _fake_runner_returning(clear_status: int) -> tuple[httpx.AsyncClient, list[dict[str, Any]]]:
+def _fake_runner_returning(
+    clear_status: int, clear_body: dict[str, Any] | None = None
+) -> tuple[httpx.AsyncClient, list[dict[str, Any]]]:
     """
     Build a mock runner client that returns *clear_status* for ``clear``.
 
@@ -108,7 +110,7 @@ def _fake_runner_returning(clear_status: int) -> tuple[httpx.AsyncClient, list[d
         )
         if isinstance(body, dict) and body.get("type") == "clear":
             captured.append(body)
-            return httpx.Response(clear_status)
+            return httpx.Response(clear_status, json=clear_body)
         return httpx.Response(204)
 
     return httpx.AsyncClient(
@@ -121,6 +123,7 @@ async def _post_clear(
     clear_status: int,
     monkeypatch: pytest.MonkeyPatch,
     harness: str = "claude-native",
+    clear_body: dict[str, Any] | None = None,
 ) -> tuple[httpx.Response, list[dict[str, Any]]]:
     """
     POST a ``clear`` control with the runner answering *clear_status*.
@@ -130,13 +133,14 @@ async def _post_clear(
     :param monkeypatch: Pins the session's resolved harness.
     :param harness: Harness the session resolves to. claude-sdk ``clear``
         moves to a fresh session instead (the ``test_claude_sdk_clear_*`` tests below).
+    :param clear_body: JSON body of the runner's ``clear`` answer, when it has one.
     :returns: The server response and the forwarded clear bodies.
     """
     from omnigent.runtime import set_runner_client
 
     resolve_harness_as(monkeypatch, harness)
 
-    runner, captured = _fake_runner_returning(clear_status)
+    runner, captured = _fake_runner_returning(clear_status, clear_body)
     set_runner_client(runner)
     try:
         agent = await create_test_agent(client)
@@ -179,6 +183,48 @@ async def test_clear_surfaces_a_failed_injection(
     assert resp.status_code >= 500, resp.text
     assert "Clear failed" in resp.text
     assert captured == [{"type": "clear"}]
+
+
+_PINNED_ACCOUNT_REFUSALS = [
+    pytest.param({"error": "session_account_pinned", "detail": "moved"}, id="flat"),
+    pytest.param({"error": {"code": "session_account_pinned", "message": "moved"}}, id="nested"),
+]
+
+
+@pytest.mark.parametrize("refusal", _PINNED_ACCOUNT_REFUSALS)
+async def test_clear_refused_by_a_pinned_account_is_a_409(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, refusal: dict[str, Any]
+) -> None:
+    """Catches a runner's pinned-account 409 on /clear surfacing as a 500 internal_error."""
+    resp, _captured = await _post_clear(client, 409, monkeypatch, clear_body=refusal)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "session_account_pinned"
+
+
+@pytest.mark.parametrize("refusal", _PINNED_ACCOUNT_REFUSALS)
+async def test_claude_sdk_clear_release_refused_by_a_pinned_account_is_a_409(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    auth_live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: dict[str, Any],
+) -> None:
+    """Catches the release step reading a pinned-account 409 as a busy turn (400)."""
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    auth_live_runner.clear_status = 409
+    auth_live_runner.clear_body = refusal
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(auth_client, store, user=_OWNER)
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{source_id}/events",
+        json={"type": "clear", "data": {}},
+        headers={"X-Forwarded-Email": _OWNER},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "session_account_pinned"
 
 
 def clear_requests(runner: LiveRunner) -> list[dict[str, Any]]:

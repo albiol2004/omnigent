@@ -225,6 +225,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _raise_if_pinned_account_refusal,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -742,6 +743,56 @@ async def _restore_refused_settings(
         attempted=attempted,
         restore_effort=restore["reasoning_effort"],
         restore_model=restore["model_override"],
+    )
+
+
+async def _restore_settings_if_pinned_account_refusal(
+    runner_result: _RunnerForwardResult | None,
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    previous: Conversation | None,
+    attempted: Conversation,
+    restore_model: bool,
+    live_change: _LiveSettingsChange | None,
+    began: int,
+    saved: int,
+    restore_effort: bool = True,
+) -> None:
+    """Persist nothing when a runner refused a live change over the pinned account.
+
+    Restores what the change replaced, then raises the 409 ``session_account_pinned``;
+    a no-op for every other answer.
+    """
+    if runner_result is None or runner_result.pinned_account_refusal() is None:
+        return
+    if previous is not None:
+        await _restore_refused_settings(
+            conversation_store,
+            session_id,
+            previous=previous,
+            attempted=attempted,
+            restore_model=restore_model,
+            restore_effort=restore_effort,
+            live_change=live_change,
+            began=began,
+            saved=saved,
+        )
+    _raise_if_pinned_account_refusal(runner_result)
+
+
+def _runner_refused_definitively(result: _RunnerForwardResult | None) -> bool:
+    """Whether a runner answered with a failure that is not a transient "pane/session gone".
+
+    A transient answer (404/410/503) leaves the stored pick for the next launch to read; any
+    other 4xx/5xx is a refusal, so a live change it answers must be rolled back.
+    """
+    from omnigent.server.runner_session_init import TRANSIENT_REJECTION_STATUSES
+
+    return (
+        result is not None
+        and result.status_code >= 400
+        and result.status_code not in TRANSIENT_REJECTION_STATUSES
     )
 
 
@@ -5636,6 +5687,38 @@ def register_core_routes(
             )
             if combined_model_forward:
                 _model_forward = effort_forward
+            await _restore_settings_if_pinned_account_refusal(
+                effort_forward,
+                conversation_store,
+                session_id,
+                previous=conv,
+                attempted=updated,
+                restore_model=live_model_change,
+                live_change=live_change,
+                began=began,
+                saved=saved,
+            )
+            if (
+                not codex_native
+                and _runner_refused_definitively(effort_forward)
+                and conv is not None
+                and _is_native_terminal_session(updated)
+            ):
+                # A native pane that refused the effort never took it.
+                await _restore_refused_settings(
+                    conversation_store,
+                    session_id,
+                    previous=conv,
+                    attempted=updated,
+                    restore_model=live_model_change,
+                    live_change=live_change,
+                    began=began,
+                    saved=saved,
+                )
+                raise OmnigentError(
+                    "The terminal did not apply the reasoning effort change. Please try again.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             if model_applied and effort_forward is not None:
                 if _runner_reply_field(effort_forward.body, "codex_settings_applied") is not True:
                     # Older runners apply only the model; reset against that
@@ -5645,6 +5728,17 @@ def register_core_routes(
                         runner_router,
                         effort_event,
                         timeout_s=settings_forward_timeout,
+                    )
+                    await _restore_settings_if_pinned_account_refusal(
+                        effort_forward,
+                        conversation_store,
+                        session_id,
+                        previous=conv,
+                        attempted=updated,
+                        restore_model=False,
+                        live_change=live_change,
+                        began=began,
+                        saved=saved,
                     )
             if codex_native and (
                 (effort_forward is None and model_applied)
@@ -5702,6 +5796,18 @@ def register_core_routes(
                     model_event,
                     timeout_s=settings_forward_timeout,
                 )
+            await _restore_settings_if_pinned_account_refusal(
+                _model_forward,
+                conversation_store,
+                session_id,
+                previous=conv,
+                attempted=updated,
+                restore_model=True,
+                restore_effort=False,
+                live_change=live_change,
+                began=began,
+                saved=saved,
+            )
             # Append a durable [System: model changed to X] note for sessions
             # whose history Omnigent writes. Gate on the wrapper label (NOT
             # omnigent.ui, which chat-first SDK terminal-view sessions like
@@ -5729,10 +5835,11 @@ def register_core_routes(
                 if conv is not None and (
                     unsupported is not None
                     or (wake_for_model_change and (_model_forward is None or forward_failed))
-                    # A Codex runner that answered with a refusal never switched the model,
-                    # whether or not the session is host-bound.
+                    # A runner that answered with a refusal never switched the model,
+                    # whatever the harness or placement.
                     or (forward_failed and codex_native)
                     or (forward_failed and configured_snapshot(conv.inference_snapshot))
+                    or (forward_failed and _runner_refused_definitively(_model_forward))
                 ):
                     if combined_model_forward:
                         # The lost request also carried the effort, so restore both.

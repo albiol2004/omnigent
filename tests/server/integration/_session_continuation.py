@@ -54,6 +54,8 @@ class LiveRunner:
 
     # ``None`` times the ``clear`` out at the transport.
     clear_status: int | None = 200
+    # Body of a non-default ``clear`` answer; ``None`` is a generic busy refusal.
+    clear_body: dict[str, Any] | None = None
     posts: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     superseded: list[tuple[str, str, str]] = field(default_factory=list)
     # Sessions announced to their owner's open tabs.
@@ -85,7 +87,7 @@ async def install_live_runner(
             await run(state.on_clear)
             if state.clear_status is None:
                 raise httpx.ReadTimeout("runner did not answer", request=request)
-            return httpx.Response(state.clear_status, json={"error": "busy"})
+            return httpx.Response(state.clear_status, json=state.clear_body or {"error": "busy"})
         return httpx.Response(201 if request.url.path == "/v1/sessions" else 200, json={})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://runner")

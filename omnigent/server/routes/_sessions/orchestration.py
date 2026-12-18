@@ -2499,6 +2499,8 @@ async def _persist_relay_reported_model(
     if conv is None:
         return conv
     # Same atomic gate as a native report: a pending user pick ignores any other model.
+    # SDK usage only describes what ran, never a model switch, so ``sync_override=False``
+    # leaves ``model_override`` on the acknowledged pick even when a later turn reports another.
     outcome = await asyncio.to_thread(
         conversation_store.apply_reported_model, session_id, model, sync_override=False
     )
@@ -9572,6 +9574,11 @@ async def _forward_event_to_runner(
                 _reject_error,
                 failure_origin="runner_rejected_event",
             )
+            _pinned_refusal: str | None = None
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                _pinned_refusal = pinned_account_refusal_from_response(_forward_resp)
+            if _pinned_refusal is not None:
+                raise OmnigentError(_pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
             raise OmnigentError(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,

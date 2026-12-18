@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -358,5 +359,121 @@ async def test_refused_hostless_codex_model_change_is_a_503_that_restores_the_pi
     assert persisted is not None and persisted.model_override == "gpt-5.4"
     # The refused pick left no expectation behind to block the terminal's own report.
     await _report_model(client, session_id, "claude-sonnet-4-6")
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"
+
+
+async def test_explicit_pick_equal_to_last_reported_model_sets_the_expectation(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a same-value PATCH recording no expectation so a replayed old report wins."""
+    session_id = await _create_pinned_session(client)
+    await _report_model(client, session_id, "claude-haiku-4-5")
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-haiku-4-5"
+
+
+_PINNED_REFUSALS = {
+    "flat": {"error": "session_account_pinned", "detail": "slot 2 now holds another account"},
+    "nested": {
+        "error": {"code": "session_account_pinned", "message": "slot 2 now holds another account"}
+    },
+}
+
+
+async def _create_native_session(client: httpx.AsyncClient, wrapper: str) -> str:
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": wrapper},
+            "model_override": "claude-sonnet-4-6" if wrapper.startswith("claude") else "gpt-5.4",
+            "reasoning_effort": "low",
+        },
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+@pytest.mark.parametrize("shape", sorted(_PINNED_REFUSALS))
+@pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
+@pytest.mark.parametrize("field", ["model_override", "reasoning_effort"])
+async def test_patch_refused_by_a_pinned_account_is_a_409_that_persists_nothing(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    wrapper: str,
+    field: str,
+) -> None:
+    """Catches the runner's pinned-account 409 becoming a 200 (Claude) or 503 (Codex)."""
+    session_id = await _create_native_session(client, wrapper)
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(
+            status_code=409, body=json.dumps(_PINNED_REFUSALS[shape])
+        )
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    new_value = "claude-opus-4-8" if field == "model_override" else "high"
+    if field == "model_override" and wrapper.startswith("codex"):
+        new_value = "gpt-6-sol"
+    response = await client.patch(f"/v1/sessions/{session_id}", json={field: new_value})
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert after.model_override == before.model_override
+    assert after.reasoning_effort == before.reasoning_effort
+    # The refused pick left no expectation behind to block the terminal's own report.
+    await _report_model(client, session_id, "claude-haiku-4-5")
+    after = store.get_conversation(session_id)
+    assert after is not None and after.model_override == "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize("field", ["model_override", "reasoning_effort"])
+async def test_hostless_claude_patch_refused_with_a_runner_500_restores_the_previous_value(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Catches a runner 500 on a hostless Claude PATCH answering 200 with the new value kept."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(status_code=500, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    new_value = "claude-opus-4-8" if field == "model_override" else "high"
+    response = await client.patch(f"/v1/sessions/{session_id}", json={field: new_value})
+
+    assert response.status_code >= 400, response.text
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert after.model_override == before.model_override
+    assert after.reasoning_effort == before.reasoning_effort
+
+
+async def test_non_user_write_of_an_equal_model_retires_the_expectation(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a fallback re-writing the same model leaving a stale expectation behind."""
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+
+    store.update_conversation(session_id, model_override="claude-opus-4-8")
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
     persisted = store.get_conversation(session_id)
     assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"

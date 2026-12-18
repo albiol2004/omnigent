@@ -3377,13 +3377,37 @@ class SessionForkRequest(_SandboxProfileSelection):
     @field_validator("claude_account", mode="before")
     @classmethod
     def _check_claude_account(cls, value: object) -> object:
-        """Reject booleans and blank strings; accept a slot number or an email."""
+        """
+        Accept only a positive slot number or a syntactically valid email.
+
+        Slot numbers: JSON integer ``2``, an integral float ``2.0`` (read as
+        ``2``), or an ASCII-digit string ``"2"`` (whitespace trimmed). Other
+        numbers (``2.5``, ``NaN``), booleans, zero or negatives, non-ASCII
+        digits (``"²"``) and strings that are neither digits nor an email
+        (exactly one ``@``, non-blank sides, no whitespace) are rejected (422).
+        """
         if value is None:
             return None
-        if isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
-            raise ValueError("claude_account must be a cswap slot number or an account email")
-        if isinstance(value, int) and value <= 0:
-            raise ValueError("claude_account slot number must be positive")
+        invalid = ValueError("claude_account must be a cswap slot number or an account email")
+        if isinstance(value, bool):
+            raise invalid
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise invalid
+            value = int(value)
+        if isinstance(value, int):
+            if value <= 0:
+                raise ValueError("claude_account slot number must be positive")
+            return value
+        if not isinstance(value, str):
+            raise invalid
+        text = value.strip()
+        if re.fullmatch(r"[0-9]+", text):
+            if int(text) <= 0:
+                raise ValueError("claude_account slot number must be positive")
+            return text
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+", text):
+            raise invalid
         return value
 
     @model_validator(mode="after")

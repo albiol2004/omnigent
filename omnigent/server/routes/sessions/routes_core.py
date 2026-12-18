@@ -207,6 +207,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
+    _model_override_change_labels,
     _multipart_missing_detail,
     _native_coding_agent_for_agent,
     _native_coding_agent_for_session,
@@ -5022,6 +5023,7 @@ def register_core_routes(
                     f"invalid model_override: {exc}",
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        model_override_change_labels: dict[str, str] = {}
         if model_override is not None:
             conv_for_model = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
@@ -5045,6 +5047,9 @@ def register_core_routes(
                     None if clear_model else model_override,
                     agent_store,
                 )
+            model_override_change_labels = _model_override_change_labels(
+                conv_for_model, None if clear_model else model_override
+            )
 
         # Cost-control switch: ``"off"`` is a real stored value here,
         # so the clear signal is an explicit JSON null (field present,
@@ -5541,9 +5546,15 @@ def register_core_routes(
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
             label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
+                {
+                    **(
+                        {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
+                        if defer_side_settings and (clear_effort or effort is not None)
+                        else {}
+                    ),
+                    **model_override_change_labels,
+                }
+                or None
             ),
         )
         if update_result is None:
@@ -5845,8 +5856,20 @@ def register_core_routes(
         # the bulk upsert so other labels are unaffected. Labels are upsert-only,
         # so without this an empty string would linger as a stored value.
         # The pinned key was rewritten to the caller's per-user key above, so
-        # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
+        # clear that one (not the canonical bare key) on an empty value. An empty
+        # Claude account email/org clears it, so an account re-pin can drop an org.
+        from omnigent.harnesses.claude_native.cswap import (
+            CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
+            CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+        )
+
+        for _clear_key in (
+            PROJECT_LABEL_KEY,
+            pinned_label_key(user_id),
+            muted_label_key(user_id),
+            CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
+            CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+        ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)

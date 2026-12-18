@@ -10747,6 +10747,7 @@ async def _auto_create_claude_terminal(
     cswap_profile: PreparedCswapProfile | None = None
     cswap_actual_email: str | None = None
     cswap_account_changed = False
+    cswap_explicit_rotation = False
     _init_labels = session_init.snapshot.labels if session_init is not None else None
     cswap_previous_slot: int | None = (
         launch_metadata.cswap_pinned_slot
@@ -11661,6 +11662,11 @@ async def _auto_create_claude_terminal(
             pin_labels.pop(CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, None)
         if cswap_previous_org is not None:
             pin_labels.pop(CLAUDE_ACCOUNT_ORG_LABEL_KEY, None)
+        if cswap_explicit_rotation:
+            # Re-pin replaces the whole identity: an empty value deletes a label the
+            # new account lacks, so a stale org cannot block the next resume.
+            for identity_key in (CLAUDE_ACCOUNT_EMAIL_LABEL_KEY, CLAUDE_ACCOUNT_ORG_LABEL_KEY):
+                pin_labels.setdefault(identity_key, "")
         patch_body: dict[str, object] = {}
         if cswap_account_changed and resume_external_session_id is not None:
             patch_body["external_session_id"] = resume_external_session_id

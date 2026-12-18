@@ -4257,6 +4257,34 @@ async def test_patch_session_updates_labels(
     assert labels["b"] == "2"
 
 
+async def test_patch_empty_claude_account_org_label_deletes_it(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a re-pin to an org-less account leaving the old org label (it blocks resume)."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    pin = {
+        "omnigent.claude_account_email": "alice@example.com",
+        "omnigent.claude_account_org": "org-a",
+    }
+    assert (await client.patch(f"/v1/sessions/{sid}", json={"labels": pin})).status_code == 200
+
+    resp = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={
+            "labels": {
+                "omnigent.claude_account_email": "bob@example.com",
+                "omnigent.claude_account_org": "",
+            }
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    labels = (await client.get(f"/v1/sessions/{sid}")).json()["labels"]
+    assert labels["omnigent.claude_account_email"] == "bob@example.com"
+    assert "omnigent.claude_account_org" not in labels
+
+
 async def test_auto_title_replaces_only_the_deterministic_seed(
     client: httpx.AsyncClient,
 ) -> None:
@@ -10180,6 +10208,63 @@ async def test_external_model_change_overrides_stale_model_override(
     snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
     assert snapshot["model_override"] == "claude-opus-4-8"
     assert snapshot["llm_model"] == "claude-opus-4-8"
+
+
+async def test_replayed_report_of_replaced_model_does_not_revert_user_override(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a delayed harness report of the replaced model undoing a user's later model pick."""
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+
+    async def report(model: str, **extra: Any) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "external_model_change", "data": {"model": model, **extra}},
+        )
+        assert resp.status_code == 202, resp.text
+
+    async def override() -> str | None:
+        return (await client.get(f"/v1/sessions/{sid}")).json()["model_override"]
+
+    await report("claude-sonnet-4-6")
+    patch = await client.patch(
+        f"/v1/sessions/{sid}", json={"model_override": "claude-opus-4-8", "silent": True}
+    )
+    assert patch.status_code == 200, patch.text
+
+    # Replay of the replaced model before the harness confirmed the pick: ignored.
+    await report("claude-sonnet-4-6")
+    assert await override() == "claude-opus-4-8"
+
+    # The harness confirms the pick; a later Sonnet report is a real in-pane switch.
+    await report("claude-opus-4-8")
+    await report("claude-sonnet-4-6")
+    assert await override() == "claude-sonnet-4-6"
+
+
+async def test_report_older_than_user_override_change_is_ignored(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a harness report stamped before the user's pick overwriting it."""
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    patch = await client.patch(
+        f"/v1/sessions/{sid}", json={"model_override": "claude-opus-4-8", "silent": True}
+    )
+    assert patch.status_code == 200, patch.text
+
+    for observed_at_ms, expected in ((1, "claude-opus-4-8"), (2**62, "claude-sonnet-4-6")):
+        resp = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "external_model_change",
+                "data": {"model": "claude-sonnet-4-6", "observed_at_ms": observed_at_ms},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
+        assert snapshot["model_override"] == expected
 
 
 @pytest.mark.parametrize("sentinel", ["<synthetic>", " <synthetic> "])

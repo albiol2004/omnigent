@@ -2045,9 +2045,9 @@ async def test_fork_starts_unpinned_by_dropping_claude_account_labels() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", [2, "2", "BOB@org-b.com"])
+@pytest.mark.parametrize("selector", [2, "2", 2.0, " 2 ", "BOB@org-b.com"])
 async def test_fork_claude_account_pins_fork_to_chosen_account(
-    monkeypatch: pytest.MonkeyPatch, selector: int | str
+    monkeypatch: pytest.MonkeyPatch, selector: int | float | str
 ) -> None:
     """Catches a fork that ignores the chosen account (slot number or email)."""
     conv_store = _pinned_source_store()
@@ -2090,6 +2090,26 @@ async def test_fork_claude_account_rejects_invalid_choice(
     )
 
     assert resp.status_code == 400, resp.text
+    assert conv_store.fork_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selector", ["²", "٢", "2.5", 2.5, 0, -1, True, "", "not-an-email", "a@b@c"]
+)
+async def test_fork_claude_account_rejects_malformed_selector_with_422(
+    monkeypatch: pytest.MonkeyPatch, selector: object
+) -> None:
+    """Catches a unicode digit or non-integer number crashing the fork (500) instead of 422."""
+    conv_store = _pinned_source_store()
+    client = _claude_native_fork_client(monkeypatch, conv_store)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"agent_id": "280d725b404d2915f9e9d6cccce91303", "claude_account": selector},
+    )
+
+    assert resp.status_code == 422, resp.text
     assert conv_store.fork_calls == []
 
 

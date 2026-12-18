@@ -560,6 +560,14 @@ async def test_request_claude_cswap_rotation_queues_when_busy_and_rotates_when_i
         orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_rot", None)
 
 
+def test_find_account_slot_treats_non_ascii_digits_as_no_match() -> None:
+    """Catches ``"²"`` (``str.isdigit()`` true) raising ValueError from ``int()``."""
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    assert cswap.find_account_slot(inv, "²") is None
+    found = cswap.find_account_slot(inv, " 2 ")
+    assert found is not None and found.number == 2
+
+
 def test_resolve_pinned_launch_slot_allows_only_explicit_account_changes() -> None:
     """Catches a user-requested rotation being refused on a pinned session, and implicit drift."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
@@ -1297,15 +1305,33 @@ async def test_explicit_slot_persists_pin_even_when_transcript_synthesis_raises_
     assert patch_json["labels"][cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "2"
 
 
+@pytest.mark.parametrize(
+    ("slot_number", "email", "org"),
+    [(2, "bob@org-b.com", "org-bbb"), (5, "solo@example.com", None)],
+    ids=["new-account-has-org", "new-account-has-no-org"],
+)
 @pytest.mark.asyncio
-async def test_explicit_rotation_repins_session_labels_to_new_account(tmp_path: Path) -> None:
+async def test_explicit_rotation_repins_session_labels_to_new_account(
+    tmp_path: Path, slot_number: int, email: str, org: str | None
+) -> None:
     """Catches a rotated session keeping the OLD email/org pin labels (or failing to launch)."""
     from types import SimpleNamespace
 
     import httpx
 
-    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
-    slot2 = inv.slot_by_number(2)
+    listing = json.loads(SAMPLE_LIST_JSON)
+    listing["accounts"].append(
+        {
+            "number": 5,
+            "email": "solo@example.com",
+            "active": False,
+            "plan": "pro",
+            "usageStatus": "ok",
+            "usage": {"sevenDay": {"pct": 10.0}},
+        }
+    )
+    inv = cswap.parse_cswap_list_json(json.dumps(listing))
+    slot2 = inv.slot_by_number(slot_number)
     assert slot2 is not None
 
     workspace = tmp_path / "repo"
@@ -1314,7 +1340,12 @@ async def test_explicit_rotation_repins_session_labels_to_new_account(tmp_path: 
     profile_dir.mkdir()
     (profile_dir / ".claude.json").write_text(
         json.dumps(
-            {"oauthAccount": {"emailAddress": "bob@org-b.com", "organizationUuid": "org-bbb"}}
+            {
+                "oauthAccount": {
+                    "emailAddress": email,
+                    **({"organizationUuid": org} if org else {}),
+                }
+            }
         ),
         encoding="utf-8",
     )
@@ -1378,12 +1409,13 @@ async def test_explicit_rotation_repins_session_labels_to_new_account(tmp_path: 
             MagicMock(),
             server_client=server_client,
             session_init=session_init,
-            cswap_override_slot=2,
+            cswap_override_slot=slot_number,
             cswap_force_new_external_session_id=True,
         )
 
     assert server_client.patch.await_args is not None
     labels = server_client.patch.await_args.kwargs["json"]["labels"]
-    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "2"
-    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "bob@org-b.com"
-    assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == "org-bbb"
+    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == str(slot_number)
+    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == email
+    # An empty value deletes the label; the old org must not outlive the rotation.
+    assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == (org or "")

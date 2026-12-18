@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -987,7 +988,7 @@ def find_account_slot(
     if isinstance(selector, int):
         return inventory.slot_by_number(selector)
     text = selector.strip()
-    if text.isdigit():
+    if re.fullmatch(r"[0-9]+", text):
         return inventory.slot_by_number(int(text))
     wanted = text.lower()
     return next(

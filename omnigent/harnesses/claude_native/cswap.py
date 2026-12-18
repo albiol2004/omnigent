@@ -656,7 +656,9 @@ def resolve_pinned_launch_slot(
         # session too (the caller re-pins the session to the returned slot).
         target = inventory.slot_by_number(explicit_slot)
         if target is None:
-            raise CswapError(
+            # A verified handoff resolved this slot earlier; its vanishing is an identity change.
+            error_type = CswapPinnedAccountError if verify_explicit_identity else CswapError
+            raise error_type(
                 f"Cannot switch session {sid}: cswap slot #{explicit_slot} does not exist."
             )
         if verify_explicit_identity:
@@ -685,7 +687,7 @@ def resolve_pinned_launch_slot(
         if pinned_slot is not None:
             target = inventory.slot_by_number(pinned_slot)
             if target is None:
-                raise CswapError(
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned cswap slot #{pinned_slot} "
                     "does not exist in cswap inventory."
                 )
@@ -720,7 +722,7 @@ def resolve_pinned_launch_slot(
                 None,
             )
             if target is None:
-                raise CswapError(
+                raise CswapPinnedAccountError(
                     f"Cannot resume session {sid}: pinned account "
                     f"({pinned_email or '?'}, org={norm_pinned_org or '?'}) "
                     "does not exist in cswap inventory."
@@ -983,7 +985,8 @@ def verify_config_dir_account_email(
     :param expected_org: Optional organization UUID expected from the pin or slot.
     :param session_id: Optional Omnigent session ID for error context.
     :returns: Actual email read from *config_dir*, or ``None`` if not present.
-    :raises CswapError: When the profile's email or organization mismatches.
+    :raises CswapPinnedAccountError: When the profile holds another account's email or org.
+    :raises CswapError: When the profile's identity cannot be read.
     """
     actual_email, actual_org = read_config_dir_account_identity(config_dir)
     norm_expected_email = (expected_email or "").strip()
@@ -996,7 +999,7 @@ def verify_config_dir_account_email(
                 f"oauthAccount.emailAddress"
             )
         if actual_email.lower() != norm_expected_email.lower():
-            raise CswapError(
+            raise CswapPinnedAccountError(
                 f"Claude account email mismatch at startup for session {session_id or '?'}: "
                 f"expected {expected_email}, but {config_dir}/.claude.json has {actual_email}"
             )
@@ -1010,7 +1013,7 @@ def verify_config_dir_account_email(
                 f"oauthAccount.organizationUuid"
             )
         if actual_org != norm_expected_org:
-            raise CswapError(
+            raise CswapPinnedAccountError(
                 f"Claude account organization mismatch at startup for session "
                 f"{session_id or '?'}: expected {norm_expected_org}, "
                 f"but {config_dir}/.claude.json has {actual_org}"

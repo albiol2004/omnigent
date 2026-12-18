@@ -5729,6 +5729,9 @@ def register_core_routes(
                 if conv is not None and (
                     unsupported is not None
                     or (wake_for_model_change and (_model_forward is None or forward_failed))
+                    # A Codex runner that answered with a refusal never switched the model,
+                    # whether or not the session is host-bound.
+                    or (forward_failed and codex_native)
                     or (forward_failed and configured_snapshot(conv.inference_snapshot))
                 ):
                     if combined_model_forward:

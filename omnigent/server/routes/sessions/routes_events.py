@@ -320,6 +320,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.runner_session_init import pinned_account_refusal
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -533,7 +534,7 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
-        if body.get("error") == ErrorCode.SESSION_ACCOUNT_PINNED:
+        if pinned_account_refusal(409, body) is not None:
             raise OmnigentError(
                 f"Claude account rotation refused{suffix}", code=ErrorCode.SESSION_ACCOUNT_PINNED
             )
@@ -573,6 +574,10 @@ def _compact_runner_ack(runner_result: Any) -> dict[str, bool | str]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
+        if pinned_account_refusal(409, body) is not None:
+            raise OmnigentError(
+                f"Compaction refused{suffix}", code=ErrorCode.SESSION_ACCOUNT_PINNED
+            )
         raise OmnigentError(f"Compaction not started{suffix}", code=ErrorCode.CONFLICT)
     raise OmnigentError(
         f"Compaction failed: runner returned {runner_result.status_code}{suffix}",

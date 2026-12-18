@@ -181,8 +181,8 @@ class ErrorCode:
         §Elicitation completion invariant.
     :cvar RUNNER_UNAVAILABLE: No online runner can serve the
         requested dispatch (HTTP 503).
-    :cvar HOST_OVERLOADED: The selected host refused a new runner because it is at
-        its runner limit or its load is too high (HTTP 503). Retry later or use
+    :cvar HOST_OVERLOADED: The selected host refused a new runner because its load
+        is too high (HTTP 503). Retry later or use
         another host.
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it

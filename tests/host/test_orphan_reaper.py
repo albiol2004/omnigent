@@ -505,23 +505,6 @@ def test_hangup_signals_live_runners_but_not_the_zygote(
     assert 4007 not in [pid for pid, _ in sent]  # the reused PID was never signalled
 
 
-@contextlib.contextmanager
-def _live_process() -> Iterator[subprocess.Popen[bytes]]:
-    """Run a child that stays alive until its stdin closes."""
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        yield proc
-    finally:
-        assert proc.stdin is not None
-        proc.stdin.close()
-        proc.wait(timeout=5.0)
-
-
 def _admission_host(load: float | None, cores: int = 8) -> HostProcess:
     return HostProcess(
         identity=HostIdentity(host_id="host_admission_test", name="admission-test"),
@@ -532,130 +515,57 @@ def _admission_host(load: float | None, cores: int = 8) -> HostProcess:
     )
 
 
+class _BlockingProc:
+    """A runner process whose every handle call fails the test (it would block)."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"admission touched the runner handle: {name}")
+
+
+def _launch_frame(tmp_path: Path) -> HostLaunchRunnerFrame:
+    return HostLaunchRunnerFrame(
+        request_id="req_admission",
+        binding_token="tok-admission",
+        workspace=str(tmp_path),
+        session_id="sess_new",
+    )
+
+
 @pytest.mark.asyncio
-async def test_launch_is_refused_with_host_overloaded_at_the_runner_limit(
+async def test_launch_is_refused_with_host_overloaded_when_load_is_too_high(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Bug: a loaded host kept accepting runners until it fell over.
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
-    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
-    host = _admission_host(load=0.0)
-    with _live_process() as proc:
-        host._runners["runner_busy"] = _RunnerHandle(
-            proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
-        )
-        frame = HostLaunchRunnerFrame(
-            request_id="req_full",
-            binding_token="tok-full",
-            workspace=str(tmp_path),
-            session_id="sess_new",
-        )
+    host = _admission_host(load=17.0)  # 8 cores: the default limit is 16
 
-        result = await host._handle_launch(frame)
+    result = await host._handle_launch(_launch_frame(tmp_path))
 
     assert result.status == "failed"
     assert result.error_code == "host_overloaded"
 
 
-def test_exited_runner_awaiting_cleanup_does_not_count_against_the_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Bug: a runner that already exited but was not yet cleaned up blocked a new session.
-    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
-    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
-    host = _admission_host(load=0.0)
-    frame = HostLaunchRunnerFrame(
-        request_id="req_exited",
-        binding_token="tok-exited",
-        workspace=str(tmp_path),
-        session_id="sess_new",
-    )
-    with _exited_process(0) as proc:
-        host._runners["runner_exited"] = _RunnerHandle(
-            proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
-        )
-
-        assert host._launch_admission_refusal(frame) is None
-
-
-def test_unpolled_exited_zygote_runner_does_not_count_against_the_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Bug: admission read a zygote runner's cached returncode, so one that had
-    # exited but was never polled kept holding capacity.
-    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
-    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
-    manager = ZygoteManager()
-    monkeypatch.setattr(manager, "poll", lambda *a, **k: 0)
-    proc = ZygoteRunnerProc(4010, manager)
-    assert proc.returncode is None
-    host = _admission_host(load=0.0)
-    host._runners["runner_zygote"] = _RunnerHandle(
-        proc=proc, log_path=tmp_path / "r.log", session_id="sess_other"
-    )
-    frame = HostLaunchRunnerFrame(
-        request_id="req_zygote",
-        binding_token="tok-zygote",
-        workspace=str(tmp_path),
-        session_id="sess_new",
-    )
-
-    assert host._launch_admission_refusal(frame) is None
-
-
-def test_launch_is_refused_when_load_is_too_high_but_relaunch_is_not_counted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_admission_admits_at_or_below_the_limit_when_unreadable_or_off(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
-    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
-    same_session = HostLaunchRunnerFrame(
-        request_id="r1", binding_token="t1", workspace=str(tmp_path), session_id="sess_same"
-    )
-    with _exited_process(0) as proc:
-        calm = _admission_host(load=0.0)
-        calm._runners["runner_a"] = _RunnerHandle(
-            proc=proc, log_path=tmp_path / "r.log", session_id="sess_same"
-        )
-        assert calm._launch_admission_refusal(same_session) is None  # replaces, not adds
-
-        # 8 cores: the default limit is 2 * 8 = 16.
-        busy = _admission_host(load=17.0)
-        busy._runners["runner_a"] = calm._runners["runner_a"]
-        assert "load" in (busy._launch_admission_refusal(same_session) or "")
-
-
-def test_admission_counts_only_runners_the_launch_will_not_supersede(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Bug: an explicit empty superseded list keeps the session's live runner, but
-    # admission exempted it anyway, leaving two live runners at a limit of one.
-    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
-    monkeypatch.setenv("OMNIGENT_HOST_MAX_RUNNERS", "1")
-    host = _admission_host(load=0.0)
-
-    def frame(**extra: object) -> HostLaunchRunnerFrame:
-        return HostLaunchRunnerFrame(
-            request_id="r3",
-            binding_token="t3",
-            workspace=str(tmp_path),
-            session_id="sess_same",
-            **extra,
-        )
-
-    with _live_process() as proc:
-        host._runners["runner_a"] = _RunnerHandle(
-            proc=proc, log_path=tmp_path / "r.log", session_id="sess_same"
-        )
-        assert "runner" in (host._launch_admission_refusal(frame(superseded_runner_ids=())) or "")
-        assert host._launch_admission_refusal(frame(superseded_runner_ids=("runner_a",))) is None
-        assert host._launch_admission_refusal(frame()) is None
-
-
-def test_admission_off_admits_regardless_of_load(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    assert _admission_host(load=16.0)._launch_admission_refusal() is None
+    assert _admission_host(load=None)._launch_admission_refusal() is None
     monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "0")
-    frame = HostLaunchRunnerFrame(
-        request_id="r2", binding_token="t2", workspace=str(tmp_path), session_id="sess_x"
+    assert _admission_host(load=10_000.0)._launch_admission_refusal() is None
+
+
+def test_admission_never_touches_runner_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: admission polled runner handles, so a stuck zygote poll could turn a
+    # refusal into an HTTP 504.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    host = _admission_host(load=17.0)
+    host._runners["runner_stuck"] = _RunnerHandle(
+        proc=_BlockingProc(),  # type: ignore[arg-type]
+        log_path=tmp_path / "r.log",
+        session_id="sess_other",
     )
-    assert _admission_host(load=10_000.0)._launch_admission_refusal(frame) is None
+
+    assert host._launch_admission_refusal() is not None

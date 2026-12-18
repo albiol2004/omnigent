@@ -68,7 +68,7 @@ WORKSPACE_MISSING_ERROR_CODE = "workspace_missing"
 # its own state, so it stays a generic failure.
 LAUNCH_HANDLER_FAILED_ERROR_CODE = "launch_handler_failed"
 
-# Launch refused by the host's admission control (runner limit or machine load).
+# Launch refused by the host's admission control (machine load).
 # Transient: the caller may retry or pick another host.
 HOST_OVERLOADED_ERROR_CODE = "host_overloaded"
 

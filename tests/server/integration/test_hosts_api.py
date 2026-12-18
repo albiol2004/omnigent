@@ -878,10 +878,10 @@ async def test_launch_runner_happy_path(
         ),
         (
             "host_overloaded",
-            "host is at its runner limit (4/4); retry once a session closes",
+            "host load is too high (1-minute load 20.0 > 16.0); retry shortly",
             503,
             "host_overloaded",
-            "runner limit",
+            "load is too high",
         ),
         (
             WORKSPACE_MISSING_ERROR_CODE,

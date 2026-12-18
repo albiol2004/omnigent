@@ -556,3 +556,52 @@ def test_agy_default_follows_catalog_order() -> None:
         "gemini-4-carbon-low\tGemini 4 Carbon (Low)\ngemini-4-neon-low\tGemini 4 Neon (Low)"
     )
     assert [row["id"] for row in rows if row["isDefault"]] == ["gemini-4-carbon"]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        ("Gemini 4 Neon (High)", None, ("gemini-4-neon", "high")),
+        ("Gemini 4 Neon (XHigh)", None, ("gemini-4-neon", "xhigh")),
+        ("Gemini 4 Neon", None, ("gemini-4-neon", None)),
+        ("Gemini 4 Neon", "medium", ("gemini-4-neon", "medium")),
+        ("gemini-4-neon", "high", ("gemini-4-neon", "high")),
+        ("Orchestrator (Carbon)", None, ("gemini-pro-orchestrator", None)),
+    ],
+)
+def test_resolve_agy_launch_model_accepts_display_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    effort: str | None,
+    expected: tuple[str, str | None],
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    monkeypatch.setattr(
+        models,
+        "list_agy_cli_model_options",
+        lambda: models.parse_agy_models(
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)"
+        ),
+    )
+    assert models.resolve_agy_launch_model(model, effort) == expected
+
+
+@pytest.mark.parametrize("model", ["Unknown Model (High)", "Gemini 4 Neon (Ultra)"])
+def test_resolve_agy_launch_model_still_rejects_unknown_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+) -> None:
+    from omnigent.harnesses.antigravity_native import models
+
+    monkeypatch.setattr(
+        models,
+        "list_agy_cli_model_options",
+        lambda: models.parse_agy_models("gemini-4-neon-high\tGemini 4 Neon (High)"),
+    )
+    with pytest.raises(ValueError, match="Unknown agy model"):
+        models.resolve_agy_launch_model(model, None)

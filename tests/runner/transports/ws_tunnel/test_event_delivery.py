@@ -16,6 +16,7 @@ from omnigent.errors import ErrorCode
 from omnigent.runner.transports.ws_tunnel.event_delivery import (
     RunnerEventDispatcher,
     TunnelEventClient,
+    compute_retry_backoff_s,
 )
 from omnigent.runner.transports.ws_tunnel.frames import (
     EventAckFrame,
@@ -651,3 +652,334 @@ async def test_disconnect_during_failed_send_leaves_no_unretrieved_future_error(
     await asyncio.sleep(0)
     assert dispatcher._pending == {}
     assert not reported
+
+
+async def test_status_and_usage_events_travel_on_event_batch_preserving_turn_edge_id() -> None:
+    dispatcher = RunnerEventDispatcher()
+    http_posts: list[object] = []
+    frames: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        frames.append(frame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    status_event = {
+        "type": "external_session_status",
+        "data": {"status": "idle", "turn_edge_id": "edge-turn-1"},
+    }
+    usage_event = {
+        "type": "external_session_usage",
+        "data": {"input_tokens": 120, "output_tokens": 45, "turn_edge_id": "edge-turn-1"},
+    }
+    async with _client(dispatcher, http_posts) as client:
+        status_resp = await client.post(_URL, json=status_event)
+        usage_resp = await client.post(_URL, json=usage_event)
+    assert status_resp.status_code == 202
+    assert usage_resp.status_code == 202
+    assert http_posts == []
+    assert [frame.events for frame in frames] == [[status_event], [usage_event]]
+    assert frames[0].events[0]["data"]["turn_edge_id"] == "edge-turn-1"
+    assert frames[1].events[0]["data"]["turn_edge_id"] == "edge-turn-1"
+
+
+async def test_moved_ack_returns_409_skips_applied_hook_and_halts_session() -> None:
+    applied_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda sid, bid, evs, ack: applied_calls.append((sid, bid, evs, ack))
+    )
+    http_posts: list[object] = []
+    sent: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent.append(frame)
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=0,
+                error="session_moved",
+                retryable=False,
+                status=409,
+                outcome="moved",
+            )
+        )
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, http_posts) as client:
+        first = await client.post(_URL, json=_ITEM)
+        second = await client.post(_URL, json=_ITEM)
+    assert first.status_code == 409
+    assert first.json() == {"detail": "session_moved"}
+    assert second.status_code == 409
+    assert dispatcher.is_session_halted("session-a")
+    assert len(sent) == 1
+    assert applied_calls == []
+    assert http_posts == []
+
+
+async def test_not_found_ack_returns_404_skips_applied_hook_and_halts_session() -> None:
+    applied_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda sid, bid, evs, ack: applied_calls.append((sid, bid, evs, ack))
+    )
+    http_posts: list[object] = []
+    sent: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent.append(frame)
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=0,
+                error="not_found",
+                retryable=False,
+                status=404,
+                outcome="not_found",
+            )
+        )
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, http_posts) as client:
+        first = await client.post(_URL, json=_ITEM)
+        second = await client.post(_URL, json=_ITEM)
+    assert first.status_code == 404
+    assert first.json() == {"detail": "not_found"}
+    assert second.status_code == 404
+    assert dispatcher.is_session_halted("session-a")
+    assert len(sent) == 1
+    assert applied_calls == []
+    assert http_posts == []
+
+
+async def test_terminal_halt_short_circuits_queued_events_without_affecting_other_sessions() -> (
+    None
+):
+    dispatcher = RunnerEventDispatcher()
+    release_first = asyncio.Event()
+    first_sent = asyncio.Event()
+    sent_sessions: list[str] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_sessions.append(frame.session_id)
+        if frame.session_id == "session-a":
+            first_sent.set()
+            await release_first.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="session_moved",
+                    retryable=False,
+                    status=409,
+                    outcome="moved",
+                )
+            )
+        else:
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(send)
+    first = asyncio.create_task(dispatcher.submit("session-a", [_ITEM]))
+    await first_sent.wait()
+    queued_for_same_session = asyncio.create_task(dispatcher.submit("session-a", [_ITEM]))
+    await asyncio.sleep(0)
+    release_first.set()
+    first_ack, second_ack = await asyncio.gather(first, queued_for_same_session)
+    other_ack = await dispatcher.submit("session-b", [_ITEM])
+
+    assert first_ack.outcome == "moved" and first_ack.status == 409
+    assert second_ack.outcome == "moved" and second_ack.status == 409
+    assert other_ack.outcome == "applied" and other_ack.status == 202
+    assert sent_sessions == ["session-a", "session-b"]
+
+    dispatcher.clear_session_halt("session-a")
+    assert not dispatcher.is_session_halted("session-a")
+
+
+async def test_applied_ack_returns_202_and_invokes_sync_and_async_listeners() -> None:
+    sync_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+    async_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+
+    async def on_async_applied(
+        session_id: str,
+        batch_id: str,
+        events: list[dict[str, Any]],
+        ack: EventAckFrame,
+    ) -> None:
+        async_calls.append((session_id, batch_id, events, ack))
+
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda sid, bid, evs, ack: sync_calls.append((sid, bid, evs, ack))
+    )
+    unregister = dispatcher.register_applied_listener(on_async_applied)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    batch = [
+        {"type": "external_session_status", "data": {"status": "running", "turn_edge_id": "e1"}},
+        {"type": "external_session_usage", "data": {"input_tokens": 50, "turn_edge_id": "e1"}},
+    ]
+    async with _client(dispatcher, []) as client:
+        response = await client.post(_URL, json=batch)
+    assert response.status_code == 202
+    assert len(sync_calls) == 1
+    assert len(async_calls) == 1
+    sid, bid, evs, ack = sync_calls[0]
+    assert sid == "session-a"
+    assert bid == ack.id
+    assert evs == batch
+    assert ack.applied == 2 and ack.status == 202 and ack.outcome == "applied"
+
+    # Unregistering stops further callbacks on that listener.
+    unregister()
+    async with _client(dispatcher, []) as client:
+        response2 = await client.post(_URL, json=batch[0])
+    assert response2.status_code == 202
+    assert len(sync_calls) == 2
+    assert len(async_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("ack_kwargs", "expected_status"),
+    [
+        pytest.param(
+            {
+                "applied": 0,
+                "error": "forbidden",
+                "retryable": False,
+                "status": 403,
+                "outcome": "rejected",
+            },
+            403,
+            id="rejected-explicit-403",
+        ),
+        pytest.param(
+            {
+                "applied": 0,
+                "error": "bad_payload",
+                "retryable": False,
+                "status": None,
+                "outcome": "rejected",
+            },
+            422,
+            id="rejected-default-422",
+        ),
+    ],
+)
+async def test_rejected_outcome_maps_status_and_never_invokes_applied_hook(
+    ack_kwargs: dict[str, Any], expected_status: int
+) -> None:
+    applied_calls: list[object] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda sid, bid, evs, ack: applied_calls.append(ack)
+    )
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(EventAckFrame(frame.id, **ack_kwargs))
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, []) as client:
+        response = await client.post(_URL, json=_ITEM)
+    assert response.status_code == expected_status
+    assert applied_calls == []
+    assert not dispatcher.is_session_halted("session-a")
+
+
+async def test_retryable_acks_use_capped_jittered_backoff_and_reset_on_success() -> None:
+    recorded_sleeps: list[float] = []
+    applied_calls: list[EventAckFrame] = []
+    now = [100.0]
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+        now[0] += delay
+
+    dispatcher = RunnerEventDispatcher(
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+        rng=lambda _lo, _hi: 1.0,
+        on_ack_applied=lambda _sid, _bid, _evs, ack: applied_calls.append(ack),
+    )
+
+    attempts = 0
+
+    async def send(text: str) -> None:
+        nonlocal attempts
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        attempts += 1
+        # 7 consecutive retryable acks -> sleeps 1, 2, 4, 8, 16, 30, 30, then applied.
+        if attempts <= 7:
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        # On a second submission, fail once more to verify backoff reset to 1.0s.
+        if attempts == 9:
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, applied=len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    first_ack = await dispatcher.submit("session-a", [_ITEM])
+    assert first_ack.applied == 1 and first_ack.outcome == "applied"
+    assert recorded_sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+    assert len(applied_calls) == 1
+    assert dispatcher.last_dispatch_at == now[0]
+
+    # Second submission after a successful applied ack resets backoff back to 1.0s.
+    second_ack = await dispatcher.submit("session-a", [_ITEM])
+    assert second_ack.applied == 1 and second_ack.outcome == "applied"
+    assert recorded_sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 1.0]
+    assert len(applied_calls) == 2
+
+
+def test_compute_retry_backoff_respects_jitter_bounds_and_cap() -> None:
+    low = [compute_retry_backoff_s(i, rng=lambda lo, _hi: lo) for i in range(7)]
+    high = [compute_retry_backoff_s(i, rng=lambda _lo, hi: hi) for i in range(7)]
+    assert low == [0.75, 1.5, 3.0, 6.0, 12.0, 22.5, 22.5]
+    assert high == [1.25, 2.5, 5.0, 10.0, 20.0, 37.5, 37.5]

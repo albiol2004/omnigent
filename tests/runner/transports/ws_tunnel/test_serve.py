@@ -4312,3 +4312,63 @@ async def test_pending_sign_in_cancellation_clears_launch_marker(tmp_path, monke
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_send_hello_advertises_event_ack_v2_and_omits_harness_v2_when_flag_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        EVENT_ACK_V2_CAPABILITY,
+        EVENT_INGEST_CAPABILITY,
+        HARNESS_V2_CAPABILITY_PREFIX,
+        STRUCTURED_HARNESS_V1_CAPABILITY,
+        HelloFrame,
+    )
+    from omnigent.runner.transports.ws_tunnel.serve import _send_hello
+
+    monkeypatch.delenv("OMNIGENT_HARNESS_V2", raising=False)
+    sent: list[str] = []
+
+    async def capture(text: str) -> None:
+        sent.append(text)
+
+    await _send_hello(capture, "0.25.0", event_dispatcher=RunnerEventDispatcher())
+    hello = decode_frame(sent[0])
+    assert isinstance(hello, HelloFrame)
+    assert EVENT_INGEST_CAPABILITY in hello.capabilities
+    assert EVENT_ACK_V2_CAPABILITY in hello.capabilities
+    assert STRUCTURED_HARNESS_V1_CAPABILITY not in hello.capabilities
+    assert not any(cap.startswith(HARNESS_V2_CAPABILITY_PREFIX) for cap in hello.capabilities)
+
+    sent.clear()
+    await _send_hello(capture, "0.25.0", event_dispatcher=None)
+    hello_no_ingest = decode_frame(sent[0])
+    assert isinstance(hello_no_ingest, HelloFrame)
+    assert EVENT_INGEST_CAPABILITY not in hello_no_ingest.capabilities
+    assert EVENT_ACK_V2_CAPABILITY not in hello_no_ingest.capabilities
+
+
+@pytest.mark.asyncio
+async def test_send_hello_appends_harness_v2_capabilities_when_flag_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.runner.transports.ws_tunnel.serve import _send_hello
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "opencode, agy")
+    sent: list[str] = []
+
+    async def capture(text: str) -> None:
+        sent.append(text)
+
+    await _send_hello(capture, "0.25.0", event_dispatcher=RunnerEventDispatcher())
+    hello = decode_frame(sent[0])
+    assert isinstance(hello, HelloFrame)
+    assert hello.capabilities[-3:] == [
+        "structured-harness-v1",
+        "harness-v2:agy",
+        "harness-v2:opencode",
+    ]

@@ -3694,7 +3694,7 @@ def test_inject_user_message_mid_paste_permission_prompt_raises_pending(
 
 def test_pending_user_prompt_ignores_stale_scrollback_when_composer_mounted() -> None:
     """An active/idle composer footer means earlier permission text is stale scrollback."""
-    pane_with_composer = f"{_PERMISSION_PROMPT_PANE}\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts"
+    rule = "─" * 40
+    pane_with_composer = f"{_PERMISSION_PROMPT_PANE}\n{rule}\n> \n{rule}\n? for shortcuts"
     assert _mod._pane_has_pending_user_prompt(pane_with_composer) is False
     assert _mod._pane_has_pending_user_prompt(_PERMISSION_PROMPT_PANE) is True
-

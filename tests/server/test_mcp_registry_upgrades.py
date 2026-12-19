@@ -452,9 +452,7 @@ async def test_session_creation_auto_attaches_default_enabled_services(
                     "agent.tar.gz",
                     _make_bundle(
                         "conflict-agent",
-                        mcp_servers={
-                            "brainy": {"type": "mcp", "url": "https://custom.local/mcp"}
-                        },
+                        mcp_servers={"brainy": {"type": "mcp", "url": "https://custom.local/mcp"}},
                     ),
                     "application/gzip",
                 )
@@ -592,7 +590,9 @@ async def test_oauth_discovery_dcr_caching_exchange_and_refresh(
         start = await browser.get("/v1/connections/mcp-notion/connect?return_to=/settings/mcp")
         assert start.status_code == 302
         loc = urlsplit(start.headers["location"])
-        assert f"{loc.scheme}://{loc.netloc}{loc.path}" == "https://auth.notion.test/oauth/authorize"
+        assert (
+            f"{loc.scheme}://{loc.netloc}{loc.path}" == "https://auth.notion.test/oauth/authorize"
+        )
         q = parse_qs(loc.query)
         assert q["client_id"] == ["dcr-client-1"]
         assert q["resource"] == ["https://mcp.notion.test/v1/mcp"]

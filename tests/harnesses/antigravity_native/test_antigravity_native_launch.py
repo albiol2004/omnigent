@@ -419,7 +419,10 @@ class TestShouldSkipPermissions:
         assert should_skip_permissions(permission_mode=None, headless=True) is True
 
     def test_none_mode_respects_default_bypass_env(self, monkeypatch) -> None:
-        """OMNIGENT_AGY_DEFAULT_BYPASS=1 defaults unset permission_mode to bypass without overriding explicit 'default'."""
+        """OMNIGENT_AGY_DEFAULT_BYPASS=1 makes an unset permission_mode bypass.
+
+        An explicit 'default' still wins.
+        """
         monkeypatch.setenv("OMNIGENT_AGY_DEFAULT_BYPASS", "1")
         assert should_skip_permissions(permission_mode=None, headless=False) is True
         assert should_skip_permissions(permission_mode="default", headless=False) is False

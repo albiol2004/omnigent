@@ -3,7 +3,11 @@ import { agentDisplayLabel } from "@/components/AgentInfo";
 import { isCostRoutingSession } from "@/components/CostRoutingControl";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
-import { BRAIN_HARNESS_LABELS, useAcpHarnessIds, useHarnessEffortFamilies } from "@/lib/agentLabels";
+import {
+  BRAIN_HARNESS_LABELS,
+  useAcpHarnessIds,
+  useHarnessEffortFamilies,
+} from "@/lib/agentLabels";
 import { canonicalHarness } from "@/lib/canonicalNativeHarness";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";

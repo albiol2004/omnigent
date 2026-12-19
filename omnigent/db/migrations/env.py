@@ -72,7 +72,12 @@ def run_migrations_online() -> None:
     if connection is not None:
         _run_with_connection(connection)
     else:
-        from omnigent.db.writer_fence import _holders, fence_for_url, guard_engine, hold_for_process
+        from omnigent.db.writer_fence import (
+            _holders,
+            fence_for_url,
+            guard_engine,
+            hold_for_process,
+        )
 
         url = config.get_main_option("sqlalchemy.url") or ""
         already_held = fence_for_url(url) is not None

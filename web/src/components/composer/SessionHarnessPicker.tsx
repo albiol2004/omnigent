@@ -380,9 +380,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const cycleModel = staged?.model ? staged.model.id : pickerSelectedModel;
   const cycleRoutingOn = routingOn && staged?.model === undefined;
   const cycleEffortLevels =
-    modelPickerKind === "codex" ||
-    modelPickerKind === "devin" ||
-    modelPickerKind === "antigravity"
+    modelPickerKind === "codex" || modelPickerKind === "devin" || modelPickerKind === "antigravity"
       ? codexEffortLevelsForModel(codexModelOptions, cycleModel)
       : availableEfforts;
   const stageModel = (

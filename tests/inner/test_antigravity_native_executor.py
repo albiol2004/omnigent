@@ -817,7 +817,7 @@ def test_run_turn_holds_message_while_permission_prompt_open_then_delivers(
 def test_run_turn_prompt_hold_timeout_preserves_session_and_marks_undelivered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When a permission prompt outlives the hold, return a session-preserving undelivered error."""
+    """A permission prompt that outlives the hold yields a session-preserving undelivered error."""
     from omnigent.harnesses.antigravity_native.bridge import AgyUserPromptPending
 
     _seed_state(tmp_path)
@@ -840,4 +840,3 @@ def test_run_turn_prompt_hold_timeout_preserves_session_and_marks_undelivered(
     assert err.undelivered is True
     assert err.preserve_session is True
     assert asyncio.run(executor.enqueue_session_message("k", "steer")) is False
-

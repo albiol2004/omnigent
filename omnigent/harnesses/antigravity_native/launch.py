@@ -190,7 +190,9 @@ def should_skip_permissions(
     """
     if permission_mode == _BYPASS_PERMISSION_MODE:
         return True
-    if permission_mode is None and os.environ.get("OMNIGENT_AGY_DEFAULT_BYPASS", "").strip().lower() in {
+    if permission_mode is None and os.environ.get(
+        "OMNIGENT_AGY_DEFAULT_BYPASS", ""
+    ).strip().lower() in {
         "1",
         "true",
         "yes",

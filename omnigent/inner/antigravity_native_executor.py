@@ -276,7 +276,8 @@ class AntigravityNativeExecutor(Executor):
                     hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
                 if not await self._wait_for_prompt_clear(hold_deadline):
                     _logger.warning(
-                        "antigravity-native: pending agy prompt timed out hold; message not delivered",
+                        "antigravity-native: pending agy prompt timed out hold; "
+                        "message not delivered",
                     )
                     yield ExecutorError(
                         message=str(exc),

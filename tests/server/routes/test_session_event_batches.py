@@ -171,9 +171,7 @@ class _SideEffectRecorder:
 # ── client factory ────────────────────────────────────────────────────────────
 
 
-def _make_client(
-    store: _RecordingStore, *, raise_server_exceptions: bool = False
-) -> TestClient:
+def _make_client(store: _RecordingStore, *, raise_server_exceptions: bool = False) -> TestClient:
     """FastAPI test client with auth and permissions disabled."""
     router = create_sessions_router(
         conversation_store=store,  # type: ignore[arg-type]

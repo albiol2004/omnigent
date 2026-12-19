@@ -1496,7 +1496,6 @@ def test_fork_refused_after_source_change_with_stale_build_info(
         build=(1000.0, "stale-sha"),
         sources=_source_file_stamps([source]),
     )
-    before = source.stat()
     source.write_text("new = True\n")
     os.utime(source, (2, 2))
 

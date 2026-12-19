@@ -116,11 +116,18 @@ async def test_create_workspace_cannot_escape_creator_repository(case, placement
             assert body.get("workspace") == (str(paths[case]) if case != "omitted" else None)
 
 
+@pytest.fixture
+def git_scratch():
+    """Scratch dir outside /tmp and /var/tmp, where linked-worktree metadata is refused."""
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as root:
+        yield Path(root).resolve()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["other", "descendant", "lookup_failure"])
-async def test_linked_workspace_rejects_other_session_tree(owner, tmp_path):
+async def test_linked_workspace_rejects_other_session_tree(owner, git_scratch):
     """A different lead's open worktree must not be assigned to this child."""
-    repo = tmp_path / "repo"
+    repo = git_scratch / "repo"
     repo.mkdir()
 
     def git(*args):
@@ -137,7 +144,7 @@ async def test_linked_workspace_rejects_other_session_tree(owner, tmp_path):
         "-m",
         "initial",
     )
-    worktree = tmp_path / "worktree"
+    worktree = git_scratch / "worktree"
     git("worktree", "add", "-b", "feature", str(worktree))
     posts = []
 
@@ -177,12 +184,12 @@ async def test_linked_workspace_rejects_other_session_tree(owner, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["valid", "invalid", "occupied", "existing_id", "existing_name"])
-async def test_send_workspace_only_for_new_valid_child(case, tmp_path, monkeypatch):
+async def test_send_workspace_only_for_new_valid_child(case, git_scratch, monkeypatch):
     """Send must confine new workspaces and never change existing children."""
     from omnigent.runner import app as runner_app
     from omnigent.runner import subagent_work
 
-    repo = tmp_path / "repo"
+    repo = git_scratch / "repo"
     repo.mkdir()
 
     def git(*args):
@@ -199,7 +206,7 @@ async def test_send_workspace_only_for_new_valid_child(case, tmp_path, monkeypat
         "-m",
         "initial",
     )
-    worktree = tmp_path / "worktree"
+    worktree = git_scratch / "worktree"
     git("worktree", "add", "-b", "feature", str(worktree))
     monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _: "parent-agent")
     posts = []
@@ -226,7 +233,7 @@ async def test_send_workspace_only_for_new_valid_child(case, tmp_path, monkeypat
         "agent": "worker",
         "title": "task",
         "args": "work",
-        "workspace": str(worktree if case != "invalid" else tmp_path),
+        "workspace": str(worktree if case != "invalid" else git_scratch),
     }
     if case == "existing_id":
         arguments = {"session_id": "child", "args": "work", "workspace": str(worktree)}
@@ -264,14 +271,14 @@ async def test_send_workspace_only_for_new_valid_child(case, tmp_path, monkeypat
         ("uppercase_git_directory", False),
     ],
 )
-def test_child_workspace_rejects_other_git_repositories(case, admitted, tmp_path):
+def test_child_workspace_rejects_other_git_repositories(case, admitted, git_scratch):
     """Git administrative directories and nested repositories cannot escape confinement."""
     from omnigent.runner.tool_dispatch import _validate_child_workspace
 
     def git(directory, *args):
         subprocess.run(["git", "-C", str(directory), *args], check=True, capture_output=True)
 
-    repo = tmp_path / "repo"
+    repo = git_scratch / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "base")
     git(
@@ -293,7 +300,7 @@ def test_child_workspace_rejects_other_git_repositories(case, admitted, tmp_path
     git(repo, "-c", "protocol.file.allow=always", "submodule", "add", str(repo), str(submodule))
     subdirectory = submodule / "child"
     subdirectory.mkdir()
-    worktree = tmp_path / "worktree"
+    worktree = git_scratch / "worktree"
     git(repo, "worktree", "add", "-b", "feature", str(worktree))
     inside = repo / "inside"
     inside.mkdir()

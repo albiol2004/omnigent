@@ -320,7 +320,8 @@ async def test_reasoning_effort_is_validated_and_carried_to_child_create(
     ("harness", "effort"),
     [
         pytest.param("claude-native", "minimal", id="anthropic-rejects-minimal"),
-        pytest.param("antigravity-native", "xhigh", id="gemini-rejects-xhigh"),
+        # agy accepts xhigh (fork change 657484b74); minimal is still unsupported.
+        pytest.param("antigravity-native", "minimal", id="gemini-rejects-minimal"),
         pytest.param("cursor-native", "low", id="cursor-has-no-effort-plumbing"),
     ],
 )

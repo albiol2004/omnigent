@@ -686,3 +686,89 @@ async def test_codex_model_confirmed_then_effort_pinned_refuses_the_whole_reques
         before.model_override,
         before.reasoning_effort,
     )
+
+
+async def test_an_older_confirmation_cannot_overwrite_a_newer_silent_model_write(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    R1c: a silent model write is ordered like any pick, so a slower live PATCH cannot undo it.
+
+    Catches the silent write carrying no ticket, so the older request's confirmation
+    (taken before it, confirmed after it) replaced the newer model with the older one.
+    """
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    forwarding = asyncio.Event()
+    confirm = asyncio.Event()
+
+    async def held(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        forwarding.set()
+        await confirm.wait()
+        return _RunnerForwardResult(status_code=204, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", held)
+    older = asyncio.create_task(
+        client.patch(f"/v1/sessions/{session_id}", json={"model_override": "claude-opus-4-8"})
+    )
+    try:
+        await asyncio.wait_for(forwarding.wait(), timeout=5.0)
+        silent = await client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"model_override": "claude-haiku-4-5", "silent": True},
+        )
+        assert silent.status_code == 200, silent.text
+    finally:
+        confirm.set()
+    assert (await asyncio.wait_for(older, timeout=5.0)).status_code == 200
+
+    after = store.get_conversation(session_id)
+    assert after is not None and after.model_override == "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize("shape", sorted(_PINNED_REFUSALS))
+async def test_a_patch_refused_by_a_pinned_account_commits_nothing_not_even_the_title(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Catches the 409 PATCH leaving its title (written before the runner answered) behind."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return _RunnerForwardResult(status_code=409, body=json.dumps(_PINNED_REFUSALS[shape]))
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "claude-opus-4-8", "title": "changed"},
+    )
+
+    assert response.status_code == 409, response.text
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.title, after.model_override) == (before.title, before.model_override)
+
+
+async def test_a_confirmed_patch_still_saves_its_title_with_the_model(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins the other side: deferring the title until the runner answers must still save it."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+
+    async def confirm(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return _RunnerForwardResult(status_code=204, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", confirm)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "claude-opus-4-8", "title": "changed"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["title"] == "changed"
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.title, after.model_override) == ("changed", "claude-opus-4-8")

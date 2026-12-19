@@ -340,6 +340,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store import (
     MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -5505,24 +5506,41 @@ def register_core_routes(
             if stage_settings
             else None
         )
+        # Fields other than the live settings. While a live change awaits the runner they are
+        # written only once it has not refused with the pinned-account 409, so that refusal
+        # commits nothing of the PATCH (title included).
+        other_fields: dict[str, Any] = {
+            "title": body.title,
+            "cost_control_mode_override": (
+                None if clear_cost_control else cost_control_mode_override
+            ),
+            "_unset_cost_control_mode_override": clear_cost_control,
+            "subagent_routing_override": (
+                None if clear_subagent_routing else subagent_routing_override
+            ),
+            "_unset_subagent_routing_override": clear_subagent_routing,
+            # Owner opt-in for workspace-file browsing. Presence is the signal:
+            # an omitted field leaves it unchanged; True/False set or clear it.
+            "share_workspace_files": (body.share_workspace_files if set_share_workspace else None),
+            "terminal_launch_args": terminal_launch_args,
+        }
+        has_other_fields = (
+            body.title is not None
+            or clear_cost_control
+            or cost_control_mode_override is not None
+            or clear_subagent_routing
+            or subagent_routing_override is not None
+            or set_share_workspace
+            or terminal_launch_args is not None
+        )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
-            title=body.title,
+            **({} if stage_settings else other_fields),
             reasoning_effort=None if clear_effort or stage_settings else effort,
             _unset_reasoning_effort=clear_effort and write_settings_now,
             model_override=None if clear_model or stage_settings else model_override,
             _unset_model_override=clear_model and write_settings_now,
-            cost_control_mode_override=None if clear_cost_control else cost_control_mode_override,
-            _unset_cost_control_mode_override=clear_cost_control,
-            subagent_routing_override=(
-                None if clear_subagent_routing else subagent_routing_override
-            ),
-            _unset_subagent_routing_override=clear_subagent_routing,
-            # Owner opt-in for workspace-file browsing. Presence is the signal:
-            # an omitted field leaves it unchanged; True/False set or clear it.
-            share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
-            terminal_launch_args=terminal_launch_args,
             staged_overrides=staged_overrides,
             label_updates=(
                 {
@@ -5531,7 +5549,19 @@ def register_core_routes(
                         if defer_side_settings and (clear_effort or effort is not None)
                         else {}
                     ),
-                    **(model_override_change_labels if write_settings_now else {}),
+                    **(
+                        {
+                            **model_override_change_labels,
+                            # A silent write is a pick too: it outranks every older request.
+                            **(
+                                {MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY: str(pick_ticket)}
+                                if model_override is not None
+                                else {}
+                            ),
+                        }
+                        if write_settings_now
+                        else {}
+                    ),
                 }
                 or None
             ),
@@ -5581,6 +5611,19 @@ def register_core_routes(
                 ),
                 staged,
             )
+            pinned_refusal = (
+                decision.error is not None
+                and decision.error.code == ErrorCode.SESSION_ACCOUNT_PINNED
+            )
+            if has_other_fields and not pinned_refusal:
+                other_result = await asyncio.to_thread(
+                    conversation_store.update_conversation_with_changes,
+                    session_id,
+                    **other_fields,
+                )
+                if other_result is None:
+                    raise _session_not_found()
+                updated = other_result.conversation
             # What the terminal reported applying (Codex resolves the level) wins over the request.
             confirmed_effort, clear_confirmed_effort = (
                 (staged.effort, clear_effort)

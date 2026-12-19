@@ -19,8 +19,9 @@ Persistence rule (the same on every route and harness):
   earlier event of the same request got a 2xx for (Codex model 200, then effort 409).
 * No runner bound: the pick is stored as the next launch's preference; no live runner
   disagreed. A model pick also does so on a 404/410 (the session or pane is gone).
-* An effort event a live runner refused, answered 5xx, or lost mid-request stores no effort
-  and returns an error, so the previous effort stays.
+* An effort event a live runner refused, answered 5xx (a 503 naming a detached pane or an
+  older Codex runner's failure included), or lost mid-request stores no effort and returns an
+  error, so the previous effort stays.
 * Any other refusal, a pinned-account 409 or an unsupported model: nothing the
   request staged is stored and the matching error is returned.
 * The effort stored is the one the terminal reported applying during the forward (Codex
@@ -59,8 +60,6 @@ _MODEL_NOT_APPLIED_MESSAGE = (
     "The terminal did not apply the model change. "
     "Please check the current selection and try again."
 )
-
-_PANE_UNAVAILABLE_ERROR = "claude_native_effort_failed"
 
 ForwardFn = Callable[..., Awaitable[Any]]
 SurfaceFailureFn = Callable[[str, str | None, Any], Awaitable[bool]]
@@ -156,9 +155,9 @@ async def _forward(
     """
     Forward one event and classify the answer.
 
-    A pinned-account refusal comes back as an error. So does an effort event whose connected
-    runner was lost mid-request; a lost model event stays a ``None`` answer, which the model
-    path judges against the harness.
+    A pinned-account refusal comes back as an error. So does any event whose connected
+    runner was lost mid-request: nobody confirmed it, so it is not the "no runner bound"
+    case that stores the pick as the next launch's preference.
     """
     runner_transport_failed.set(False)
     try:
@@ -172,26 +171,20 @@ async def _forward(
     outcome = classify_runner_answer(answer)
     if outcome is RunnerOutcome.PINNED:
         return answer, outcome, runner_failure(answer, message="")
-    if (
-        outcome is RunnerOutcome.UNREACHABLE
-        and event["type"] == "effort_change"
-        and runner_transport_failed.get()
-    ):
-        return (
-            answer,
-            outcome,
-            OmnigentError(_EFFORT_NOT_APPLIED_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE),
+    if outcome is RunnerOutcome.UNREACHABLE and runner_transport_failed.get():
+        message = (
+            _EFFORT_NOT_APPLIED_MESSAGE
+            if event["type"] == "effort_change"
+            else _MODEL_NOT_APPLIED_MESSAGE
         )
+        return answer, outcome, OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
     return answer, outcome, None
 
 
 def _effort_unconfirmed(
     ctx: SettingsContext,
-    answer: Any,
     outcome: RunnerOutcome,
     lost: OmnigentError | None,
-    *,
-    tolerate_legacy: bool = False,
 ) -> bool:
     """Whether a live runner failed an effort event (refused, 5xx, or lost) rather than took it."""
     if lost is not None:
@@ -201,18 +194,9 @@ def _effort_unconfirmed(
     if outcome is RunnerOutcome.TRANSIENT and not ctx.native_terminal:
         # An SDK session or pane that is gone re-reads the stored effort at its next turn.
         return False
-    if runner_reply_field(answer, "error") == _PANE_UNAVAILABLE_ERROR:
-        # The runner itself reporting a detached pane: the next launch re-reads the stored effort.
-        return False
-    # An older Codex runner names its own failure without the rollback acknowledgement and has
-    # kept the effort for its next turn, so the server keeps it too.
-    legacy_kept = (
-        tolerate_legacy
-        and ctx.codex_native
-        and runner_reply_field(answer, "error") == "codex_native_settings_update_failed"
-        and runner_reply_field(answer, "rollback_on_refusal") is not True
-    )
-    return not legacy_kept
+    # Any other answer, including a 503 that names the runner's own failure (a detached pane,
+    # an older Codex runner), took nothing: only a 2xx confirms.
+    return True
 
 
 def _wire_negotiation(ctx: SettingsContext) -> dict[str, object]:
@@ -257,6 +241,9 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
     model_answer: Any = None
     model_outcome = RunnerOutcome.UNREACHABLE
     model_forwarded = False
+    # Fields that rode in a refused model event were not applied either; an effort the
+    # runner confirmed in its own earlier event stands.
+    effort_rode_along = combined or (ctx.antigravity_native and staged.effort_requested)
 
     if effort_event_sent:
         effort_event: dict[str, object] = {
@@ -295,9 +282,7 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
                     _EFFORT_NOT_APPLIED_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE
                 )
         judged_effort_event = model_applied or not combined
-        if judged_effort_event and _effort_unconfirmed(
-            ctx, answer, outcome, failure, tolerate_legacy=not combined
-        ):
+        if judged_effort_event and _effort_unconfirmed(ctx, outcome, failure):
             if ctx.codex_native:
                 # The confirmed model stays; only the effort is dropped.
                 drop_model = staged.model_requested and not model_applied
@@ -314,7 +299,7 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
                 model=True,
                 effort=True,
             )
-        if combined and not model_applied and _effort_unconfirmed(ctx, answer, outcome, failure):
+        if combined and not model_applied and _effort_unconfirmed(ctx, outcome, failure):
             # The combined event was refused: neither field was applied.
             return decision.refuse(
                 OmnigentError(CODEX_SETTINGS_RESTORED_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE),
@@ -333,13 +318,14 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
         }
         if ctx.antigravity_native and staged.effort_requested:
             model_event["effort"] = staged.effort
-        model_answer, model_outcome, pinned = await _forward(ctx, model_event)
-        if pinned is not None:
-            return decision.refuse(pinned, model=True, effort=True)
-
-    # Fields that rode in the refused model event were not applied either; an effort the
-    # runner confirmed in its own earlier event stands.
-    effort_rode_along = combined or (ctx.antigravity_native and staged.effort_requested)
+        model_answer, model_outcome, lost = await _forward(ctx, model_event)
+        if lost is not None:
+            # A pin refuses the request as a whole; a lost event takes only what rode in it.
+            return decision.refuse(
+                lost,
+                model=True,
+                effort=lost.code == ErrorCode.SESSION_ACCOUNT_PINNED or effort_rode_along,
+            )
 
     if not ctx.native_terminal:
         if model_outcome is RunnerOutcome.REFUSED:

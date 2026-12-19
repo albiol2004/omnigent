@@ -941,6 +941,7 @@ def _assert_codex_unconfirmed(session: _NativeSession, response: httpx.Response)
     assert response.status_code == 503, response.text
     assert session.runner_replies[0].status_code == 504
     assert session.runner_replies[0].json()["error"] == "codex_native_settings_update_timeout"
+    assert not any(event.get("type") == "response.error" for event in session.events)
     saved = session.store.get_conversation(session.session_id)
     assert saved.model_override == _PREVIOUS_MODEL
     assert saved.reasoning_effort == "high"

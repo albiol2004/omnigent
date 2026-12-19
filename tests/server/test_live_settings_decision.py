@@ -202,11 +202,21 @@ async def test_codex_model_confirmed_then_effort_fallback_lost_keeps_model_and_o
     assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
 
 
-async def test_codex_older_runner_that_kept_its_refused_effort_keeps_it_here_too() -> None:
-    """Pins the one tolerated refusal: an older Codex runner names its failure, no rollback ack."""
-    legacy = _answer(503, {"error": "codex_native_settings_update_failed"})
-    decision = await forward_staged_settings(_context([legacy], [], codex=True), _EFFORT_ONLY)
-    assert (decision.persist_effort, decision.error) == (True, None)
+@pytest.mark.parametrize(
+    ("codex", "error"),
+    [(True, "codex_native_settings_update_failed"), (False, "claude_native_effort_failed")],
+)
+async def test_a_503_effort_failure_names_no_exemption_and_stores_nothing(
+    codex: bool, error: str
+) -> None:
+    """
+    R2: only a 2xx confirms a live change, so a runner 503 that names its own failure
+    (a detached pane, an older Codex runner) is an error and the effort is not stored.
+    """
+    refused = _answer(503, {"error": error})
+    decision = await forward_staged_settings(_context([refused], [], codex=codex), _EFFORT_ONLY)
+    assert decision.persist_effort is False
+    assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
 
 
 async def test_the_effort_the_terminal_reported_applying_replaces_the_requested_one() -> None:
@@ -273,3 +283,39 @@ async def test_codex_model_confirmed_then_effort_pinned_refuses_the_whole_reques
     assert decision.error is not None
     assert decision.error.code == ErrorCode.SESSION_ACCOUNT_PINNED
     assert decision.retire_model_expectation is False
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_a_lost_model_event_on_a_connected_runner_stores_nothing(native: bool) -> None:
+    """
+    R2: a connected runner that dropped a hostless model PATCH mid-request is an error.
+
+    Catches the lost event (``None`` answer) being judged as "no runner bound" and the
+    unconfirmed model stored and returned as 200.
+    """
+    only_model = StagedSettings(
+        model="m2", model_requested=True, effort=None, effort_requested=False, effort_changed=False
+    )
+    context = _context([None], [], codex=False, native=native)
+    real_forward = context.forward
+
+    async def forward(*args: Any, **kwargs: Any) -> Any:
+        answer = await real_forward(*args, **kwargs)
+        runner_transport_failed.set(True)
+        return answer
+
+    decision = await forward_staged_settings(
+        dataclasses.replace(context, forward=forward), only_model
+    )
+    assert decision.persist_model is False
+    assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
+
+
+async def test_no_runner_bound_still_stores_the_model_as_the_next_launch_preference() -> None:
+    """Pins the other side of R2: nobody answering (no transport loss) is not a failure."""
+    only_model = StagedSettings(
+        model="m2", model_requested=True, effort=None, effort_requested=False, effort_changed=False
+    )
+    runner_transport_failed.set(False)
+    decision = await forward_staged_settings(_context([None], [], codex=False), only_model)
+    assert decision.persist_model is True and decision.error is None

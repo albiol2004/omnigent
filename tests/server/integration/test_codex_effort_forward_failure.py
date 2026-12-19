@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -632,12 +632,12 @@ async def test_overlapping_refused_changes_restore_the_applied_effort(
     assert bridge.read_codex_config_effort(session.bridge_dir) == "xhigh"
 
 
-async def test_legacy_runner_refusal_keeps_the_effort_it_cached(
+async def test_legacy_runner_refusal_is_an_error_that_stores_nothing(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older runner keeps a refused effort for its next turn, so the server keeps it too."""
+    """R2: only a 2xx confirms an effort, so an older runner's named failure stores nothing."""
     session = native_session
     session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
     session.remembered_efforts.pop(session.session_id, None)
@@ -662,12 +662,10 @@ async def test_legacy_runner_refusal_keeps_the_effort_it_cached(
         f"/v1/sessions/{session.session_id}", json={"reasoning_effort": "high"}
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["reasoning_effort"] == "high"
+    assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == "high"
-    assert session.remembered_efforts[session.session_id] == "high"
+    assert saved.reasoning_effort is None
 
 
 @pytest.mark.parametrize(
@@ -690,11 +688,14 @@ async def test_timed_out_update_is_an_error_that_keeps_the_previous_selection(
     request answers 503 and the previous model and effort stay.
     """
     from omnigent.runner import turn_routing
+    from omnigent.server.routes._sessions import helpers as session_helpers
 
     session = native_session
     session.codex.failure = None
     # Host-bound terminals roll back model changes that the runner refused.
     session.store.set_host_id(session.session_id, uuid.uuid4().hex, workspace=str(tmp_path))
+    notices = Mock()
+    monkeypatch.setattr(session_helpers, "_publish_error_event", notices)
     monkeypatch.setattr(turn_routing, "SETTINGS_UPDATE_TIMEOUT_S", 0.05)
     real_request = session.codex.request
 
@@ -713,6 +714,9 @@ async def test_timed_out_update_is_an_error_that_keeps_the_previous_selection(
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
     assert (saved.model_override, saved.reasoning_effort) == ("gpt-5.4", "xhigh")
+    # The runner must not keep an effort the broker rejected for its next turn.
+    assert session.remembered_efforts[session.session_id] == "xhigh"
+    notices.assert_not_called()
 
 
 async def test_lost_combined_change_restores_the_model_and_effort(

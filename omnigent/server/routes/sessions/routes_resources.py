@@ -5191,6 +5191,7 @@ def register_resources_routes(
                     )
             except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
                 raise refused(503, "runner_unavailable") from exc
+            raise_if_pinned(probe)
             if probe.status_code != 200:
                 raise runner_refusal(probe)
             content = await read_body(request, length)
@@ -5219,6 +5220,7 @@ def register_resources_routes(
             length,
             resp.status_code,
         )
+        raise_if_pinned(resp)
         if resp.status_code != 200:
             raise runner_refusal(resp)
         try:

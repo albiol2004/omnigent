@@ -40,7 +40,6 @@ EXEMPT = {
     "_resume_codex_side_chat": "errors go through _codex_side_chat_runner_error",
     "_post_ensure": "outcome built by the terminal-failure delegate",
     "_post_initialize": "returns the response to _ensure_runner_session_initialized",
-    "stage_session_terminal_file": "refusals go through its own runner_refusal mapper",
     "_resource_snapshot": "best-effort terminal snapshot inside the SSE stream",
     "delete_session": "best-effort runner-side cleanup of a session being deleted",
     "_release_unreturned_runner_session": "best-effort cleanup of an unreturned fork",

@@ -415,11 +415,10 @@ def build_native_controls(
             response, resolved = await _apply_codex_native_settings_update(
                 conv_id, settings, legacy_server=legacy_server, allow_cold_start=allow_cold_start
             )
-            if "effort" in settings and (
-                response.status_code == 504 or (legacy_server and response.status_code == 503)
-            ):
-                # The server keeps this selection, so the next turn applies it; a
-                # resolved Default must stay explicit, as Codex reads null as unchanged.
+            if "effort" in settings and legacy_server and response.status_code in (503, 504):
+                # Only an older server keeps an unconfirmed selection (a rollback-aware one
+                # refuses it), so the next turn applies it; a resolved Default must stay
+                # explicit, as Codex reads null as unchanged.
                 effort = resolved.get("effort", settings["effort"])
                 if isinstance(effort, str) and effort:
                     _session_reasoning_effort[conv_id] = effort

@@ -5154,12 +5154,19 @@ class _HostFrameResponder:
                 # Keepalive pings interleave with the frames under test.
                 continue
             if isinstance(frame, HostStatFrame):
+                creator = frame.creator_workspace
                 reply: object = HostStatResultFrame(
                     request_id=frame.request_id,
                     status="ok",
                     exists=True,
                     type="directory",
                     canonical_path=frame.path,
+                    # Fork (886ac6fc2): the host confirms a child stays in its creator's tree.
+                    workspace_related=(
+                        None
+                        if creator is None
+                        else frame.path == creator or frame.path.startswith(f"{creator}/")
+                    ),
                 )
             elif isinstance(frame, HostStopRunnerFrame):
                 self.stopped_runner_ids.append(frame.runner_id)

@@ -652,17 +652,26 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
 
 
 def _delete_expected_model_label(
-    session: Session, conversation_id: str, *, only_if_present: bool = False
+    session: Session,
+    conversation_id: str,
+    *,
+    only_if_present: bool = False,
+    only_if_value: str | None = None,
 ) -> None:
     """Drop the pending-model expectation inside the caller's transaction.
 
-    ``only_if_present`` reads first so a write with nothing to retire stays read-only.
+    ``only_if_present`` reads first so a write with nothing to retire stays read-only;
+    ``only_if_value`` retires only an expectation of that model.
     """
     label_filter = (
         SqlConversationLabel.workspace_id == current_workspace_id(),
         SqlConversationLabel.conversation_id == conversation_id,
         SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     )
+    if only_if_value is not None:
+        # Label values are stored clamped, so compare the clamped spelling.
+        value = only_if_value[:LABEL_VALUE_MAX_LEN]
+        label_filter = (*label_filter, SqlConversationLabel.value == value)
     if only_if_present:
         # No autoflush: pending row edits must still land as one UPDATE.
         with session.no_autoflush:
@@ -6822,11 +6831,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             if changed:
                 row.session_overrides = _encode_session_overrides(overrides)
                 row.updated_at = now_epoch()
-                if "model_override" in settings and (
-                    overrides.get("model_override") == settings["model_override"][1]
-                ):
-                    # The refused pick will never be reported.
-                    _delete_expected_model_label(session, conversation_id)
+            if "model_override" in settings:
+                refused, original = settings["model_override"]
+                if refused is not None and overrides.get("model_override") == original:
+                    # The refused pick will never be reported, even when it re-picked
+                    # the stored model and nothing needed rolling back.
+                    _delete_expected_model_label(session, conversation_id, only_if_value=refused)
 
         run_write_transaction(
             self._conv_session_immediate, "restore_session_settings_if_matches", restore

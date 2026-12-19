@@ -11387,7 +11387,7 @@
                 "type": "null"
               }
             ],
-            "description": "Claude (cswap) account the fork starts pinned to, as a slot number (`2`) or account email (`\"bob@example.com\"`). Send only when `GET /v1/info` reports `fork_account_selection`; selectable accounts are listed by `GET /v1/claude-accounts`. **Omitting** it starts the fork unpinned (the source's account pin is never inherited), so the runner picks an account at first launch. An unknown or unusable account is a 400. Only valid for a claude-native fork target.",
+            "description": "Claude (cswap) account the fork starts pinned to, as the account email (`\"bob@example.com\"`, preferred: slot numbers are positional and may be reassigned) or a slot number (`2`). Send only when `GET /v1/info` reports `fork_account_selection`; selectable accounts are listed by `GET /v1/claude-accounts`. **Omitting** it starts the fork unpinned (the source's account pin is never inherited), so the runner picks an account at first launch. A malformed selector or an email absent from the inventory is a 422 `invalid_claude_account`; an unknown or unusable slot is a 400. Only valid for a claude-native fork target.",
             "title": "Claude Account"
           },
           "codex_bypass_sandbox": {

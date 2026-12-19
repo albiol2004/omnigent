@@ -645,7 +645,8 @@ def _claude_preserved_snapshot(
         "preservedSegment",
     }:
         return None
-    return preserved_compaction_snapshot(records, summary_uuid)
+    # A blank summary still keeps its turns here; the import supplies a fallback line.
+    return preserved_compaction_snapshot(records, summary_uuid, require_usable_summary=False)
 
 
 def _claude_import_item_data(item: ClaudeTranscriptItem) -> dict[str, object]:

@@ -201,7 +201,10 @@ def read_transcript_records(
 
 
 def preserved_compaction_snapshot(
-    records: Mapping[str, dict[str, object]], summary_uuid: str
+    records: Mapping[str, dict[str, object]],
+    summary_uuid: str,
+    *,
+    require_usable_summary: bool = True,
 ) -> PreservedCompactionSnapshot | None:
     """Return the summary and the records its compaction kept, or ``None`` if it kept none.
 
@@ -209,6 +212,8 @@ def preserved_compaction_snapshot(
 
     :param records: The transcript's records by uuid, from :func:`read_transcript_records`.
     :param summary_uuid: The ``isCompactSummary`` record the snapshot is bound to.
+    :param require_usable_summary: Also require a visible summary with text; ``False``
+        checks only its identity, for callers that supply their own fallback summary.
     :raises ValueError: When the summary, its boundary, or a kept record is missing
         or malformed, so a caller can retry or fall back instead of dropping context.
     """
@@ -230,7 +235,15 @@ def preserved_compaction_snapshot(
     if parsed is None:
         return None
     anchor, retained_ids = parsed
-    if not is_compaction_summary_for_boundary(records, records.get(anchor), boundary):
+    anchor_record = records.get(anchor)
+    if not (
+        is_compaction_summary_for_boundary(records, anchor_record, boundary)
+        if require_usable_summary
+        else anchor_record is not None
+        and anchor_record.get("type") == "user"
+        and anchor_record.get("isCompactSummary") is True
+        and compaction_summary_boundary(records, anchor_record) == boundary
+    ):
         raise ValueError("Claude compaction summary is not available yet")
     if anchor != summary_uuid:
         raise ValueError("Claude compaction summary does not match the active item")

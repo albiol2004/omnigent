@@ -1043,6 +1043,33 @@ def test_load_claude_session_trim_keeps_the_turns_the_compaction_kept(
     assert imported.title == "continue the retained request"
 
 
+def test_load_claude_session_trim_keeps_kept_turns_behind_a_blank_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug: a whitespace-only compaction summary failed the strict summary check, so a
+    trimmed import dropped the turns the compaction kept instead of carrying them."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def012345678"
+    records = _retained_compaction_records(session_id)
+    summary = next(record for record in records if record.get("isCompactSummary"))
+    summary["message"]["content"] = "   "
+    _write_claude_records(tmp_path, session_id, records)
+    monkeypatch.setattr(local_import, "_IMPORT_COMPACT_TRIM_BYTES", 0)
+
+    imported = load_claude_session(session_id, claude_home=tmp_path)
+
+    assert imported.trimmed is True
+    data = [item.data.model_dump(exclude_none=True) for item in imported.items]
+    texts = [
+        block["text"]
+        for entry in data
+        for block in entry.get("content", [])
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    ]
+    assert "continue the retained request" in texts
+    assert "retained tool result" in [entry.get("output") for entry in data]
+    assert texts[-1] == "post-compaction request"
+
+
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [

@@ -325,3 +325,18 @@ def test_session_worktree_conflicts_are_documented() -> None:
     for method in ("patch", "delete"):
         assert "409" in route[method]["responses"]
         assert "schema" in route[method]["responses"]["409"]["content"]["application/json"]
+
+
+def test_fork_claude_account_documents_slot_or_email() -> None:
+    """Bug: typing ``claude_account`` as ``Any`` for route-side 422 validation dropped
+    its slot-or-email type from the published fork request schema."""
+    spec = _load_dump_openapi_module().generate_spec()
+    claude_account = spec["components"]["schemas"]["SessionForkRequest"]["properties"][
+        "claude_account"
+    ]
+    assert [option["type"] for option in claude_account["anyOf"]] == [
+        "integer",
+        "string",
+        "null",
+    ]
+    assert "422 `invalid_claude_account`" in claude_account["description"]

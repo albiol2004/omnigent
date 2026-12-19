@@ -21,7 +21,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.stores.conversation_store import sqlalchemy_store
+from omnigent.stores.conversation_store import MODEL_OVERRIDE_EXPECTED_LABEL_KEY, sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -312,3 +312,41 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
         assert "conversations.session_overrides = " in sql
         assert "CAST(" not in sql
         assert original in compiled.params.values()
+
+
+@pytest.mark.parametrize(
+    "stored_before", ["model-a", "model-b"], ids=["repeat-pick", "changed-pick"]
+)
+def test_refused_pick_rollback_leaves_no_expectation_blocking_later_reports(
+    store: SqlAlchemyConversationStore, stored_before: str
+) -> None:
+    """Bug: re-picking the stored model, then a refusal, left the pick's expectation
+    behind (rollback skipped it because nothing changed), so later reports were ignored."""
+    conversation = store.create_conversation(title="Refused pick")
+    store.update_conversation(conversation.id, model_override=stored_before)
+    previous = store.get_conversation(conversation.id)
+    assert previous is not None
+    # A user pick of model-a records model-a as the expected report.
+    attempted = store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-a",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-a"},
+    ).conversation
+    assert attempted is not None
+    assert attempted.labels[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] == "model-a"
+
+    store.restore_session_settings_if_matches(
+        conversation.id,
+        previous=previous,
+        attempted=attempted,
+        restore_effort=False,
+        restore_model=True,
+    )
+
+    fetched = store.get_conversation(conversation.id)
+    assert fetched is not None
+    assert fetched.model_override == stored_before
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
+    outcome = store.apply_reported_model(conversation.id, "model-c")
+    assert outcome.applied is True
+    assert store.get_conversation(conversation.id).model_override == "model-c"

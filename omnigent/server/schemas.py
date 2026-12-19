@@ -24,6 +24,7 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    WithJsonSchema,
     field_validator,
     model_serializer,
     model_validator,
@@ -3372,7 +3373,7 @@ class SessionForkRequest(_SandboxProfileSelection):
         Send only when ``GET /v1/info`` reports ``fork_account_selection``;
         selectable accounts are listed by ``GET /v1/claude-accounts``.
         **Omitting** it starts the fork unpinned (the source's account pin is
-        never inherited), so the runner picks an account at first launch. An
+        never inherited), so the runner picks an account at first launch. A
         malformed selector or an email absent from the inventory is a 422
         ``invalid_claude_account``; an unknown or unusable slot is a 400. Only
         valid for a claude-native fork target.
@@ -3381,8 +3382,12 @@ class SessionForkRequest(_SandboxProfileSelection):
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
     agent_id: str | None = None
     up_to_response_id: str | None = None
-    # Any: the route validates it (422 ``invalid_claude_account``), not the schema.
-    claude_account: Any = None
+    # Any: the route validates it (422 ``invalid_claude_account``), not the schema;
+    # the published schema still documents the accepted slot-or-email shape.
+    claude_account: Annotated[
+        Any,
+        WithJsonSchema({"anyOf": [{"type": "integer"}, {"type": "string"}, {"type": "null"}]}),
+    ] = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     terminal_launch_args: list[str] | None = None

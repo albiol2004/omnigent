@@ -38,6 +38,7 @@ from websockets.exceptions import (
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.debug_logging import debug_event, runner_primary_session_id
+from omnigent.runner.harness_v2_config import harness_v2_capabilities
 from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_SIGN_IN_PENDING_WAIT_S,
@@ -49,6 +50,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    EVENT_ACK_V2_CAPABILITY,
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     EventAckFrame,
@@ -1686,7 +1688,12 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
-                    *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
+                    *(
+                        [EVENT_INGEST_CAPABILITY, EVENT_ACK_V2_CAPABILITY]
+                        if event_dispatcher is not None
+                        else []
+                    ),
+                    *harness_v2_capabilities(),
                 ],
                 telemetry_opt_out=_tel_opt_out,
                 direct_attach_port=direct_attach_port,

@@ -909,6 +909,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_STDERR_ENABLED",
         # Runner release flags must survive CLI -> daemon -> runner.
         "OMNIGENT_FEATURES",
+        # Per-harness v2 structured-harness rollout flag (default off; not a secret).
+        "OMNIGENT_HARNESS_V2",
         # Idle-reap windows and the human-wait hold the runner reads at boot
         # (``0`` disables each). Numeric tuning knobs, not secrets.
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",

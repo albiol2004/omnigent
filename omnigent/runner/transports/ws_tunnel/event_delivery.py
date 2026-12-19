@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import json
 import logging
+import random
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -27,6 +30,69 @@ _EVENTS_PATH = re.compile(r"/v1/sessions/([^/]+)/events$")
 _MAX_EVENTS = 32
 _MAX_BATCH_BYTES = 256 * 1024
 _MAX_PENDING_BATCHES = 34  # Two active workers plus 32 queued batches.
+
+RETRY_BACKOFF_BASE_S = 1.0
+RETRY_BACKOFF_CAP_S = 30.0
+RETRY_BACKOFF_JITTER_FRACTION = 0.25
+
+_ADMITTED_DATA_EVENT_TYPES: frozenset[str] = frozenset(
+    {"external_session_status", "external_session_usage"}
+)
+
+AckAppliedCallback = Callable[
+    [str, str, list[dict[str, Any]], EventAckFrame],
+    Awaitable[None] | None,
+]
+
+
+def compute_retry_backoff_s(
+    attempt: int,
+    *,
+    base_s: float = RETRY_BACKOFF_BASE_S,
+    cap_s: float = RETRY_BACKOFF_CAP_S,
+    jitter_fraction: float = RETRY_BACKOFF_JITTER_FRACTION,
+    rng: Callable[[float, float], float] = random.uniform,
+) -> float:
+    """Return capped exponential backoff with symmetric multiplicative jitter.
+
+    Attempt 0 yields ``base_s`` (1.0s), doubling per consecutive failure up to
+    ``cap_s`` (30.0s), multiplied by ``rng(1 - jitter_fraction, 1 + jitter_fraction)``.
+    """
+    exp_delay = min(base_s * (2 ** max(0, attempt)), cap_s)
+    factor = rng(1.0 - jitter_fraction, 1.0 + jitter_fraction)
+    return max(0.0, exp_delay * factor)
+
+
+def _is_terminal_moved(ack: EventAckFrame) -> bool:
+    return ack.outcome == "moved" or ack.status == 409
+
+
+def _is_terminal_not_found(ack: EventAckFrame) -> bool:
+    return ack.outcome == "not_found" or ack.status == 404
+
+
+def _is_applied_ack(ack: EventAckFrame, expected_count: int) -> bool:
+    if _is_terminal_moved(ack) or _is_terminal_not_found(ack):
+        return False
+    if ack.outcome is not None:
+        return ack.outcome == "applied" and ack.error is None and ack.applied == expected_count
+    return ack.error is None and not ack.retryable and ack.applied == expected_count
+
+
+def _is_admitted_tunnel_event(event: dict[str, Any]) -> bool:
+    event_type = event.get("type")
+    if event_type == "external_output_text_delta":
+        return True
+    data = event.get("data")
+    if event_type == "external_conversation_item":
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("source_id"), str)
+            and bool(data["source_id"])
+        )
+    if event_type in _ADMITTED_DATA_EVENT_TYPES:
+        return isinstance(data, dict)
+    return False
 
 
 class TunnelIngestUnsupported(Exception):
@@ -52,7 +118,14 @@ class RunnerEventDispatcher:
     for the next ready tunnel generation and retransmits source-keyed items.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] | None = None,
+        rng: Callable[[float, float], float] = random.uniform,
+        on_ack_applied: AckAppliedCallback | None = None,
+    ) -> None:
         self._state = "disconnected"
         self._state_changed = asyncio.Event()
         self._ever_ready = False
@@ -64,8 +137,132 @@ class RunnerEventDispatcher:
         self._capacity = asyncio.BoundedSemaphore(_MAX_PENDING_BATCHES)
         self._locks: dict[str, asyncio.Lock] = {}
         self._workers: list[asyncio.Task[None]] = []
+        self._retry_tasks: set[asyncio.Task[None]] = set()
         self._outstanding = 0
         self._last_dispatch_at: float | None = None
+        self._sleep = sleep
+        self._clock = clock
+        self._rng = rng
+        self._applied_listeners: list[AckAppliedCallback] = (
+            [on_ack_applied] if on_ack_applied is not None else []
+        )
+        self._halted_sessions: dict[str, EventAckFrame] = {}
+        self._retry_attempts: dict[str, int] = {}
+
+    def register_applied_listener(self, listener: AckAppliedCallback) -> Callable[[], None]:
+        """Register a callback invoked only after broker-committed ``applied`` acks.
+
+        Returns a zero-argument callable that unregisters *listener*.
+        """
+        self._applied_listeners.append(listener)
+
+        def _unregister() -> None:
+            with contextlib.suppress(ValueError):
+                self._applied_listeners.remove(listener)
+
+        return _unregister
+
+    def is_session_halted(self, session_id: str) -> bool:
+        """Return whether *session_id* received a terminal ``moved``/``not_found`` ack."""
+        return session_id in self._halted_sessions
+
+    def halted_ack(self, session_id: str) -> EventAckFrame | None:
+        """Return the stored terminal ack for a halted session, if any."""
+        return self._halted_sessions.get(session_id)
+
+    def clear_session_halt(self, session_id: str) -> None:
+        """Clear terminal halt state for *session_id* if it is later rebound."""
+        self._halted_sessions.pop(session_id, None)
+        self._retry_attempts.pop(session_id, None)
+
+    def _now(self) -> float:
+        if self._clock is not None:
+            return self._clock()
+        return asyncio.get_running_loop().time()
+
+    def _next_retry_delay(self, session_id: str) -> float:
+        attempt = self._retry_attempts.get(session_id, 0)
+        self._retry_attempts[session_id] = attempt + 1
+        return compute_retry_backoff_s(attempt, rng=self._rng)
+
+    def _reset_retry_backoff(self, session_id: str) -> None:
+        self._retry_attempts.pop(session_id, None)
+
+    def _mark_session_halted(self, session_id: str, ack: EventAckFrame) -> None:
+        self._halted_sessions[session_id] = EventAckFrame(
+            id=ack.id,
+            applied=0,
+            error=ack.error,
+            retryable=False,
+            status=ack.status,
+            outcome=ack.outcome,
+        )
+
+    async def _notify_ack_applied(
+        self,
+        session_id: str,
+        batch_id: str,
+        events: list[dict[str, Any]],
+        ack: EventAckFrame,
+    ) -> None:
+        for listener in list(self._applied_listeners):
+            try:
+                maybe_awaitable = listener(session_id, batch_id, events, ack)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+            except Exception:
+                _logger.exception(
+                    "on_ack_applied listener failed for session %s batch %s",
+                    session_id,
+                    batch_id,
+                )
+
+    def _schedule_retry(self, batch: _QueuedEvents, delay_s: float) -> None:
+        """Sleep off-worker so backing-off sessions never starve healthy workers."""
+        result = batch.result
+
+        async def _requeue_after_backoff() -> None:
+            requeued = False
+            try:
+                await self._sleep(delay_s)
+                if result.done():
+                    return
+                self._queue.put_nowait(batch)
+                requeued = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - surface unexpected sleep errors
+                if not result.done():
+                    result.set_exception(exc)
+            finally:
+                if not requeued:
+                    batch.lock.release()
+                    self._capacity.release()
+
+        task = asyncio.create_task(
+            _requeue_after_backoff(),
+            name=f"runner-event-retry-{batch.session_id}",
+        )
+        self._retry_tasks.add(task)
+
+        def _cancel_on_abandon(
+            future: asyncio.Future[EventAckFrame],
+            retry_task: asyncio.Task[None] = task,
+        ) -> None:
+            if future.cancelled():
+                retry_task.cancel()
+
+        result.add_done_callback(_cancel_on_abandon)
+
+        def _cleanup(
+            done_task: asyncio.Task[None],
+            future: asyncio.Future[EventAckFrame] = result,
+            cb: Callable[[asyncio.Future[EventAckFrame]], None] = _cancel_on_abandon,
+        ) -> None:
+            self._retry_tasks.discard(done_task)
+            future.remove_done_callback(cb)
+
+        task.add_done_callback(_cleanup)
 
     @property
     def has_pending(self) -> bool:
@@ -147,6 +344,9 @@ class RunnerEventDispatcher:
 
     async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
         """Backpressure the producer until its ordered batch is acknowledged."""
+        halted = self._halted_sessions.get(session_id)
+        if halted is not None:
+            return halted
         if not self._workers:
             self._workers = [
                 asyncio.create_task(self._worker(), name=f"runner-event-worker-{i}")
@@ -162,6 +362,9 @@ class RunnerEventDispatcher:
             # both workers. The queued item owns the lock through delivery cleanup.
             await lock.acquire()
             owns_lock = True
+            halted = self._halted_sessions.get(session_id)
+            if halted is not None:
+                return halted
             await self._capacity.acquire()
             owns_capacity = True
             self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock))
@@ -185,6 +388,20 @@ class RunnerEventDispatcher:
             try:
                 if result.cancelled():
                     continue
+                halted = self._halted_sessions.get(batch.session_id)
+                if halted is not None:
+                    result.set_result(
+                        EventAckFrame(
+                            id=halted.id,
+                            applied=batch.applied,
+                            error=halted.error,
+                            retryable=False,
+                            status=halted.status,
+                            outcome=halted.outcome,
+                        )
+                    )
+                    continue
+                remaining_count = len(batch.events) - batch.applied
                 delivery = asyncio.create_task(
                     self._deliver(batch.session_id, batch.events[batch.applied :])
                 )
@@ -203,21 +420,75 @@ class RunnerEventDispatcher:
                     result.remove_done_callback(stop_abandoned)
                 if result.done():
                     continue
-                batch.applied += ack.applied
-                if batch.applied == len(batch.events):
-                    result.set_result(EventAckFrame(ack.id, batch.applied))
-                elif not ack.retryable:
-                    result.set_result(EventAckFrame(ack.id, batch.applied, ack.error))
-                elif all(event["type"] == "external_output_text_delta" for event in batch.events):
-                    raise ConnectionError("preview backpressure")
-                else:
-                    await asyncio.sleep(0.25)
+                if _is_terminal_moved(ack):
+                    batch.applied += ack.applied
+                    final_ack = EventAckFrame(
+                        id=ack.id,
+                        applied=batch.applied,
+                        error=ack.error or "session_moved",
+                        retryable=False,
+                        status=409,
+                        outcome="moved",
+                    )
+                    self._mark_session_halted(batch.session_id, final_ack)
+                    self._reset_retry_backoff(batch.session_id)
+                    result.set_result(final_ack)
+                elif _is_terminal_not_found(ack):
+                    batch.applied += ack.applied
+                    final_ack = EventAckFrame(
+                        id=ack.id,
+                        applied=batch.applied,
+                        error=ack.error or "not_found",
+                        retryable=False,
+                        status=404,
+                        outcome="not_found",
+                    )
+                    self._mark_session_halted(batch.session_id, final_ack)
+                    self._reset_retry_backoff(batch.session_id)
+                    result.set_result(final_ack)
+                elif _is_applied_ack(ack, remaining_count):
+                    batch.applied += ack.applied
+                    final_ack = EventAckFrame(
+                        id=ack.id,
+                        applied=batch.applied,
+                        error=None,
+                        retryable=False,
+                        status=ack.status,
+                        outcome=ack.outcome,
+                    )
+                    self._reset_retry_backoff(batch.session_id)
+                    await self._notify_ack_applied(
+                        batch.session_id, ack.id, list(batch.events), final_ack
+                    )
                     if not result.done():
-                        self._queue.put_nowait(batch)
-                        requeued = True
+                        result.set_result(final_ack)
+                elif ack.outcome == "retry" or ack.retryable:
+                    batch.applied += ack.applied
+                    if all(
+                        event["type"] == "external_output_text_delta" for event in batch.events
+                    ):
+                        raise ConnectionError("preview backpressure")
+                    delay_s = self._next_retry_delay(batch.session_id)
+                    self._schedule_retry(batch, delay_s)
+                    requeued = True
+                else:
+                    batch.applied += ack.applied
+                    self._reset_retry_backoff(batch.session_id)
+                    result.set_result(
+                        EventAckFrame(
+                            id=ack.id,
+                            applied=batch.applied,
+                            error=ack.error,
+                            retryable=False,
+                            status=ack.status,
+                            outcome=ack.outcome,
+                        )
+                    )
             except asyncio.CancelledError:
                 worker = asyncio.current_task()
                 if not result.cancelled() or (worker is not None and worker.cancelling()):
+                    for retry_task in list(self._retry_tasks):
+                        retry_task.cancel()
                     raise
             except Exception as exc:  # noqa: BLE001 - propagate to the waiting producer.
                 if not result.done():
@@ -255,7 +526,7 @@ class RunnerEventDispatcher:
                     future.exception()
             # Only an acknowledged batch counts: a send that never reached the
             # server must not look like forwarder progress to the watchdog.
-            self._last_dispatch_at = asyncio.get_running_loop().time()
+            self._last_dispatch_at = self._now()
             if ack.applied < 0 or ack.applied > len(events):
                 raise ValueError("invalid event acknowledgement")
             return ack
@@ -287,16 +558,7 @@ class TunnelEventClient(httpx.AsyncClient):
             events = cast("list[dict[str, Any]]", value)
         else:
             return await super().post(*args, **kwargs)
-        if not all(
-            event.get("type") == "external_output_text_delta"
-            or (
-                event.get("type") == "external_conversation_item"
-                and isinstance(event.get("data"), dict)
-                and isinstance(event["data"].get("source_id"), str)
-                and bool(event["data"]["source_id"])
-            )
-            for event in events
-        ):
+        if not all(_is_admitted_tunnel_event(event) for event in events):
             return await super().post(*args, **kwargs)
         # Child-history callers inspect each item_id in the HTTP batch
         # acknowledgement; even a one-entry array needs a list response.
@@ -313,9 +575,12 @@ class TunnelEventClient(httpx.AsyncClient):
             > _MAX_BATCH_BYTES
         ):
             return await super().post(*args, **kwargs)
+        request = self.build_request("POST", url)
+        halted = self._event_dispatcher.halted_ack(session_id)
+        if halted is not None:
+            return await self._ack_to_response(halted, event_count=len(events), request=request)
         if not await self._event_dispatcher.wait_for_first_ready():
             return await super().post(*args, **kwargs)
-        request = self.build_request("POST", url)
         try:
             submit = self._event_dispatcher.submit(session_id, events)
             if all(event["type"] == "external_output_text_delta" for event in events):
@@ -329,10 +594,40 @@ class TunnelEventClient(httpx.AsyncClient):
             # source cursor and will be retried after the tunnel returns.
             _logger.debug("Native event preview could not reach the server")
             return await self._synthetic_response(503, request=request)
-        if ack.applied == len(events):
+        return await self._ack_to_response(ack, event_count=len(events), request=request)
+
+    async def _ack_to_response(
+        self,
+        ack: EventAckFrame,
+        *,
+        event_count: int,
+        request: httpx.Request,
+    ) -> httpx.Response:
+        if _is_terminal_moved(ack):
+            return await self._synthetic_response(
+                409,
+                json={"detail": ack.error or "session_moved"},
+                request=request,
+            )
+        if _is_terminal_not_found(ack):
+            return await self._synthetic_response(
+                404,
+                json={"detail": ack.error or "not_found"},
+                request=request,
+            )
+        if _is_applied_ack(ack, event_count):
             return await self._synthetic_response(202, request=request, json={"queued": False})
-        if ack.retryable:
+        if ack.outcome == "retry" or ack.retryable:
             status = 503
+        elif ack.outcome == "rejected":
+            if ack.status is not None:
+                status = ack.status
+            elif ack.error == ErrorCode.FORBIDDEN:
+                status = 403
+            else:
+                status = 422
+        elif ack.status is not None:
+            status = ack.status
         elif ack.error == ErrorCode.FORBIDDEN:
             # Wrong-runner refusal (session moved to another host), not a malformed event.
             status = 403

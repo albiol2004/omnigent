@@ -1,0 +1,148 @@
+"""Feature flag and capability helpers for v2 structured harness routing.
+
+Reads ``OMNIGENT_HARNESS_V2`` live at every call site (default OFF) so operators
+can enable or roll back per-harness v2 routing without restarting processes or
+affecting live sessions when the flag is unset.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+
+from omnigent.runner.transports.ws_tunnel.frames import (
+    HARNESS_V2_CAPABILITY_PREFIX,
+    STRUCTURED_HARNESS_V1_CAPABILITY,
+)
+
+_logger = logging.getLogger(__name__)
+
+HARNESS_V2_ENV_VAR = "OMNIGENT_HARNESS_V2"
+
+SUPPORTED_V2_HARNESSES: tuple[str, ...] = (
+    "agy",
+    "claude",
+    "codex",
+    "cursor",
+    "deepseek",
+    "fake",
+    "opencode",
+)
+
+_SUPPORTED_SET: frozenset[str] = frozenset(SUPPORTED_V2_HARNESSES)
+
+_DISABLED_VALUES: frozenset[str] = frozenset({"", "none", "0", "false", "off", "no"})
+
+_HARNESS_V2_ALIASES: dict[str, str] = {
+    "agy": "agy",
+    "agy-native": "agy",
+    "native-agy": "agy",
+    "antigravity": "agy",
+    "antigravity-native": "agy",
+    "native-antigravity": "agy",
+    "claude": "claude",
+    "claude-native": "claude",
+    "native-claude": "claude",
+    "claude-sdk": "claude",
+    "codex": "codex",
+    "codex-native": "codex",
+    "native-codex": "codex",
+    "cursor": "cursor",
+    "cursor-native": "cursor",
+    "native-cursor": "cursor",
+    "cursor-agent": "cursor",
+    "deepseek": "deepseek",
+    "deepseek-native": "deepseek",
+    "native-deepseek": "deepseek",
+    "dsh": "deepseek",
+    "fake": "fake",
+    "fake-native": "fake",
+    "opencode": "opencode",
+    "opencode-native": "opencode",
+    "native-opencode": "opencode",
+}
+
+
+def normalize_v2_harness_id(harness_id: str) -> str | None:
+    """Normalize a harness name or alias to its canonical v2 harness id.
+
+    :param harness_id: Raw harness name or alias, e.g. ``"antigravity"`` or
+        ``"claude-native"``.
+    :returns: Canonical v2 harness id (e.g. ``"agy"`` or ``"claude"``), or
+        ``None`` when *harness_id* is not a supported v2 harness.
+    """
+    cleaned = harness_id.strip().lower().replace("_", "-")
+    if not cleaned:
+        return None
+    canonical = _HARNESS_V2_ALIASES.get(cleaned, cleaned)
+    return canonical if canonical in _SUPPORTED_SET else None
+
+
+def enabled_v2_harnesses(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Return the sorted, deduplicated v2 harness ids enabled by ``OMNIGENT_HARNESS_V2``.
+
+    Unset, empty, ``"none"``, ``"0"``, ``"false"``, ``"off"``, and ``"no"`` all
+    disable v2 routing and return ``()``. ``"all"`` enables every harness in
+    :data:`SUPPORTED_V2_HARNESSES`.
+
+    :param env: Optional environment mapping; defaults to :data:`os.environ`.
+    :returns: Sorted tuple of canonical v2 harness ids.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(HARNESS_V2_ENV_VAR)
+    if raw is None:
+        return ()
+    trimmed = raw.strip().lower()
+    if trimmed in _DISABLED_VALUES:
+        return ()
+    if trimmed == "all":
+        return SUPPORTED_V2_HARNESSES
+
+    enabled: set[str] = set()
+    for token in raw.split(","):
+        cleaned = token.strip().lower()
+        if not cleaned or cleaned in _DISABLED_VALUES:
+            continue
+        if cleaned == "all":
+            return SUPPORTED_V2_HARNESSES
+        canonical = normalize_v2_harness_id(cleaned)
+        if canonical is not None:
+            enabled.add(canonical)
+        else:
+            _logger.warning(
+                "Ignoring unknown harness id %r in %s", token.strip(), HARNESS_V2_ENV_VAR
+            )
+    return tuple(sorted(enabled))
+
+
+def is_harness_v2_enabled(harness_id: str, env: Mapping[str, str] | None = None) -> bool:
+    """Return whether *harness_id* (or any of its aliases) is enabled for v2 routing.
+
+    :param harness_id: Harness name or alias, e.g. ``"opencode"`` or ``"antigravity"``.
+    :param env: Optional environment mapping; defaults to :data:`os.environ`.
+    :returns: ``True`` when the normalized harness id is enabled, else ``False``.
+    """
+    canonical = normalize_v2_harness_id(harness_id)
+    if canonical is None:
+        return False
+    return canonical in enabled_v2_harnesses(env=env)
+
+
+def harness_v2_capabilities(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return ``hello.capabilities`` entries for enabled v2 harnesses.
+
+    Returns ``[]`` when ``OMNIGENT_HARNESS_V2`` is OFF so live v1 sessions see
+    zero capability changes. When at least one harness is enabled, returns
+    ``["structured-harness-v1", "harness-v2:<id>", ...]`` sorted and deduplicated.
+
+    :param env: Optional environment mapping; defaults to :data:`os.environ`.
+    :returns: Capability strings to append to ``HelloFrame.capabilities``.
+    """
+    enabled = enabled_v2_harnesses(env=env)
+    if not enabled:
+        return []
+    return [
+        STRUCTURED_HARNESS_V1_CAPABILITY,
+        *(f"{HARNESS_V2_CAPABILITY_PREFIX}{harness}" for harness in enabled),
+    ]

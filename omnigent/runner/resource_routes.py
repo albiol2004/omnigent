@@ -1179,6 +1179,7 @@ def register_resource_routes(
             else:
                 live_session_ids.pop(session_id, None)
                 try:
+                    # custom-lint: disable-next=server-call-retry -- polled; next poll retries
                     response = labels_response or await server_client.get(
                         f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
                         timeout=5.0,

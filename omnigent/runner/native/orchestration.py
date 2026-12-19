@@ -580,6 +580,25 @@ def _is_claude_session_safe_to_rotate(
     return True
 
 
+async def _patch_session_waiting_out_rate_limits(
+    server_client: httpx.AsyncClient,
+    session_id: str,
+    body: dict[str, object],
+    *,
+    budget_s: float = 60.0,
+) -> httpx.Response:
+    """PATCH session settings, resending after a 429 (refused before anything applied)."""
+    return await wait_out_rate_limits(
+        lambda: server_client.patch(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            json=body,
+            params={"include_usage": "false"},
+            timeout=10.0,
+        ),
+        budget_s=budget_s,
+    )
+
+
 async def _execute_claude_cswap_rotation(
     session_id: str,
     handle: _ClaudeCswapSessionHandle,
@@ -806,17 +825,18 @@ async def _monitor_claude_cswap_rotation(
                     )
                 if handle.server_client is not None:
                     try:
-                        resp = await handle.server_client.patch(
-                            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                            json={
+                        # A short budget: an unreported flag is resent on the next poll.
+                        resp = await _patch_session_waiting_out_rate_limits(
+                            handle.server_client,
+                            session_id,
+                            {
                                 "labels": {
                                     CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: (
                                         "true" if is_over_threshold else "false"
                                     )
                                 }
                             },
-                            params={"include_usage": "false"},
-                            timeout=10.0,
+                            budget_s=10.0,
                         )
                         resp.raise_for_status()
                     except httpx.HTTPError as exc:
@@ -11959,11 +11979,8 @@ async def _auto_create_claude_terminal(
         if patch_body:
             label_names = sorted(pin_labels.keys())
             try:
-                resp = await server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json=patch_body,
-                    params={"include_usage": "false"},
-                    timeout=10.0,
+                resp = await _patch_session_waiting_out_rate_limits(
+                    server_client, session_id, patch_body
                 )
                 resp.raise_for_status()
             except httpx.HTTPError as exc:

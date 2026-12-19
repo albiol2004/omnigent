@@ -4056,7 +4056,9 @@ async def _check_linked_workspace_sessions(
             }
             if after is not None:
                 params["after"] = after
-            response = await client.get("/v1/sessions", params=params, timeout=30.0)
+            response = await wait_out_rate_limits(
+                lambda params=params: client.get("/v1/sessions", params=params, timeout=30.0)
+            )
             response.raise_for_status()
             page = _parse_discovery_page(response.json())
             if page.failed:
@@ -9130,10 +9132,15 @@ async def _session_close_via_rest(
         "stop_session" if _session_wrapper_label(target_snap) in _stop_wrappers else "interrupt"
     )
     with contextlib.suppress(Exception):
-        await server_client.post(
-            f"/v1/sessions/{target_id}/events",
-            json={"type": event_type, "data": {}},
-            timeout=30.0,
+        # A rate limiter refuses before the server takes the event, so resending is safe;
+        # the stop is best effort, so the wait stays short.
+        await wait_out_rate_limits(
+            lambda: server_client.post(
+                f"/v1/sessions/{target_id}/events",
+                json={"type": event_type, "data": {}},
+                timeout=30.0,
+            ),
+            budget_s=10.0,
         )
     new_title = f"{agent}:{title}{_CLOSED_TITLE_INFIX}{target_id}"
     try:

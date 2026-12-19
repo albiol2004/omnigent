@@ -472,6 +472,7 @@ async def _should_drop_wake_from_server_state(
         reached so delivery should back off.
     """
     try:
+        # custom-lint: disable-next=server-call-retry -- the outbox backs off a 429 itself
         parent_resp = await server_client.get(
             f"/v1/sessions/{record.parent_session_id}",
             timeout=10.0,
@@ -503,6 +504,7 @@ async def _should_drop_wake_from_server_state(
     # parent turn already drained and stamped the delivery receipt on the child.
     if record.work_id and record.source_id:
         with contextlib.suppress(TimeoutError, httpx.HTTPError, ValueError):
+            # custom-lint: disable-next=server-call-retry -- best effort; failure delivers the wake
             child_resp = await server_client.get(
                 f"/v1/sessions/{record.source_id}",
                 timeout=10.0,

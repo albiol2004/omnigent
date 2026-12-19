@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 
 import httpx
@@ -13,10 +14,13 @@ from omnigent.native._native_post_delivery import (
     _DEAD_LETTER_FILE,
     _DEAD_LETTER_MAX_BYTES,
     RepostResult,
+    SessionDeliveryTerminalError,
+    SessionPollerRetryGate,
     _dead_letter_record_replayable,
     append_dead_letter,
     post_external_session_status,
     post_may_have_been_delivered,
+    post_session_event_with_retry,
     replay_dead_letters,
 )
 
@@ -709,3 +713,103 @@ async def test_optional_failure_context_cannot_break_utf8_status_delivery() -> N
         "failure_detail": "Original error",
         "failure_context": {"native_error_message": "synthetic?detail"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_post_external_session_status_404_and_409_raise_terminal_error_and_notify(
+    status_code: int,
+) -> None:
+    """Bug: status publish raised generic HTTPStatusError on 404/409 without eviction signal."""
+    terminal_events: list[tuple[str, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        with pytest.raises(SessionDeliveryTerminalError) as exc_info:
+            await post_external_session_status(
+                client,
+                session_id="conv_gone",
+                status="idle",
+                on_terminal=lambda sid, code: terminal_events.append((sid, code)),
+            )
+
+    assert exc_info.value.session_id == "conv_gone"
+    assert exc_info.value.status_code == status_code
+    assert terminal_events == [("conv_gone", status_code)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_post_session_event_with_retry_stops_immediately_on_404_and_409(
+    status_code: int,
+) -> None:
+    """Bug: post_session_event_with_retry retried 409 when callers included it in retry codes."""
+    attempts = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code, request=request)
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        response = await post_session_event_with_retry(
+            client=client,
+            url="/v1/sessions/conv_gone/events",
+            payload={"type": "external_session_status", "data": {"status": "idle"}},
+            event_type="external_session_status",
+            max_attempts=3,
+            retry_status_codes=frozenset({408, 409, 429, 503}),
+            sleep=fake_sleep,
+            retry_delay=lambda attempt: float(attempt),
+            logger_name=__name__,
+        )
+
+    assert response is not None and response.status_code == status_code
+    assert attempts == 1
+    assert sleeps == []
+
+
+def test_session_poller_retry_gate_evicts_404_409_and_backs_off_with_fake_clock() -> None:
+    """Bug: pollers lacked shared 404/409 eviction and 1s-30s jittered backoff with fake clock."""
+    now = 10.0
+    evicted: list[tuple[str, int]] = []
+    gate = SessionPollerRetryGate(
+        clock=lambda: now,
+        rng=random.Random(3),
+        on_evict=lambda sid, code: evicted.append((sid, code)),
+    )
+
+    delays: list[float] = []
+    state_changes: list[bool] = []
+    for _ in range(7):
+        outcome = gate.record_failure("conv_retry", status_code=503)
+        assert not outcome.terminal
+        delays.append(outcome.delay_s)
+        state_changes.append(outcome.state_changed)
+        assert gate.should_skip("conv_retry")
+        now += outcome.delay_s
+        assert not gate.should_skip("conv_retry")
+
+    assert delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in delays)
+    assert delays[-1] >= 24.0
+    assert state_changes == [True, False, False, False, False, False, False]
+    assert gate.record_success("conv_retry") is True
+    assert gate.record_success("conv_retry") is False
+
+    term1 = gate.record_failure("conv_gone", status_code=404)
+    term2 = gate.record_failure("conv_gone", status_code=404)
+    assert term1.terminal and term1.state_changed
+    assert term2.terminal and not term2.state_changed
+    assert gate.is_evicted("conv_gone") and gate.should_skip("conv_gone")
+    assert evicted == [("conv_gone", 404)]

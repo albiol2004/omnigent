@@ -684,6 +684,9 @@ class SessionResourceRegistry:
         # Per-session pollers need re-arming after reconnects or forwarded
         # idle statuses because they keep their own edge/mtime baselines.
         self._status_pollers: dict[str, SessionStatusPoller | ClaudeProgramStatusPoller] = {}
+        # Sessions whose broker-side state disappeared (HTTP 404/409); their
+        # status/background pollers are evicted so they stop publishing.
+        self._evicted_status_sessions: set[str] = set()
         # Each Claude poller's background-agent reader, for the agents a
         # ``waiting`` edge names. Only read while that poller holds.
         self._background_agent_readers: dict[str, BackgroundAgentsAfterTurnReader] = {}
@@ -957,6 +960,46 @@ class SessionResourceRegistry:
         # Replayed native state is guarded separately from genuine transitions.
         if status != "failed" and poller is not None:
             poller.resync()
+
+    def is_session_poller_evicted(self, session_id: str) -> bool:
+        """Return whether *session_id*'s status poller was terminally evicted."""
+        with self._lock:
+            return session_id in self._evicted_status_sessions
+
+    def evict_session_poller(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+    ) -> bool:
+        """Evict and retire the session's status/background pollers after a terminal 404/409.
+
+        Logs once on the state transition into evicted; repeat calls are no-ops.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param reason: Optional diagnostic reason, e.g. ``"http_404"``.
+        :returns: ``True`` on the first eviction for *session_id*, ``False`` if
+            already evicted.
+        """
+        with self._lock:
+            already_evicted = session_id in self._evicted_status_sessions
+            self._evicted_status_sessions.add(session_id)
+            poller = self._status_pollers.pop(session_id, None)
+            self._background_agent_readers.pop(session_id, None)
+            self._published_session_status.pop(session_id, None)
+            self._active_session_turns.discard(session_id)
+            self._last_session_status.pop(session_id, None)
+        if poller is not None:
+            poller.retire()
+        if not already_evicted:
+            _logger.info(
+                "Evicted session status poller: session=%s reason=%s",
+                session_id,
+                reason or "terminal_broker_status",
+                extra={"session_id": session_id},
+            )
+            return True
+        return False
 
     def resync_session_statuses(self) -> None:
         """Re-arm every status source so it republishes what it already sent.
@@ -1951,7 +1994,7 @@ class SessionResourceRegistry:
             failure_detail: str | None = None,
             observation: tuple[object, ...] | None = None,
         ) -> None:
-            if not _owns_terminal():
+            if self.is_session_poller_evicted(session_id) or not _owns_terminal():
                 return
             if status == "failed" and failure_detail is not None and failure_publisher is not None:
                 failure_publisher(session_id, failure_detail)
@@ -1978,7 +2021,7 @@ class SessionResourceRegistry:
             replay_activity_epoch: int | None = None,
             observation: tuple[object, ...] | None = None,
         ) -> None:
-            if status_publisher is None:
+            if status_publisher is None or self.is_session_poller_evicted(session_id):
                 return
             if record_activity and observation is None:
                 observation = _status_observation()
@@ -2059,6 +2102,8 @@ class SessionResourceRegistry:
             return status_poller is not None and status_poller.active
 
         def _may_report_background(running: bool) -> bool:
+            if self.is_session_poller_evicted(session_id):
+                return False
             # Only the session's current, running terminal reports shells. A
             # replacement, or the session a pane moved to, reports its own; a
             # terminal that stopped may still clear them, never set them.
@@ -2190,7 +2235,7 @@ class SessionResourceRegistry:
 
         def _on_tick() -> None:
             nonlocal native_input_ready
-            if not _owns_terminal():
+            if not _owns_terminal() or self.is_session_poller_evicted(session_id):
                 return
             if status_poller is not None:
                 status_poller.tick()
@@ -2848,6 +2893,7 @@ class SessionResourceRegistry:
             status_poller = self._status_pollers.get(session_id)
         self._take_session_status_memo(session_id)
         with self._lock:
+            self._evicted_status_sessions.discard(session_id)
             self._session_activity_epoch.pop(session_id, None)
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)

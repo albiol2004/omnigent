@@ -19,6 +19,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
+import random
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -33,8 +35,209 @@ from omnigent.native._native_forwarder_health import (
     record_post_failure as record_native_post_failure,
 )
 from omnigent.native.failure_telemetry import normalize_failure_context
+from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
+
+# Broker HTTP status codes that are terminal for a session's pollers:
+# 404 = session deleted/unknown, 409 = session moved/not bound to this runner.
+TERMINAL_SESSION_HTTP_STATUS_CODES: frozenset[int] = frozenset({404, 409})
+POLLER_RETRY_BASE_S = 1.0
+POLLER_RETRY_MAX_S = 30.0
+
+
+class SessionDeliveryTerminalError(httpx.HTTPStatusError):
+    """Raised when the broker rejects a session event with terminal 404 or 409."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        session_id: str,
+        request: httpx.Request,
+        response: httpx.Response,
+    ) -> None:
+        super().__init__(message, request=request, response=response)
+        self.session_id = session_id
+        self.status_code = response.status_code
+
+
+def is_terminal_session_status(status_code: int | None) -> bool:
+    """Return whether *status_code* is terminal (404/409) for a session poller."""
+    return status_code in TERMINAL_SESSION_HTTP_STATUS_CODES
+
+
+def is_terminal_session_http_error(exc: BaseException) -> bool:
+    """Return whether *exc* is an HTTPStatusError with terminal status 404 or 409."""
+    return isinstance(exc, httpx.HTTPStatusError) and is_terminal_session_status(
+        exc.response.status_code
+    )
+
+
+def _retry_after_from_error(exc: BaseException | None) -> float | None:
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+        return None
+    raw = exc.response.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def capped_jittered_backoff(
+    attempts: int,
+    *,
+    base_seconds: float = POLLER_RETRY_BASE_S,
+    max_seconds: float = POLLER_RETRY_MAX_S,
+    retry_after_s: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Return a capped jittered backoff delay in ``[base_seconds, max_seconds]``."""
+    delay = retry_delay(
+        attempts,
+        base_seconds=base_seconds,
+        max_seconds=max_seconds,
+        rng=rng,
+    )
+    if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s > 0.0:
+        return min(max_seconds, max(delay, retry_after_s))
+    return delay
+
+
+@dataclass(frozen=True)
+class PollerFailureOutcome:
+    """Classification and backoff outcome for one poller/publisher failure."""
+
+    terminal: bool
+    delay_s: float
+    state_changed: bool
+    status_code: int | None
+    attempts: int
+
+
+@dataclass
+class _PollerSessionState:
+    failures: int = 0
+    next_attempt_at: float = 0.0
+    in_retry_state: bool = False
+
+
+class SessionPollerRetryGate:
+    """Evict sessions on terminal 404/409 and gate retryable errors with jittered backoff."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
+        base_seconds: float = POLLER_RETRY_BASE_S,
+        max_seconds: float = POLLER_RETRY_MAX_S,
+        on_evict: Callable[[str, int], None] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._rng = rng
+        self._base_seconds = base_seconds
+        self._max_seconds = max_seconds
+        self._on_evict = on_evict
+        self._evicted: dict[str, int] = {}
+        self._retry: dict[str, _PollerSessionState] = {}
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def is_evicted(self, session_id: str) -> bool:
+        """Return whether *session_id* was terminally evicted on 404/409."""
+        return session_id in self._evicted
+
+    def next_attempt_at(self, session_id: str) -> float:
+        """Return the monotonic deadline for the next retry, or ``0.0`` when ready."""
+        state = self._retry.get(session_id)
+        return state.next_attempt_at if state is not None else 0.0
+
+    def failures(self, session_id: str) -> int:
+        """Return consecutive retryable failure count for *session_id*."""
+        state = self._retry.get(session_id)
+        return state.failures if state is not None else 0
+
+    def should_skip(self, session_id: str) -> bool:
+        """Return whether a poll attempt for *session_id* should be skipped right now."""
+        if session_id in self._evicted:
+            return True
+        state = self._retry.get(session_id)
+        return state is not None and self._now() < state.next_attempt_at
+
+    def evict(self, session_id: str, status_code: int) -> bool:
+        """Mark *session_id* terminally evicted; return ``True`` on the first transition."""
+        first = session_id not in self._evicted
+        self._evicted[session_id] = status_code
+        self._retry.pop(session_id, None)
+        if first and self._on_evict is not None:
+            self._on_evict(session_id, status_code)
+        return first
+
+    def record_success(self, session_id: str) -> bool:
+        """Clear retry state on success; return ``True`` if recovering from a retry state."""
+        state = self._retry.pop(session_id, None)
+        return bool(state is not None and state.in_retry_state)
+
+    def record_failure(
+        self,
+        session_id: str,
+        exc: BaseException | None = None,
+        *,
+        status_code: int | None = None,
+        retry_after_s: float | None = None,
+    ) -> PollerFailureOutcome:
+        """Classify a failure: evict on 404/409 or schedule capped jittered backoff."""
+        resolved_status = status_code
+        if resolved_status is None and isinstance(exc, httpx.HTTPStatusError):
+            resolved_status = exc.response.status_code
+        if is_terminal_session_status(resolved_status):
+            assert resolved_status is not None
+            first = self.evict(session_id, resolved_status)
+            return PollerFailureOutcome(
+                terminal=True,
+                delay_s=0.0,
+                state_changed=first,
+                status_code=resolved_status,
+                attempts=1,
+            )
+        state = self._retry.get(session_id)
+        if state is None:
+            state = _PollerSessionState()
+            self._retry[session_id] = state
+        state.failures += 1
+        effective_retry_after = (
+            retry_after_s if retry_after_s is not None else _retry_after_from_error(exc)
+        )
+        delay_s = capped_jittered_backoff(
+            state.failures,
+            base_seconds=self._base_seconds,
+            max_seconds=self._max_seconds,
+            retry_after_s=effective_retry_after,
+            rng=self._rng,
+        )
+        state.next_attempt_at = self._now() + delay_s
+        state_changed = not state.in_retry_state
+        state.in_retry_state = True
+        return PollerFailureOutcome(
+            terminal=False,
+            delay_s=delay_s,
+            state_changed=state_changed,
+            status_code=resolved_status,
+            attempts=state.failures,
+        )
+
+    def clear(self, session_id: str) -> None:
+        """Remove all eviction and retry state for *session_id*."""
+        self._evicted.pop(session_id, None)
+        self._retry.pop(session_id, None)
+
 
 # Dead-letter sink for permanently-undeliverable forward payloads (#1120).
 _DEAD_LETTER_FILE = "dead_letter.jsonl"
@@ -180,6 +383,7 @@ async def post_external_session_status(
     failure_detail: str | None = None,
     failure_context: object = None,
     turn_completed: bool | None = None,
+    on_terminal: Callable[[str, int], None] | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
 
@@ -241,6 +445,16 @@ async def post_external_session_status(
         f"/v1/sessions/{session_id}/events",
         json={"type": "external_session_status", "data": data},
     )
+    if is_terminal_session_status(resp.status_code):
+        if on_terminal is not None:
+            on_terminal(session_id, resp.status_code)
+        raise SessionDeliveryTerminalError(
+            f"Broker rejected session status for {session_id!r} with terminal HTTP "
+            f"{resp.status_code}",
+            session_id=session_id,
+            request=resp.request,
+            response=resp,
+        )
     resp.raise_for_status()
 
 
@@ -324,6 +538,8 @@ async def post_session_event_with_retry(
         # it to an unrelated stall.
         note_native_post_success()
         if response.status_code < 400:
+            return response
+        if is_terminal_session_status(response.status_code):
             return response
         if response.status_code not in retry_status_codes:
             return response

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +33,7 @@ from omnigent.runner.mcp_execution_registry import (
     McpExecutionResult,
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
-from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import McpGatewayCircuitBreaker, ProxyMcpManager
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.util import http_retry
@@ -1237,3 +1238,150 @@ async def test_proxy_mcp_manager_ignores_registry_when_opted_out() -> None:
         "http://broker/v1/sessions/conv_test/mcp",
         "http://broker/v1/sessions/conv_test/mcp",
     ]
+
+
+def _registry_spec(*names: str) -> AgentSpec:
+    return AgentSpec(
+        spec_version=1,
+        name="registry-agent",
+        mcp_registry=True,
+        mcp_servers=[MCPServerConfig(name=n, transport="registry") for n in names],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 403])
+async def test_mcp_gateway_404_and_403_open_circuit_until_session_mcp_config_changes(
+    status_code: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: MCP gateway 404/403 retried on every turn/relay call instead of opening a circuit."""
+    from omnigent.runner import proxy_mcp_manager
+
+    ok_tools = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{"name": "search", "description": "Search", "inputSchema": None}]
+            },
+        }
+    )
+    transport = _StubTransport([httpx.Response(status_code), ok_tools, ok_tools])
+    breaker = McpGatewayCircuitBreaker(clock=lambda: 100.0)
+    spec_v1 = _registry_spec("brainy")
+    spec_v2 = _registry_spec("brainy", "suite")
+
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        with caplog.at_level(logging.INFO, logger=proxy_mcp_manager._logger.name):
+            # First call trips the circuit for 'brainy'.
+            mgr1 = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+            first = await mgr1.schemas_for(spec_v1)
+            assert "brainy" in first.failures
+            assert len(transport.calls) == 1
+
+            # Repeat discovery and tool calls (even via a new manager sharing the breaker)
+            # are suppressed with zero HTTP requests and zero extra warnings.
+            mgr2 = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+            second = await mgr2.schemas_for(spec_v1)
+            assert "brainy" in second.failures
+            with pytest.raises(RuntimeError, match="circuit open"):
+                await mgr2.call_tool(spec_v1, "brainy__search", {})
+            assert len(transport.calls) == 1
+
+            # Mutating the session's MCP config resets the circuit so discovery resumes.
+            mgr3 = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+            resumed = await mgr3.schemas_for(spec_v2)
+            assert "brainy__search" in resumed.tool_names
+            assert "suite__search" in resumed.tool_names
+            assert len(transport.calls) == 3
+
+    open_warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "circuit opened" in r.getMessage()
+    ]
+    reset_infos = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO and "circuit reset" in r.getMessage()
+    ]
+    assert len(open_warnings) == 1
+    assert len(reset_infos) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_call_tool_404_opens_circuit_for_subsequent_calls(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: tools/call 404/403 on /v1/mcp/{service} did not open the route's circuit."""
+    from omnigent.runner import proxy_mcp_manager
+
+    transport = _StubTransport([httpx.Response(404)])
+    breaker = McpGatewayCircuitBreaker(clock=lambda: 10.0)
+    spec = _registry_spec("notion")
+
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+        with caplog.at_level(logging.WARNING, logger=proxy_mcp_manager._logger.name):
+            with pytest.raises(RuntimeError, match="404"):
+                await mgr.call_tool(spec, "notion__search", {})
+            with pytest.raises(RuntimeError, match="circuit open"):
+                await mgr.call_tool(spec, "notion__search", {})
+
+    assert len(transport.calls) == 1
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_retryable_errors_use_capped_jittered_backoff_with_fake_clock(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: retryable MCP gateway 5xx hammered the broker on every call with no backoff."""
+    from omnigent.runner import proxy_mcp_manager
+
+    now = 100.0
+    ok_tools = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "ping", "description": "Ping", "inputSchema": None}]},
+        }
+    )
+    transport = _StubTransport([*(httpx.Response(503) for _ in range(7)), ok_tools])
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(5))
+    spec = _registry_spec("m365")
+
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+        observed_delays: list[float] = []
+        with caplog.at_level(logging.INFO, logger=proxy_mcp_manager._logger.name):
+            for _ in range(7):
+                before = len(transport.calls)
+                result = await mgr.schemas_for(spec)
+                assert "m365" in result.failures
+                assert len(transport.calls) == before + 1
+                state = breaker._routes[("conv_test", "m365")]
+                delay = state.next_attempt_at - now
+                observed_delays.append(delay)
+                # Calling before the backoff deadline sends zero HTTP requests.
+                now += delay - 0.05
+                suppressed = await mgr.schemas_for(spec)
+                assert "m365" in suppressed.failures
+                assert len(transport.calls) == before + 1
+                # Advancing past the deadline permits the next attempt.
+                now += 0.06
+            recovered = await mgr.schemas_for(spec)
+
+    assert "m365__ping" in recovered.tool_names
+    assert len(transport.calls) == 8
+    assert observed_delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in observed_delays)
+    assert observed_delays[-1] >= 24.0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert len(recoveries) == 1

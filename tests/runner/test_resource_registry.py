@@ -4526,3 +4526,40 @@ async def test_status_publication_logs_cached_report_once_per_edge(
                 if report
                 else "raw=busy statusUpdatedAt=123 updatedAt=456"
             ) in row
+
+
+@pytest.mark.asyncio
+async def test_evict_session_poller_retires_poller_stops_ticks_and_logs_once(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: broker 404/409 left resource_registry status pollers ticking and publishing."""
+    from omnigent.runner import resource_registry as rr_mod
+
+    callbacks, statuses, pollers, registry = await _observe_native_with_fake_poller(
+        tmp_path, "conv_evict"
+    )
+    bg_reports: list[tuple[str, bool]] = []
+    registry.set_session_background_publisher(
+        lambda sid, running: bg_reports.append((sid, running))
+    )
+    on_tick = callbacks["on_tick"]
+    assert callable(on_tick)
+    on_tick()
+    assert pollers[0].ticks == 1
+
+    with caplog.at_level(logging.INFO, logger=rr_mod._logger.name):
+        assert registry.evict_session_poller("conv_evict", reason="http_404") is True
+        assert registry.evict_session_poller("conv_evict", reason="http_404") is False
+
+    assert registry.is_session_poller_evicted("conv_evict")
+    assert pollers[0].retired is True
+    assert "conv_evict" not in registry._status_pollers
+    # Subsequent watcher ticks and status publications are suppressed.
+    on_tick()
+    on_tick()
+    assert pollers[0].ticks == 1
+    assert statuses == []
+    assert bg_reports == []
+    evict_logs = [r for r in caplog.records if "Evicted session status poller" in r.getMessage()]
+    assert len(evict_logs) == 1

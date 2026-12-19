@@ -2246,8 +2246,18 @@ def create_app(
         from omnigent.runner import pr_reports
 
         await _start_pm()
+        resource_registry = getattr(_app.state, "session_resource_registry", None)
         reporter = pr_reports.PullRequestReporter(
-            lambda *args, **kwargs: server_client.post(*args, **kwargs)
+            lambda *args, **kwargs: server_client.post(*args, **kwargs),
+            on_session_terminal=(
+                (
+                    lambda sid, status: resource_registry.evict_session_poller(
+                        sid, reason=f"http_{status}"
+                    )
+                )
+                if resource_registry is not None
+                else None
+            ),
         )
         pr_reports.install(reporter)
         try:

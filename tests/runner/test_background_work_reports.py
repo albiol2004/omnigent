@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import random
 from typing import Any
 
 import httpx
@@ -268,3 +270,73 @@ async def test_old_server_disable_is_retried_after_server_reconnect() -> None:
     await _settle()
 
     assert server.posts == [(_URL, _event(True)), (_URL, _event(True))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_background_work_404_and_409_evict_session_poller_and_log_once(
+    status_code: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: broker 404/409 kept re-posting on later reports instead of evicting the session."""
+    server = _Server(_response(status_code))
+    evicted: list[tuple[str, int]] = []
+    reporter = BackgroundWorkReporter(
+        server.post,
+        on_session_terminal=lambda sid, code: evicted.append((sid, code)),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=background_work_reports._logger.name):
+        reporter.report("conv_1", True)
+        await _settle()
+        reporter.report("conv_1", False)
+        reporter.report("conv_1", True)
+        await _settle()
+
+    assert server.posts == [(_URL, _event(True))]
+    assert reporter.is_session_evicted("conv_1")
+    assert evicted == [("conv_1", status_code)]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_background_work_retryable_errors_use_capped_jittered_backoff_and_log_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: transient errors retried without jittered 1s-30s backoff or injectable clock."""
+    now = 100.0
+    delays: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        delays.append(seconds)
+        now += seconds
+
+    server = _Server(*([_response(503)] * 7), _response(202))
+    reporter = BackgroundWorkReporter(
+        server.post,
+        clock=fake_clock,
+        sleep=fake_sleep,
+        rng=random.Random(7),
+    )
+
+    with caplog.at_level(logging.INFO, logger=background_work_reports._logger.name):
+        reporter.report("conv_1", True)
+        await _settle()
+
+    assert len(server.posts) == 8
+    assert len(delays) == 7
+    assert delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in delays)
+    assert delays[-1] <= 30.0
+    assert delays[-1] >= 24.0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert len(recoveries) == 1

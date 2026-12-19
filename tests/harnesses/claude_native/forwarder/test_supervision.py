@@ -1335,3 +1335,44 @@ async def test_older_forwarder_stays_wakeable_after_a_newer_one_exits() -> None:
         older.clear()
         forwarder.wake_forwarder("conv_test")
         assert older.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_supervise_forwarder_stops_without_restarting_on_terminal_404_or_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """Bug: supervise_forwarder restarted forwarders forever even after terminal broker 404/409."""
+    launches = 0
+    sleeps: list[float] = []
+    evicted: list[tuple[str, int]] = []
+
+    async def fake_forward(**kwargs: Any) -> None:
+        nonlocal launches
+        launches += 1
+        cb = kwargs.get("on_session_terminal")
+        if cb is not None:
+            cb("conv_gone", status_code)
+        raise forwarder._TerminalSessionPollerExit("conv_gone", status_code)
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(forwarder, "forward_claude_transcript_to_session", fake_forward)
+    monkeypatch.setattr(forwarder, "_supervisor_sleep", fake_sleep)
+
+    await forwarder.supervise_forwarder(
+        base_url="http://ap",
+        headers={},
+        session_id="conv_gone",
+        bridge_dir=tmp_path,
+        agent_name="claude-native-ui",
+        start_at_end=False,
+        on_session_terminal=lambda sid, code: evicted.append((sid, code)),
+    )
+
+    assert launches == 1
+    assert sleeps == []
+    assert evicted == [("conv_gone", status_code)]

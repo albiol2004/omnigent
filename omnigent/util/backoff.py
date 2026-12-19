@@ -14,7 +14,9 @@ def retry_delay(
     rng: random.Random | None = None,
 ) -> float:
     """Keep the first retry prompt, then jitter exponential delays down by up to 20%."""
-    if attempts <= 1:
+    if base_seconds <= 0.0:
+        return 0.0
+    if attempts <= 1 or max_seconds <= base_seconds:
         return base_seconds
     exponent = min(attempts - 1, math.ceil(math.log2(max_seconds / base_seconds)))
     delay = min(max_seconds, base_seconds * 2**exponent)

@@ -698,8 +698,8 @@ def _optional_ack_status(msg: _JsonObject) -> int | None:
     val = msg.get("status")
     if val is None:
         return None
-    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-        raise ValueError("event.ack status must be a nonnegative integer or null")
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > 65535:
+        raise ValueError("event.ack status must be an integer in 0..=65535 or null")
     return val
 
 

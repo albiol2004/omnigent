@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import random
 import re
 import uuid
@@ -56,11 +57,22 @@ def compute_retry_backoff_s(
     """Return capped exponential backoff with symmetric multiplicative jitter.
 
     Attempt 0 yields ``base_s`` (1.0s), doubling per consecutive failure up to
-    ``cap_s`` (30.0s), multiplied by ``rng(1 - jitter_fraction, 1 + jitter_fraction)``.
+    ``cap_s`` (30.0s), multiplied by ``rng(1 - jitter_fraction, 1 + jitter_fraction)``
+    and clamped to ``[0.0, cap_s]``.
     """
-    exp_delay = min(base_s * (2 ** max(0, attempt)), cap_s)
+    if base_s <= 0.0 or cap_s <= 0.0:
+        return 0.0
+    clamped_attempt = max(0, attempt)
+    if base_s >= cap_s:
+        exp_delay = cap_s
+    else:
+        max_exp = math.ceil(math.log2(cap_s / base_s))
+        if clamped_attempt >= max_exp:
+            exp_delay = cap_s
+        else:
+            exp_delay = min(base_s * (2**clamped_attempt), cap_s)
     factor = rng(1.0 - jitter_fraction, 1.0 + jitter_fraction)
-    return max(0.0, exp_delay * factor)
+    return min(cap_s, max(0.0, exp_delay * factor))
 
 
 def _is_terminal_moved(ack: EventAckFrame) -> bool:
@@ -72,11 +84,27 @@ def _is_terminal_not_found(ack: EventAckFrame) -> bool:
 
 
 def _is_applied_ack(ack: EventAckFrame, expected_count: int) -> bool:
+    """Return whether *ack* completes the batch for HTTP/producer bookkeeping."""
     if _is_terminal_moved(ack) or _is_terminal_not_found(ack):
         return False
     if ack.outcome is not None:
         return ack.outcome == "applied" and ack.error is None and ack.applied == expected_count
     return ack.error is None and not ack.retryable and ack.applied == expected_count
+
+
+def _is_broker_committed_applied(ack: EventAckFrame) -> bool:
+    """Return whether *ack* proves an explicit v2 broker commit for ``ackFloor``.
+
+    Legacy brokers (``outcome is None``) acknowledge moved sessions as success,
+    so only explicit ``outcome == "applied"`` ACKs may advance ``ackFloor``.
+    """
+    return (
+        not _is_terminal_moved(ack)
+        and not _is_terminal_not_found(ack)
+        and ack.outcome == "applied"
+        and ack.error is None
+        and ack.applied > 0
+    )
 
 
 def _is_admitted_tunnel_event(event: dict[str, Any]) -> bool:
@@ -101,12 +129,13 @@ class TunnelIngestUnsupported(Exception):
 
 @dataclass
 class _QueuedEvents:
-    """An admitted source batch retaining its lock and acknowledged prefix."""
+    """An admitted source batch retaining its lock, generation, and acknowledged prefix."""
 
     session_id: str
     events: list[dict[str, Any]]
     result: asyncio.Future[EventAckFrame]
     lock: asyncio.Lock
+    generation: int = 0
     applied: int = 0
 
 
@@ -148,6 +177,7 @@ class RunnerEventDispatcher:
         )
         self._halted_sessions: dict[str, EventAckFrame] = {}
         self._retry_attempts: dict[str, int] = {}
+        self._session_generations: dict[str, int] = {}
 
     def register_applied_listener(self, listener: AckAppliedCallback) -> Callable[[], None]:
         """Register a callback invoked only after broker-committed ``applied`` acks.
@@ -170,10 +200,21 @@ class RunnerEventDispatcher:
         """Return the stored terminal ack for a halted session, if any."""
         return self._halted_sessions.get(session_id)
 
-    def clear_session_halt(self, session_id: str) -> None:
-        """Clear terminal halt state for *session_id* if it is later rebound."""
+    def rebind_session(self, session_id: str) -> int:
+        """Advance *session_id*'s binding generation and clear any terminal halt.
+
+        Stale terminal ACKs from older in-flight deliveries cannot halt the
+        rebound generation. Returns the new monotonic binding generation.
+        """
+        generation = self._session_generations.get(session_id, 0) + 1
+        self._session_generations[session_id] = generation
         self._halted_sessions.pop(session_id, None)
         self._retry_attempts.pop(session_id, None)
+        return generation
+
+    def clear_session_halt(self, session_id: str) -> None:
+        """Clear terminal halt state and advance *session_id*'s binding generation."""
+        self.rebind_session(session_id)
 
     def _now(self) -> float:
         if self._clock is not None:
@@ -367,7 +408,8 @@ class RunnerEventDispatcher:
                 return halted
             await self._capacity.acquire()
             owns_capacity = True
-            self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock))
+            generation = self._session_generations.get(session_id, 0)
+            self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock, generation))
             owns_lock = False
             owns_capacity = False
             return await result
@@ -401,10 +443,9 @@ class RunnerEventDispatcher:
                         )
                     )
                     continue
-                remaining_count = len(batch.events) - batch.applied
-                delivery = asyncio.create_task(
-                    self._deliver(batch.session_id, batch.events[batch.applied :])
-                )
+                remaining = batch.events[batch.applied :]
+                remaining_count = len(remaining)
+                delivery = asyncio.create_task(self._deliver(batch.session_id, remaining))
 
                 def stop_abandoned(
                     future: asyncio.Future[EventAckFrame],
@@ -420,6 +461,9 @@ class RunnerEventDispatcher:
                     result.remove_done_callback(stop_abandoned)
                 if result.done():
                     continue
+                stale_generation = batch.generation != self._session_generations.get(
+                    batch.session_id, 0
+                )
                 if _is_terminal_moved(ack):
                     batch.applied += ack.applied
                     final_ack = EventAckFrame(
@@ -430,8 +474,9 @@ class RunnerEventDispatcher:
                         status=409,
                         outcome="moved",
                     )
-                    self._mark_session_halted(batch.session_id, final_ack)
-                    self._reset_retry_backoff(batch.session_id)
+                    if not stale_generation:
+                        self._mark_session_halted(batch.session_id, final_ack)
+                        self._reset_retry_backoff(batch.session_id)
                     result.set_result(final_ack)
                 elif _is_terminal_not_found(ack):
                     batch.applied += ack.applied
@@ -443,8 +488,9 @@ class RunnerEventDispatcher:
                         status=404,
                         outcome="not_found",
                     )
-                    self._mark_session_halted(batch.session_id, final_ack)
-                    self._reset_retry_backoff(batch.session_id)
+                    if not stale_generation:
+                        self._mark_session_halted(batch.session_id, final_ack)
+                        self._reset_retry_backoff(batch.session_id)
                     result.set_result(final_ack)
                 elif _is_applied_ack(ack, remaining_count):
                     batch.applied += ack.applied
@@ -456,10 +502,13 @@ class RunnerEventDispatcher:
                         status=ack.status,
                         outcome=ack.outcome,
                     )
-                    self._reset_retry_backoff(batch.session_id)
-                    await self._notify_ack_applied(
-                        batch.session_id, ack.id, list(batch.events), final_ack
-                    )
+                    if not stale_generation:
+                        self._reset_retry_backoff(batch.session_id)
+                    if _is_broker_committed_applied(ack):
+                        committed_events = list(remaining[: ack.applied])
+                        await self._notify_ack_applied(
+                            batch.session_id, ack.id, committed_events, ack
+                        )
                     if not result.done():
                         result.set_result(final_ack)
                 elif ack.outcome == "retry" or ack.retryable:
@@ -472,18 +521,25 @@ class RunnerEventDispatcher:
                     self._schedule_retry(batch, delay_s)
                     requeued = True
                 else:
-                    batch.applied += ack.applied
-                    self._reset_retry_backoff(batch.session_id)
-                    result.set_result(
-                        EventAckFrame(
-                            id=ack.id,
-                            applied=batch.applied,
-                            error=ack.error,
-                            retryable=False,
-                            status=ack.status,
-                            outcome=ack.outcome,
+                    if _is_broker_committed_applied(ack):
+                        committed_events = list(remaining[: ack.applied])
+                        await self._notify_ack_applied(
+                            batch.session_id, ack.id, committed_events, ack
                         )
-                    )
+                    batch.applied += ack.applied
+                    if not stale_generation:
+                        self._reset_retry_backoff(batch.session_id)
+                    if not result.done():
+                        result.set_result(
+                            EventAckFrame(
+                                id=ack.id,
+                                applied=batch.applied,
+                                error=ack.error,
+                                retryable=False,
+                                status=ack.status,
+                                outcome=ack.outcome,
+                            )
+                        )
             except asyncio.CancelledError:
                 worker = asyncio.current_task()
                 if not result.cancelled() or (worker is not None and worker.cancelling()):

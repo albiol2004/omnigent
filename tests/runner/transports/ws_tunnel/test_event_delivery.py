@@ -982,4 +982,150 @@ def test_compute_retry_backoff_respects_jitter_bounds_and_cap() -> None:
     low = [compute_retry_backoff_s(i, rng=lambda lo, _hi: lo) for i in range(7)]
     high = [compute_retry_backoff_s(i, rng=lambda _lo, hi: hi) for i in range(7)]
     assert low == [0.75, 1.5, 3.0, 6.0, 12.0, 22.5, 22.5]
-    assert high == [1.25, 2.5, 5.0, 10.0, 20.0, 37.5, 37.5]
+    assert high == [1.25, 2.5, 5.0, 10.0, 20.0, 30.0, 30.0]
+
+
+def test_compute_retry_backoff_clamps_high_attempt_without_overflow() -> None:
+    assert compute_retry_backoff_s(1024, rng=lambda _lo, hi: hi) == 30.0
+    assert compute_retry_backoff_s(1024, rng=lambda lo, _hi: lo) == 22.5
+    assert compute_retry_backoff_s(1024, rng=lambda _lo, _hi: 1.0) == 30.0
+
+
+async def test_legacy_ack_without_outcome_returns_202_but_never_invokes_applied_listener() -> None:
+    applied_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda sid, bid, evs, ack: applied_calls.append((sid, bid, evs, ack))
+    )
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(EventAckFrame(frame.id, applied=len(frame.events)))
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, []) as client:
+        response = await client.post(_URL, json=_ITEM)
+    assert response.status_code == 202
+    assert applied_calls == []
+
+
+async def test_retry_prefix_then_applied_notifies_listeners_with_actual_applied_slice_only() -> (
+    None
+):
+    applied_calls: list[tuple[str, str, list[dict[str, Any]], EventAckFrame]] = []
+    recorded_sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+
+    dispatcher = RunnerEventDispatcher(
+        sleep=fake_sleep,
+        rng=lambda _lo, _hi: 1.0,
+        on_ack_applied=lambda sid, bid, evs, ack: applied_calls.append((sid, bid, evs, ack)),
+    )
+    second_item = {**_ITEM, "data": {**_ITEM["data"], "source_id": "record-2"}}
+    sent_frames: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_frames.append(frame)
+        if len(sent_frames) == 1:
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=1,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=1,
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    result_ack = await dispatcher.submit("session-a", [_ITEM, second_item])
+    assert result_ack.applied == 2
+    assert result_ack.outcome == "applied"
+    assert recorded_sleeps == [1.0]
+    assert len(applied_calls) == 1
+    sid, bid, committed_events, broker_ack = applied_calls[0]
+    assert sid == "session-a"
+    assert bid == sent_frames[1].id
+    assert committed_events == [second_item]
+    assert broker_ack == EventAckFrame(
+        id=sent_frames[1].id,
+        applied=1,
+        error=None,
+        retryable=False,
+        status=202,
+        outcome="applied",
+    )
+
+
+async def test_stale_moved_ack_from_prior_generation_does_not_halt_rebound_session() -> None:
+    dispatcher = RunnerEventDispatcher()
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+    sent_batches: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_batches.append(frame)
+        if len(sent_batches) == 1:
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="session_moved",
+                    retryable=False,
+                    status=409,
+                    outcome="moved",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    stale_item = {**_ITEM, "data": {**_ITEM["data"], "source_id": "stale-1"}}
+    fresh_item = {**_ITEM, "data": {**_ITEM["data"], "source_id": "fresh-2"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [stale_item]))
+    await first_in_flight.wait()
+
+    # Rebind / clear halt while generation 0 delivery is still in flight.
+    gen = dispatcher.rebind_session("session-a")
+    assert gen == 1
+    second_task = asyncio.create_task(dispatcher.submit("session-a", [fresh_item]))
+    release_first_ack.set()
+
+    first_ack, second_ack = await asyncio.gather(first_task, second_task)
+    assert first_ack.outcome == "moved" and first_ack.status == 409
+    assert not dispatcher.is_session_halted("session-a")
+    assert second_ack.outcome == "applied" and second_ack.status == 202
+    assert [frame.events[0]["data"]["source_id"] for frame in sent_batches] == [
+        "stale-1",
+        "fresh-2",
+    ]

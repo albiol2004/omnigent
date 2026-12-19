@@ -295,7 +295,12 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
-from omnigent.server.runner_session_init import pinned_account_refusal
+from omnigent.server.routes._sessions.runner_outcome import (
+    BEST_EFFORT_EVENT_TYPES,
+    pinned_refusal_detail,
+    raise_if_pinned,
+    runner_failure,
+)
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -3208,35 +3213,10 @@ def _validate_external_reasoning_effort(body: SessionEventInput) -> str | None:
 
 
 class _LiveSettingsChange:
-    """Orders one session's live effort/model changes and records writes made meanwhile."""
+    """Serializes one session's live effort/model changes, one at a time."""
 
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
-        self._position = 0
-        # Setting → (position, value) of the latest write by another request.
-        self._writes: dict[str, tuple[int, str | None]] = {}
-
-    def note_write(self, key: str, value: str | None) -> None:
-        """Record another request's write, or a terminal report, of *key*."""
-        self._position += 1
-        self._writes[key] = (self._position, value)
-
-    def position(self) -> int:
-        """Return the position that later writes are ordered after."""
-        return self._position
-
-    def restore_target(
-        self, key: str, previous: str | None, *, began: int, saved: int
-    ) -> tuple[bool, str | None]:
-        """Return whether a refused change may restore *key*, and the value to restore.
-
-        A write after the change was saved is a newer selection, so it stays. One
-        between the change's start and its save is what the change replaced.
-        """
-        position, value = self._writes.get(key, (0, None))
-        if position > saved:
-            return False, None
-        return True, value if position > began else previous
 
 
 # Live forwards run on the replica that holds the session's runner, so this
@@ -3253,14 +3233,6 @@ def _live_settings_change(session_id: str) -> _LiveSettingsChange:
     if change is None:
         change = _live_settings_changes[session_id] = _LiveSettingsChange()
     return change
-
-
-def _note_settings_write(session_id: str, values: Mapping[str, str | None]) -> None:
-    """Record settings another request wrote while a live change may be active."""
-    change = _live_settings_changes.get(session_id)
-    if change is not None:
-        for key, value in values.items():
-            change.note_write(key, value)
 
 
 async def _persist_external_reasoning_effort_change(
@@ -3287,7 +3259,6 @@ async def _persist_external_reasoning_effort_change(
     effort = _validate_external_reasoning_effort(body)
     if conv.reasoning_effort == effort:
         # The terminal still reports what it runs when the saved value matches.
-        _note_settings_write(session_id, {"reasoning_effort": effort})
         return
     await asyncio.to_thread(
         conversation_store.update_conversation,
@@ -3295,7 +3266,6 @@ async def _persist_external_reasoning_effort_change(
         reasoning_effort=effort,
         _unset_reasoning_effort=effort is None,
     )
-    _note_settings_write(session_id, {"reasoning_effort": effort})
     event = SessionReasoningEffortEvent(
         type="session.reasoning_effort",
         conversation_id=session_id,
@@ -5409,32 +5379,6 @@ class _RunnerForwardResult:
     status_code: int
     body: str
 
-    def pinned_account_refusal(self) -> str | None:
-        """Detail of a ``session_account_pinned`` refusal this answer carries, else ``None``."""
-        from omnigent.server.runner_session_init import pinned_account_refusal
-
-        try:
-            payload = json.loads(self.body)
-        except (TypeError, ValueError):
-            return None
-        return pinned_account_refusal(self.status_code, payload)
-
-
-def _raise_if_pinned_account_refusal(runner_result: _RunnerForwardResult | None) -> None:
-    """
-    Turn a runner's ``session_account_pinned`` refusal (flat or nested) into the 409.
-
-    Every route that relays a runner answer to its caller calls this before it
-    maps the status, so the pin refusal never becomes a 200, 500 or 503.
-
-    :param runner_result: HTTP result returned by the runner, or ``None`` when no
-        runner could be reached.
-    :raises OmnigentError: ``SESSION_ACCOUNT_PINNED`` when the runner refused for that reason.
-    """
-    refusal = runner_result.pinned_account_refusal() if runner_result is not None else None
-    if refusal is not None:
-        raise OmnigentError(refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
-
 
 def _require_external_status_forward(
     session_id: str,
@@ -5496,7 +5440,6 @@ def _require_collaboration_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected
         the live Plan-mode update.
     """
-    _raise_if_pinned_account_refusal(runner_result)
     action = "enter Plan mode" if enabled else "exit Plan mode"
     if runner_result is None:
         raise OmnigentError(
@@ -5536,7 +5479,6 @@ def _require_permission_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner could
         not switch the session into *mode*.
     """
-    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} mode: no live Claude runner is available "
@@ -5648,7 +5590,6 @@ def _require_codex_approval_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected the
         live approval-mode update.
     """
-    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} approval mode: no live Codex runner is "
@@ -8417,7 +8358,7 @@ def _native_terminal_failure_from_runner_response(
         body = resp.json()
     except ValueError:
         body = None
-    pinned = pinned_account_refusal(resp.status_code, body)
+    pinned = pinned_refusal_detail(resp)
     if pinned is not None:
         return _NativeTerminalEnsureOutcome(
             error=ErrorData(
@@ -8574,11 +8515,10 @@ async def _surface_model_change_forward_failure(
     """
     Publish a visible notice when a native pane never took a model change.
 
-    A PATCH persists ``model_override`` and then forwards the change to the
-    runner, which types ``/model`` into the terminal. On a native terminal that
-    injection is the ONLY thing that moves the model, so a dropped forward left
-    the row (and the picker) claiming a model the pane was never on, silently.
-    The return value lets the caller roll back bound model selections.
+    A PATCH forwards the staged model to the runner, which types ``/model`` into
+    the terminal. On a native terminal that injection is the ONLY thing that
+    moves the model, so a dropped forward must not be stored as the session's
+    model. The return value tells the caller to persist nothing.
 
     Call only for native terminal sessions: every other harness re-reads the
     persisted value at its next turn boundary, so a dropped forward there is
@@ -8594,7 +8534,7 @@ async def _surface_model_change_forward_failure(
     error: the session keeps running and only needs the person's answer.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
-    :param model: The model that was persisted, or ``None`` when cleared.
+    :param model: The model that was requested, or ``None`` when cleared.
     :param runner_result: HTTP result from the forward, or ``None`` when no
         runner was reachable.
     :param conversation_store: Store that persists a waiting-on-person notice.
@@ -8834,6 +8774,9 @@ async def _forward_session_change_to_runner_impl(
         runner client could be resolved or the POST failed at the
         transport layer (in both cases the AP-side persisted value /
         operation is the authoritative fallback).
+    :raises OmnigentError: ``SESSION_ACCOUNT_PINNED`` (409) when the runner refused for
+        the pinned account, for every event type except the fire-and-forget ones in
+        :data:`BEST_EFFORT_EVENT_TYPES`.
     """
     from omnigent.runtime import get_runner_client
     from omnigent.server.runtime_compatibility import RuntimeSupportError
@@ -8890,7 +8833,11 @@ async def _forward_session_change_to_runner_impl(
             resp.text,
             extra={"session_id": session_id},
         )
-    return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
+    answer = _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
+    if event_type not in BEST_EFFORT_EVENT_TYPES:
+        # Every route forwarding through here gets the pinned-account 409 for free.
+        raise_if_pinned(answer)
+    return answer
 
 
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
@@ -8959,10 +8906,12 @@ async def _stop_session_via_runner_impl(
             code=ErrorCode.RUNNER_UNAVAILABLE,
         ) from exc
     if resp.status_code >= 400:
-        raise OmnigentError(
-            f"Runner failed to stop session {session_id!r} "
-            f"(status {resp.status_code}): {resp.text}",
-            code=ErrorCode.RUNNER_UNAVAILABLE,
+        raise runner_failure(
+            resp,
+            message=(
+                f"Runner failed to stop session {session_id!r} "
+                f"(status {resp.status_code}): {resp.text}"
+            ),
         )
     return True
 
@@ -9521,11 +9470,12 @@ async def _dispatch_skill_slash_command_to_runner(
         runner_body["harness_override"] = conv.harness_override
 
     try:
-        await runner_client.post(
+        skill_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
         )
+        raise_if_pinned(skill_resp)
         event = OutputItemDoneEvent(type="response.output_item.done", item=visible.to_api_dict())
         session_stream.publish(session_id, event.model_dump())
     except (httpx.HTTPError, ConnectionError) as exc:
@@ -14396,7 +14346,6 @@ __all__ = [
     "_publish_status",
     "_publish_terminal_pending",
     "_query_host_runner_status",
-    "_raise_if_pinned_account_refusal",
     "_read_state_entry",
     "_read_upload_capped",
     "_record_daily_cost",

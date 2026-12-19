@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import AsyncMock
@@ -9,7 +10,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.server.routes._sessions.helpers import _persist_external_model_change
+from omnigent.server.routes._sessions.helpers import (
+    _persist_external_model_change,
+    _RunnerForwardResult,
+)
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -277,7 +281,7 @@ async def test_confirmed_codex_model_with_refused_effort_is_a_503_keeping_only_t
     async def forward(_session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
         # An older runner applies the model alone, then fails the separate effort step.
         status = 200 if event["type"] == "model_change" else 500
-        return routes_core._RunnerForwardResult(status_code=status, body="{}")
+        return _RunnerForwardResult(status_code=status, body="{}")
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
     response = await client.patch(
@@ -346,7 +350,7 @@ async def test_refused_hostless_codex_model_change_is_a_503_that_restores_the_pi
     session_id = created.json()["id"]
 
     async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
-        return routes_core._RunnerForwardResult(status_code=500, body=runner_body)
+        return _RunnerForwardResult(status_code=500, body=runner_body)
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
     response = await client.patch(
@@ -418,9 +422,7 @@ async def test_patch_refused_by_a_pinned_account_is_a_409_that_persists_nothing(
     assert before is not None
 
     async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
-        return routes_core._RunnerForwardResult(
-            status_code=409, body=json.dumps(_PINNED_REFUSALS[shape])
-        )
+        return _RunnerForwardResult(status_code=409, body=json.dumps(_PINNED_REFUSALS[shape]))
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
     new_value = "claude-opus-4-8" if field == "model_override" else "high"
@@ -451,7 +453,7 @@ async def test_hostless_claude_patch_refused_with_a_runner_500_restores_the_prev
     assert before is not None
 
     async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
-        return routes_core._RunnerForwardResult(status_code=500, body="{}")
+        return _RunnerForwardResult(status_code=500, body="{}")
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
     new_value = "claude-opus-4-8" if field == "model_override" else "high"
@@ -477,3 +479,96 @@ async def test_non_user_write_of_an_equal_model_retires_the_expectation(
 
     persisted = store.get_conversation(session_id)
     assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"
+
+
+async def test_pending_model_pick_is_not_the_sessions_model_until_the_runner_confirms(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches GET/list showing a pick the runner has not confirmed (and may still refuse)."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    forwarding = asyncio.Event()
+    confirm = asyncio.Event()
+
+    async def held(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        forwarding.set()
+        await confirm.wait()
+        return _RunnerForwardResult(status_code=204, body="")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", held)
+    pending = asyncio.create_task(
+        client.patch(f"/v1/sessions/{session_id}", json={"model_override": "claude-opus-4-8"})
+    )
+    try:
+        await asyncio.wait_for(forwarding.wait(), timeout=5)
+        during = await client.get(f"/v1/sessions/{session_id}")
+        listed = await client.get("/v1/sessions")
+    finally:
+        confirm.set()
+    response = await asyncio.wait_for(pending, timeout=5)
+
+    assert response.status_code == 200, response.text
+    assert during.json()["model_override"] == "claude-sonnet-4-6"
+    assert [row["model_override"] for row in listed.json()["data"] if row["id"] == session_id] == [
+        "claude-sonnet-4-6"
+    ]
+    after = await client.get(f"/v1/sessions/{session_id}")
+    assert after.json()["model_override"] == "claude-opus-4-8"
+
+
+@pytest.mark.parametrize("field", ["model_override", "reasoning_effort"])
+async def test_non_native_patch_with_a_runner_500_is_an_error_that_keeps_the_previous_value(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Catches an SDK-harness PATCH answering 200 and keeping the pick after a runner 500."""
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return _RunnerForwardResult(status_code=500, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={field: "claude-opus-4-8" if field == "model_override" else "low"},
+    )
+
+    assert response.status_code == 503, response.text
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.model_override, after.reasoning_effort) == (
+        before.model_override,
+        before.reasoning_effort,
+    )
+
+
+@pytest.mark.parametrize("shape", sorted(_PINNED_REFUSALS))
+async def test_claude_model_and_effort_pinned_refusal_on_the_model_rolls_back_both(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Catches an acknowledged effort staying stored after the model pick got the pin 409."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+    forwarded: list[str] = []
+
+    async def forward(_session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
+        forwarded.append(event["type"])
+        if event["type"] == "effort_change":
+            return _RunnerForwardResult(status_code=204, body="")
+        return _RunnerForwardResult(status_code=409, body=json.dumps(_PINNED_REFUSALS[shape]))
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "claude-opus-4-8", "reasoning_effort": "high"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+    assert forwarded == ["effort_change", "model_change"]
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.model_override, after.reasoning_effort) == ("claude-sonnet-4-6", "low")

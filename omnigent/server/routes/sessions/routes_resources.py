@@ -135,6 +135,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -1447,6 +1448,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="POST"
         )

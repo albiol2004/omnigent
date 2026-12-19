@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -508,31 +507,33 @@ async def test_rejected_change_keeps_an_effort_the_terminal_reported_meanwhile(
     assert saved.reasoning_effort == "high"
 
 
-async def test_rejected_change_restores_an_effort_the_terminal_reported_before_saving(
+async def test_refused_change_keeps_an_effort_the_terminal_reported_while_it_was_pending(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A report that precedes the refused write confirms the old effort, so it is restored."""
+    """A pending pick is not stored, so a refusal leaves the terminal's own report in place."""
+    from omnigent.server.routes import sessions as sessions_module
+
     session = native_session
     session.codex.failure = "update_refused"
-    real_update = SqlAlchemyConversationStore.update_conversation_with_changes
-    saving = threading.Event()
-    resume = threading.Event()
+    real_forward = sessions_module._forward_session_change_to_runner
+    forwarding = asyncio.Event()
+    resume = asyncio.Event()
 
-    def pause_before_saving(store: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("reasoning_effort") == "high" and not resume.is_set():
-            saving.set()
-            resume.wait(timeout=5.0)
-        return real_update(store, *args, **kwargs)
+    async def pause_before_forward(*args: Any, **kwargs: Any) -> Any:
+        forwarding.set()
+        await resume.wait()
+        return await real_forward(*args, **kwargs)
 
-    monkeypatch.setattr(
-        SqlAlchemyConversationStore, "update_conversation_with_changes", pause_before_saving
-    )
+    monkeypatch.setattr(sessions_module, "_forward_session_change_to_runner", pause_before_forward)
     url = f"/v1/sessions/{session.session_id}"
     pending = asyncio.create_task(client.patch(url, json={"reasoning_effort": "high"}))
     try:
-        assert await asyncio.to_thread(saving.wait, 5.0)
+        await asyncio.wait_for(forwarding.wait(), timeout=5.0)
+        # Not visible as the session's effort until the runner confirms it.
+        before_confirmation = await client.get(url)
+        assert before_confirmation.json()["reasoning_effort"] != "high"
         reported = await client.post(
             f"{url}/events",
             json={
@@ -556,7 +557,7 @@ async def test_refusal_after_the_runner_re_tunnelled_keeps_the_new_replicas_sele
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale replica re-addresses its refusal instead of undoing a newer confirmed pick."""
+    """A stale replica's refusal stores nothing, so a newer confirmed pick stands."""
     import time
 
     from omnigent.server.routes import sessions as sessions_module
@@ -587,8 +588,8 @@ async def test_refusal_after_the_runner_re_tunnelled_keeps_the_new_replicas_sele
         resume.set()
     response = await asyncio.wait_for(pending, timeout=5.0)
 
-    assert response.status_code == 400, response.text
-    assert "wrong_replica" in response.text
+    # The refusal persisted nothing, so it cannot undo the newer replica's confirmed pick.
+    assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
     assert saved.reasoning_effort == "high"

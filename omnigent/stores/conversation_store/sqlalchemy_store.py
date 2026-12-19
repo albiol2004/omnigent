@@ -5807,53 +5807,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
-    def restore_session_settings_if_matches(
-        self,
-        conversation_id: str,
-        *,
-        previous: Conversation,
-        attempted: Conversation,
-        restore_effort: bool = True,
-        restore_model: bool = False,
-    ) -> None:
-        """Roll back refused settings under the row lock, retaining newer field values."""
-        settings: dict[str, tuple[str | None, str | None]] = {}
-        if restore_effort:
-            settings["reasoning_effort"] = (attempted.reasoning_effort, previous.reasoning_effort)
-        if restore_model:
-            settings["model_override"] = (attempted.model_override, previous.model_override)
-        if not settings:
-            return
-
-        def restore(session: Session) -> None:
-            query = select(SqlConversation).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == conversation_id,
-            )
-            if self._supports_for_update:
-                query = query.with_for_update()
-            row = session.scalar(query)
-            if row is None:
-                return
-            overrides = _decode_session_overrides(row.session_overrides)
-            changed = False
-            for key, (expected, original) in settings.items():
-                if overrides.get(key) == expected and expected != original:
-                    overrides[key] = original
-                    changed = True
-            if changed:
-                row.session_overrides = _encode_session_overrides(overrides)
-                row.updated_at = now_epoch()
-                if "model_override" in settings and (
-                    overrides.get("model_override") == settings["model_override"][1]
-                ):
-                    # The refused pick will never be reported.
-                    _delete_expected_model_label(session, conversation_id)
-
-        run_write_transaction(
-            self._conv_session_immediate, "restore_session_settings_if_matches", restore
-        )
-
     def clear_model_override_if_matches(
         self,
         conversation_id: str,

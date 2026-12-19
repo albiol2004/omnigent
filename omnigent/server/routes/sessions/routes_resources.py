@@ -1488,6 +1488,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="DELETE"
         )
@@ -1527,6 +1528,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="PUT"
         )
@@ -1566,6 +1568,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="PATCH"
         )

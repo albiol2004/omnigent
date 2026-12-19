@@ -572,3 +572,31 @@ async def test_claude_model_and_effort_pinned_refusal_on_the_model_rolls_back_bo
     after = store.get_conversation(session_id)
     assert after is not None
     assert (after.model_override, after.reasoning_effort) == ("claude-sonnet-4-6", "low")
+
+
+async def test_refused_pick_after_an_accepted_one_retires_the_expectation_not_the_override(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches an accepted pick's expectation outliving a later refusal and hiding a CLI /model."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    answers = iter([204, 500])
+
+    async def forward(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return _RunnerForwardResult(status_code=next(answers), body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+    accepted = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "claude-opus-4-8"}
+    )
+    refused = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "claude-haiku-4-5"}
+    )
+    assert (accepted.status_code, refused.status_code) == (200, 503)
+    mid = store.get_conversation(session_id)
+    assert mid is not None and mid.model_override == "claude-opus-4-8"
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    after = store.get_conversation(session_id)
+    assert after is not None and after.model_override == "claude-sonnet-4-6"

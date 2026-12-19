@@ -469,7 +469,8 @@ async def test_rejected_change_preserves_concurrent_selection_and_sibling_settin
     assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == newer_effort
+    # A refusal stores nothing; a newer write that leaves the effort alone keeps the confirmed one.
+    assert saved.reasoning_effort == (newer_effort or "xhigh")
     assert saved.model_override == "gpt-5.5"
     assert saved.cost_control_mode_override == "off"
     assert saved.title == "A newer title"

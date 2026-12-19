@@ -300,6 +300,7 @@ from omnigent.server.routes._sessions.runner_outcome import (
     pinned_refusal_detail,
     raise_if_pinned,
     runner_failure,
+    runner_transport_failed,
 )
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -3217,6 +3218,24 @@ class _LiveSettingsChange:
 
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
+        self._reported_effort: tuple[str | None] | None = None
+        self._collecting = False
+
+    def collect_reported_effort(self) -> None:
+        """Start remembering the effort the terminal reports while this change is forwarded."""
+        self._reported_effort = None
+        self._collecting = True
+
+    def record_reported_effort(self, effort: str | None) -> None:
+        """Note a terminal-reported effort (Codex confirms the level it actually applied)."""
+        if self._collecting:
+            self._reported_effort = (effort,)
+
+    def take_reported_effort(self) -> tuple[str | None] | None:
+        """Stop collecting and return the last reported effort, ``None`` when none arrived."""
+        self._collecting = False
+        reported, self._reported_effort = self._reported_effort, None
+        return reported
 
 
 # Live forwards run on the replica that holds the session's runner, so this
@@ -3257,6 +3276,9 @@ async def _persist_external_reasoning_effort_change(
     :returns: None.
     """
     effort = _validate_external_reasoning_effort(body)
+    in_flight = _live_settings_changes.get(session_id)
+    if in_flight is not None:
+        in_flight.record_reported_effort(effort)
     if conv.reasoning_effort == effort:
         # The terminal still reports what it runs when the saved value matches.
         return
@@ -8815,6 +8837,7 @@ async def _forward_session_change_to_runner_impl(
         # persisted AP-side value stays authoritative and the runner re-reads it,
         # so this is a recovered condition — WARNING, matching the non-2xx branch
         # below rather than out-ranking it.
+        runner_transport_failed.set(True)
         _logger.warning(
             "Session-change forward did not reach the runner for session=%r type=%r; "
             "the persisted value remains authoritative",

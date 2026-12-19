@@ -6,6 +6,7 @@ combined/partial/legacy cases are covered without a live Codex bridge.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any
 
@@ -18,6 +19,7 @@ from omnigent.server.routes._sessions.live_settings import (
     StagedSettings,
     forward_staged_settings,
 )
+from omnigent.server.routes._sessions.runner_outcome import runner_transport_failed
 
 pytestmark = pytest.mark.asyncio
 
@@ -137,3 +139,115 @@ async def test_no_live_runner_stores_the_pick_as_the_next_launch_preference(
         _context([answer], [], codex=False, native=False), only_model
     )
     assert (decision.persist_model, decision.error) == (True, None)
+
+
+_EFFORT_ONLY = StagedSettings(
+    model=None, model_requested=False, effort="high", effort_requested=True, effort_changed=True
+)
+
+
+@pytest.mark.parametrize("codex", [True, False], ids=["codex", "claude"])
+@pytest.mark.parametrize("status", [500, 503])
+async def test_effort_only_runner_failure_is_an_error_that_stores_no_effort(
+    codex: bool, status: int
+) -> None:
+    """Catches a live runner's 5xx on an effort change answering 200 with the pick kept."""
+    decision = await forward_staged_settings(
+        _context([_answer(status)], [], codex=codex), _EFFORT_ONLY
+    )
+    assert decision.persist_effort is False
+    assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
+
+
+async def test_effort_lost_mid_request_is_an_error_but_no_runner_is_a_saved_preference() -> None:
+    """Catches a dropped connection being treated like an offline session (effort kept)."""
+
+    def lost_context() -> SettingsContext:
+        context = _context([None], [], codex=False)
+        real_forward = context.forward
+
+        async def forward(*args: Any, **kwargs: Any) -> Any:
+            runner_transport_failed.set(True)
+            return await real_forward(*args, **kwargs)
+
+        return dataclasses.replace(context, forward=forward)
+
+    lost = await forward_staged_settings(lost_context(), _EFFORT_ONLY)
+    assert lost.persist_effort is False and lost.error is not None
+
+    runner_transport_failed.set(False)
+    offline = await forward_staged_settings(_context([None], [], codex=False), _EFFORT_ONLY)
+    assert (offline.persist_effort, offline.error) == (True, None)
+
+
+async def test_codex_model_confirmed_then_effort_fallback_lost_keeps_model_and_old_effort() -> (
+    None
+):
+    """Catches the model-200 then disconnected-effort sequence saving both and answering 200."""
+    context = _context([_answer(200), None], [], codex=True)
+    real_forward = context.forward
+
+    async def forward(*args: Any, **kwargs: Any) -> Any:
+        answer = await real_forward(*args, **kwargs)
+        if answer is None:
+            runner_transport_failed.set(True)
+        return answer
+
+    decision = await forward_staged_settings(dataclasses.replace(context, forward=forward), _BOTH)
+    assert (decision.persist_model, decision.persist_effort) == (True, False)
+    assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
+
+
+async def test_codex_older_runner_that_kept_its_refused_effort_keeps_it_here_too() -> None:
+    """Pins the one tolerated refusal: an older Codex runner names its failure, no rollback ack."""
+    legacy = _answer(503, {"error": "codex_native_settings_update_failed"})
+    decision = await forward_staged_settings(_context([legacy], [], codex=True), _EFFORT_ONLY)
+    assert (decision.persist_effort, decision.error) == (True, None)
+
+
+async def test_the_effort_the_terminal_reported_applying_replaces_the_requested_one() -> None:
+    """Catches `minimal` being stored after the runner applied (and reported) `low`."""
+    change = _FakeLiveChange()
+    context = _context([_answer(204)], [], codex=True)
+
+    async def forward(*args: Any, **kwargs: Any) -> Any:
+        change.record_reported_effort("low")
+        return _answer(204)
+
+    decision = await forward_staged_settings(
+        dataclasses.replace(context, forward=forward, live_change=change), _EFFORT_ONLY
+    )
+    assert decision.persist_effort and decision.reported_effort == ("low",)
+
+
+async def test_refused_model_retires_its_expectation_but_a_pinned_refusal_stores_nothing() -> None:
+    """Catches a refused pick leaving its expectation to block the terminal's next report."""
+    only_model = StagedSettings(
+        model="m2", model_requested=True, effort=None, effort_requested=False, effort_changed=False
+    )
+    refused = await forward_staged_settings(_context([_answer(500)], [], codex=False), only_model)
+    assert refused.retire_model_expectation is True
+    pinned = await forward_staged_settings(
+        _context([_RunnerForwardResult(status_code=409, body=_PINNED)], [], codex=False),
+        only_model,
+    )
+    assert pinned.retire_model_expectation is False
+
+
+class _FakeLiveChange:
+    """Stands in for the per-session change object that collects the reported effort."""
+
+    def __init__(self) -> None:
+        self.reported: tuple[str | None] | None = None
+        self.collecting = False
+
+    def collect_reported_effort(self) -> None:
+        self.collecting = True
+
+    def record_reported_effort(self, effort: str | None) -> None:
+        if self.collecting:
+            self.reported = (effort,)
+
+    def take_reported_effort(self) -> tuple[str | None] | None:
+        self.collecting = False
+        return self.reported

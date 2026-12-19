@@ -6,12 +6,13 @@ forwarders in ``helpers.py``/``orchestration.py`` (``_forward_session_change_to_
 ``_stop_session_via_runner``, ``_forward_event_to_runner``, session init and terminal
 ensure), so a runner's ``session_account_pinned`` refusal, a runner 5xx and an
 unreachable runner are mapped the same way on every route. A guard test
-(``tests/server/unit/test_runner_error_mapper_guard.py``) fails when a new forwarding
+(``tests/server/test_runner_error_mapper_guard.py``) fails when a new forwarding
 function bypasses it.
 """
 
 from __future__ import annotations
 
+import contextvars
 import enum
 import json
 from typing import Any, Final
@@ -31,6 +32,13 @@ BEST_EFFORT_EVENT_TYPES: Final[frozenset[str]] = frozenset(
         "cost_approval_popup",
         "policy_blocked_notice",
     }
+)
+
+
+#: Set by the session-change forwarder when a connected runner's transport failed mid-request
+#: (as opposed to no runner being bound), so a settings change can tell the two apart.
+runner_transport_failed: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "runner_transport_failed", default=False
 )
 
 

@@ -281,6 +281,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     ensure_runner_connected,
 )
+from omnigent.server.routes._sessions.runner_outcome import (
+    RunnerOutcome,
+    classify_runner_answer,
+    runner_failure,
+)
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
@@ -5227,6 +5232,7 @@ def register_core_routes(
                 # (to runner)" step from §7 Flow: session creation.
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 parent_initialized = False
+                runner_init_resp = None
                 if _runner_client is not None and conv is not None and conv.agent_id is not None:
                     # The versioned snapshot keeps harness_override on rebind.
                     # Recovery runs the pending kickoff, except a side chat's copied turn.
@@ -5264,10 +5270,12 @@ def register_core_routes(
                             runner_init_resp.status_code < 400
                             and runner_inference_verified(conv, runner_init_resp)
                         )
-                if (
-                    conv is not None
-                    and conv.inference_snapshot is not None
-                    and not parent_initialized
+                # A pinned-account refusal of the init undoes the rebind whatever the snapshot.
+                init_pinned = runner_init_resp is not None and (
+                    classify_runner_answer(runner_init_resp) is RunnerOutcome.PINNED
+                )
+                if conv is not None and (
+                    init_pinned or (conv.inference_snapshot is not None and not parent_initialized)
                 ):
                     if handled:
                         restored = await asyncio.to_thread(
@@ -5309,9 +5317,12 @@ def register_core_routes(
                                 )
                         except ValueError:
                             _logger.info("Retaining a newer runner/host binding")
-                    raise OmnigentError(
-                        "The runner did not accept this session's saved inference configuration",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    raise runner_failure(
+                        runner_init_resp,
+                        message=(
+                            "The runner did not accept this session's saved inference "
+                            "configuration"
+                        ),
                     )
                 if _runner_client is None:
                     # Runner deregistered between validation and
@@ -5474,7 +5485,7 @@ def register_core_routes(
             model_requested=live_model_change,
             effort=None if clear_effort else effort,
             effort_requested=effort is not None or clear_effort,
-            effort_changed=(None if clear_effort else effort) != conv.reasoning_effort,
+            effort_changed=True,
         )
         stage_settings = live_forward and staged.any
         write_settings_now = not stage_settings
@@ -5511,6 +5522,10 @@ def register_core_routes(
         if update_result is None:
             raise _session_not_found()
         updated = update_result.conversation
+        # Judged against the row as just written, so a concurrent silent write is seen.
+        staged = dataclasses.replace(
+            staged, effort_changed=staged.effort != updated.reasoning_effort
+        )
         codex_native = (
             updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
             == _CODEX_NATIVE_WRAPPER_LABEL_VALUE
@@ -5544,23 +5559,40 @@ def register_core_routes(
                         if codex_native
                         else _TUI_INJECT_FORWARD_TIMEOUT_S
                     ),
+                    live_change=_live_settings_change(session_id),
                 ),
                 staged,
             )
-            if decision.persist_model or decision.persist_effort:
+            # What the terminal reported applying (Codex resolves the level) wins over the request.
+            confirmed_effort, clear_confirmed_effort = (
+                (staged.effort, clear_effort)
+                if decision.reported_effort is None
+                else (decision.reported_effort[0], decision.reported_effort[0] is None)
+            )
+            if (
+                decision.persist_model
+                or decision.persist_effort
+                or decision.retire_model_expectation
+            ):
                 confirmed_update = await asyncio.to_thread(
                     conversation_store.update_conversation_with_changes,
                     session_id,
                     reasoning_effort=(
-                        staged.effort if decision.persist_effort and not clear_effort else None
+                        confirmed_effort
+                        if decision.persist_effort and not clear_confirmed_effort
+                        else None
                     ),
-                    _unset_reasoning_effort=decision.persist_effort and clear_effort,
+                    _unset_reasoning_effort=decision.persist_effort and clear_confirmed_effort,
                     model_override=(
                         staged.model if decision.persist_model and not clear_model else None
                     ),
                     _unset_model_override=decision.persist_model and clear_model,
                     label_updates=(
-                        model_override_change_labels if decision.persist_model else None
+                        model_override_change_labels
+                        if decision.persist_model
+                        else {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: ""}
+                        if decision.retire_model_expectation
+                        else None
                     ),
                 )
                 if confirmed_update is None:

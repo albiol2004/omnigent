@@ -33,20 +33,23 @@ FORWARDERS = {
     "_post_codex_goal_event_to_runner",
     "_ensure_runner_session_initialized",
     "_proxy_post_to_runner",
+    "_proxy_delete_to_runner",
+    "_proxy_put_to_runner",
+    "_proxy_patch_to_runner",
 }
 
 # Raw control POSTs that deliberately skip the mapper, with the reason.
 EXEMPT = {
     "_forward_approval_to_runner": "best-effort approval delivery; a failure is only logged",
-    "_call_runner": "input-fence protocol: the caller reads the status and payload itself",
     "_notify_runner_of_bundled_child": "best-effort cache priming for a child session",
-    "_update_session": "rebind init: the status gates the saved-inference check below it",
     "_forward_codex_side_chat_turn": "errors go through _codex_side_chat_runner_error",
     "_resume_codex_side_chat": "errors go through _codex_side_chat_runner_error",
     "_ensure_native_terminal_ready": "outcome built by the terminal-failure delegate",
     "_post_ensure": "outcome built by the terminal-failure delegate",
     "_post_initialize": "returns the response to _ensure_runner_session_initialized",
     "register_core_routes": "nested handlers audited through their named functions",
+    "register_resources_routes": "nested handlers go through the _proxy_*_to_runner forwarders",
+    "stage_session_terminal_file": "host file staging; carries no account state",
     "register_events_routes": "interrupt and side-chat posts only",
     "_post_event_impl": "interrupt and side-chat posts only",
 }
@@ -74,8 +77,18 @@ def _functions() -> list[tuple[Path, ast.AST]]:
 
 
 def _posts_control_event(function: ast.AST) -> bool:
-    """Whether *function* POSTs an event, session init or terminal ensure to a runner."""
+    """Whether *function* sends an event, session init, terminal ensure or resource write."""
     for child in ast.walk(function):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr in {"post", "put", "patch", "delete", "request"}
+            and "runner" in ast.unparse(child.func.value)
+            and child.args
+            and not isinstance(child.args[0], ast.Constant | ast.JoinedStr)
+        ):
+            # A URL held in a variable cannot be matched by spelling, so it always counts.
+            return True
         if (
             isinstance(child, ast.Call)
             and isinstance(child.func, ast.Attribute)

@@ -956,19 +956,6 @@ async def test_init_handshake_keeps_a_runner_409_session_account_pinned(
 
 
 @pytest.mark.parametrize("body", _PINNED_409_BODIES, ids=["nested", "flat"])
-def test_rotation_ack_keeps_a_runner_409_session_account_pinned(body: dict[str, Any]) -> None:
-    """Catches the rotation ack reading only the flat shape and answering `conflict`."""
-    import json
-
-    from omnigent.server.routes.sessions.routes_events import _rotate_claude_account_runner_ack
-
-    with pytest.raises(OmnigentError) as error:
-        _rotate_claude_account_runner_ack(SimpleNamespace(status_code=409, body=json.dumps(body)))
-
-    assert error.value.code == ErrorCode.SESSION_ACCOUNT_PINNED
-
-
-@pytest.mark.parametrize("body", _PINNED_409_BODIES, ids=["nested", "flat"])
 def test_terminal_ensure_keeps_a_runner_409_session_account_pinned(body: dict[str, Any]) -> None:
     """Catches the ensure-terminal parser reporting a flat pinned-account 409 as malformed."""
     from omnigent.server.routes._sessions.helpers import (

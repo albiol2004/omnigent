@@ -14212,7 +14212,8 @@ async def test_patch_session_effort_forwards_after_concurrent_silent_write(
     def paused_update(
         self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: Any
     ) -> Any:
-        if conversation_id == session_id and kwargs.get("reasoning_effort") == "high":
+        if conversation_id == session_id and not entered_update.is_set():
+            # The PATCH's first write, before it decides whether the effort changed.
             entered_update.set()
             assert resume_update.wait(timeout=5), "Timed out waiting for concurrent write"
         return original_update(self, conversation_id, **kwargs)

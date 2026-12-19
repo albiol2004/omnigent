@@ -124,3 +124,42 @@ async def test_best_effort_events_ignore_a_refusal(monkeypatch: pytest.MonkeyPat
         set_runner_client(None)
 
     assert answer is not None and answer.status_code == 409
+
+
+@pytest.mark.parametrize("refusal", _PINNED_REFUSALS)
+async def test_rebind_init_refused_by_a_pinned_account_is_a_409_that_undoes_the_rebind(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: dict[str, Any],
+) -> None:
+    """Catches a PATCH runner rebind ignoring the runner's pinned-account 409 on session init."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    runner = _runner_refusing_every_event(refusal)
+
+    async def get_runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(
+        sessions_module, "_registered_runner_id", lambda _router, raw, **_: raw.strip()
+    )
+    monkeypatch.setattr(sessions_module, "_get_runner_client", get_runner_client)
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(session_id, "runner_before")
+    try:
+        response = await client.patch(
+            f"/v1/sessions/{session_id}", json={"runner_id": "runner_after"}
+        )
+    finally:
+        await runner.aclose()
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+    saved = store.get_conversation(session_id)
+    assert saved is not None and saved.runner_id == "runner_before"

@@ -5606,14 +5606,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Only a user pick sets an expectation; any other write, even of an
                 # equal value, retires the old one in the same transaction.
                 _delete_expected_model_label(ap_sess, conversation_id)
-            if label_updates:
-                if label_updates.get("omnigent.closed") == "true":
+            labels_to_upsert = label_updates
+            if label_updates and label_updates.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "":
+                # An empty expectation means none is pending: drop the row, never store "".
+                _delete_expected_model_label(ap_sess, conversation_id)
+                labels_to_upsert = {
+                    key: value
+                    for key, value in label_updates.items()
+                    if key != MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+                }
+                ap_changed = True
+            if labels_to_upsert:
+                if labels_to_upsert.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
                     if recovery is not None:
                         _write_session_recovery(
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
-                _upsert_labels(ap_sess, conversation_id, label_updates, now)
+                _upsert_labels(ap_sess, conversation_id, labels_to_upsert, now)
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now

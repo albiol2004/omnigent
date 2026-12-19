@@ -1145,6 +1145,8 @@ async def _observe_native_with_real_poller(
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
     )
+    # Keep the bridge root trusted when pytest's tmp lives outside /tmp.
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     terminal_registry = TerminalRegistry()
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     if instance is None:

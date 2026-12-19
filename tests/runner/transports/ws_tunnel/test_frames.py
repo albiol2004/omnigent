@@ -73,6 +73,7 @@ def test_event_ingest_frames_round_trip() -> None:
         {"kind": "event.ack", "id": "b", "applied": 0, "status": "409"},
         {"kind": "event.ack", "id": "b", "applied": 0, "status": True},
         {"kind": "event.ack", "id": "b", "applied": 0, "status": -1},
+        {"kind": "event.ack", "id": "b", "applied": 0, "status": 65536},
         {"kind": "event.ack", "id": "b", "applied": 0, "outcome": "unknown"},
         {"kind": "event.ack", "id": "b", "applied": 0, "outcome": 202},
     ],
@@ -80,6 +81,13 @@ def test_event_ingest_frames_round_trip() -> None:
 def test_event_ingest_rejects_malformed_frames(frame: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         decode_frame(json.dumps(frame))
+
+
+def test_event_ack_status_enforces_u16_bounds() -> None:
+    max_u16 = EventAckFrame(id="batch-max", applied=0, status=65535, outcome="rejected")
+    assert decode_frame(encode_frame(max_u16)) == max_u16
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        decode_frame(json.dumps({"kind": "event.ack", "id": "b", "applied": 0, "status": 65536}))
 
 
 def test_event_ack_v2_capability_constants_match_wire_contract() -> None:

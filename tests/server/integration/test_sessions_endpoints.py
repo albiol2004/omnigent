@@ -11336,7 +11336,9 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
         f"/v1/sessions/{session['id']}",
         json={"model_override": "opus"},
     )
-    assert patch.status_code == 200, patch.text
+    # Changed from base: only a 2xx confirms a live change, so a hostless pane's 503 is an
+    # error that stores nothing (it was a 200 that kept the unconfirmed pick).
+    assert patch.status_code == 503, patch.text
     errors = [
         event
         for _sid, event in published
@@ -11347,6 +11349,7 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
     assert "opus" in errors[0]["error"]["message"]
     # The runner's own detail (the concrete cause) rides into the notice.
     assert "did not confirm the switch" in errors[0]["error"]["message"]
+    assert (await client.get(f"/v1/sessions/{session['id']}")).json()["model_override"] != "opus"
 
 
 async def test_patch_model_override_stays_quiet_when_no_runner_answers(

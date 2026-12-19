@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -437,7 +438,13 @@ async def test_rejected_change_preserves_concurrent_selection_and_sibling_settin
     attempted: str,
     newer_effort: str | None,
 ) -> None:
-    """A delayed rejection does not undo settings another request wrote meanwhile."""
+    """
+    A delayed rejection does not undo settings another request wrote meanwhile.
+
+    Changed from base for [default-None]: the staged reset is no longer written before the
+    runner confirms (fu3 item 1: GET shows only confirmed values), so the refused reset leaves
+    the confirmed effort instead of a reset nobody confirmed.
+    """
     session = native_session
     if attempted != "default":
         session.codex.failure = "update_refused"
@@ -469,7 +476,6 @@ async def test_rejected_change_preserves_concurrent_selection_and_sibling_settin
     assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    # A refusal stores nothing; a newer write that leaves the effort alone keeps the confirmed one.
     assert saved.reasoning_effort == (newer_effort or "xhigh")
     assert saved.model_override == "gpt-5.5"
     assert saved.cost_control_mode_override == "off"
@@ -508,33 +514,34 @@ async def test_rejected_change_keeps_an_effort_the_terminal_reported_meanwhile(
     assert saved.reasoning_effort == "high"
 
 
-async def test_refused_change_keeps_an_effort_the_terminal_reported_while_it_was_pending(
+async def test_rejected_change_restores_an_effort_the_terminal_reported_before_saving(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pending pick is not stored, so a refusal leaves the terminal's own report in place."""
-    from omnigent.server.routes import sessions as sessions_module
-
+    """A report that precedes the refused write confirms the old effort, so it is restored."""
     session = native_session
     session.codex.failure = "update_refused"
-    real_forward = sessions_module._forward_session_change_to_runner
-    forwarding = asyncio.Event()
-    resume = asyncio.Event()
+    real_update = SqlAlchemyConversationStore.update_conversation_with_changes
+    saving = threading.Event()
+    resume = threading.Event()
 
-    async def pause_before_forward(*args: Any, **kwargs: Any) -> Any:
-        forwarding.set()
-        await resume.wait()
-        return await real_forward(*args, **kwargs)
+    def pause_before_saving(store: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        # The staged pick rides in the PATCH's first write only as a size check.
+        if (kwargs.get("staged_overrides") or {}).get(
+            "reasoning_effort"
+        ) == "high" and not resume.is_set():
+            saving.set()
+            resume.wait(timeout=5.0)
+        return real_update(store, *args, **kwargs)
 
-    monkeypatch.setattr(sessions_module, "_forward_session_change_to_runner", pause_before_forward)
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "update_conversation_with_changes", pause_before_saving
+    )
     url = f"/v1/sessions/{session.session_id}"
     pending = asyncio.create_task(client.patch(url, json={"reasoning_effort": "high"}))
     try:
-        await asyncio.wait_for(forwarding.wait(), timeout=5.0)
-        # Not visible as the session's effort until the runner confirms it.
-        before_confirmation = await client.get(url)
-        assert before_confirmation.json()["reasoning_effort"] != "high"
+        assert await asyncio.to_thread(saving.wait, 5.0)
         reported = await client.post(
             f"{url}/events",
             json={
@@ -558,7 +565,7 @@ async def test_refusal_after_the_runner_re_tunnelled_keeps_the_new_replicas_sele
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale replica's refusal stores nothing, so a newer confirmed pick stands."""
+    """A stale replica re-addresses its refusal instead of undoing a newer confirmed pick."""
     import time
 
     from omnigent.server.routes import sessions as sessions_module
@@ -589,8 +596,8 @@ async def test_refusal_after_the_runner_re_tunnelled_keeps_the_new_replicas_sele
         resume.set()
     response = await asyncio.wait_for(pending, timeout=5.0)
 
-    # The refusal persisted nothing, so it cannot undo the newer replica's confirmed pick.
-    assert response.status_code == 503, response.text
+    assert response.status_code == 400, response.text
+    assert "wrong_replica" in response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
     assert saved.reasoning_effort == "high"
@@ -664,34 +671,30 @@ async def test_legacy_runner_refusal_keeps_the_effort_it_cached(
 
 
 @pytest.mark.parametrize(
-    ("requested", "combined_model_change", "next_turn_effort"),
-    [
-        ("high", False, "high"),
-        ("high", True, "high"),
-        # Default keeps the target model's resolved level, as Codex reads null as unchanged.
-        ("default", False, "medium"),
-        ("default", True, "low"),
-    ],
+    ("requested", "combined_model_change"),
+    [("high", False), ("high", True), ("default", False), ("default", True)],
 )
-async def test_unconfirmed_effort_update_is_kept_for_the_next_turn(
+async def test_timed_out_update_is_an_error_that_keeps_the_previous_selection(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     requested: str,
     combined_model_change: bool,
-    next_turn_effort: str,
 ) -> None:
-    """A timed-out native update may still apply, so it is kept rather than rolled back."""
+    """
+    A timed-out native update is not confirmed, so it is refused and nothing is stored.
+
+    Changed from base (``..._is_kept_for_the_next_turn``): the contract now confirms a live
+    change on a 2xx only, Rust included (Codex timeout 504 is not a confirmation), so the
+    request answers 503 and the previous model and effort stay.
+    """
     from omnigent.runner import turn_routing
-    from omnigent.server.routes._sessions import helpers as session_helpers
 
     session = native_session
     session.codex.failure = None
     # Host-bound terminals roll back model changes that the runner refused.
     session.store.set_host_id(session.session_id, uuid.uuid4().hex, workspace=str(tmp_path))
-    notices = Mock()
-    monkeypatch.setattr(session_helpers, "_publish_error_event", notices)
     monkeypatch.setattr(turn_routing, "SETTINGS_UPDATE_TIMEOUT_S", 0.05)
     real_request = session.codex.request
 
@@ -706,16 +709,10 @@ async def test_unconfirmed_effort_update_is_kept_for_the_next_turn(
         body["model_override"] = "gpt-6-sol"
     response = await client.patch(f"/v1/sessions/{session.session_id}", json=body)
 
-    assert response.status_code == 200, response.text
-    saved_effort = None if requested == "default" else requested
-    assert response.json()["reasoning_effort"] == saved_effort
+    assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == saved_effort
-    assert saved.model_override == ("gpt-6-sol" if combined_model_change else "gpt-5.4")
-    # The next turn sends this explicitly instead of the private config's old level.
-    assert session.remembered_efforts[session.session_id] == next_turn_effort
-    notices.assert_not_called()
+    assert (saved.model_override, saved.reasoning_effort) == ("gpt-5.4", "xhigh")
 
 
 async def test_lost_combined_change_restores_the_model_and_effort(

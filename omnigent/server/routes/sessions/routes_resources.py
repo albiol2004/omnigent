@@ -621,6 +621,7 @@ def register_resources_routes(
             await resp.aread()
         finally:
             await resp.aclose()
+        raise_if_pinned(resp)
         if resp.status_code == 200:
             # A runner that predates ``download=true`` ignores it and answers
             # the capped JSON envelope; serving that would truncate silently.
@@ -687,6 +688,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -5081,7 +5083,7 @@ def register_resources_routes(
         if runner_client is None:
             raise HTTPException(status_code=502, detail="no runner available for resource access")
         try:
-            return await runner_client.post(
+            resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/resources/github/attachments",
                 params={**tracking, "name": name},
                 content=content,
@@ -5092,6 +5094,8 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+        raise_if_pinned(resp)
+        return resp
 
     @router.post(
         "/sessions/{session_id}/resources/terminals/{terminal_id}/files",

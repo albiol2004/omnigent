@@ -163,3 +163,65 @@ async def test_rebind_init_refused_by_a_pinned_account_is_a_409_that_undoes_the_
     assert response.json()["error"]["code"] == "session_account_pinned"
     saved = store.get_conversation(session_id)
     assert saved is not None and saved.runner_id == "runner_before"
+
+
+@pytest.mark.parametrize("refusal", _PINNED_REFUSALS)
+async def test_get_session_resources_answers_a_runner_pinned_refusal_with_the_409(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, refusal: dict[str, Any]
+) -> None:
+    """Catches the resource GET proxies flattening the pinned-account 409 into a 502."""
+    from omnigent.runtime import set_runner_client
+
+    resolve_harness_as(monkeypatch, "claude-native")
+    runner = _runner_refusing_every_event(refusal)
+    set_runner_client(runner)
+    try:
+        agent = await create_test_agent(client)
+        created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        listed = await client.get(f"/v1/sessions/{session_id}/resources")
+        environment = await client.get(f"/v1/sessions/{session_id}/resources/environments")
+    finally:
+        await runner.aclose()
+        set_runner_client(None)
+
+    for response in (listed, environment):
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "session_account_pinned"
+
+
+@pytest.mark.parametrize("refusal", _PINNED_REFUSALS)
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "interrupt"},
+        {"type": "function_call_output", "data": {"call_id": "call_1", "output": "done"}},
+    ],
+    ids=lambda event: event["type"],
+)
+async def test_bound_runner_pinned_refusal_on_interrupt_and_tool_result_is_the_409(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: dict[str, Any],
+    event: dict[str, Any],
+) -> None:
+    """Catches the event handler answering 202 (interrupt) or 200 after a pinned 409."""
+    from omnigent.server.routes.sessions import routes_events
+
+    runner = _runner_refusing_every_event(refusal)
+
+    async def bound_runner(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", bound_runner)
+    try:
+        agent = await create_test_agent(client)
+        created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert created.status_code == 201, created.text
+        response = await client.post(f"/v1/sessions/{created.json()['id']}/events", json=event)
+    finally:
+        await runner.aclose()
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"

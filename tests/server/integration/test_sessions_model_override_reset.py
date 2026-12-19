@@ -600,3 +600,89 @@ async def test_refused_pick_after_an_accepted_one_retires_the_expectation_not_th
 
     after = store.get_conversation(session_id)
     assert after is not None and after.model_override == "claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, "{}"),
+        (504, json.dumps({"error": "codex_native_settings_update_timeout"})),
+    ],
+    ids=["runner-503", "codex-timeout-504"],
+)
+@pytest.mark.parametrize(
+    ("wrapper", "field", "new_value"),
+    [
+        ("claude-code-native-ui", "model_override", "claude-opus-4-8"),
+        ("claude-code-native-ui", "reasoning_effort", "high"),
+        ("codex-native-ui", "model_override", "gpt-6-sol"),
+        ("codex-native-ui", "reasoning_effort", "high"),
+        (None, "model_override", "claude-opus-4-8"),
+        (None, "reasoning_effort", "low"),
+    ],
+)
+async def test_only_a_2xx_confirms_a_live_change_whatever_the_harness(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    body: str,
+    wrapper: str | None,
+    field: str,
+    new_value: str,
+) -> None:
+    """Catches a 503 or a Codex timeout 504 answering 200 and persisting the pick."""
+    session_id = (
+        await _create_native_session(client, wrapper)
+        if wrapper is not None
+        else await _create_pinned_session(client)
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def answer(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return _RunnerForwardResult(status_code=status, body=body)
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", answer)
+    response = await client.patch(f"/v1/sessions/{session_id}", json={field: new_value})
+
+    assert response.status_code == 503, response.text
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.model_override, after.reasoning_effort) == (
+        before.model_override,
+        before.reasoning_effort,
+    )
+
+
+@pytest.mark.parametrize("shape", sorted(_PINNED_REFUSALS))
+async def test_codex_model_confirmed_then_effort_pinned_refuses_the_whole_request(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Catches the 409 on the effort step leaving the model a 200 already switched in storage."""
+    session_id = await _create_native_session(client, "codex-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def forward(_session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
+        if event["type"] == "model_change":
+            # An older runner applies the model alone, then needs the separate effort step.
+            return _RunnerForwardResult(status_code=200, body="{}")
+        return _RunnerForwardResult(status_code=409, body=json.dumps(_PINNED_REFUSALS[shape]))
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "gpt-6-sol", "reasoning_effort": "high"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert (after.model_override, after.reasoning_effort) == (
+        before.model_override,
+        before.reasoning_effort,
+    )

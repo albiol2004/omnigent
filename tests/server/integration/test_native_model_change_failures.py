@@ -469,7 +469,13 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
     monkeypatch: pytest.MonkeyPatch,
     reported_setting: str,
 ) -> None:
-    """A refusal stores nothing, so the terminal's model or effort report made meanwhile stands."""
+    """
+    A refusal keeps the terminal's model or effort report made while the pick was pending.
+
+    Changed from base for the model report: no expectation is installed until the runner
+    confirms the pick (R1c; Astra review fu3), so a report during the PATCH is the terminal's
+    own model change, admitted against the previous state, and the later refusal leaves it.
+    """
     session = native_session
     assert session.claude is not None
     session.claude.confirm = False
@@ -496,6 +502,7 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
     assert saved.model_override == (
         "claude-sonnet-4-6" if reported_model else session.previous_model
     )
+    assert saved.reported_model == ("claude-sonnet-4-6" if reported_model else None)
     assert saved.reasoning_effort == ("low" if reported_setting == "effort" else "high")
 
 
@@ -538,7 +545,7 @@ async def test_refused_model_change_keeps_the_new_replicas_same_selection(
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale refusal stores nothing, so the model another replica confirmed stands."""
+    """A stale refusal cannot restore over the same model confirmed on another replica."""
     import time
 
     from omnigent.server.routes.sessions import routes_events
@@ -557,8 +564,8 @@ async def test_refused_model_change_keeps_the_new_replicas_same_selection(
         release_refusal.set()
         refused = await asyncio.wait_for(first, timeout=5)
 
-    # The refusal persisted nothing, so it cannot undo the newer replica's confirmed pick.
-    assert refused.status_code == 503, refused.text
+    assert refused.status_code == 400, refused.text
+    assert "wrong_replica" in refused.text
     assert (
         session.store.get_conversation(session.session_id).model_override
         == session.requested_model

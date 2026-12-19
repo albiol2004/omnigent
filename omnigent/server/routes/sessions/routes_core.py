@@ -247,6 +247,9 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
 )
+from omnigent.server.routes._sessions.helpers import (
+    _RunnerForwardResult as _RunnerForwardResult,
+)
 from omnigent.server.routes._sessions.live_settings import (
     SettingsContext,
     StagedSettings,
@@ -347,7 +350,9 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    ModelSettle,
     muted_label_key,
+    next_pick_ticket,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -5489,6 +5494,17 @@ def register_core_routes(
         )
         stage_settings = live_forward and staged.any
         write_settings_now = not stage_settings
+        pick_ticket = next_pick_ticket()
+        # What the confirmed write will save, checked with the first one so a request that
+        # would overflow the stored overrides fails before any of it commits.
+        staged_overrides = (
+            {
+                **({"model_override": staged.model} if staged.model_requested else {}),
+                **({"reasoning_effort": staged.effort} if staged.effort_requested else {}),
+            }
+            if stage_settings
+            else None
+        )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -5507,6 +5523,7 @@ def register_core_routes(
             # an omitted field leaves it unchanged; True/False set or clear it.
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
+            staged_overrides=staged_overrides,
             label_updates=(
                 {
                     **(
@@ -5538,6 +5555,7 @@ def register_core_routes(
                 surface_session_id, model, answer, conversation_store
             )
 
+        attempted_runner_id = updated.runner_id
         if stage_settings:
             decision = await forward_staged_settings(
                 SettingsContext(
@@ -5569,36 +5587,44 @@ def register_core_routes(
                 if decision.reported_effort is None
                 else (decision.reported_effort[0], decision.reported_effort[0] is None)
             )
-            if (
-                decision.persist_model
-                or decision.persist_effort
-                or decision.retire_model_expectation
-            ):
-                confirmed_update = await asyncio.to_thread(
-                    conversation_store.update_conversation_with_changes,
+            if staged.model_requested or decision.persist_effort:
+                settled = await asyncio.to_thread(
+                    conversation_store.settle_live_settings,
                     session_id,
-                    reasoning_effort=(
-                        confirmed_effort
-                        if decision.persist_effort and not clear_confirmed_effort
+                    ticket=pick_ticket,
+                    model=(
+                        ModelSettle(
+                            value=staged.model,
+                            outcome=(
+                                "confirmed"
+                                if decision.persist_model
+                                else "refused"
+                                if decision.retire_model_expectation
+                                else "untouched"
+                            ),
+                            await_report=staged.model is not None,
+                        )
+                        if staged.model_requested
                         else None
                     ),
-                    _unset_reasoning_effort=decision.persist_effort and clear_confirmed_effort,
-                    model_override=(
-                        staged.model if decision.persist_model and not clear_model else None
-                    ),
-                    _unset_model_override=decision.persist_model and clear_model,
-                    label_updates=(
-                        model_override_change_labels
-                        if decision.persist_model
-                        else {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: ""}
-                        if decision.retire_model_expectation
+                    effort=(
+                        (None if clear_confirmed_effort else confirmed_effort, True)
+                        if decision.persist_effort
                         else None
                     ),
                 )
-                if confirmed_update is None:
+                if settled is None:
                     raise _session_not_found()
-                updated = confirmed_update.conversation
+                updated = settled
             if decision.error is not None:
+                from omnigent.server.routes.sessions.routes_events import (
+                    _raise_if_runner_re_tunnelled_to_another_replica,
+                )
+
+                # A runner that re-tunnelled is ordered by its new replica: re-address there.
+                await _raise_if_runner_re_tunnelled_to_another_replica(
+                    session_id, attempted_runner_id, conversation_store
+                )
                 raise decision.error
             if decision.note_model_change:
                 await _persist_model_change_note(

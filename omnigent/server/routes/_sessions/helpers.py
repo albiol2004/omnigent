@@ -8238,8 +8238,9 @@ async def _proxy_get_session_resources_to_runner(
     :param resource_type: Optional ``?type=`` filter forwarded to the
         runner, e.g. ``"environment"``. ``None`` returns all types.
     :returns: The runner's validated resource page.
-    :raises OmnigentError: Typed ``session_agent_missing`` (410) re-derived
-        from the runner body when the session's agent is gone.
+    :raises OmnigentError: 409 ``session_account_pinned`` for the runner's pinned-account
+        refusal; typed ``session_agent_missing`` (410) re-derived from the runner body when
+        the session's agent is gone.
     :raises HTTPException: 502 on any other runner failure or malformed
         response.
     """
@@ -8251,6 +8252,7 @@ async def _proxy_get_session_resources_to_runner(
             timeout=10.0,
         )
         if resp.status_code != 200:
+            raise_if_pinned(resp)
             # Re-derive the typed session-lifecycle 410 (agent deleted or
             # rebound) instead of flattening it to a generic 502.
             _raise_if_runner_session_agent_missing(resp)

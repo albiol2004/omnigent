@@ -37,6 +37,7 @@ from omnigent.server.routes._auth_helpers import (
     require_agent_owner,
 )
 from omnigent.server.routes._errors import session_not_found
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 from omnigent.server.schemas import (
     LiveMCPServerStatus,
     MCPServerSummary,
@@ -645,19 +646,22 @@ async def _live_mcp_runner_request(
 ) -> httpx.Response | None:
     """Send a live-MCP request to the session's runner; ``None`` when no runner holds it.
 
-    :raises OmnigentError: The session's runner is offline.
+    :raises OmnigentError: The session's runner is offline, or refused for the pinned account
+        (409 ``session_account_pinned``).
     """
     if runner_router is None:
         return None
     routed = await asyncio.to_thread(runner_router.client_for_existing_conversation, session_id)
     if routed is None:
         return None
-    return await routed.client.request(
+    response = await routed.client.request(
         method,
         f"/v1/sessions/{quote(session_id, safe='')}/{path}",
         json=json,
         timeout=timeout,
     )
+    raise_if_pinned(response)
+    return response
 
 
 def _runner_error_payload(response: httpx.Response) -> dict[str, Any]:

@@ -8,14 +8,17 @@ roll back and ``GET``/list can only show confirmed values.
 
 Persistence rule (the same on every route and harness):
 
-* A field is persisted when the runner confirmed the event that carried it (2xx).
+* A field is persisted only when the runner confirmed the event that carried it with a 2xx.
+  Nothing else confirms: not a 5xx, not a Codex settings-update timeout (it may still apply,
+  but this server cannot say so; the error is returned and the previous value stays).
   When one event carries both (Codex combined ``model_change``, Antigravity), the
   fields stand or fall together, except a Codex model confirmed with a refused effort,
   which keeps the model and drops only the effort (503 with an effort-only message).
 * A pinned-account 409 on any event refuses the whole request: the session's account
-  identity moved, so nothing that request staged is trusted or stored.
+  identity moved, so nothing that request staged is trusted or stored, not even a model an
+  earlier event of the same request got a 2xx for (Codex model 200, then effort 409).
 * No runner bound: the pick is stored as the next launch's preference; no live runner
-  disagreed. A model pick also does so on a transient 404/410/503.
+  disagreed. A model pick also does so on a 404/410 (the session or pane is gone).
 * An effort event a live runner refused, answered 5xx, or lost mid-request stores no effort
   and returns an error, so the previous effort stays.
 * Any other refusal, a pinned-account 409 or an unsupported model: nothing the
@@ -24,6 +27,10 @@ Persistence rule (the same on every route and harness):
   resolves ``minimal`` to ``low``, ``default`` to the model's level), else the staged one.
 * A refused model pick (not a pinned refusal) also retires the model expectation, so a
   later harness report is judged afresh; the stored override is left as it was.
+* Every request carries a ticket taken before the runner is asked
+  (``conversation_store.next_pick_ticket``). The settle write orders overlapping requests by
+  it: a refusal ends only an older pick's expectation, and a confirmation older than a newer
+  pick (settled or still awaiting its report) changes nothing of the model.
 """
 
 from __future__ import annotations
@@ -65,8 +72,8 @@ def runner_reply_field(answer: Any, key: str) -> object:
     return payload.get(key) if isinstance(payload, dict) else None
 
 
-def codex_update_unconfirmed(answer: Any) -> bool:
-    """Whether Codex timed out before confirming a settings update it may still apply."""
+def codex_update_timed_out(answer: Any) -> bool:
+    """Whether Codex timed out on a settings update; it may still apply, but is not confirmed."""
     return runner_reply_field(answer, "error") == "codex_native_settings_update_timeout"
 
 
@@ -191,15 +198,11 @@ def _effort_unconfirmed(
         return True
     if outcome in (RunnerOutcome.CONFIRMED, RunnerOutcome.UNREACHABLE):
         return False
-    if outcome is RunnerOutcome.TRANSIENT and (
-        not ctx.native_terminal
-        # The runner itself reporting a detached pane: the next launch re-reads the stored effort.
-        or runner_reply_field(answer, "error") == _PANE_UNAVAILABLE_ERROR
-    ):
-        # An SDK harness re-reads the stored effort at its next turn.
+    if outcome is RunnerOutcome.TRANSIENT and not ctx.native_terminal:
+        # An SDK session or pane that is gone re-reads the stored effort at its next turn.
         return False
-    # Codex timing out may still apply it; the next turn re-applies the pick.
-    if codex_update_unconfirmed(answer):
+    if runner_reply_field(answer, "error") == _PANE_UNAVAILABLE_ERROR:
+        # The runner itself reporting a detached pane: the next launch re-reads the stored effort.
         return False
     # An older Codex runner names its own failure without the rollback acknowledgement and has
     # kept the effort for its next turn, so the server keeps it too.
@@ -244,14 +247,18 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
         persist_model=staged.model_requested, persist_effort=staged.effort_requested
     )
     negotiation = _wire_negotiation(ctx)
-    combined = bool(staged.model_requested and staged.model and ctx.codex_native)
+    effort_event_sent = staged.effort_requested and (
+        staged.effort_changed or (staged.model_requested and ctx.codex_native)
+    )
+    # One Codex ``model_change`` carries the effort too, only when an effort is sent at all.
+    combined = bool(
+        effort_event_sent and staged.model_requested and staged.model and ctx.codex_native
+    )
     model_answer: Any = None
     model_outcome = RunnerOutcome.UNREACHABLE
     model_forwarded = False
 
-    if staged.effort_requested and (
-        staged.effort_changed or (staged.model_requested and ctx.codex_native)
-    ):
+    if effort_event_sent:
         effort_event: dict[str, object] = {
             "type": "effort_change",
             "effort": staged.effort,
@@ -278,8 +285,10 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
             # Older runners apply only the model; reset the effort against it.
             answer, outcome, failure = await _forward(ctx, effort_event)
             if outcome is RunnerOutcome.PINNED:
+                # The pin refuses the request as a whole: the model this answer did not say it
+                # applied is not kept either.
                 assert failure is not None
-                return decision.refuse(failure, model=False, effort=True)
+                return decision.refuse(failure, model=True, effort=True)
             if outcome is RunnerOutcome.UNREACHABLE:
                 # The confirmed model stands; the effort reset never reached a runner.
                 failure = failure or OmnigentError(
@@ -348,14 +357,12 @@ async def _decide(ctx: SettingsContext, staged: StagedSettings) -> SettingsDecis
         decision.note_model_change = True
         return decision
 
-    # Neither a lost request nor a refusal confirms a model switch, but an unconfirmed
-    # Codex update may still apply; the next turn re-applies it.
-    unconfirmed = model_answer is not None and codex_update_unconfirmed(model_answer)
+    # Neither a lost request nor a refusal confirms a model switch; only a 2xx does. A Codex
+    # timeout is refused like the rest, without a notice: it may still apply on its own.
     unsupported = unsupported_model_detail(model_answer)
-    forward_failed = (
-        unsupported is None
-        and not unconfirmed
-        and await ctx.surface_failure(ctx.session_id, staged.model, model_answer)
+    timed_out = model_answer is not None and codex_update_timed_out(model_answer)
+    forward_failed = unsupported is None and (
+        timed_out or await ctx.surface_failure(ctx.session_id, staged.model, model_answer)
     )
     if (
         unsupported is not None

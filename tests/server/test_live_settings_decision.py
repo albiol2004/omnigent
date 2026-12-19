@@ -91,11 +91,12 @@ async def test_codex_refused_combined_event_persists_nothing() -> None:
     assert decision.error is not None
 
 
-async def test_codex_timeout_is_unconfirmed_so_the_pick_is_kept_for_the_next_turn() -> None:
-    """Catches an unconfirmed update (Codex may still apply it) being rolled back."""
+async def test_codex_timeout_is_not_a_confirmation() -> None:
+    """Catches a Codex settings timeout 504 persisting the pick (only a 2xx confirms)."""
     timeout = _answer(504, {"error": "codex_native_settings_update_timeout"})
     decision = await forward_staged_settings(_context([timeout], [], codex=True), _BOTH)
-    assert (decision.persist_model, decision.persist_effort, decision.error) == (True, True, None)
+    assert (decision.persist_model, decision.persist_effort) == (False, False)
+    assert decision.error is not None and decision.error.code == ErrorCode.RUNNER_UNAVAILABLE
 
 
 async def test_pinned_refusal_on_the_model_event_drops_an_effort_the_pane_acknowledged() -> None:
@@ -116,18 +117,21 @@ async def test_ordinary_model_refusal_keeps_the_effort_its_own_event_confirmed()
     assert decision.error is not None
 
 
-async def test_non_native_runner_500_refuses_the_model() -> None:
-    """Catches an SDK-harness 500 being treated as a benign dropped forward."""
+@pytest.mark.parametrize("status", [500, 503])
+async def test_non_native_runner_failure_refuses_the_model(status: int) -> None:
+    """Catches an SDK-harness 500 or 503 being treated as a benign dropped forward."""
     only_model = StagedSettings(
         model="m2", model_requested=True, effort=None, effort_requested=False, effort_changed=False
     )
     decision = await forward_staged_settings(
-        _context([_answer(500)], [], codex=False, native=False), only_model
+        _context([_answer(status)], [], codex=False, native=False), only_model
     )
     assert decision.persist_model is False and decision.error is not None
 
 
-@pytest.mark.parametrize("answer", [None, _answer(503)], ids=["no-runner", "transient"])
+@pytest.mark.parametrize(
+    "answer", [None, _answer(404), _answer(410)], ids=["no-runner", "404", "410"]
+)
 async def test_no_live_runner_stores_the_pick_as_the_next_launch_preference(
     answer: Any,
 ) -> None:
@@ -251,3 +255,21 @@ class _FakeLiveChange:
     def take_reported_effort(self) -> tuple[str | None] | None:
         self.collecting = False
         return self.reported
+
+
+async def test_sdk_effort_503_is_an_error_that_stores_no_effort() -> None:
+    """Catches an SDK session's runner 503 on an effort change answering 200 with it kept."""
+    decision = await forward_staged_settings(
+        _context([_answer(503)], [], codex=False, native=False), _EFFORT_ONLY
+    )
+    assert decision.persist_effort is False and decision.error is not None
+
+
+async def test_codex_model_confirmed_then_effort_pinned_refuses_the_whole_request() -> None:
+    """Catches the model an older Codex runner confirmed staying stored after the effort 409."""
+    answers = [_answer(200), _RunnerForwardResult(status_code=409, body=_PINNED)]
+    decision = await forward_staged_settings(_context(answers, [], codex=True), _BOTH)
+    assert (decision.persist_model, decision.persist_effort) == (False, False)
+    assert decision.error is not None
+    assert decision.error.code == ErrorCode.SESSION_ACCOUNT_PINNED
+    assert decision.retire_model_expectation is False

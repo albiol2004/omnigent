@@ -320,6 +320,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned, runner_failure
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -533,11 +534,14 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
-        raise OmnigentError(
-            f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT
+        raise runner_failure(
+            runner_result,
+            message=f"Claude account rotation unavailable{suffix}",
+            code=ErrorCode.CONFLICT,
         )
-    raise OmnigentError(
-        f"Claude account rotation failed: runner returned {runner_result.status_code}{suffix}",
+    raise runner_failure(
+        runner_result,
+        message=f"Claude account rotation failed: runner returned {runner_result.status_code}{suffix}",
         code=ErrorCode.INTERNAL_ERROR,
     )
 
@@ -2496,6 +2500,7 @@ def register_events_routes(
                 for_control=True,
             )
             interrupt_delivered = False
+            interrupt_resp = None
             if runner_client is not None:
                 try:
                     interrupt_resp = await runner_client.post(
@@ -2510,6 +2515,12 @@ def register_events_routes(
                         "Interrupt forward failed for %r",
                         session_id,
                     )
+            try:
+                raise_if_pinned(interrupt_resp)
+            except OmnigentError:
+                # The turn keeps running, so lift the fence as for any undelivered interrupt.
+                _interrupt_fenced_sessions.discard(session_id)
+                raise
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -3776,7 +3787,7 @@ def register_events_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
             try:
-                await runner_client.post(
+                tool_result_resp = await runner_client.post(
                     f"/v1/sessions/{session_id}/events",
                     json={
                         "type": "tool_result",
@@ -3795,6 +3806,7 @@ def register_events_routes(
                     "Failed to deliver the tool result to the session runner.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 ) from exc
+            raise_if_pinned(tool_result_resp)
             return {"queued": True, "item_id": body.data["call_id"]}
         if forwarding_source_id is not None:
             forwarding_client = await _get_runner_client(session_id, runner_router)

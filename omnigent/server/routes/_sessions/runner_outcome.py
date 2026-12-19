@@ -18,10 +18,7 @@ import json
 from typing import Any, Final
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.runner_session_init import (
-    TRANSIENT_REJECTION_STATUSES,
-    pinned_account_refusal,
-)
+from omnigent.server.runner_session_init import pinned_account_refusal
 
 #: Fire-and-forget control events: a runner refusal must never fail the caller's request.
 BEST_EFFORT_EVENT_TYPES: Final[frozenset[str]] = frozenset(
@@ -34,6 +31,9 @@ BEST_EFFORT_EVENT_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 
+
+#: The runner no longer has the session or pane; nothing it could refuse is left to refuse.
+_SESSION_GONE_STATUSES: Final[frozenset[int]] = frozenset({404, 410})
 
 #: Set by the session-change forwarder when a connected runner's transport failed mid-request
 #: (as opposed to no runner being bound), so a settings change can tell the two apart.
@@ -50,7 +50,7 @@ class RunnerOutcome(enum.Enum):
     UNREACHABLE = "unreachable"
     """No runner answered (none connected, or the transport failed)."""
     TRANSIENT = "transient"
-    """404/410/503: the pane or session is gone for now; a later launch re-reads the row."""
+    """404/410: the pane or session is gone; a later launch re-reads the row. A 503 is not."""
     PINNED = "pinned"
     """409 ``session_account_pinned``: the pinned Claude account moved."""
     REFUSED = "refused"
@@ -91,7 +91,7 @@ def classify_runner_answer(answer: Any) -> RunnerOutcome:
         return RunnerOutcome.CONFIRMED
     if pinned_refusal_detail(answer) is not None:
         return RunnerOutcome.PINNED
-    if status in TRANSIENT_REJECTION_STATUSES:
+    if status in _SESSION_GONE_STATUSES:
         return RunnerOutcome.TRANSIENT
     return RunnerOutcome.REFUSED
 

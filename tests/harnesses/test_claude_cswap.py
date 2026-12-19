@@ -1614,6 +1614,24 @@ async def test_rotation_request_resolves_the_account_by_email(
         assert handle.pending_email == "bob@org-b.com"
 
 
+def test_runner_409_session_account_pinned_stays_a_409_on_the_rotation_event() -> None:
+    """Catches the pinned-account refusal collapsing into a generic conflict/500."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes.sessions.routes_events import _rotate_claude_account_runner_ack
+
+    runner_result = SimpleNamespace(
+        status_code=409,
+        body=json.dumps({"error": "session_account_pinned", "detail": "slot moved"}),
+    )
+
+    with pytest.raises(OmnigentError) as raised:
+        _rotate_claude_account_runner_ack(runner_result)
+
+    assert raised.value.code == ErrorCode.SESSION_ACCOUNT_PINNED
+
+
 @pytest.mark.parametrize(
     ("slot2_email", "requested_email"),
     [

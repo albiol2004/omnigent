@@ -1005,14 +1005,20 @@ class TestConstructor(unittest.TestCase):
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
         from omnigent.inner.datamodel import OSEnvSpec
 
-        for declared_cwd, selected_cwd, prepared_cwd, expected_cwd in (
-            ("/tmp/work", None, "/tmp/work", "/tmp/work"),
-            ("./project", "/tmp/work", "/tmp/work/project", "/tmp/work/project"),
+        workspace_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace_dir.cleanup)
+        workspace = str(Path(workspace_dir.name).resolve())
+        (Path(workspace) / "project").mkdir()
+        # A relative os_env.cwd keeps grants at the selected workspace and only
+        # moves Claude's start directory (fork change 52b0a6f3b).
+        for declared_cwd, selected_cwd, prepared_cwd, expected_cwd, expected_start_dir in (
+            ("/tmp/work", None, "/tmp/work", "/tmp/work", None),
+            ("./project", workspace, workspace, workspace, f"{workspace}/project"),
         ):
             spec = OSEnvSpec(type="caller_process", cwd=declared_cwd)
             with (
                 self.subTest(selected_cwd=selected_cwd, prepared_cwd=prepared_cwd),
-                patch.dict(os.environ, {"OMNIGENT_RUNNER_WORKSPACE": "/tmp/work"}),
+                patch.dict(os.environ, {"OMNIGENT_RUNNER_WORKSPACE": selected_cwd or "/tmp/work"}),
                 patch(
                     "omnigent.inner.claude_sdk_executor._find_system_claude",
                     return_value="/usr/bin/claude",
@@ -1039,6 +1045,7 @@ class TestConstructor(unittest.TestCase):
                     executor._cwd, prepared_cwd or str(Path(expected_cwd).resolve(strict=False))
                 )
                 self.assertEqual(executor._cli_sandbox_cwd, prepared_cwd)
+                self.assertEqual(executor._start_dir, expected_start_dir)
 
     def test_prepare_claude_cli_path_adds_internal_roots_to_read_allowlist(self):
         from omnigent.inner.claude_sdk_executor import prepare_claude_cli_path
@@ -1047,7 +1054,9 @@ class TestConstructor(unittest.TestCase):
 
         captured: dict[str, SandboxPolicy] = {}
 
-        def _capture_launcher(_path: str, sandbox: SandboxPolicy, *, cwd: str) -> str:
+        def _capture_launcher(
+            _path: str, sandbox: SandboxPolicy, *, cwd: str, start_dir: str | None = None
+        ) -> str:
             captured["sandbox"] = sandbox
             return "/tmp/launcher"
 
@@ -5818,9 +5827,10 @@ async def test_sandboxed_managed_cli_sees_its_own_relay_and_the_managed_config_o
     launchers: dict[str, SandboxPolicy] = {}
 
     def record_launcher(
-        target: str, policy: SandboxPolicy, *, cwd=None, env_overrides=None
+        target: str, policy: SandboxPolicy, *, cwd=None, start_dir=None, env_overrides=None
     ) -> str:
         assert cwd == str(workspace.resolve())
+        assert start_dir is None
         path = tmp_path / f"launcher-{len(launchers)}.sh"
         path.write_text("")
         launchers[str(path)] = policy

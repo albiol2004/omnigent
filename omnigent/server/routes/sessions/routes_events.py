@@ -272,6 +272,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_session_superseded,
     _publish_status,
     _query_host_runner_status,
+    _raise_if_pinned_account_refusal,
     _remove_session_worktree_best_effort,
     _require_external_status_forward,
     _require_filesystem_attachment_harness,
@@ -309,6 +310,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
+    _native_terminal_unavailable_error,
     _NativeTerminalCheck,
     _opens_codex_side_chat,
     _persist_external_antigravity_subagent_start,
@@ -329,6 +331,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.runner_session_init import pinned_account_refusal
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
@@ -624,6 +627,10 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
+        if pinned_account_refusal(409, body) is not None:
+            raise OmnigentError(
+                f"Claude account rotation refused{suffix}", code=ErrorCode.SESSION_ACCOUNT_PINNED
+            )
         raise OmnigentError(
             f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT
         )
@@ -660,6 +667,10 @@ def _compact_runner_ack(runner_result: Any) -> dict[str, bool | str]:
     detail = body.get("detail")
     suffix = f": {detail}" if isinstance(detail, str) and detail else ""
     if runner_result.status_code == 409:
+        if pinned_account_refusal(409, body) is not None:
+            raise OmnigentError(
+                f"Compaction refused{suffix}", code=ErrorCode.SESSION_ACCOUNT_PINNED
+            )
         raise OmnigentError(f"Compaction not started{suffix}", code=ErrorCode.CONFLICT)
     raise OmnigentError(
         f"Compaction failed: runner returned {runner_result.status_code}{suffix}",
@@ -1174,10 +1185,7 @@ async def _recover_retry_session(
                 runner_router=runner_router,
             )
             if terminal_outcome.error is not None:
-                raise OmnigentError(
-                    terminal_outcome.error.message,
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
-                )
+                raise _native_terminal_unavailable_error(terminal_outcome.error)
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
@@ -3182,6 +3190,21 @@ def register_events_routes(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 slot_arg = raw_slot
+            email_arg: str | None = None
+            raw_email = raw_data.get("email")
+            if raw_email is not None:
+                # The account's email is its identity; slot numbers may be reassigned.
+                from omnigent.harnesses.claude_native.cswap import parse_account_selector
+
+                try:
+                    parsed_email = parse_account_selector(raw_email)
+                except ValueError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.INVALID_CLAUDE_ACCOUNT) from exc
+                if not isinstance(parsed_email, str) or "@" not in parsed_email:
+                    raise OmnigentError(
+                        "email must be an account email.", code=ErrorCode.INVALID_CLAUDE_ACCOUNT
+                    )
+                email_arg = parsed_email
             force_arg = bool(raw_data.get("force", False))
             forward_payload: dict[str, object] = {
                 "type": _ROTATE_CLAUDE_ACCOUNT_TYPE,
@@ -3189,6 +3212,8 @@ def register_events_routes(
             }
             if slot_arg is not None:
                 forward_payload["slot"] = slot_arg
+            if email_arg is not None:
+                forward_payload["email"] = email_arg
             runner_result = await _forward_session_change_to_runner(
                 session_id,
                 runner_router,
@@ -3317,6 +3342,7 @@ def register_events_routes(
                                 "Couldn't reach this session's runner to run /clear. Try again.",
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
+                    _raise_if_pinned_account_refusal(release)
                     if release is not None and release.status_code == 409:
                         raise OmnigentError(
                             "Stop the current turn before running /clear.",
@@ -3358,6 +3384,7 @@ def register_events_routes(
                     {"type": _CLEAR_TYPE},
                     timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
                 )
+            _raise_if_pinned_account_refusal(clear_result)
             if clear_result is not None and clear_result.status_code == 200:
                 return {"queued": False}
             if clear_result is not None and clear_result.status_code != 204:

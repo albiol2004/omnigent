@@ -188,6 +188,7 @@ def agent_spec_to_agent_def(spec: AgentSpec) -> AgentDef:
         model_egress=spec.model_egress,
         bundle_dir=bundle_dir,
         skills_filter=spec.skills_filter,
+        mcp_registry=spec.mcp_registry,
     )
 
 
@@ -1161,6 +1162,17 @@ def agent_def_to_agent_spec(
         agent_name=name,
     )
 
+    raw_mcp_registry = raw_yaml.get("mcp_registry") if raw_yaml else None
+    if raw_mcp_registry is None:
+        mcp_registry = agent_def.mcp_registry
+    elif not isinstance(raw_mcp_registry, bool):
+        raise OmnigentError(
+            "mcp_registry must be a boolean",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    else:
+        mcp_registry = raw_mcp_registry
+
     return AgentSpec(
         spec_version=_SYNTHETIC_SPEC_VERSION,
         name=name,
@@ -1183,6 +1195,7 @@ def agent_def_to_agent_spec(
         # AgentSpec expects.
         agent_session_sharing=SharePolicy(agent_def.agent_session_sharing),
         skills_filter=skills_filter,
+        mcp_registry=mcp_registry,
     )
 
 

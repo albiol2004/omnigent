@@ -437,6 +437,7 @@ def _to_agent_object(
     skills: list[SkillSummary] = []
     terminals: list[str] = []
     loads_user_settings = True
+    mcp_registry_allowed = True
     # Harness/kind for the UI; None until the spec loads (mirrors the
     # GET /v1/agents catalog so both endpoints report it consistently).
     harness: str | None = None
@@ -465,6 +466,7 @@ def _to_agent_object(
                 if s.user_invocable
             ]
             loads_user_settings = loaded.spec.loads_user_settings
+            mcp_registry_allowed = loaded.spec.mcp_registry
             from omnigent.mcp_selection import selected_mcp_spec
 
             mcp_servers = [
@@ -509,7 +511,7 @@ def _to_agent_object(
         updated_at=agent.updated_at,
         harness=harness,
         mcp_servers=mcp_servers,
-        mcp_registry_editable=mcp_registry_editable,
+        mcp_registry_editable=mcp_registry_editable and mcp_registry_allowed,
         mcp_servers_editable=(
             mcp_servers_editable
             and agent.session_id is not None

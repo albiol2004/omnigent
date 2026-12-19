@@ -27,7 +27,11 @@ def registry_services(spec: AgentSpec | None) -> set[str]:
     """Include nested agents: runners parse the whole bundle before selecting one."""
     if spec is None:
         return set()
-    services = {server.name for server in spec.mcp_servers if server.transport == "registry"}
+    services = (
+        {server.name for server in spec.mcp_servers if server.transport == "registry"}
+        if spec.mcp_registry
+        else set()
+    )
     for child in spec.sub_agents:
         services.update(registry_services(child))
     return services

@@ -181,6 +181,9 @@ class ErrorCode:
         §Elicitation completion invariant.
     :cvar RUNNER_UNAVAILABLE: No online runner can serve the
         requested dispatch (HTTP 503).
+    :cvar HOST_OVERLOADED: The selected host refused a new runner because its load
+        is too high (HTTP 503). Retry later or use
+        another host.
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it
         once the host reconnects (HTTP 503). Nothing was recorded.
@@ -261,6 +264,7 @@ class ErrorCode:
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
     HOST_OFFLINE = "host_offline"
+    HOST_OVERLOADED = "host_overloaded"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
@@ -270,6 +274,8 @@ class ErrorCode:
     LOGIN_UNSUPPORTED = "login_unsupported"
     WORKSPACE_MISSING = "workspace_missing"
     SESSION_AGENT_MISSING = "session_agent_missing"
+    INVALID_CLAUDE_ACCOUNT = "invalid_claude_account"
+    SESSION_ACCOUNT_PINNED = "session_account_pinned"
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
@@ -310,6 +316,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.RUNNER_UNAVAILABLE: 503,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
+    ErrorCode.HOST_OVERLOADED: 503,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -329,6 +336,10 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 410 Gone, like WORKSPACE_MISSING: a valid request whose bound agent was
     # deleted; a retry cannot recreate it.
     ErrorCode.SESSION_AGENT_MISSING: 410,
+    # 422: a well-formed request naming a Claude account that cannot be selected.
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: 422,
+    # 409: the session is pinned to an account the host no longer offers at that slot.
+    ErrorCode.SESSION_ACCOUNT_PINNED: 409,
     # 499, not 5xx: the peer cancelling an in-flight backing call is expected
     # and retryable, so it must not read as a server fault (see the cvar).
     ErrorCode.UPSTREAM_CANCELLED: 499,
@@ -375,6 +386,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
+    ErrorCode.HOST_OVERLOADED: ErrorCategory.HOST,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -384,6 +396,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # The session's agent was deleted or rebound; the caller must recreate the
     # agent or start a new session. Not a runner/server fault.
     ErrorCode.SESSION_AGENT_MISSING: ErrorCategory.USER,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorCategory.USER,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorCategory.USER,
     # A dependency tore down the in-flight call; the fix (if any) is upstream.
     ErrorCode.UPSTREAM_CANCELLED: ErrorCategory.UPSTREAM,
     # A dependency refused the call; whether the user lacks access there or
@@ -425,11 +439,14 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorImpact.BENIGN,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
     # artifact the client re-addresses, and an upstream cancellation or a rate
     # limit a retry outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
+    ErrorCode.HOST_OVERLOADED: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
@@ -478,12 +495,15 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.HOST_OVERLOADED: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.WORKSPACE_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.INVALID_CLAUDE_ACCOUNT: ErrorPhase.REQUEST,
+    ErrorCode.SESSION_ACCOUNT_PINNED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,

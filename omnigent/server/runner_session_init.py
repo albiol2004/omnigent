@@ -67,6 +67,44 @@ def runner_response_error_body(response: httpx.Response) -> str:
     return response.text[:_BODY_SNIPPET_MAX]
 
 
+def pinned_account_refusal(status_code: int, payload: object) -> str | None:
+    """
+    Detail of a runner's 409 ``session_account_pinned`` refusal, else ``None``.
+
+    Runners answer in two shapes: the structured ``{"error": {"code": ..., "message": ...}}``
+    of terminal start failures and the flat ``{"error": "...", "detail": ...}`` of control
+    routes. Every server route that relays a runner failure reads it through here, so the
+    409 survives instead of becoming a 503 or a generic conflict.
+
+    :param status_code: Runner response status.
+    :param payload: Decoded runner response body.
+    :returns: The runner's message, a default when it gave none, or ``None`` for any other reply.
+    """
+    if status_code != 409 or not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        if error.get("code") != ErrorCode.SESSION_ACCOUNT_PINNED:
+            return None
+        message = error.get("message")
+    elif error == ErrorCode.SESSION_ACCOUNT_PINNED:
+        message = payload.get("detail")
+    else:
+        return None
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return "This session's pinned Claude account is no longer available."
+
+
+def pinned_account_refusal_from_response(response: httpx.Response) -> str | None:
+    """:func:`pinned_account_refusal` for an ``httpx`` runner response."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    return pinned_account_refusal(response.status_code, payload)
+
+
 def is_session_agent_removed(response: httpx.Response) -> bool:
     """
     Whether *response* is the initializer skipping a session whose agent was removed.
@@ -429,7 +467,11 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if not runner_inference_verified(conversation, response):
+        if (
+            not runner_inference_verified(conversation, response)
+            # A pinned-account refusal is the real cause; keep it for the caller to relay.
+            and pinned_account_refusal_from_response(response) is None
+        ):
             response = httpx.Response(
                 409,
                 json={"error": "The runner did not accept this session's inference configuration"},

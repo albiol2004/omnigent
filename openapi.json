@@ -9086,6 +9086,11 @@
               }
             ]
           },
+          "fork_account_selection": {
+            "default": true,
+            "title": "Fork Account Selection",
+            "type": "boolean"
+          },
           "harness_install_enabled": {
             "title": "Harness Install Enabled",
             "type": "boolean"
@@ -11368,6 +11373,22 @@
             ],
             "description": "Built-in agent to bind the fork to, switching it away from the source's agent/harness (e.g. fork a Claude session into a Codex one, or a Claude-SDK session into Claude Code). When `None`, the fork keeps the source's agent. Must be a built-in agent (one listed by `GET /v1/agents`).",
             "title": "Agent Id"
+          },
+          "claude_account": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Claude (cswap) account the fork starts pinned to, as a slot number (`2`) or account email (`\"bob@example.com\"`). Send only when `GET /v1/info` reports `fork_account_selection`; selectable accounts are listed by `GET /v1/claude-accounts`. **Omitting** it starts the fork unpinned (the source's account pin is never inherited), so the runner picks an account at first launch. An unknown or unusable account is a 400. Only valid for a claude-native fork target.",
+            "title": "Claude Account"
           },
           "codex_bypass_sandbox": {
             "default": false,
@@ -20489,6 +20510,30 @@
           }
         },
         "summary": "Branding Logo"
+      }
+    },
+    "/v1/claude-accounts": {
+      "get": {
+        "description": "List the cswap Claude accounts a fork or rotation can choose from.\n\nReads the cswap inventory of the machine this server runs on. Without\ncswap the list is empty and `available` is `false`. Carries no\ncredential material.\n\n**Returns:** `{\"available\": bool, \"active_slot\": int | None, \"data\": [...]}` where each entry has `slot`, `email`, `organization`, `plan`, `usable`, `usage_status`, `five_hour_pct` and `seven_day_pct`.",
+        "operationId": "list_claude_accounts_v1_claude_accounts_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Claude Accounts V1 Claude Accounts Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Claude Accounts",
+        "tags": [
+          "harnesses"
+        ]
       }
     },
     "/v1/extensions": {

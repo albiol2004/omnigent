@@ -412,10 +412,15 @@ def create_session_mcp_servers_router(
         target_name: str | None = None,
     ) -> MCPServerSummary:
         agent = await _bound_agent(request, session_id, LEVEL_OWNER)
+        spec = await _selection_spec(session_id, agent)
+        if not spec.mcp_registry:
+            raise OmnigentError(
+                "This agent does not use the MCP registry",
+                code=ErrorCode.INVALID_INPUT,
+            )
         user_id = get_user_id(request, auth_provider)
         _require_registry_service(request, body.name, user_id)
         await _require_registry_runtime(request, session_id, body.name)
-        spec = await _selection_spec(session_id, agent)
         existing = {server.name: server for server in spec.mcp_servers}
         if mode == "create" and body.name in existing:
             raise OmnigentError(

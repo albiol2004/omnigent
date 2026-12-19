@@ -503,3 +503,72 @@ def test_hangup_signals_live_runners_but_not_the_zygote(
         (4005, RUNNER_FINISH_WORK_SIGNAL),
     ]
     assert 4007 not in [pid for pid, _ in sent]  # the reused PID was never signalled
+
+
+def _admission_host(load: float | None, cores: int = 8) -> HostProcess:
+    return HostProcess(
+        identity=HostIdentity(host_id="host_admission_test", name="admission-test"),
+        server_url="http://localhost:8000",
+        interactive_shells=["bash"],
+        load_reader=lambda: load,
+        cpu_reader=lambda: cores,
+    )
+
+
+class _BlockingProc:
+    """A runner process whose every handle call fails the test (it would block)."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"admission touched the runner handle: {name}")
+
+
+def _launch_frame(tmp_path: Path) -> HostLaunchRunnerFrame:
+    return HostLaunchRunnerFrame(
+        request_id="req_admission",
+        binding_token="tok-admission",
+        workspace=str(tmp_path),
+        session_id="sess_new",
+    )
+
+
+@pytest.mark.asyncio
+async def test_launch_is_refused_with_host_overloaded_when_load_is_too_high(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: a loaded host kept accepting runners until it fell over.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
+    host = _admission_host(load=17.0)  # 8 cores: the default limit is 16
+
+    result = await host._handle_launch(_launch_frame(tmp_path))
+
+    assert result.status == "failed"
+    assert result.error_code == "host_overloaded"
+
+
+def test_admission_admits_at_or_below_the_limit_when_unreadable_or_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
+    assert _admission_host(load=16.0)._launch_admission_refusal() is None
+    assert _admission_host(load=None)._launch_admission_refusal() is None
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "0")
+    assert _admission_host(load=10_000.0)._launch_admission_refusal() is None
+
+
+def test_admission_never_touches_runner_handles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug: admission polled runner handles, so a stuck zygote poll could turn a
+    # refusal into an HTTP 504.
+    monkeypatch.setenv("OMNIGENT_HOST_ADMISSION", "1")
+    monkeypatch.delenv("OMNIGENT_HOST_MAX_LOAD_FACTOR", raising=False)
+    host = _admission_host(load=17.0)
+    host._runners["runner_stuck"] = _RunnerHandle(
+        proc=_BlockingProc(),  # type: ignore[arg-type]
+        log_path=tmp_path / "r.log",
+        session_id="sess_other",
+    )
+
+    assert host._launch_admission_refusal() is not None

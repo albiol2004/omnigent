@@ -22,6 +22,7 @@ import pytest
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.debug_logging import record_to_row
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.claude_native.cswap import CswapPinnedAccountError
 from omnigent.harnesses.codex_native.app_server import CodexModelProviderMissingError
 from omnigent.harnesses.codex_native.launch_args import CodexTransportArgsError
 from omnigent.inference_config import ModelNotAllowedError, inference_config_scope
@@ -504,6 +505,18 @@ def test_ensure_response_for_a_removed_session_resource_is_410(code: ErrorCode) 
     )
     assert removed.status_code == 410
     assert json.loads(removed.body)["error"]["code"] == code
+
+
+def test_resume_onto_a_reassigned_pinned_slot_is_a_409_not_a_startup_failure() -> None:
+    """Catches a pinned slot now holding another account surfacing as a 500 start failure."""
+    exc = CswapPinnedAccountError("pinned cswap slot #1 now holds bob@org-b.com")
+
+    payload = _native_terminal_start_error_payload(exc, "Claude", session_id="conv_1")
+    response = _native_terminal_start_error_response(exc, "Claude", session_id="conv_1")
+
+    assert payload["code"] == "session_account_pinned"
+    assert response.status_code == 409
+    assert json.loads(response.body)["error"]["code"] == "session_account_pinned"
 
 
 def test_ensure_response_for_other_failure_is_500() -> None:

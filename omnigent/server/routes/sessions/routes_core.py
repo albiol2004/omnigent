@@ -216,6 +216,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
+    _model_override_change_labels,
     _multipart_missing_detail,
     _native_coding_agent_for_agent,
     _native_coding_agent_for_session,
@@ -233,6 +234,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_sandbox_status,
     _publish_session_superseded,
     _publish_terminal_pending,
+    _raise_if_pinned_account_refusal,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -272,8 +274,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_session_initialized,
     _get_session_snapshot,
     _host_row_offline,
+    _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _native_terminal_unavailable_error,
     _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
@@ -340,6 +344,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -732,7 +737,7 @@ async def _wake_runner_for_model_change(
             runner_router=runner_router,
         )
         if outcome.error is not None:
-            raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
+            raise _native_terminal_unavailable_error(outcome.error)
     await _ensure_runner_relay_ready(
         conv.id, conv.runner_id, runner_client, conversation_store, conversation=conv
     )
@@ -877,6 +882,56 @@ async def _restore_refused_settings(
         attempted=attempted,
         restore_effort=restore["reasoning_effort"],
         restore_model=restore["model_override"],
+    )
+
+
+async def _restore_settings_if_pinned_account_refusal(
+    runner_result: _RunnerForwardResult | None,
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    previous: Conversation | None,
+    attempted: Conversation,
+    restore_model: bool,
+    live_change: _LiveSettingsChange | None,
+    began: int,
+    saved: int,
+    restore_effort: bool = True,
+) -> None:
+    """Persist nothing when a runner refused a live change over the pinned account.
+
+    Restores what the change replaced, then raises the 409 ``session_account_pinned``;
+    a no-op for every other answer.
+    """
+    if runner_result is None or runner_result.pinned_account_refusal() is None:
+        return
+    if previous is not None:
+        await _restore_refused_settings(
+            conversation_store,
+            session_id,
+            previous=previous,
+            attempted=attempted,
+            restore_model=restore_model,
+            restore_effort=restore_effort,
+            live_change=live_change,
+            began=began,
+            saved=saved,
+        )
+    _raise_if_pinned_account_refusal(runner_result)
+
+
+def _runner_refused_definitively(result: _RunnerForwardResult | None) -> bool:
+    """Whether a runner answered with a failure that is not a transient "pane/session gone".
+
+    A transient answer (404/410/503) leaves the stored pick for the next launch to read; any
+    other 4xx/5xx is a refusal, so a live change it answers must be rolled back.
+    """
+    from omnigent.server.runner_session_init import TRANSIENT_REJECTION_STATUSES
+
+    return (
+        result is not None
+        and result.status_code >= 400
+        and result.status_code not in TRANSIENT_REJECTION_STATUSES
     )
 
 
@@ -2916,6 +2971,11 @@ def register_core_routes(
             from omnigent.mcp_selection import registry_selection_labels, selected_mcp_spec
             from omnigent.server.routes.session_mcp_servers import _require_registry_service
 
+            if not spec.mcp_registry:
+                raise OmnigentError(
+                    "This agent does not use the MCP registry",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             for service_id in parsed_metadata.mcp_registry_services:
                 _require_registry_service(request, service_id, user_id)
             labels = {
@@ -5307,6 +5367,7 @@ def register_core_routes(
                     f"invalid model_override: {exc}",
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        model_override_change_labels: dict[str, str] = {}
         if model_override is not None:
             conv_for_model = pre_write_conv
             if conv_for_model is None:
@@ -5327,6 +5388,13 @@ def register_core_routes(
                     conv_for_model,
                     None if clear_model else model_override,
                     agent_store,
+                )
+            if body.silent:
+                # Silent writes mirror what the harness already runs: they retire any pending pick.
+                model_override_change_labels = {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: ""}
+            else:
+                model_override_change_labels = _model_override_change_labels(
+                    conv_for_model, None if clear_model else model_override
                 )
 
         # Cost-control switch: ``"off"`` is a real stored value here,
@@ -5866,9 +5934,15 @@ def register_core_routes(
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
             label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
+                {
+                    **(
+                        {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
+                        if defer_side_settings and (clear_effort or effort is not None)
+                        else {}
+                    ),
+                    **model_override_change_labels,
+                }
+                or None
             ),
         )
         if update_result is None:
@@ -5941,6 +6015,38 @@ def register_core_routes(
             )
             if combined_model_forward:
                 _model_forward = effort_forward
+            await _restore_settings_if_pinned_account_refusal(
+                effort_forward,
+                conversation_store,
+                session_id,
+                previous=conv,
+                attempted=updated,
+                restore_model=live_model_change,
+                live_change=live_change,
+                began=began,
+                saved=saved,
+            )
+            if (
+                not codex_native
+                and _runner_refused_definitively(effort_forward)
+                and conv is not None
+                and _is_native_terminal_session(updated)
+            ):
+                # A native pane that refused the effort never took it.
+                await _restore_refused_settings(
+                    conversation_store,
+                    session_id,
+                    previous=conv,
+                    attempted=updated,
+                    restore_model=live_model_change,
+                    live_change=live_change,
+                    began=began,
+                    saved=saved,
+                )
+                raise OmnigentError(
+                    "The terminal did not apply the reasoning effort change. Please try again.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             if model_applied and effort_forward is not None:
                 if _runner_reply_field(effort_forward.body, "codex_settings_applied") is not True:
                     # Older runners apply only the model; reset against that
@@ -5951,6 +6057,17 @@ def register_core_routes(
                         effort_event,
                         timeout_s=settings_forward_timeout,
                     )
+                    await _restore_settings_if_pinned_account_refusal(
+                        effort_forward,
+                        conversation_store,
+                        session_id,
+                        previous=conv,
+                        attempted=updated,
+                        restore_model=False,
+                        live_change=live_change,
+                        began=began,
+                        saved=saved,
+                    )
             if codex_native and (
                 (effort_forward is None and model_applied)
                 or (
@@ -5959,6 +6076,8 @@ def register_core_routes(
                     and not _codex_update_unconfirmed(effort_forward)
                     and (
                         (combined_model_forward and not model_applied)
+                        # The confirmed model stays; only the refused effort is restored.
+                        or model_applied
                         or _runner_reply_field(effort_forward.body, "rollback_on_refusal") is True
                     )
                 )
@@ -6005,6 +6124,18 @@ def register_core_routes(
                     model_event,
                     timeout_s=settings_forward_timeout,
                 )
+            await _restore_settings_if_pinned_account_refusal(
+                _model_forward,
+                conversation_store,
+                session_id,
+                previous=conv,
+                attempted=updated,
+                restore_model=True,
+                restore_effort=False,
+                live_change=live_change,
+                began=began,
+                saved=saved,
+            )
             # Append a durable [System: model changed to X] note for sessions
             # whose history Omnigent writes. Gate on the wrapper label (NOT
             # omnigent.ui, which chat-first SDK terminal-view sessions like
@@ -6032,7 +6163,11 @@ def register_core_routes(
                 if conv is not None and (
                     unsupported is not None
                     or (wake_for_model_change and (_model_forward is None or forward_failed))
+                    # A runner that answered with a refusal never switched the model,
+                    # whatever the harness or placement.
+                    or (forward_failed and codex_native)
                     or (forward_failed and configured_snapshot(conv.inference_snapshot))
+                    or (forward_failed and _runner_refused_definitively(_model_forward))
                 ):
                     if combined_model_forward:
                         # The lost request also carried the effort, so restore both.
@@ -6176,8 +6311,20 @@ def register_core_routes(
         # the bulk upsert so other labels are unaffected. Labels are upsert-only,
         # so without this an empty string would linger as a stored value.
         # The pinned key was rewritten to the caller's per-user key above, so
-        # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
+        # clear that one (not the canonical bare key) on an empty value. An empty
+        # Claude account email/org clears it, so an account re-pin can drop an org.
+        from omnigent.harnesses.claude_native.cswap import (
+            CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
+            CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+        )
+
+        for _clear_key in (
+            PROJECT_LABEL_KEY,
+            pinned_label_key(user_id),
+            muted_label_key(user_id),
+            CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
+            CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+        ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
@@ -6720,6 +6867,15 @@ def register_core_routes(
             dropped_label_keys_set |= (
                 BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS & source.labels.keys()
             )
+            # An independent fork starts unpinned: the source's Claude account
+            # pin (slot/email/org and rotation status) never carries over, so
+            # the fork can pick its own account. A continuation (clear) is the
+            # same conversation and keeps its account.
+            from omnigent.harnesses.claude_native.cswap import CLAUDE_ACCOUNT_LABEL_PREFIX
+
+            dropped_label_keys_set.update(
+                key for key in source.labels if key.startswith(CLAUDE_ACCOUNT_LABEL_PREFIX)
+            )
         dropped_label_keys: frozenset[str] = frozenset(dropped_label_keys_set)
 
         # DANGEROUS codex full-bypass. The source's bypass label is always
@@ -6746,6 +6902,47 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             extra_labels[_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+        # An explicit account pick pins the fork to that cswap account. Stamped
+        # via extra_labels (applied after the drop above) so it replaces the
+        # unpinned default, and validated against the cswap inventory here so a
+        # typo or logged-out slot fails the fork instead of its first launch.
+        if body.claude_account is not None:
+            from omnigent.harnesses.claude_native.cswap import parse_account_selector
+
+            try:
+                account_selector = parse_account_selector(body.claude_account)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_CLAUDE_ACCOUNT) from exc
+            target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
+            if target_native is None or target_native.harness != "claude-native":
+                raise OmnigentError(
+                    "claude_account is only valid for a claude-native fork target",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            from omnigent.harnesses.claude_native.cswap import (
+                build_account_labels,
+                find_account_slot,
+                load_cswap_inventory_async,
+            )
+
+            inventory = await load_cswap_inventory_async()
+            if inventory is None:
+                raise OmnigentError(
+                    "claude_account cannot be validated: cswap inventory is unavailable",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            chosen_account = find_account_slot(inventory, account_selector)
+            if chosen_account is None and isinstance(account_selector, str):
+                raise OmnigentError(
+                    f"claude_account {account_selector!r} is not an account in the cswap inventory",
+                    code=ErrorCode.INVALID_CLAUDE_ACCOUNT,
+                )
+            if chosen_account is None or not chosen_account.is_usable():
+                raise OmnigentError(
+                    f"claude_account {body.claude_account!r} is not a usable cswap account",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            extra_labels.update(build_account_labels(chosen_account))
         # The dialog's Claude mode pick becomes the fork's recorded mode, so a
         # later bind to another host, which keeps only that mode, keeps the pick.
         if (

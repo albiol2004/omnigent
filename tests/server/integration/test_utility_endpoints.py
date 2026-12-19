@@ -159,6 +159,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True
+    # Fork dialog gate: ``claude_account`` on a fork + GET /v1/claude-accounts.
+    assert data["fork_account_selection"] is True
     # Tells an integration that a session can be created already muted.
     assert data["session_create_mute"] is True
     assert data["project_mute"] is True

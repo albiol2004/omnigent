@@ -371,6 +371,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_terminal_ensure_transport_error,
     _native_terminal_failure_from_runner_response,
     _native_terminal_name_for_harness,
+    _native_terminal_unavailable_error,
     _NativeTerminalEnsureOutcome,
     _optional_error_text,
     _owner_from_grants,
@@ -443,7 +444,10 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
-from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runner_session_init import (
+    RunnerSessionInitializer,
+    pinned_account_refusal_from_response,
+)
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -2554,13 +2558,16 @@ async def _persist_relay_reported_model(
     if model is None:
         return None
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    if conv is None or conv.reported_model == model:
+    if conv is None:
         return conv
-    await asyncio.to_thread(
-        conversation_store.update_conversation,
-        session_id,
-        reported_model=model,
+    # Same atomic gate as a native report: a pending user pick ignores any other model.
+    # SDK usage only describes what ran, never a model switch, so ``sync_override=False``
+    # leaves ``model_override`` on the acknowledged pick even when a later turn reports another.
+    outcome = await asyncio.to_thread(
+        conversation_store.apply_reported_model, session_id, model, sync_override=False
     )
+    if not outcome.applied or not outcome.report_changed:
+        return conv
     session_stream.publish(
         session_id,
         SessionModelEvent(
@@ -8205,6 +8212,10 @@ async def _ensure_runner_session_initialized(
             runner_inference_verified,
         )
 
+        pinned_refusal = pinned_account_refusal_from_response(resp)
+        if pinned_refusal is not None:
+            # The pinned Claude account moved: a definitive 409 the client can re-pin from.
+            raise OmnigentError(pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
@@ -10096,6 +10107,11 @@ async def _forward_event_to_runner(
                 _reject_error,
                 failure_origin="runner_rejected_event",
             )
+            _pinned_refusal: str | None = None
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                _pinned_refusal = pinned_account_refusal_from_response(_forward_resp)
+            if _pinned_refusal is not None:
+                raise OmnigentError(_pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
             raise OmnigentError(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -10620,7 +10636,7 @@ async def _dispatch_session_event_to_runner_impl(
         )
         if ensure_outcome.error is not None:
             if startup_input is not None:
-                raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
+                raise _native_terminal_unavailable_error(ensure_outcome.error)
             item_id = await _persist_native_terminal_failure(
                 session_id,
                 conv,
@@ -14458,7 +14474,12 @@ async def _inherited_mcp_labels(
     state = request.app.state
     deployment = getattr(state, "sandbox_config", None)
     services = session_mcp_services(deployment, created_by.labels)
-    if not services or session_mcp_services(deployment, body.labels or {}) or spec is None:
+    if (
+        not services
+        or session_mcp_services(deployment, body.labels or {})
+        or spec is None
+        or not spec.mcp_registry
+    ):
         return {}
     new_sandbox = body.host_type == "managed"
     host_id = body.host_id
@@ -15372,6 +15393,10 @@ async def _create_session_from_existing_agent(
         if selection_spec is None:
             raise OmnigentError(
                 "Cannot load the agent's MCP configuration", code=ErrorCode.INVALID_INPUT
+            )
+        if not selection_spec.mcp_registry:
+            raise OmnigentError(
+                "This agent does not use the MCP registry", code=ErrorCode.INVALID_INPUT
             )
         for service_id in body.mcp_registry_services:
             _require_registry_service(request, service_id, user_id)

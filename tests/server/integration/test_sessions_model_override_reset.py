@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from omnigent.server.routes._sessions.helpers import _persist_external_model_change
 from omnigent.server.routes.sessions import routes_core
+from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
@@ -170,3 +173,307 @@ async def test_conditional_reset_requires_an_existing_agent_bound_session(
         conversation = store.get_conversation(session_id)
         assert conversation is not None
         assert conversation.model_override == _REJECTED_PICK
+
+
+async def _pick_model(client: httpx.AsyncClient, session_id: str, model: str) -> None:
+    response = await client.patch(f"/v1/sessions/{session_id}", json={"model_override": model})
+    assert response.status_code == 200, response.text
+
+
+async def _report_model(client: httpx.AsyncClient, session_id: str, model: str) -> None:
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_model_change", "data": {"model": model}},
+    )
+    assert response.status_code == 202, response.text
+
+
+async def test_reset_of_rejected_pick_clears_its_expectation(client: httpx.AsyncClient) -> None:
+    """Catches a retired pick leaving an expectation that ignores the fallback's report."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, _NEW_PICK)
+    reset = await client.post(
+        f"/v1/sessions/{session_id}/model-override/reset",
+        json={"expected_model_override": _NEW_PICK},
+    )
+    assert reset.json() == {"reset": True}
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_delayed_matching_report_cannot_clear_a_newer_expectation(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a report deciding from a stale snapshot and deleting a newer pick's expectation."""
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    stale_snapshot = store.get_conversation(session_id)
+    assert stale_snapshot is not None
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    await _persist_external_model_change(
+        session_id,
+        stale_snapshot,
+        SessionEventInput(type="external_model_change", data={"model": "claude-opus-4-8"}),
+        store,
+    )
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize("silent_value", ["default", "claude-haiku-4-5"])
+async def test_silent_model_write_clears_the_pending_expectation(
+    client: httpx.AsyncClient, silent_value: str
+) -> None:
+    """Catches a silent write leaving an old pick's expectation to block the harness's report."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    silent = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": silent_value, "silent": True}
+    )
+    assert silent.status_code == 200, silent.text
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_repeating_a_user_pick_keeps_its_expectation(client: httpx.AsyncClient) -> None:
+    """Catches a same-value user PATCH dropping the guard so a replayed old report reverts it."""
+    session_id = await _create_pinned_session(client)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+    await _pick_model(client, session_id, "claude-opus-4-8")
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-opus-4-8"
+
+
+async def test_confirmed_codex_model_with_refused_effort_is_a_503_keeping_only_the_model(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a refused effort fallback (500, empty body) being reported as a full 200."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": "codex-native-ui"},
+            "model_override": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    async def forward(_session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
+        # An older runner applies the model alone, then fails the separate effort step.
+        status = 200 if event["type"] == "model_change" else 500
+        return routes_core._RunnerForwardResult(status_code=status, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "gpt-6-sol", "reasoning_effort": "max"},
+    )
+
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == "runner_unavailable"
+    assert "reasoning effort" in error["message"]
+    assert "model and reasoning effort" not in error["message"]
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["model_override"] == "gpt-6-sol"
+    assert snapshot["reasoning_effort"] == "xhigh"
+
+
+async def test_stale_relay_usage_model_is_not_persisted_while_another_pick_is_expected(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a late SDK usage report of the old model overwriting `reported_model` mid-pick."""
+    from omnigent.server.routes._sessions.orchestration import _persist_relay_reported_model
+
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    stale = await _persist_relay_reported_model(
+        {"usage": {"model": "claude-sonnet-4-6"}}, session_id, store
+    )
+
+    assert stale is not None
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None
+    assert persisted.reported_model is None
+    assert persisted.model_override == "claude-haiku-4-5"
+
+    await _persist_relay_reported_model(
+        {"usage": {"model": "claude-haiku-4-5"}}, session_id, store
+    )
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.reported_model == "claude-haiku-4-5"
+    # The matching report retired the expectation without touching the user's override.
+    await _persist_relay_reported_model(
+        {"usage": {"model": "claude-sonnet-4-6"}}, session_id, store
+    )
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.reported_model == "claude-sonnet-4-6"
+
+
+@pytest.mark.parametrize("runner_body", ["{}", '{"error": "codex_native_model_refused"}'])
+async def test_refused_hostless_codex_model_change_is_a_503_that_restores_the_pick(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, runner_body: str
+) -> None:
+    """Catches a runner 500 on a hostless Codex PATCH answering 200 with the pick kept."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": "codex-native-ui"},
+            "model_override": "gpt-5.4",
+        },
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(status_code=500, body=runner_body)
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "gpt-6-sol"}
+    )
+
+    assert response.status_code == 503, response.text
+    store = SqlAlchemyConversationStore(db_uri)
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "gpt-5.4"
+    # The refused pick left no expectation behind to block the terminal's own report.
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"
+
+
+async def test_explicit_pick_equal_to_last_reported_model_sets_the_expectation(
+    client: httpx.AsyncClient,
+) -> None:
+    """Catches a same-value PATCH recording no expectation so a replayed old report wins."""
+    session_id = await _create_pinned_session(client)
+    await _report_model(client, session_id, "claude-haiku-4-5")
+    await _pick_model(client, session_id, "claude-haiku-4-5")
+
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    snapshot = await client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.json()["model_override"] == "claude-haiku-4-5"
+
+
+_PINNED_REFUSALS = {
+    "flat": {"error": "session_account_pinned", "detail": "slot 2 now holds another account"},
+    "nested": {
+        "error": {"code": "session_account_pinned", "message": "slot 2 now holds another account"}
+    },
+}
+
+
+async def _create_native_session(client: httpx.AsyncClient, wrapper: str) -> str:
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "labels": {"omnigent.wrapper": wrapper},
+            "model_override": "claude-sonnet-4-6" if wrapper.startswith("claude") else "gpt-5.4",
+            "reasoning_effort": "low",
+        },
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+@pytest.mark.parametrize("shape", sorted(_PINNED_REFUSALS))
+@pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
+@pytest.mark.parametrize("field", ["model_override", "reasoning_effort"])
+async def test_patch_refused_by_a_pinned_account_is_a_409_that_persists_nothing(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    wrapper: str,
+    field: str,
+) -> None:
+    """Catches the runner's pinned-account 409 becoming a 200 (Claude) or 503 (Codex)."""
+    session_id = await _create_native_session(client, wrapper)
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(
+            status_code=409, body=json.dumps(_PINNED_REFUSALS[shape])
+        )
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    new_value = "claude-opus-4-8" if field == "model_override" else "high"
+    if field == "model_override" and wrapper.startswith("codex"):
+        new_value = "gpt-6-sol"
+    response = await client.patch(f"/v1/sessions/{session_id}", json={field: new_value})
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "session_account_pinned"
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert after.model_override == before.model_override
+    assert after.reasoning_effort == before.reasoning_effort
+    # The refused pick left no expectation behind to block the terminal's own report.
+    await _report_model(client, session_id, "claude-haiku-4-5")
+    after = store.get_conversation(session_id)
+    assert after is not None and after.model_override == "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize("field", ["model_override", "reasoning_effort"])
+async def test_hostless_claude_patch_refused_with_a_runner_500_restores_the_previous_value(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Catches a runner 500 on a hostless Claude PATCH answering 200 with the new value kept."""
+    session_id = await _create_native_session(client, "claude-code-native-ui")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async def refuse(_session_id: str, _router: Any, _event: dict[str, Any], **_: Any) -> Any:
+        return routes_core._RunnerForwardResult(status_code=500, body="{}")
+
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", refuse)
+    new_value = "claude-opus-4-8" if field == "model_override" else "high"
+    response = await client.patch(f"/v1/sessions/{session_id}", json={field: new_value})
+
+    assert response.status_code >= 400, response.text
+    after = store.get_conversation(session_id)
+    assert after is not None
+    assert after.model_override == before.model_override
+    assert after.reasoning_effort == before.reasoning_effort
+
+
+async def test_non_user_write_of_an_equal_model_retires_the_expectation(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Catches a fallback re-writing the same model leaving a stale expectation behind."""
+    session_id = await _create_pinned_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    await _pick_model(client, session_id, "claude-opus-4-8")
+
+    store.update_conversation(session_id, model_override="claude-opus-4-8")
+    await _report_model(client, session_id, "claude-sonnet-4-6")
+
+    persisted = store.get_conversation(session_id)
+    assert persisted is not None and persisted.model_override == "claude-sonnet-4-6"

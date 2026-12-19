@@ -13,7 +13,7 @@ from omnigent.session_hooks import session_hook_limits
 
 
 def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> APIRouter:
-    """Build the router for ``GET /v1/harnesses`` and ``GET /v1/session-hooks/limits``."""
+    """Build the router for harness catalog, session-hook limits and Claude account routes."""
     router = APIRouter()
 
     @router.get("/harnesses")
@@ -39,5 +39,33 @@ def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> API
         """
         require_user(request, auth_provider)
         return session_hook_limits()
+
+    @router.get("/claude-accounts")
+    async def list_claude_accounts(request: Request) -> dict[str, Any]:
+        """List the cswap Claude accounts a fork or rotation can choose from.
+
+        Reads the cswap inventory of the machine this server runs on. Without
+        cswap the list is empty and ``available`` is ``false``. Carries no
+        credential material.
+
+        :param request: FastAPI request (for auth).
+        :returns: ``{"available": bool, "active_slot": int | None, "data": [...]}``
+            where each entry has ``slot``, ``email``, ``organization``, ``plan``,
+            ``usable``, ``usage_status``, ``five_hour_pct`` and ``seven_day_pct``.
+        """
+        require_user(request, auth_provider)
+        from omnigent.harnesses.claude_native.cswap import (
+            account_to_wire,
+            load_cswap_inventory_async,
+        )
+
+        inventory = await load_cswap_inventory_async()
+        if inventory is None:
+            return {"available": False, "active_slot": None, "data": []}
+        return {
+            "available": True,
+            "active_slot": inventory.active_account_number,
+            "data": [account_to_wire(slot) for slot in inventory.accounts],
+        }
 
     return router

@@ -308,6 +308,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import pinned_account_refusal
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -376,6 +377,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
@@ -3182,6 +3184,24 @@ def _coerce_cumulative_field(
     return value
 
 
+def _model_override_change_labels(conv: Conversation, new_override: str | None) -> dict[str, str]:
+    """
+    Labels recording the model a user's ``model_override`` change expects the harness to report.
+
+    While the label is set, :func:`_persist_external_model_change` ignores reports
+    of any other model, so a replayed report of an earlier model cannot revert
+    the pick. Every user pick records it, including one equal to the stored or
+    last reported model; clearing the override clears it.
+
+    :param conv: Conversation before the change; kept so every caller passes the same
+        context to the one place that decides what a user pick expects.
+    :param new_override: Requested override, ``None`` when clearing it.
+    :returns: Label updates (empty value = no expectation).
+    """
+    del conv
+    return {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: new_override or ""}
+
+
 async def _persist_external_model_change(
     session_id: str,
     conv: Conversation,
@@ -3196,16 +3216,22 @@ async def _persist_external_model_change(
     writes ``reported_model`` VERBATIM (the harness's own spelling,
     never collapsed to a picker alias) so the value survives reload,
     and publishes a ``session.model`` SSE event so every surface
-    re-renders from it. The user's request (``model_override``) is
-    deliberately untouched: requests and reports are separate roles,
-    and only reports are ever displayed. Unlike the PATCH path
+    re-renders from it. ``model_override`` is synced to the reported model
+    too, so a relaunch (resume, rotation, bind to another host) starts the
+    harness on the model actually in use instead of the stale request;
+    display still reads only ``reported_model``. Unlike the PATCH path
     (:func:`update_session`), this does NOT forward a ``model_change``
     back to the runner — the terminal is already on the model, so
     re-injecting ``/model`` would loop.
 
+    While the user's last model pick is unconfirmed (the
+    ``MODEL_OVERRIDE_EXPECTED_LABEL_KEY`` label), reports of any other model
+    are ignored entirely; the first report of the expected model clears it.
+
     No-ops (no write, no event) when the reported model already equals
-    the persisted ``reported_model`` — the steady state between real
-    changes, since forwarders re-observe on every poll.
+    both the persisted ``reported_model`` and ``model_override`` — the
+    steady state between real changes, since forwarders re-observe on
+    every poll.
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -3244,13 +3270,12 @@ async def _persist_external_model_change(
                 ),
                 model,
             )
-    if model is None or conv.reported_model == model:
+    if model is None:
         return
-    await asyncio.to_thread(
-        conversation_store.update_conversation,
-        session_id,
-        reported_model=model,
-    )
+    # Decided under the row lock: a snapshot read earlier could hold a stale expectation.
+    outcome = await asyncio.to_thread(conversation_store.apply_reported_model, session_id, model)
+    if not outcome.applied or not outcome.report_changed:
+        return
     event = SessionModelEvent(
         type="session.model",
         conversation_id=session_id,
@@ -5629,6 +5654,32 @@ class _RunnerForwardResult:
     status_code: int
     body: str
 
+    def pinned_account_refusal(self) -> str | None:
+        """Detail of a ``session_account_pinned`` refusal this answer carries, else ``None``."""
+        from omnigent.server.runner_session_init import pinned_account_refusal
+
+        try:
+            payload = json.loads(self.body)
+        except (TypeError, ValueError):
+            return None
+        return pinned_account_refusal(self.status_code, payload)
+
+
+def _raise_if_pinned_account_refusal(runner_result: _RunnerForwardResult | None) -> None:
+    """
+    Turn a runner's ``session_account_pinned`` refusal (flat or nested) into the 409.
+
+    Every route that relays a runner answer to its caller calls this before it
+    maps the status, so the pin refusal never becomes a 200, 500 or 503.
+
+    :param runner_result: HTTP result returned by the runner, or ``None`` when no
+        runner could be reached.
+    :raises OmnigentError: ``SESSION_ACCOUNT_PINNED`` when the runner refused for that reason.
+    """
+    refusal = runner_result.pinned_account_refusal() if runner_result is not None else None
+    if refusal is not None:
+        raise OmnigentError(refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
+
 
 def _require_external_status_forward(
     session_id: str,
@@ -5690,6 +5741,7 @@ def _require_collaboration_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected
         the live Plan-mode update.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     action = "enter Plan mode" if enabled else "exit Plan mode"
     if runner_result is None:
         raise OmnigentError(
@@ -5729,6 +5781,7 @@ def _require_permission_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner could
         not switch the session into *mode*.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} mode: no live Claude runner is available "
@@ -5840,6 +5893,7 @@ def _require_codex_approval_mode_forward(
     :raises OmnigentError: If no runner was reachable or the runner rejected the
         live approval-mode update.
     """
+    _raise_if_pinned_account_refusal(runner_result)
     if runner_result is None:
         raise OmnigentError(
             f"Could not switch to {mode} approval mode: no live Codex runner is "
@@ -8809,6 +8863,13 @@ def _native_terminal_failure_from_runner_response(
         body = resp.json()
     except ValueError:
         body = None
+    pinned = pinned_account_refusal(resp.status_code, body)
+    if pinned is not None:
+        return _NativeTerminalEnsureOutcome(
+            error=ErrorData(
+                source="execution", code=ErrorCode.SESSION_ACCOUNT_PINNED, message=pinned
+            ),
+        )
     if isinstance(body, dict):
         raw_error = body.get("error")
         if isinstance(raw_error, dict):
@@ -8891,6 +8952,20 @@ class _NativeTerminalEnsureOutcome:
     error: ErrorData | None
     policy_notice: str | None = None
     failure_context: FailureContext | None = None
+
+
+def _native_terminal_unavailable_error(error: ErrorData) -> OmnigentError:
+    """Raise-ready error for a definitive terminal-ensure failure on a recovery path.
+
+    A runner's ``session_account_pinned`` (the pinned Claude account moved) stays a
+    409 so the client can re-pin; every other failure is a 503 runner_unavailable.
+    """
+    code = (
+        ErrorCode.SESSION_ACCOUNT_PINNED
+        if error.code == ErrorCode.SESSION_ACCOUNT_PINNED
+        else ErrorCode.RUNNER_UNAVAILABLE
+    )
+    return OmnigentError(error.message, code=code)
 
 
 def _policy_notice_from_ensure_response(resp: httpx.Response) -> str | None:
@@ -14982,6 +15057,7 @@ __all__ = [
     "_publish_status",
     "_publish_terminal_pending",
     "_query_host_runner_status",
+    "_raise_if_pinned_account_refusal",
     "_read_state_entry",
     "_read_upload_capped",
     "_record_daily_cost",

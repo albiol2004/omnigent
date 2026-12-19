@@ -44,8 +44,8 @@ def compaction_snapshot_message(
 
 
 def compaction_summary_boundary(
-    records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
-) -> dict[str, object] | None:
+    records: Mapping[str, Mapping[str, object]], summary: Mapping[str, object]
+) -> Mapping[str, object] | None:
     """Find the summary's boundary through optional Claude attachment records."""
     parent_uuid = summary.get("parentUuid")
     seen: set[str] = set()
@@ -60,6 +60,114 @@ def compaction_summary_boundary(
             return None
         parent_uuid = parent.get("parentUuid")
     return None
+
+
+def is_sdk_visible_record(record: Mapping[str, object]) -> bool:
+    """Whether the Claude SDK would show *record* in the conversation.
+
+    Hidden (``isMeta``), sidechain and team records are skipped by the SDK,
+    as is a record without a usable uuid; such a summary cannot stand in for
+    the history a trim would drop.
+    """
+    uuid = record.get("uuid")
+    if not isinstance(uuid, str) or not uuid:
+        return False
+    return not (record.get("isMeta") or record.get("isSidechain") or record.get("teamName"))
+
+
+def _has_usable_compaction_summary_content(record: Mapping[str, object]) -> bool:
+    """Whether *record* carries non-empty usable ``message.content``."""
+    message = record.get("message")
+    if not isinstance(message, Mapping):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        # A compaction summary is prose: only a non-blank text block counts.
+        # Image, tool_result or unknown blocks never justify dropping history.
+        return any(
+            (isinstance(block, str) and bool(block.strip()))
+            or (
+                isinstance(block, Mapping)
+                and block.get("type") in (None, "text")
+                and isinstance(block.get("text"), str)
+                and bool(block["text"].strip())
+            )
+            for block in content
+        )
+    return False
+
+
+def is_compaction_summary_for_boundary(
+    records: Mapping[str, Mapping[str, object]],
+    record: Mapping[str, object] | None,
+    boundary: Mapping[str, object],
+) -> bool:
+    """Whether *record* is the usable ``isCompactSummary`` user message for *boundary*."""
+    return (
+        record is not None
+        and record.get("type") == "user"
+        and record.get("isCompactSummary") is True
+        and is_sdk_visible_record(record)
+        and _has_usable_compaction_summary_content(record)
+        and compaction_summary_boundary(records, record) == boundary
+    )
+
+
+def parse_compact_metadata_preserved(
+    metadata: Mapping[str, object],
+    records: Mapping[str, Mapping[str, object]],
+) -> tuple[str, list[str]] | None:
+    """Parse ``compactMetadata.preservedMessages`` or ``preservedSegment``.
+
+    Returns ``(anchor_uuid, retained_uuids)`` when preservation metadata is
+    present, or ``None`` when neither field is present. Raises ``ValueError``
+    when the metadata is malformed or a ``preservedSegment`` chain is
+    incomplete.
+    """
+    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
+        return None
+    preserved = metadata.get("preservedMessages")
+    segment = metadata.get("preservedSegment")
+    primary_is_valid = (
+        isinstance(preserved, dict)
+        and isinstance(preserved.get("anchorUuid"), str)
+        and isinstance(preserved.get("uuids"), list)
+        and all(isinstance(uid, str) for uid in preserved["uuids"])
+    )
+    segment_is_valid = (
+        isinstance(segment, dict)
+        and isinstance(segment.get("anchorUuid"), str)
+        and isinstance(segment.get("headUuid"), str)
+        and isinstance(segment.get("tailUuid"), str)
+    )
+    if not primary_is_valid and not segment_is_valid:
+        raise ValueError("Invalid Claude preserved compaction metadata")
+
+    if primary_is_valid:
+        assert isinstance(preserved, dict)
+        anchor = preserved["anchorUuid"]
+        retained_ids = list(preserved["uuids"])
+    else:
+        assert isinstance(segment, dict)
+        anchor = segment["anchorUuid"]
+        head, cursor = segment["headUuid"], segment["tailUuid"]
+        retained_ids = []
+        seen: set[str] = set()
+        while isinstance(cursor, str) and cursor not in seen:
+            seen.add(cursor)
+            retained_ids.append(cursor)
+            if cursor == head:
+                break
+            retained = records.get(cursor)
+            cursor = retained.get("parentUuid") if retained else None
+        else:
+            raise ValueError("Incomplete Claude preserved segment")
+        retained_ids.reverse()
+
+    assert isinstance(anchor, str)
+    return anchor, retained_ids
 
 
 def read_transcript_records(
@@ -118,60 +226,11 @@ def preserved_compaction_snapshot(
     metadata = boundary.get("compactMetadata")
     if not isinstance(metadata, dict):
         return None
-    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
+    parsed = parse_compact_metadata_preserved(metadata, records)
+    if parsed is None:
         return None
-    preserved = metadata.get("preservedMessages")
-    segment = metadata.get("preservedSegment")
-    primary_is_valid = (
-        isinstance(preserved, dict)
-        and isinstance(preserved.get("anchorUuid"), str)
-        and isinstance(preserved.get("uuids"), list)
-        and all(isinstance(uid, str) for uid in preserved["uuids"])
-    )
-    segment_is_valid = (
-        isinstance(segment, dict)
-        and isinstance(segment.get("anchorUuid"), str)
-        and isinstance(segment.get("headUuid"), str)
-        and isinstance(segment.get("tailUuid"), str)
-    )
-    if not primary_is_valid and not segment_is_valid:
-        raise ValueError("Invalid Claude preserved compaction metadata")
-
-    if primary_is_valid:
-        assert isinstance(preserved, dict)
-        anchor = preserved.get("anchorUuid")
-        retained_ids_value = preserved.get("uuids")
-        if not isinstance(retained_ids_value, list) or not all(
-            isinstance(uid, str) for uid in retained_ids_value
-        ):
-            raise ValueError("Invalid Claude preserved-message references")
-        retained_ids = retained_ids_value
-    else:
-        assert isinstance(segment, dict)
-        anchor = segment.get("anchorUuid")
-        head, cursor = segment.get("headUuid"), segment.get("tailUuid")
-        retained_ids = []
-        seen: set[str] = set()
-        while isinstance(cursor, str) and cursor not in seen:
-            seen.add(cursor)
-            retained_ids.append(cursor)
-            if cursor == head:
-                break
-            retained = records.get(cursor)
-            cursor = retained.get("parentUuid") if retained else None
-        else:
-            raise ValueError("Incomplete Claude preserved segment")
-        retained_ids.reverse()
-
-    if not isinstance(anchor, str):
-        raise ValueError("Invalid Claude compaction summary reference")
-    summary = records.get(anchor)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or compaction_summary_boundary(records, summary) != boundary
-    ):
+    anchor, retained_ids = parsed
+    if not is_compaction_summary_for_boundary(records, records.get(anchor), boundary):
         raise ValueError("Claude compaction summary is not available yet")
     if anchor != summary_uuid:
         raise ValueError("Claude compaction summary does not match the active item")
@@ -185,7 +244,7 @@ def preserved_compaction_snapshot(
             raise ValueError("Claude retained message is not available yet")
         covered.add(uid)
         role, message = record.get("type"), record.get("message")
-        if record.get("isMeta") or record.get("isSidechain") or record.get("teamName"):
+        if not is_sdk_visible_record(record):
             continue
         if role not in ("user", "assistant"):
             continue

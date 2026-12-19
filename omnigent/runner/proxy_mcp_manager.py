@@ -205,7 +205,11 @@ class ProxyMcpManager:
 
     async def schemas_for(self, spec: AgentSpec) -> McpSchemasResult:
         """Expose selected services using per-service discovery and runner namespaces."""
-        self._registry_services = {c.name for c in spec.mcp_servers if c.transport == "registry"}
+        self._registry_services = (
+            {c.name for c in spec.mcp_servers if c.transport == "registry"}
+            if spec.mcp_registry
+            else set()
+        )
         schemas: list[_JsonObject] = []
         names: set[str] = set()
         failures: dict[str, str] = {}
@@ -361,9 +365,11 @@ class ProxyMcpManager:
         :raises RuntimeError: On network failure or unexpected protocol errors.
         """
         if spec is not None:
-            self._registry_services = {
-                c.name for c in spec.mcp_servers if c.transport == "registry"
-            }
+            self._registry_services = (
+                {c.name for c in spec.mcp_servers if c.transport == "registry"}
+                if spec.mcp_registry
+                else set()
+            )
             # Same owner as runner routing: the longest matching ``<server>__`` prefix.
             owner = max(
                 (c for c in spec.mcp_servers if tool_name.startswith(f"{c.name}__")),

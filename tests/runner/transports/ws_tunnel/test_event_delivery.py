@@ -1129,3 +1129,178 @@ async def test_stale_moved_ack_from_prior_generation_does_not_halt_rebound_sessi
         "stale-1",
         "fresh-2",
     ]
+
+
+async def test_queued_submission_before_rebind_does_not_halt_rebound_session() -> None:
+    dispatcher = RunnerEventDispatcher()
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+    sent_batches: list[EventBatchFrame] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_batches.append(frame)
+        source_id = frame.events[0]["data"]["source_id"]
+        if source_id == "in-flight-a":
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="session_moved",
+                    retryable=False,
+                    status=409,
+                    outcome="moved",
+                )
+            )
+            return
+        if source_id == "queued-b":
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="not_found",
+                    retryable=False,
+                    status=404,
+                    outcome="not_found",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    item_a = {**_ITEM, "data": {**_ITEM["data"], "source_id": "in-flight-a"}}
+    item_b = {**_ITEM, "data": {**_ITEM["data"], "source_id": "queued-b"}}
+    item_c = {**_ITEM, "data": {**_ITEM["data"], "source_id": "fresh-c"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [item_a]))
+    tasks: list[asyncio.Task[EventAckFrame]] = [first_task]
+    try:
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2)
+        second_task = asyncio.create_task(dispatcher.submit("session-a", [item_b]))
+        tasks.append(second_task)
+        # Let second_task enter submit() and block on the per-session lock without sleeping.
+        queued = asyncio.Event()
+        asyncio.get_running_loop().call_soon(queued.set)
+        await queued.wait()
+        assert dispatcher._outstanding == 2
+        assert dispatcher._locks["session-a"].locked()
+
+        # Rebind while A is in flight and B is queued from generation 0.
+        gen = dispatcher.rebind_session("session-a")
+        assert gen == 1
+
+        release_first_ack.set()
+        first_ack, second_ack = await asyncio.wait_for(
+            asyncio.gather(first_task, second_task), timeout=2
+        )
+        assert first_ack.outcome == "moved" and first_ack.status == 409
+        assert second_ack.outcome == "not_found" and second_ack.status == 404
+        assert not dispatcher.is_session_halted("session-a")
+        assert dispatcher.halted_ack("session-a") is None
+
+        third_ack = await asyncio.wait_for(dispatcher.submit("session-a", [item_c]), timeout=2)
+        assert third_ack.outcome == "applied"
+        assert third_ack.status == 202
+        assert third_ack.applied == 1
+        assert not dispatcher.is_session_halted("session-a")
+        assert [frame.events[0]["data"]["source_id"] for frame in sent_batches] == [
+            "in-flight-a",
+            "queued-b",
+            "fresh-c",
+        ]
+    finally:
+        release_first_ack.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def test_stale_retry_ack_after_rebind_does_not_mutate_rebound_backoff() -> None:
+    recorded_sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+
+    dispatcher = RunnerEventDispatcher(sleep=fake_sleep, rng=lambda _lo, _hi: 1.0)
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+    attempts_by_source: dict[str, int] = {}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        source_id = frame.events[0]["data"]["source_id"]
+        attempts_by_source[source_id] = attempts_by_source.get(source_id, 0) + 1
+        if source_id == "stale-a":
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        if attempts_by_source[source_id] == 1:
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    stale_item = {**_ITEM, "data": {**_ITEM["data"], "source_id": "stale-a"}}
+    fresh_item = {**_ITEM, "data": {**_ITEM["data"], "source_id": "fresh-b"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [stale_item]))
+    try:
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2)
+        assert dispatcher.rebind_session("session-a") == 1
+        release_first_ack.set()
+        stale_ack = await asyncio.wait_for(first_task, timeout=2)
+        assert stale_ack.outcome == "retry" and stale_ack.retryable
+        assert recorded_sleeps == []
+
+        fresh_ack = await asyncio.wait_for(dispatcher.submit("session-a", [fresh_item]), timeout=2)
+        assert fresh_ack.outcome == "applied" and fresh_ack.status == 202
+        # Fresh generation starts its backoff from attempt 0 (1.0s), untouched by stale_a.
+        assert recorded_sleeps == [1.0]
+    finally:
+        release_first_ack.set()
+        await asyncio.wait_for(asyncio.gather(first_task, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)

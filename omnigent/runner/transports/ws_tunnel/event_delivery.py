@@ -393,6 +393,9 @@ class RunnerEventDispatcher:
                 asyncio.create_task(self._worker(), name=f"runner-event-worker-{i}")
                 for i in range(2)
             ]
+        # Capture generation before waiting on the session lock so a queued
+        # batch cannot inherit a later rebind_session() generation.
+        generation = self._session_generations.get(session_id, 0)
         result: asyncio.Future[EventAckFrame] = asyncio.get_running_loop().create_future()
         self._outstanding += 1
         lock = self._locks.setdefault(session_id, asyncio.Lock())
@@ -408,7 +411,6 @@ class RunnerEventDispatcher:
                 return halted
             await self._capacity.acquire()
             owns_capacity = True
-            generation = self._session_generations.get(session_id, 0)
             self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock, generation))
             owns_lock = False
             owns_capacity = False
@@ -517,6 +519,18 @@ class RunnerEventDispatcher:
                         event["type"] == "external_output_text_delta" for event in batch.events
                     ):
                         raise ConnectionError("preview backpressure")
+                    if stale_generation:
+                        result.set_result(
+                            EventAckFrame(
+                                id=ack.id,
+                                applied=batch.applied,
+                                error=ack.error,
+                                retryable=True,
+                                status=ack.status,
+                                outcome=ack.outcome,
+                            )
+                        )
+                        continue
                     delay_s = self._next_retry_delay(batch.session_id)
                     self._schedule_retry(batch, delay_s)
                     requeued = True

@@ -882,6 +882,7 @@ async def _restore_refused_settings(
         attempted=attempted,
         restore_effort=restore["reasoning_effort"],
         restore_model=restore["model_override"],
+        previous_expected_model=previous.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) or None,
     )
 
 
@@ -5948,6 +5949,15 @@ def register_core_routes(
         if update_result is None:
             raise _session_not_found()
         updated = update_result.conversation
+        if conv is not None and MODEL_OVERRIDE_EXPECTED_LABEL_KEY in model_override_change_labels:
+            # Rollbacks restore the expectation this write replaced, read under its row lock.
+            prior_labels = dict(conv.labels)
+            prior_labels.pop(MODEL_OVERRIDE_EXPECTED_LABEL_KEY, None)
+            if update_result.previous_expected_model is not None:
+                prior_labels[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] = (
+                    update_result.previous_expected_model
+                )
+            conv = dataclasses.replace(conv, labels=prior_labels)
         if body.title is not None and updated.title != title_before:
             session_triggers.notify("session.renamed", session_id, conversation=updated)
         effort_changed = update_result.reasoning_effort_changed

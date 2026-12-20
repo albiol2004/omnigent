@@ -481,11 +481,14 @@ class ConversationUpdateResult:
         value changed from the value on the locked AP row.
     :param model_override_changed: Whether a requested model override changed
         from the value on the locked AP row.
+    :param previous_expected_model: When the update wrote a model expectation, the
+        expectation it replaced, read under the same row lock (``None`` if none).
     """
 
     conversation: Conversation
     reasoning_effort_changed: bool
     model_override_changed: bool
+    previous_expected_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1760,6 +1763,7 @@ class ConversationStore(ABC):
         attempted: Conversation,
         restore_effort: bool = True,
         restore_model: bool = False,
+        previous_expected_model: str | None = None,
     ) -> None:
         """Restore a refused effort update without overwriting a newer selection.
 
@@ -1773,6 +1777,9 @@ class ConversationStore(ABC):
         :param restore_effort: Whether the refused effort needs rollback; false when
             a newer write already replaced it.
         :param restore_model: Whether the unforwarded model change also needs rollback.
+        :param previous_expected_model: The expectation the refused pick replaced
+            (``ConversationUpdateResult.previous_expected_model``); it is restored while
+            the refused pick's own expectation is still the current one.
         """
         ...
 

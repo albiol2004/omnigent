@@ -350,3 +350,100 @@ def test_refused_pick_rollback_leaves_no_expectation_blocking_later_reports(
     outcome = store.apply_reported_model(conversation.id, "model-c")
     assert outcome.applied is True
     assert store.get_conversation(conversation.id).model_override == "model-c"
+
+
+def test_refused_repeat_pick_restores_the_pending_expectation_it_replaced(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Bug: re-picking a pending accepted model, then a refusal, deleted the earlier
+    pick's expectation, so a delayed report of the old model reverted the pick."""
+    conversation = store.create_conversation(title="Refused repeat pick")
+    store.update_conversation(conversation.id, model_override="model-a")
+    # The runner accepted a pick of model-b; its report is still pending.
+    store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-b",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    )
+    previous = store.get_conversation(conversation.id)
+    assert previous is not None
+    repeat = store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-b",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    )
+    assert repeat is not None
+    assert repeat.previous_expected_model == "model-b"
+
+    store.restore_session_settings_if_matches(
+        conversation.id,
+        previous=previous,
+        attempted=repeat.conversation,
+        restore_effort=False,
+        restore_model=True,
+        previous_expected_model=repeat.previous_expected_model,
+    )
+
+    fetched = store.get_conversation(conversation.id)
+    assert fetched is not None
+    assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-b"
+    assert store.apply_reported_model(conversation.id, "model-a").applied is False
+    assert store.apply_reported_model(conversation.id, "model-b").applied is True
+    fetched = store.get_conversation(conversation.id)
+    assert fetched.model_override == "model-b"
+    assert not fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY)
+
+
+def test_refused_pick_restores_a_prior_expectation_but_not_over_a_newer_pick(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Bug: a refused pick dropped the pending expectation it replaced, or clobbered
+    the expectation of a newer pick made before the rollback."""
+    conversation = store.create_conversation(title="Refused distinct pick")
+    store.update_conversation(conversation.id, model_override="model-a")
+    store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-b",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    )
+    previous = store.get_conversation(conversation.id)
+    refused = store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-c",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-c"},
+    )
+    assert refused.previous_expected_model == "model-b"
+    store.restore_session_settings_if_matches(
+        conversation.id,
+        previous=previous,
+        attempted=refused.conversation,
+        restore_effort=False,
+        restore_model=True,
+        previous_expected_model=refused.previous_expected_model,
+    )
+    fetched = store.get_conversation(conversation.id)
+    assert fetched.model_override == "model-b"
+    assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-b"
+
+    # A newer distinct pick owns the expectation; a late rollback leaves it alone.
+    refused = store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-c",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-c"},
+    )
+    store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-d",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-d"},
+    )
+    store.restore_session_settings_if_matches(
+        conversation.id,
+        previous=previous,
+        attempted=refused.conversation,
+        restore_effort=False,
+        restore_model=True,
+        previous_expected_model=refused.previous_expected_model,
+    )
+    fetched = store.get_conversation(conversation.id)
+    assert fetched.model_override == "model-d"
+    assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-d"

@@ -651,27 +651,32 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
 
 
+def _read_expected_model_label(session: Session, conversation_id: str) -> str | None:
+    """Return the pending-model expectation in the caller's transaction (``None`` if unset)."""
+    # No autoflush: pending row edits must still land as one UPDATE.
+    with session.no_autoflush:
+        value = session.scalar(
+            select(SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+            )
+        )
+    return value or None
+
+
 def _delete_expected_model_label(
-    session: Session,
-    conversation_id: str,
-    *,
-    only_if_present: bool = False,
-    only_if_value: str | None = None,
+    session: Session, conversation_id: str, *, only_if_present: bool = False
 ) -> None:
     """Drop the pending-model expectation inside the caller's transaction.
 
-    ``only_if_present`` reads first so a write with nothing to retire stays read-only;
-    ``only_if_value`` retires only an expectation of that model.
+    ``only_if_present`` reads first so a write with nothing to retire stays read-only.
     """
     label_filter = (
         SqlConversationLabel.workspace_id == current_workspace_id(),
         SqlConversationLabel.conversation_id == conversation_id,
         SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
     )
-    if only_if_value is not None:
-        # Label values are stored clamped, so compare the clamped spelling.
-        value = only_if_value[:LABEL_VALUE_MAX_LEN]
-        label_filter = (*label_filter, SqlConversationLabel.value == value)
     if only_if_present:
         # No autoflush: pending row edits must still land as one UPDATE.
         with session.no_autoflush:
@@ -6487,7 +6492,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # binding + per-session override blob) and Omnigent (metadata).
         def update_ap(
             ap_sess: Session,
-        ) -> tuple[SqlConversation, bool, bool] | None:
+        ) -> tuple[SqlConversation, bool, bool, str | None] | None:
             row_query = select(SqlConversation).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id == conversation_id,
@@ -6593,6 +6598,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Only a user pick sets an expectation; any other write, even of an
                 # equal value, retires the old one in the same transaction.
                 _delete_expected_model_label(ap_sess, conversation_id, only_if_present=True)
+            previous_expected_model = None
+            if label_updates and MODEL_OVERRIDE_EXPECTED_LABEL_KEY in label_updates:
+                # A refused pick's rollback restores exactly what this write replaced.
+                previous_expected_model = _read_expected_model_label(ap_sess, conversation_id)
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
@@ -6604,7 +6613,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
-            return row, reasoning_effort_changed, model_override_changed
+            return row, reasoning_effort_changed, model_override_changed, previous_expected_model
 
         ap_result = run_write_transaction(
             self._conv_session_immediate,
@@ -6613,7 +6622,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if ap_result is None:
             return None
-        row, reasoning_effort_changed, model_override_changed = ap_result
+        row, reasoning_effort_changed, model_override_changed, previous_expected_model = ap_result
         meta: SqlConversationMetadata | None = None
         if terminal_launch_args is not None:
             recreated_metadata_kind = encode_conversation_kind(
@@ -6659,6 +6668,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
             model_override_changed=model_override_changed,
+            previous_expected_model=previous_expected_model,
         )
 
     def update_conversation(
@@ -6802,6 +6812,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         attempted: Conversation,
         restore_effort: bool = True,
         restore_model: bool = False,
+        previous_expected_model: str | None = None,
     ) -> None:
         """Roll back refused settings under the row lock, retaining newer field values."""
         settings: dict[str, tuple[str | None, str | None]] = {}
@@ -6834,9 +6845,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             if "model_override" in settings:
                 refused, original = settings["model_override"]
                 if refused is not None and overrides.get("model_override") == original:
-                    # The refused pick will never be reported, even when it re-picked
-                    # the stored model and nothing needed rolling back.
-                    _delete_expected_model_label(session, conversation_id, only_if_value=refused)
+                    # Put back the expectation the refused pick replaced, unless a newer
+                    # pick already replaced the refused pick's own expectation.
+                    current = _read_expected_model_label(session, conversation_id)
+                    prior = (previous_expected_model or "")[:LABEL_VALUE_MAX_LEN] or None
+                    if current == refused[:LABEL_VALUE_MAX_LEN] and current != prior:
+                        if prior is None:
+                            _delete_expected_model_label(session, conversation_id)
+                        else:
+                            _upsert_labels(
+                                session,
+                                conversation_id,
+                                {MODEL_OVERRIDE_EXPECTED_LABEL_KEY: prior},
+                                now_epoch(),
+                            )
 
         run_write_transaction(
             self._conv_session_immediate, "restore_session_settings_if_matches", restore

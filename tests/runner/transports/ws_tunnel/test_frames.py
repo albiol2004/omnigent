@@ -16,6 +16,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     HARNESS_V2_CAPABILITY_PREFIX,
     STRUCTURED_HARNESS_V1_CAPABILITY,
+    AckOutcome,
     EventAckFrame,
     EventBatchFrame,
     EventReadyFrame,
@@ -84,10 +85,34 @@ def test_event_ingest_rejects_malformed_frames(frame: dict[str, object]) -> None
 
 
 def test_event_ack_status_enforces_u16_bounds() -> None:
+    min_u16 = EventAckFrame(id="batch-min", applied=0, status=0, outcome="rejected")
     max_u16 = EventAckFrame(id="batch-max", applied=0, status=65535, outcome="rejected")
+    assert decode_frame(encode_frame(min_u16)) == min_u16
     assert decode_frame(encode_frame(max_u16)) == max_u16
     with pytest.raises(ValueError, match=r"0\.\.=65535"):
         decode_frame(json.dumps({"kind": "event.ack", "id": "b", "applied": 0, "status": 65536}))
+
+
+@pytest.mark.parametrize("bad_status", [True, False, -1, 65536, 1.5, "409"])
+def test_event_ack_rejects_invalid_status_on_construct_and_encode(bad_status: object) -> None:
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        EventAckFrame(id="batch-bad", applied=0, status=bad_status)  # type: ignore[arg-type]
+
+    frame = EventAckFrame(id="batch-mutated", applied=0)
+    frame.status = bad_status  # type: ignore[assignment]
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        encode_frame(frame)
+
+
+@pytest.mark.parametrize("bad_outcome", ["", "unknown", "APPLIED", "ok", 202])
+def test_event_ack_rejects_invalid_outcome_on_construct_and_encode(bad_outcome: object) -> None:
+    with pytest.raises(ValueError, match=r"invalid event\.ack outcome"):
+        EventAckFrame(id="batch-bad", applied=0, outcome=bad_outcome)  # type: ignore[arg-type]
+
+    frame = EventAckFrame(id="batch-mutated", applied=0)
+    frame.outcome = bad_outcome  # type: ignore[assignment]
+    with pytest.raises(ValueError, match=r"invalid event\.ack outcome"):
+        encode_frame(frame)
 
 
 def test_event_ack_v2_capability_constants_match_wire_contract() -> None:
@@ -138,7 +163,7 @@ def test_event_ack_explicit_null_status_and_outcome_decode_as_none() -> None:
     ],
 )
 def test_event_ack_v2_status_and_outcome_round_trip(
-    status: int, outcome: str, error: str | None, retryable: bool
+    status: int, outcome: AckOutcome, error: str | None, retryable: bool
 ) -> None:
     frame = EventAckFrame(
         id="batch-v2",

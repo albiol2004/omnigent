@@ -23,7 +23,7 @@ import base64
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import cast
+from typing import Literal, cast
 
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -216,6 +216,8 @@ EVENT_ACK_V2_CAPABILITY = "event-ack-v2"
 STRUCTURED_HARNESS_V1_CAPABILITY = "structured-harness-v1"
 HARNESS_V2_CAPABILITY_PREFIX = "harness-v2:"
 
+AckOutcome = Literal["applied", "moved", "not_found", "rejected", "retry"]
+
 VALID_EVENT_ACK_OUTCOMES: frozenset[str] = frozenset(
     {"applied", "moved", "not_found", "rejected", "retry"}
 )
@@ -248,7 +250,11 @@ class EventAckFrame:
     error: str | None = None
     retryable: bool = False
     status: int | None = None
-    outcome: str | None = None
+    outcome: AckOutcome | None = None
+
+    def __post_init__(self) -> None:
+        _validate_ack_status(self.status)
+        _validate_ack_outcome(self.outcome)
 
 
 Frame = (
@@ -388,6 +394,8 @@ def encode_frame(frame: Frame) -> str:
             }
         )
     if isinstance(frame, EventAckFrame):
+        status = _validate_ack_status(frame.status)
+        outcome = _validate_ack_outcome(frame.outcome)
         ack_payload: dict[str, object] = {
             "kind": FrameKind.EVENT_ACK.value,
             "id": frame.id,
@@ -395,10 +403,10 @@ def encode_frame(frame: Frame) -> str:
             "error": frame.error,
             "retryable": frame.retryable,
         }
-        if frame.status is not None:
-            ack_payload["status"] = frame.status
-        if frame.outcome is not None:
-            ack_payload["outcome"] = frame.outcome
+        if status is not None:
+            ack_payload["status"] = status
+        if outcome is not None:
+            ack_payload["outcome"] = outcome
         return json.dumps(ack_payload)
     raise TypeError(f"unknown frame type: {type(frame).__name__}")
 
@@ -661,8 +669,7 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     return val
 
 
-def _optional_ack_status(msg: _JsonObject) -> int | None:
-    val = msg.get("status")
+def _validate_ack_status(val: object) -> int | None:
     if val is None:
         return None
     if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > 65535:
@@ -670,13 +677,20 @@ def _optional_ack_status(msg: _JsonObject) -> int | None:
     return val
 
 
-def _optional_ack_outcome(msg: _JsonObject) -> str | None:
-    val = msg.get("outcome")
+def _validate_ack_outcome(val: object) -> AckOutcome | None:
     if val is None:
         return None
     if not isinstance(val, str) or val not in VALID_EVENT_ACK_OUTCOMES:
         raise ValueError(f"invalid event.ack outcome: {val!r}")
-    return val
+    return cast("AckOutcome", val)
+
+
+def _optional_ack_status(msg: _JsonObject) -> int | None:
+    return _validate_ack_status(msg.get("status"))
+
+
+def _optional_ack_outcome(msg: _JsonObject) -> AckOutcome | None:
+    return _validate_ack_outcome(msg.get("outcome"))
 
 
 def _required_int(msg: _JsonObject, key: str) -> int:

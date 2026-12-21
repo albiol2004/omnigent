@@ -1521,8 +1521,10 @@ def test_named_transaction_without_request_records_background_metrics(
     monkeypatch.setattr(perf_metrics, "metrics", tracker)
     engine = _create_engine(db_uri)
     try:
-        with make_named_managed_session_maker(engine, query_name_prefix="test")("read") as session:
-            session.execute(text("SELECT 1"))
+        with make_named_managed_session_maker(engine, query_name_prefix="test")(
+            "write"
+        ) as session:
+            session.execute(text("CREATE TABLE perf_background_test (id INTEGER)"))
         snapshot = tracker.snapshot()
         assert snapshot["db_statement"]["<background>"]["count"] >= 1
         assert snapshot["db_commit"]["<background>"]["count"] == 1

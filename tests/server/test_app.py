@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -2093,15 +2093,7 @@ def test_ensure_default_polly_agent_repairs_stale_cache(
     seed_stores: _SeedStores, polly_src_copy: Path
 ) -> None:
     """
-    A matching-hash re-seed repairs a stale local agent cache.
-
-    ``AgentCache.load`` is keyed by ``agent_id`` and trusts its cached
-    entry without checking ``bundle_location``. If a replica boots with
-    a cache that lags the (already-current) DB row — or a prior boot's
-    cache swap failed after the row update — the seeder must not just
-    early-return and keep serving the stale spec; it evicts so the next
-    load re-fetches the row's bundle. Without the evict this test fails:
-    ``load`` would return the poisoned spec.
+    A matching-hash re-seed repairs a stale in-memory agent spec.
     """
     import shutil
 
@@ -2123,9 +2115,12 @@ def test_ensure_default_polly_agent_repairs_stale_cache(
     raw = yaml.safe_load(config.read_text())
     raw["description"] = "STALE CACHED SPEC"
     config.write_text(yaml.safe_dump(raw, sort_keys=False))
-    seed_stores.agent_cache.replace(
-        agent.id, agent.bundle_location, server_app._tar_gz_dir(stale_src)
-    )
+    stale_location = f"{agent.id}/stale"
+    seed_stores.agent_cache.replace(agent.id, stale_location, server_app._tar_gz_dir(stale_src))
+    current_key = (agent.id, agent.bundle_location)
+    stale_key = (agent.id, stale_location)
+    cached = seed_stores.agent_cache._specs
+    cached[current_key] = replace(cached[current_key], spec=cached[stale_key].spec)
     poisoned = seed_stores.agent_cache.load(agent.id, agent.bundle_location).spec.description
     assert poisoned == "STALE CACHED SPEC"
 
@@ -2136,7 +2131,7 @@ def test_ensure_default_polly_agent_repairs_stale_cache(
         seed_stores.agent_cache,
     )
 
-    # Cache was evicted, so load now returns the row's real bundle, not the poison.
+    # Cache eviction reloads the row's real bundle, not the stale in-memory spec.
     repaired = seed_stores.agent_cache.load(agent.id, agent.bundle_location).spec.description
     assert repaired == real_desc
     assert repaired != "STALE CACHED SPEC"

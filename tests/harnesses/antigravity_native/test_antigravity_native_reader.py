@@ -53,6 +53,7 @@ import json
 import logging
 import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -5856,14 +5857,16 @@ async def test_created_pr_is_recorded_once_across_transcript_replay(
         combinedOutput={"full": "https://github.com/example/repo/pull/42\n"},
     )
     bridge_dir = _bridge_dir(tmp_path)
-    for _ in range(2):
-        await _run(
-            bridge_dir=bridge_dir,
-            sink=_PostSink(),
-            steps=_StepScript([[step], [step]]),
-            monkeypatch=monkeypatch,
-            iterations=2,
-        )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(pr_observer, "_lookup_pool", pool)
+        for _ in range(2):
+            await _run(
+                bridge_dir=bridge_dir,
+                sink=_PostSink(),
+                steps=_StepScript([[step], [step]]),
+                monkeypatch=monkeypatch,
+                iterations=2,
+            )
     assert len(calls) == 2  # one per reader run; the registry deduplicates replay
     assert calls[0][0] == _SESSION_ID
     prs = session_prs.SessionPrRegistry(_SESSION_ID).list()

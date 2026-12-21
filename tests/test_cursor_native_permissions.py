@@ -856,7 +856,9 @@ async def test_supervise_transcript_fetches_each_store_row_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Idle polls fetch no stored blob again, and a gate appended later still surfaces."""
-    posts, _keys_sent = _install_supervisor_fakes(monkeypatch, tmp_path, pending=[], pane=None)
+    posts, _keys_sent = _install_supervisor_fakes(
+        monkeypatch, tmp_path, pending=[], pane=_ACCEPT_PANE
+    )
     monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", read_cursor_pending_tool_calls)
     store = tmp_path / "store.db"
     _write_store(store, [_json.dumps(_tool_result_obj(f"call_{i}")).encode() for i in range(20)])
@@ -1429,7 +1431,7 @@ async def test_supervise_transcript_follows_forwarder_bound_store(
     monkeypatch.setattr(cnp, "_discover_store", lambda *_a, **_k: sibling)
     read: list[Path] = []
 
-    def _read(store: Path) -> list:
+    def _read(store: Path, _scan: cnp.CursorPendingScan) -> list:
         read.append(store)
         return []
 

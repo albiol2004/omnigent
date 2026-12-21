@@ -92,6 +92,7 @@ class _RouteCircuitState:
     failures: int = 0
     next_attempt_at: float = 0.0
     in_retry_state: bool = False
+    half_open_in_flight: bool = False
 
 
 class McpGatewayCircuitBreaker:
@@ -158,7 +159,7 @@ class McpGatewayCircuitBreaker:
         if state is None or state.open_status is None:
             return False
         if state.open_status in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES:
-            return self._now() < state.next_attempt_at
+            return self._now() < state.next_attempt_at or state.half_open_in_flight
         return True
 
     def check_blocked(self, session_id: str, route_key: str) -> str | None:
@@ -171,11 +172,20 @@ class McpGatewayCircuitBreaker:
         if state.open_status in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES:
             if self._now() < state.next_attempt_at:
                 return f"MCP gateway circuit open (HTTP {state.open_status})"
-            # Backoff elapsed: allow a half-open probe.
+            if state.half_open_in_flight:
+                return f"MCP gateway circuit open (HTTP {state.open_status}; probe in flight)"
+            # Backoff elapsed: allow exactly one in-flight half-open probe.
+            state.half_open_in_flight = True
             return None
         if state.next_attempt_at > 0.0 and self._now() < state.next_attempt_at:
             return "MCP gateway retry backoff active"
         return None
+
+    def release_probe(self, session_id: str, route_key: str) -> None:
+        """Release an in-flight half-open probe if its caller exited without recording."""
+        state = self._routes.get((session_id, route_key))
+        if state is not None and state.half_open_in_flight:
+            state.half_open_in_flight = False
 
     def record_success(self, session_id: str, route_key: str) -> None:
         """Clear backoff state on success, logging recovery once."""
@@ -202,6 +212,7 @@ class McpGatewayCircuitBreaker:
             state = _RouteCircuitState()
             self._routes[key] = state
         state.open_status = None
+        state.half_open_in_flight = False
         state.failures += 1
         delay_s = capped_jittered_backoff(
             state.failures,
@@ -240,6 +251,7 @@ class McpGatewayCircuitBreaker:
             state.failures = 0
             state.next_attempt_at = 0.0
             state.in_retry_state = False
+            state.half_open_in_flight = False
             if not was_open:
                 with suppress(Exception):
                     _logger.warning(
@@ -262,6 +274,7 @@ class McpGatewayCircuitBreaker:
                 self._routes[key] = state
             state.open_status = status_code
             state.failures += 1
+            state.half_open_in_flight = False
             delay_s = capped_jittered_backoff(
                 state.failures,
                 base_seconds=self._base_seconds,
@@ -288,6 +301,8 @@ class McpGatewayCircuitBreaker:
             and (exc.response.status_code in (408, 429) or exc.response.status_code >= 500)
         )
         if not retryable:
+            if state is not None:
+                state.half_open_in_flight = False
             return False, True
 
         return self._record_retryable_backoff(
@@ -506,78 +521,91 @@ class ProxyMcpManager:
                 tool_names=set(),
                 failures={route_key: blocked_reason},
             )
-        payload: _JsonObject = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/list",
-            "params": {} if service else {"_omnigent_skip_registry": True},
-        }
-
-        async def send() -> httpx.Response:
-            return await self._omnigent_client.post(
-                mcp_service_path(service) if service else self._mcp_url,
-                json=payload,
-                headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
-                timeout=30.0,
-            )
-
+        probe_settled = False
         try:
-            # A rate limiter refuses before the server reads the request, so wait it out.
-            resp = await (
-                wait_out_rate_limits(send, budget_s=budget_s) if budget_s > 0 else send()
-            )
-            resp.raise_for_status()
-            data = _response_json_object(resp)
-        except Exception as exc:  # noqa: BLE001 — network + HTTP errors all surface as failures
-            circuit_open, state_changed = self._circuit_breaker.record_failure(
-                self._session_id, route_key, exc
-            )
-            if not circuit_open and state_changed:
-                _logger.warning(
-                    "ProxyMcpManager tools/list failed for session %r: %s",
-                    self._session_id,
-                    exc,
-                )
-            return McpSchemasResult(
-                schemas=[],
-                tool_names=set(),
-                failures={route_key: f"{type(exc).__name__}: {exc}"},
-            )
-        if "error" in data:
-            _, state_changed = self._circuit_breaker.record_rpc_error(self._session_id, route_key)
-            err = _json_object(data.get("error"))
-            msg = (
-                f"MCP proxy error {err.get('code')}: {err.get('message')}"
-                if err is not None
-                else "MCP proxy returned a non-object RPC error"
-            )
-            if state_changed:
-                _logger.warning(
-                    "ProxyMcpManager tools/list returned RPC error for session %r: %s",
-                    self._session_id,
-                    msg,
-                )
-            return McpSchemasResult(
-                schemas=[],
-                tool_names=set(),
-                failures={service or "proxy": msg},
-            )
+            payload: _JsonObject = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {} if service else {"_omnigent_skip_registry": True},
+            }
 
-        result = _json_object(data.get("result"))
-        if result is None:
-            _, state_changed = self._circuit_breaker.record_rpc_error(self._session_id, route_key)
-            msg = "MCP proxy returned a non-object tools/list result"
-            if state_changed:
-                _logger.warning(
-                    "ProxyMcpManager tools/list returned malformed result for session %r",
-                    self._session_id,
+            async def send() -> httpx.Response:
+                return await self._omnigent_client.post(
+                    mcp_service_path(service) if service else self._mcp_url,
+                    json=payload,
+                    headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
+                    timeout=30.0,
                 )
-            return McpSchemasResult(
-                schemas=[],
-                tool_names=set(),
-                failures={service or "proxy": msg},
-            )
-        self._circuit_breaker.record_success(self._session_id, route_key)
+
+            try:
+                # A rate limiter refuses before the server reads the request, so wait it out.
+                resp = await (
+                    wait_out_rate_limits(send, budget_s=budget_s) if budget_s > 0 else send()
+                )
+                resp.raise_for_status()
+                data = _response_json_object(resp)
+            except Exception as exc:  # noqa: BLE001 — network + HTTP errors all surface as failures
+                probe_settled = True
+                circuit_open, state_changed = self._circuit_breaker.record_failure(
+                    self._session_id, route_key, exc
+                )
+                if not circuit_open and state_changed:
+                    _logger.warning(
+                        "ProxyMcpManager tools/list failed for session %r: %s",
+                        self._session_id,
+                        exc,
+                    )
+                return McpSchemasResult(
+                    schemas=[],
+                    tool_names=set(),
+                    failures={route_key: f"{type(exc).__name__}: {exc}"},
+                )
+            if "error" in data:
+                probe_settled = True
+                _, state_changed = self._circuit_breaker.record_rpc_error(
+                    self._session_id, route_key
+                )
+                err = _json_object(data.get("error"))
+                msg = (
+                    f"MCP proxy error {err.get('code')}: {err.get('message')}"
+                    if err is not None
+                    else "MCP proxy returned a non-object RPC error"
+                )
+                if state_changed:
+                    _logger.warning(
+                        "ProxyMcpManager tools/list returned RPC error for session %r: %s",
+                        self._session_id,
+                        msg,
+                    )
+                return McpSchemasResult(
+                    schemas=[],
+                    tool_names=set(),
+                    failures={service or "proxy": msg},
+                )
+
+            result = _json_object(data.get("result"))
+            if result is None:
+                probe_settled = True
+                _, state_changed = self._circuit_breaker.record_rpc_error(
+                    self._session_id, route_key
+                )
+                msg = "MCP proxy returned a non-object tools/list result"
+                if state_changed:
+                    _logger.warning(
+                        "ProxyMcpManager tools/list returned malformed result for session %r",
+                        self._session_id,
+                    )
+                return McpSchemasResult(
+                    schemas=[],
+                    tool_names=set(),
+                    failures={service or "proxy": msg},
+                )
+            probe_settled = True
+            self._circuit_breaker.record_success(self._session_id, route_key)
+        finally:
+            if not probe_settled:
+                self._circuit_breaker.release_probe(self._session_id, route_key)
         tools_list = _json_object_list(result.get("tools"))
         schemas: list[_JsonObject] = []
         tool_names: set[str] = set()
@@ -795,46 +823,77 @@ class ProxyMcpManager:
 
         payload = _initial_payload()
         approval_retries = 0
-
-        while True:
-            request_generation = pending_approvals.current_server_generation()
-            started = monotonic()
-            failure_phase = "transport"
-            resp: httpx.Response | None = None
-            try:
-                # A pooled HTTP connection can still lead to the previous replica.
-                client_context = (
-                    self._reattach_client_factory()
-                    if reattaching and not managed and self._reattach_client_factory is not None
-                    else nullcontext(self._omnigent_client)
-                )
-                async with client_context as request_client:
-                    # A rate limiter refuses before the server takes the call, so waiting
-                    # it out can't run the tool twice.
-                    resp = await wait_out_rate_limits(
-                        lambda client=request_client, body=payload: client.post(
-                            url,
-                            json=body,
-                            headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
-                            # Short connect timeout still fails fast on an unreachable
-                            # server; the read timeout covers ordinary proxy request
-                            # hangs. Sub-agent dispatch returns an async handle
-                            # immediately and no longer holds this call for a child turn.
-                            timeout=httpx.Timeout(
-                                connect=10.0,
-                                read=MCP_PROXY_CALL_TIMEOUT_S,
-                                write=10.0,
-                                pool=10.0,
-                            ),
-                        ),
-                        budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
+        probe_settled = False
+        try:
+            while True:
+                request_generation = pending_approvals.current_server_generation()
+                started = monotonic()
+                failure_phase = "transport"
+                resp: httpx.Response | None = None
+                try:
+                    # A pooled HTTP connection can still lead to the previous replica.
+                    client_context = (
+                        self._reattach_client_factory()
+                        if (
+                            reattaching
+                            and not managed
+                            and self._reattach_client_factory is not None
+                        )
+                        else nullcontext(self._omnigent_client)
                     )
-                failure_phase = "http_status"
-                resp.raise_for_status()
-                failure_phase = "response_decode"
-                data = _response_json_object(resp)
-            except httpx.TransportError as exc:
-                if managed:
+                    async with client_context as request_client:
+                        # A rate limiter refuses before the server takes the call, so waiting
+                        # it out can't run the tool twice.
+                        resp = await wait_out_rate_limits(
+                            lambda client=request_client, body=payload: client.post(
+                                url,
+                                json=body,
+                                headers=(
+                                    {"X-Omnigent-Session-Id": self._session_id} if managed else {}
+                                ),
+                                # Short connect timeout still fails fast on an unreachable
+                                # server; the read timeout covers ordinary proxy request
+                                # hangs. Sub-agent dispatch returns an async handle
+                                # immediately and no longer holds this call for a child turn.
+                                timeout=httpx.Timeout(
+                                    connect=10.0,
+                                    read=MCP_PROXY_CALL_TIMEOUT_S,
+                                    write=10.0,
+                                    pool=10.0,
+                                ),
+                            ),
+                            budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
+                        )
+                    failure_phase = "http_status"
+                    resp.raise_for_status()
+                    failure_phase = "response_decode"
+                    data = _response_json_object(resp)
+                except httpx.TransportError as exc:
+                    if managed:
+                        probe_settled = True
+                        circuit_open, state_changed = self._circuit_breaker.record_failure(
+                            self._session_id, route_key, exc
+                        )
+                        if not circuit_open and state_changed:
+                            _record_failure(
+                                exc,
+                                phase=failure_phase,
+                                request_generation=request_generation,
+                                started=started,
+                            )
+                        raise RuntimeError(
+                            "MCP gateway transport failed; completion is unknown. "
+                            "Call was not retried."
+                        ) from exc
+                    await _wait_to_reattach(request_generation, exc)
+                    # Reattach the new server generation to the same runner-owned
+                    # operation. A fresh JSON-RPC id distinguishes this transport
+                    # attempt; the operation id prevents external work from replaying.
+                    request_id += 1
+                    payload = cast("_JsonObject", {**payload, "id": request_id})
+                    continue
+                except Exception as exc:
+                    probe_settled = True
                     circuit_open, state_changed = self._circuit_breaker.record_failure(
                         self._session_id, route_key, exc
                     )
@@ -844,153 +903,140 @@ class ProxyMcpManager:
                             phase=failure_phase,
                             request_generation=request_generation,
                             started=started,
+                            response=resp,
                         )
+                    # Only a first send's refusal proves the tool didn't run; a reattach
+                    # follows a send whose outcome is unknown.
+                    if resp is not None and resp.status_code == 429 and not reattaching:
+                        raise RuntimeError(
+                            f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
+                            "session. Try again shortly."
+                        ) from exc
                     raise RuntimeError(
-                        "MCP gateway transport failed; completion is unknown. "
-                        "Call was not retried."
+                        f"MCP proxy call failed for tool {tool_name!r} in session "
+                        f"{self._session_id!r}: {exc}"
                     ) from exc
-                await _wait_to_reattach(request_generation, exc)
-                # Reattach the new server generation to the same runner-owned
-                # operation. A fresh JSON-RPC id distinguishes this transport
-                # attempt; the operation id prevents external work from replaying.
-                request_id += 1
-                payload = cast("_JsonObject", {**payload, "id": request_id})
-                continue
-            except Exception as exc:
-                circuit_open, state_changed = self._circuit_breaker.record_failure(
-                    self._session_id, route_key, exc
-                )
-                if not circuit_open and state_changed:
-                    _record_failure(
-                        exc,
-                        phase=failure_phase,
-                        request_generation=request_generation,
-                        started=started,
-                        response=resp,
-                    )
-                # Only a first send's refusal proves the tool didn't run; a reattach
-                # follows a send whose outcome is unknown.
-                if resp is not None and resp.status_code == 429 and not reattaching:
-                    raise RuntimeError(
-                        f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
-                        "session. Try again shortly."
-                    ) from exc
-                raise RuntimeError(
-                    f"MCP proxy call failed for tool {tool_name!r} in session "
-                    f"{self._session_id!r}: {exc}"
-                ) from exc
 
-            if "error" in data:
-                err = _json_object(data.get("error"))
-                if err is None:
+                if "error" in data:
+                    err = _json_object(data.get("error"))
+                    if err is None:
+                        probe_settled = True
+                        self._circuit_breaker.record_rpc_error(self._session_id, route_key)
+                        raise RuntimeError(
+                            f"MCP proxy returned a non-object RPC error for tool {tool_name!r}"
+                        )
+                    code = err.get("code")
+                    msg = err.get("message", "")
+                    if code == RUNNER_MCP_EXECUTION_DETACHED_CODE:
+                        await _wait_to_reattach(request_generation, response=resp)
+                        request_id += 1
+                        payload = cast("_JsonObject", {**payload, "id": request_id})
+                        continue
+                    # -32000 is the MCP convention for server-defined errors (tool
+                    # denials, tool errors).  Return as a JSON error string so the
+                    # harness feeds the refusal back to the LLM rather than raising.
+                    if code == -32000:
+                        return json.dumps({"error": msg})
+                    probe_settled = True
                     self._circuit_breaker.record_rpc_error(self._session_id, route_key)
                     raise RuntimeError(
-                        f"MCP proxy returned a non-object RPC error for tool {tool_name!r}"
-                    )
-                code = err.get("code")
-                msg = err.get("message", "")
-                if code == RUNNER_MCP_EXECUTION_DETACHED_CODE:
-                    await _wait_to_reattach(request_generation, response=resp)
-                    request_id += 1
-                    payload = cast("_JsonObject", {**payload, "id": request_id})
-                    continue
-                # -32000 is the MCP convention for server-defined errors (tool
-                # denials, tool errors).  Return as a JSON error string so the
-                # harness feeds the refusal back to the LLM rather than raising.
-                if code == -32000:
-                    return json.dumps({"error": msg})
-                self._circuit_breaker.record_rpc_error(self._session_id, route_key)
-                raise RuntimeError(
-                    f"MCP proxy protocol error {code} for tool {tool_name!r}: {msg}"
-                )
-
-            result = _json_object(data.get("result"))
-            if result is None:
-                self._circuit_breaker.record_rpc_error(self._session_id, route_key)
-                raise RuntimeError(
-                    f"MCP proxy returned a non-object result for tool {tool_name!r}"
-                )
-            self._circuit_breaker.record_success(self._session_id, route_key)
-
-            # ── ASK: Omnigent server returned InputRequiredResult ───────────────
-            # Park for user approval and retry with inputResponses per the
-            # MCP Multi Round-Trip Requests spec.
-            if result.get("resultType") == "input_required":
-                if approval_retries >= 1:
-                    # Guard against unexpected re-elicitation after one retry.
-                    return json.dumps({"error": "Approval loop exceeded"})
-
-                input_requests = _json_object(result.get("inputRequests"))
-                if input_requests is None:
-                    input_requests = {}
-                request_state_value = result.get("requestState")
-                request_state = request_state_value if isinstance(request_state_value, str) else ""
-                # The Omnigent server uses the elicitation_id as the key in
-                # inputRequests (MRTR spec: keys are server-assigned and the
-                # client CAN read them — only requestState is opaque).
-                elicitation_id = next(iter(input_requests), "")
-                if not elicitation_id:
-                    return json.dumps(
-                        {"error": "Approval required but no elicitation in inputRequests"}
+                        f"MCP proxy protocol error {code} for tool {tool_name!r}: {msg}"
                     )
 
-                publisher: _EventPublisher = (
-                    self._publish_event
-                    if self._publish_event is not None
-                    else (lambda _s, _e: None)
-                )
-                try:
-                    verdict = await pending_approvals.wait_for_user_verdict(
-                        elicitation_id=elicitation_id,
-                        conversation_id=self._session_id,
-                        publish_event=publisher,
-                        retry_on_server_reconnect=True,
+                result = _json_object(data.get("result"))
+                if result is None:
+                    probe_settled = True
+                    self._circuit_breaker.record_rpc_error(self._session_id, route_key)
+                    raise RuntimeError(
+                        f"MCP proxy returned a non-object result for tool {tool_name!r}"
                     )
-                except pending_approvals.ServerReconnected:
-                    # requestState and its elicitation id belong to the server
-                    # generation that issued them. Re-run the original call so
-                    # the connected generation can create an answerable gate.
-                    request_id += 1
-                    payload = _initial_payload()
-                    continue
+                probe_settled = True
+                self._circuit_breaker.record_success(self._session_id, route_key)
 
-                request_id += 1
-                payload = {
-                    "jsonrpc": "2.0",
-                    "id": request_id,  # MRTR retry MUST use a different id
-                    "method": "tools/call",
-                    "params": {
-                        "name": wire_name,
-                        "arguments": arguments,
-                        MCP_OPERATION_ID_PARAM: operation_id,
-                        "requestState": request_state,
-                        "inputResponses": {
-                            elicitation_id: _input_response(
-                                verdict, _json_object(input_requests.get(elicitation_id))
-                            ),
-                        },
-                    },
-                }
-                approval_retries += 1
-                continue
+                # ── ASK: Omnigent server returned InputRequiredResult ───────────────
+                # Park for user approval and retry with inputResponses per the
+                # MCP Multi Round-Trip Requests spec.
+                if result.get("resultType") == "input_required":
+                    if approval_retries >= 1:
+                        # Guard against unexpected re-elicitation after one retry.
+                        return json.dumps({"error": "Approval loop exceeded"})
 
-            # ── Normal result (ALLOW or post-approval execution) ──────────
-            content = result.get("content", [])
-            is_error = result.get("isError", False)
-            if isinstance(content, list):
-                parts: list[str] = []
-                for raw_block in content:
-                    block = _json_object(raw_block)
-                    if block is None or block.get("type") != "text":
+                    input_requests = _json_object(result.get("inputRequests"))
+                    if input_requests is None:
+                        input_requests = {}
+                    request_state_value = result.get("requestState")
+                    request_state = (
+                        request_state_value if isinstance(request_state_value, str) else ""
+                    )
+                    # The Omnigent server uses the elicitation_id as the key in
+                    # inputRequests (MRTR spec: keys are server-assigned and the
+                    # client CAN read them — only requestState is opaque).
+                    elicitation_id = next(iter(input_requests), "")
+                    if not elicitation_id:
+                        return json.dumps(
+                            {"error": "Approval required but no elicitation in inputRequests"}
+                        )
+
+                    publisher: _EventPublisher = (
+                        self._publish_event
+                        if self._publish_event is not None
+                        else (lambda _s, _e: None)
+                    )
+                    try:
+                        verdict = await pending_approvals.wait_for_user_verdict(
+                            elicitation_id=elicitation_id,
+                            conversation_id=self._session_id,
+                            publish_event=publisher,
+                            retry_on_server_reconnect=True,
+                        )
+                    except pending_approvals.ServerReconnected:
+                        # requestState and its elicitation id belong to the server
+                        # generation that issued them. Re-run the original call so
+                        # the connected generation can create an answerable gate.
+                        request_id += 1
+                        payload = _initial_payload()
                         continue
-                    block_text = block.get("text")
-                    if isinstance(block_text, str):
-                        parts.append(block_text)
-                text = "\n".join(p for p in parts if p)
-                if is_error:
-                    return json.dumps({"error": text})
-                return text if text else json.dumps(result)
-            return json.dumps(result)
+
+                    request_id += 1
+                    payload = {
+                        "jsonrpc": "2.0",
+                        "id": request_id,  # MRTR retry MUST use a different id
+                        "method": "tools/call",
+                        "params": {
+                            "name": wire_name,
+                            "arguments": arguments,
+                            MCP_OPERATION_ID_PARAM: operation_id,
+                            "requestState": request_state,
+                            "inputResponses": {
+                                elicitation_id: _input_response(
+                                    verdict, _json_object(input_requests.get(elicitation_id))
+                                ),
+                            },
+                        },
+                    }
+                    approval_retries += 1
+                    continue
+
+                # ── Normal result (ALLOW or post-approval execution) ──────────
+                content = result.get("content", [])
+                is_error = result.get("isError", False)
+                if isinstance(content, list):
+                    parts: list[str] = []
+                    for raw_block in content:
+                        block = _json_object(raw_block)
+                        if block is None or block.get("type") != "text":
+                            continue
+                        block_text = block.get("text")
+                        if isinstance(block_text, str):
+                            parts.append(block_text)
+                    text = "\n".join(p for p in parts if p)
+                    if is_error:
+                        return json.dumps({"error": text})
+                    return text if text else json.dumps(result)
+                return json.dumps(result)
+        finally:
+            if not probe_settled:
+                self._circuit_breaker.release_probe(self._session_id, route_key)
 
     async def prewarm(self, spec: AgentSpec) -> None:
         """No-op — the Omnigent server warms connections lazily via ServerMcpPool.

@@ -3370,18 +3370,43 @@ async def _post_subagent_model_if_new(
             client, session_id=entry.child_conversation_id, model=model
         )
     except httpx.HTTPError as exc:
+        unconfirmed_session_gone = False
+        if is_session_gone_candidate_error(exc):
+            evidence = await confirm_session_terminal(
+                entry.child_conversation_id,
+                exc=exc,
+                client=client,
+            )
+            if evidence.confirmed:
+                retry_tracker.discard(retry_key)
+                _logger.warning(
+                    "Stopping claude-native sub-agent model reports after confirmed "
+                    "terminal state (%s, HTTP %s); child=%s model=%s",
+                    evidence.reason,
+                    evidence.status_code or _http_status_for_log(exc) or 404,
+                    entry.child_conversation_id,
+                    model,
+                    extra={"session_id": parent_session_id},
+                )
+                return replace(entry, posted_model=model)
+            unconfirmed_session_gone = True
         # A transient failure is retried until the report lands: giving up would mark the
         # model posted without delivering it.
         decision = retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
+            retry_key,
+            exc,
+            session_id=entry.child_conversation_id,
+            give_up_after_budget=False,
+            treat_as_transient=unconfirmed_session_gone,
         )
         _logger.warning(
             "Failed to report claude-native sub-agent model; child=%s model=%s "
-            "attempt=%s permanent=%s http_status=%s",
+            "attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
             entry.child_conversation_id,
             model,
             decision.attempts,
             decision.permanent,
+            decision.delay_s,
             _http_status_for_log(exc),
             exc_info=True,
             extra={"session_id": parent_session_id},

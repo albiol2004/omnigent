@@ -1536,3 +1536,99 @@ async def test_mcp_gateway_jsonrpc_32603_counts_as_failure_not_success(
         r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
     ]
     assert len(recoveries) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_half_open_probe_allows_exactly_one_concurrent_request() -> None:
+    """Bug: McpGatewayCircuitBreaker.check_blocked let 10 concurrent half-open probes through."""
+    now = 100.0
+    total_requests = 0
+    in_flight = 0
+    max_in_flight = 0
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    next_status = 403
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal total_requests, in_flight, max_in_flight
+        del request
+        total_requests += 1
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if total_requests >= 2:
+                probe_started.set()
+                await release_probe.wait()
+            if next_status == 200:
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {"name": "search", "description": "Search", "inputSchema": None}
+                            ]
+                        },
+                    }
+                )
+            return httpx.Response(next_status)
+        finally:
+            in_flight -= 1
+
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(19))
+    spec = _registry_spec("factory")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        # Initial 403 opens the time-boxed circuit.
+        first = await mgr.schemas_for(spec)
+        assert "factory" in first.failures
+        assert total_requests == 1
+        assert breaker.is_circuit_open("conv_test", "factory")
+
+        # Advance fake clock past backoff so the route enters half-open.
+        now = breaker._routes[("conv_test", "factory")].next_attempt_at + 0.01
+
+        # 10 concurrent calls while probe fails with 403 -> exactly 1 HTTP request, then re-opens.
+        max_in_flight = 0
+        batch_fail = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+        assert breaker.is_circuit_open("conv_test", "factory")
+        release_probe.set()
+        fail_results = await asyncio.wait_for(batch_fail, timeout=2.0)
+
+        assert total_requests == 2
+        assert max_in_flight == 1
+        assert all("factory" in r.failures for r in fail_results)
+        assert sum("probe in flight" in r.failures["factory"] for r in fail_results) == 9
+        # Probe failed -> circuit re-opened with a new backoff deadline.
+        assert breaker.is_circuit_open("conv_test", "factory")
+        suppressed = await mgr.schemas_for(spec)
+        assert "factory" in suppressed.failures
+        assert total_requests == 2
+
+        # Advance past the new backoff and send 10 concurrent calls; probe succeeds -> closes.
+        now = breaker._routes[("conv_test", "factory")].next_attempt_at + 0.01
+        probe_started.clear()
+        release_probe.clear()
+        next_status = 200
+        max_in_flight = 0
+
+        batch_ok = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+        release_probe.set()
+        ok_results = await asyncio.wait_for(batch_ok, timeout=2.0)
+
+        assert total_requests == 3
+        assert max_in_flight == 1
+        assert sum("factory__search" in r.tool_names for r in ok_results) == 1
+        assert sum("probe in flight" in r.failures.get("factory", "") for r in ok_results) == 9
+        assert not breaker.is_circuit_open("conv_test", "factory")
+
+        # After the successful probe closed the circuit, subsequent calls proceed normally.
+        after = await mgr.schemas_for(spec)
+        assert "factory__search" in after.tool_names
+        assert total_requests == 4

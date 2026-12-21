@@ -1828,3 +1828,112 @@ async def test_a_rate_limited_batch_is_retried_whole_instead_of_split(
     assert checkpoint.state.subagents["limited"].seen_source_ids == tuple(
         item.source_id for item in items
     )
+
+
+@pytest.mark.asyncio
+async def test_post_subagent_model_if_new_confirms_404_x3_then_delivers_on_200() -> None:
+    """Bug: _post_subagent_model_if_new treated 3x 404 as permanent without confirming GET."""
+    import random
+
+    now = 100.0
+    posts = 0
+    gets = 0
+    delivered_models: list[str] = []
+
+    def live_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal posts, gets
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_child_live":
+            gets += 1
+            return httpx.Response(
+                200,
+                json={"id": "conv_child_live", "status": "running", "archived": False},
+                request=request,
+            )
+        posts += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if posts <= 3:
+            return httpx.Response(404, request=request)
+        delivered_models.append(body["data"]["model"])
+        return httpx.Response(200, json={}, request=request)
+
+    entry = forwarder.SubagentEntry(
+        subagent_id="childlive",
+        child_conversation_id="conv_child_live",
+        observed_model="demo",
+    )
+    retry_tracker = forwarder._PostRetryTracker(
+        clock=lambda: now,
+        rng=random.Random(7),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(live_handler), base_url="http://ap"
+    ) as client:
+        for attempt in range(1, 4):
+            entry = await forwarder._post_subagent_model_if_new(
+                client,
+                entry=entry,
+                parent_session_id="conv_parent",
+                retry_tracker=retry_tracker,
+            )
+            assert entry.posted_model is None
+            assert posts == attempt
+            assert gets == attempt
+            delay = retry_tracker.retry_delay_s("subagent_model:conv_child_live")
+            assert delay is not None and 1.0 <= delay <= 30.0
+            # Suppressed while waiting for backoff.
+            now += delay - 0.05
+            entry = await forwarder._post_subagent_model_if_new(
+                client,
+                entry=entry,
+                parent_session_id="conv_parent",
+                retry_tracker=retry_tracker,
+            )
+            assert posts == attempt
+            now += 0.06
+
+        # Fourth attempt succeeds and marks the model delivered exactly once.
+        entry = await forwarder._post_subagent_model_if_new(
+            client,
+            entry=entry,
+            parent_session_id="conv_parent",
+            retry_tracker=retry_tracker,
+        )
+
+    assert posts == 4
+    assert gets == 3
+    assert delivered_models == ["demo"]
+    assert entry.posted_model == "demo"
+
+    # When confirming GET proves the child is deleted, stop retrying immediately.
+    gone_posts = 0
+    gone_gets = 0
+
+    def gone_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gone_posts, gone_gets
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_child_gone":
+            gone_gets += 1
+            return httpx.Response(404, request=request)
+        gone_posts += 1
+        return httpx.Response(404, request=request)
+
+    gone_entry = forwarder.SubagentEntry(
+        subagent_id="childgone",
+        child_conversation_id="conv_child_gone",
+        observed_model="demo",
+    )
+    gone_tracker = forwarder._PostRetryTracker(clock=lambda: now, rng=random.Random(7))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(gone_handler), base_url="http://ap"
+    ) as client:
+        for _ in range(3):
+            gone_entry = await forwarder._post_subagent_model_if_new(
+                client,
+                entry=gone_entry,
+                parent_session_id="conv_parent",
+                retry_tracker=gone_tracker,
+            )
+
+    assert gone_posts == 1
+    assert gone_gets == 1
+    assert gone_entry.posted_model == "demo"

@@ -10,7 +10,7 @@ import os
 import secrets
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +94,8 @@ class FakeHarnessdServer:
         dir_mode: int = 0o700,
         token_mode: int = 0o600,
         chunk_write_size: int | None = None,
+        capabilities: Sequence[str] | None = None,
+        protocol_version: int = PROTOCOL_VERSION,
     ) -> None:
         self._owns_dir = runtime_dir is None
         if runtime_dir is None:
@@ -111,6 +113,12 @@ class FakeHarnessdServer:
         os.chmod(self.token_path, token_mode)
 
         self.chunk_write_size = chunk_write_size
+        self.capabilities = (
+            list(capabilities)
+            if capabilities is not None
+            else ["structured-harness-v1", "event-ack-v2"]
+        )
+        self.protocol_version = protocol_version
         self.server: asyncio.AbstractServer | None = None
         self.connections: list[asyncio.StreamWriter] = []
         self.received_calls: list[tuple[str, dict[str, Any]]] = []
@@ -294,10 +302,10 @@ class FakeHarnessdServer:
         session_id = str(params.get("session_id", ""))
         if method == "daemon.hello":
             return {
-                "protocol_version": PROTOCOL_VERSION,
+                "protocol_version": self.protocol_version,
                 "daemon_pid": os.getpid(),
                 "daemon_version": "0.1.0-test",
-                "capabilities": ["structured-harness-v1", "event-ack-v2"],
+                "capabilities": list(self.capabilities),
             }
         if method == "daemon.ping":
             return {"ok": True, "daemon_pid": os.getpid(), "now_ms": 1_700_000_000_000}

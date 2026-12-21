@@ -1,11 +1,12 @@
 """V2 routing gate, broker policy evaluator, and session runner for ``omg-harnessd``.
 
 Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, ``codex``, ``claude``,
-``agy``, and ``cursor``) through ``omg-harnessd`` ONLY when
-``OMNIGENT_HARNESS_V2`` explicitly enables them (with ``deepseek`` additionally
-gated on ``OMNIGENT_DSH_ACP_ENABLED`` until ACP compatibility fixtures pass).
-When ``OMNIGENT_HARNESS_V2`` is unset/OFF, :func:`should_route_harness_v2` always
-returns ``False`` and v1 adapters stay untouched.
+``agy``, and ``cursor``) through ``omg-harnessd`` according to
+``OMNIGENT_HARNESS_V2`` (defaulting to :data:`DEFAULT_V2_HARNESSES` =
+``("claude", "codex", "opencode")`` when unset; ``deepseek`` additionally
+requires ``OMNIGENT_DSH_ACP_ENABLED``). Explicit rollback values (``""``,
+``"0"``, ``"off"``, ``"false"``, ``"no"``, ``"none"``) or per-harness
+``"-<harness>"`` opt-outs route cleanly to the untouched v1 adapters.
 """
 
 from __future__ import annotations
@@ -41,9 +42,12 @@ from omnigent.runner.harnessd.errors import (
     ClaudeAccountSwitchForbiddenError,
     HarnessdDisconnectedError,
     HarnessdError,
+    HarnessdProtocolError,
+    HarnessdSocketSecurityError,
 )
 from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
+    PROTOCOL_VERSION,
     PluginSpec,
     SessionEventEnvelope,
     SessionLaunchConfig,
@@ -56,10 +60,14 @@ from omnigent.runner.harnessd.protocol import (
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyHandle
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.frames import (
+    HARNESS_V2_CAPABILITY_PREFIX,
+    STRUCTURED_HARNESS_V1_CAPABILITY,
+)
 
 _logger = logging.getLogger(__name__)
 
-# Harnesses eligible for v2 delegation behind OMNIGENT_HARNESS_V2 (default OFF).
+# Harnesses eligible for v2 delegation via OMNIGENT_HARNESS_V2.
 ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset(
     {"opencode", "deepseek", "codex", "claude", "agy", "cursor"}
 )
@@ -360,6 +368,34 @@ class HarnessdV2SessionRunner:
         """Return whether *session_id* currently has an active turn on the bridge."""
         state = self._bridge.get_session(session_id)
         return bool(state is not None and state.active_turn_id)
+
+    def v2_availability_reason(self, harness_id: str) -> str | None:
+        """Return ``None`` when ``omg-harnessd`` can run *harness_id*, else a reason string."""
+        canonical = normalize_v2_harness_id(harness_id)
+        if canonical is None or canonical not in ROUTABLE_V2_HARNESSES:
+            return f"harness {harness_id!r} is not a routable v2 harness"
+        if not self._client.connected:
+            return "omg-harnessd client is not connected"
+        hello = self._client.hello_result
+        if hello is None:
+            return "omg-harnessd hello handshake has not completed"
+        if hello.protocol_version != PROTOCOL_VERSION:
+            return (
+                f"omg-harnessd protocol version {hello.protocol_version} "
+                f"does not match expected {PROTOCOL_VERSION}"
+            )
+        if STRUCTURED_HARNESS_V1_CAPABILITY not in hello.capabilities:
+            return (
+                f"omg-harnessd does not advertise required capability "
+                f"{STRUCTURED_HARNESS_V1_CAPABILITY!r}"
+            )
+        required_cap = f"{HARNESS_V2_CAPABILITY_PREFIX}{canonical}"
+        if required_cap not in hello.capabilities:
+            return (
+                f"omg-harnessd does not advertise capability {required_cap!r} "
+                f"(capabilities={list(hello.capabilities)})"
+            )
+        return None
 
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or resume a routable v2 session from a typed :class:`SessionLaunchConfig`."""
@@ -952,7 +988,34 @@ async def create_and_start_harnessd_v2_runner(
     )
     resolved_token = Path(token_path) if token_path is not None else resolve_token_path(env=env)
     client = HarnessdClient(socket_path=resolved_socket, token_path=resolved_token)
-    await client.connect()
+    try:
+        await client.connect()
+    except (
+        FileNotFoundError,
+        OSError,
+        HarnessdDisconnectedError,
+        HarnessdProtocolError,
+        TimeoutError,
+    ) as exc:
+        with contextlib.suppress(Exception):
+            await client.close()
+        _logger.warning(
+            "omg-harnessd unavailable at startup (%s); new sessions will fall back to v1 adapter",
+            exc,
+        )
+        return None
+    except HarnessdSocketSecurityError as exc:
+        if not isinstance(exc.__cause__, FileNotFoundError):
+            with contextlib.suppress(Exception):
+                await client.close()
+            raise
+        with contextlib.suppress(Exception):
+            await client.close()
+        _logger.warning(
+            "omg-harnessd unavailable at startup (%s); new sessions will fall back to v1 adapter",
+            exc,
+        )
+        return None
     bridge: HarnessdSessionBridge | None = None
     try:
         bridge = HarnessdSessionBridge(

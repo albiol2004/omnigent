@@ -118,9 +118,15 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
     real_claude_dir = Path.home() / ".claude"
     real_claude_before = _snapshot_dir_mtime(real_claude_dir)
 
-    # 1. Default-OFF check: v2 routing & account switch disabled; _entry skips v2 attachment.
+    # 1. Default-ON check for claude; account switch stays OFF; explicit off disables routing.
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR, raising=False)
+    assert should_route_harness_v2("claude") is True
+    assert should_route_harness_v2("claude-native") is True
+    assert should_route_harness_v2("claude-sdk") is True
+    assert should_route_harness_v2("agy") is False
+    assert should_route_harness_v2("cursor") is False
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
     assert should_route_harness_v2("claude") is False
     assert should_route_harness_v2("claude-native") is False
     assert should_route_harness_v2("claude-sdk") is False

@@ -571,6 +571,7 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", token)
         monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(cwd))
         monkeypatch.setenv("OMNIGENT_DATA_DIR", str(runner_data))
+        monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
         off_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
         async with off_app.router.lifespan_context(off_app):
             assert getattr(off_app.state, "harnessd_v2_runner", None) is None

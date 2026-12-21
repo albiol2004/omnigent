@@ -121,6 +121,17 @@ def _no_claude_prompt_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _default_harness_v2_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep legacy runner tests outside ``harnessd/`` deterministic on v1.
+
+    Step 2 defaults unset ``OMNIGENT_HARNESS_V2`` to ``claude,codex,opencode``.
+    Tests that exercise the unset default, rollback, or opt-out delete or set
+    ``OMNIGENT_HARNESS_V2`` explicitly.
+    """
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "off")
+
+
+@pytest.fixture(autouse=True)
 def _ensure_subprocess_pythonpath(monkeypatch: pytest.MonkeyPatch) -> None:
     """Put the project root on ``PYTHONPATH`` for spawned harness children.
 

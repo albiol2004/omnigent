@@ -43,6 +43,15 @@ from omnigent.stores.conversation_store import (
 from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer
 from tests.runner.harnessd.test_v2_router import _ConcurrentFakeHarnessdServer
 
+_V2_CAPS: tuple[str, ...] = (
+    "structured-harness-v1",
+    "event-ack-v2",
+    "harness-v2:claude",
+    "harness-v2:codex",
+    "harness-v2:opencode",
+)
+_V2_BROKER_BODY: dict[str, Any] = {"labels": {"omnigent.runner.adapter": "v2"}}
+
 
 async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
     for worker in list(dispatcher._workers):
@@ -248,13 +257,13 @@ async def test_v2_session_open_and_turn_start_full_parity(
             "cumulative_cache_read_input_tokens": 30,
             "cumulative_cost_usd": 0.42,
         },
-        "labels": {},
+        "labels": {"omnigent.runner.adapter": "v2"},
     }
 
     async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> ResolvedSpec:
         return resolved_spec
 
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     server.custom_handlers["turn.start"] = _complete_turn_handler(server)
     await server.start()
     clock = FakeClock()
@@ -372,12 +381,12 @@ async def test_mid_session_model_and_effort_updates_and_routes(
 ) -> None:
     """Item 4: mid-session changes propagate via turn.start, set_model, and set_effort."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     server.custom_handlers["turn.start"] = _complete_turn_handler(server)
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     session_id = "sess-mid-update"
     try:
@@ -473,7 +482,7 @@ async def test_second_message_during_active_v2_turn_steers_with_images(
 ) -> None:
     """Item 7 (+ item 3): second message during active turn calls turn.steer with input_items."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = _ConcurrentFakeHarnessdServer()
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
     turn_started = asyncio.Event()
     steer_received = asyncio.Event()
     active_writer: list[asyncio.StreamWriter] = []
@@ -519,7 +528,7 @@ async def test_second_message_during_active_v2_turn_steers_with_images(
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     session_id = "sess-steer-parity"
     try:
@@ -965,7 +974,7 @@ async def test_snapshot_fetch_failure_fails_closed_while_404_allows_empty(
         assert turn_cfg.prompt == "hi"
 
     # Request-boundary check: HTTP 500 snapshot error aborts turn before session.open.
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
@@ -1018,7 +1027,7 @@ async def test_role_policy_bypass_rejected_at_request_boundary(
 ) -> None:
     """Finding 1 (request boundary): role-required bypass snapshot returns 400 without launch."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
@@ -1026,6 +1035,7 @@ async def test_role_policy_bypass_rejected_at_request_boundary(
     snapshot = {
         "id": "sess-role-bypass",
         "labels": {
+            "omnigent.runner.adapter": "v2",
             ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1",
             CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
         },
@@ -1078,7 +1088,7 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
 ) -> None:
     """Finding 4: no steer during session.open; rejected steer returns 409 instead of 500."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = _ConcurrentFakeHarnessdServer()
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
     open_entered = asyncio.Event()
     release_open = asyncio.Event()
     turn_started = asyncio.Event()
@@ -1135,7 +1145,9 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
         async with (
             httpx.AsyncClient(
                 base_url="http://broker.test",
-                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
             ) as broker,
             HarnessdClient(
                 socket_path=server.socket_path,
@@ -1224,7 +1236,7 @@ async def test_atomic_model_and_effort_updates_and_effort_clear(
 ) -> None:
     """Finding 5: validate before RPC, mutate state only on success, forward effort clear."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     server.custom_handlers["turn.start"] = _complete_turn_handler(server)
     await server.start()
     clock = FakeClock()
@@ -1235,7 +1247,9 @@ async def test_atomic_model_and_effort_updates_and_effort_clear(
         async with (
             httpx.AsyncClient(
                 base_url="http://broker.test",
-                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
             ) as broker,
             HarnessdClient(
                 socket_path=server.socket_path,
@@ -1449,7 +1463,7 @@ async def test_local_path_image_input_items_at_request_boundary(
     img_path = tmp_path / "diagram.png"
     img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     server.custom_handlers["turn.start"] = _complete_turn_handler(server)
     await server.start()
     clock = FakeClock()
@@ -1460,7 +1474,9 @@ async def test_local_path_image_input_items_at_request_boundary(
         async with (
             httpx.AsyncClient(
                 base_url="http://broker.test",
-                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
             ) as broker,
             HarnessdClient(
                 socket_path=server.socket_path,
@@ -1514,7 +1530,7 @@ async def test_v2_effort_vocabulary_rejected_before_model_or_effort_rpc(
 ) -> None:
     """Reject unsupported effort strings before any set_model/set_effort RPC; allow resets."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "all")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     server.custom_handlers["turn.start"] = _complete_turn_handler(server)
     await server.start()
     clock = FakeClock()
@@ -1527,7 +1543,9 @@ async def test_v2_effort_vocabulary_rejected_before_model_or_effort_rpc(
         async with (
             httpx.AsyncClient(
                 base_url="http://broker.test",
-                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
             ) as broker,
             HarnessdClient(
                 socket_path=server.socket_path,

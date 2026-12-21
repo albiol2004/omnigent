@@ -7,6 +7,8 @@ import pytest
 from omnigent.host.connect import _build_runner_env
 from omnigent.runner.harness_v2_config import (
     CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR,
+    DEFAULT_V2_HARNESSES,
+    DSH_ACP_FLAG_ENV_VAR,
     HARNESS_V2_ENV_VAR,
     SUPPORTED_V2_HARNESSES,
     enabled_v2_harnesses,
@@ -17,22 +19,42 @@ from omnigent.runner.harness_v2_config import (
 )
 
 
+def test_unset_flag_defaults_to_claude_codex_opencode() -> None:
+    assert DEFAULT_V2_HARNESSES == ("claude", "codex", "opencode")
+    assert enabled_v2_harnesses(env={}) == DEFAULT_V2_HARNESSES
+    assert harness_v2_capabilities(env={}) == [
+        "structured-harness-v1",
+        "harness-v2:claude",
+        "harness-v2:codex",
+        "harness-v2:opencode",
+    ]
+    assert is_harness_v2_enabled("claude", env={}) is True
+    assert is_harness_v2_enabled("codex", env={}) is True
+    assert is_harness_v2_enabled("opencode", env={}) is True
+    assert is_harness_v2_enabled("agy", env={}) is False
+    assert is_harness_v2_enabled("cursor", env={}) is False
+    assert is_harness_v2_enabled("deepseek", env={}) is False
+
+
 @pytest.mark.parametrize(
     "raw_value",
-    [None, "", "   ", "none", "NONE", "0", "false", "False", "off", "no"],
+    ["", "   ", "none", "NONE", "0", "false", "False", "off", "no"],
 )
 def test_disabled_flag_values_leave_v2_harnesses_and_capabilities_empty(
-    raw_value: str | None,
+    raw_value: str,
 ) -> None:
-    env = {} if raw_value is None else {HARNESS_V2_ENV_VAR: raw_value}
+    env = {HARNESS_V2_ENV_VAR: raw_value}
     assert enabled_v2_harnesses(env=env) == ()
     assert harness_v2_capabilities(env=env) == []
+    assert not is_harness_v2_enabled("claude", env=env)
+    assert not is_harness_v2_enabled("codex", env=env)
     assert not is_harness_v2_enabled("opencode", env=env)
     assert not is_harness_v2_enabled("agy", env=env)
 
 
-def test_all_value_enables_every_supported_v2_harness_sorted() -> None:
-    env = {HARNESS_V2_ENV_VAR: "  ALL  "}
+@pytest.mark.parametrize("raw_value", ["1", "true", "yes", "on", "  ALL  ", "*"])
+def test_all_value_enables_every_supported_v2_harness_sorted(raw_value: str) -> None:
+    env = {HARNESS_V2_ENV_VAR: raw_value}
     assert enabled_v2_harnesses(env=env) == SUPPORTED_V2_HARNESSES
     assert set(SUPPORTED_V2_HARNESSES) == {
         "agy",
@@ -49,10 +71,28 @@ def test_all_value_enables_every_supported_v2_harness_sorted() -> None:
         "harness-v2:claude",
         "harness-v2:codex",
         "harness-v2:cursor",
-        "harness-v2:deepseek",
         "harness-v2:fake",
         "harness-v2:opencode",
     ]
+    env_with_dsh = {HARNESS_V2_ENV_VAR: raw_value, DSH_ACP_FLAG_ENV_VAR: "1"}
+    assert "harness-v2:deepseek" in harness_v2_capabilities(env=env_with_dsh)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("-claude", ("codex", "opencode")),
+        ("-claude-native", ("codex", "opencode")),
+        ("-claude,-codex", ("opencode",)),
+        ("default,-opencode", ("claude", "codex")),
+        ("all,-cursor", ("agy", "claude", "codex", "deepseek", "fake", "opencode")),
+        ("default,agy,-opencode", ("agy", "claude", "codex")),
+        ("claude,codex,-claude", ("codex",)),
+    ],
+)
+def test_opt_out_and_base_tokens(raw_value: str, expected: tuple[str, ...]) -> None:
+    env = {HARNESS_V2_ENV_VAR: raw_value}
+    assert enabled_v2_harnesses(env=env) == expected
 
 
 def test_csv_list_trims_sorts_deduplicates_and_formats_capabilities() -> None:
@@ -100,8 +140,13 @@ def test_flag_reads_os_environ_live_without_startup_caching(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
-    assert enabled_v2_harnesses() == ()
-    assert harness_v2_capabilities() == []
+    assert enabled_v2_harnesses() == DEFAULT_V2_HARNESSES
+    assert harness_v2_capabilities() == [
+        "structured-harness-v1",
+        "harness-v2:claude",
+        "harness-v2:codex",
+        "harness-v2:opencode",
+    ]
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode, antigravity")
     assert enabled_v2_harnesses() == ("agy", "opencode")

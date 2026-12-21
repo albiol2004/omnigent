@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from omnigent.runner.harness_v2_config import DEFAULT_V2_HARNESSES
 from omnigent.runner.harnessd.bridge import (
     HARNESSD_FAIL_CLOSED_PHASES,
     POLICY_ACTION_ALLOW,
@@ -119,6 +120,7 @@ from omnigent.runner.harnessd.v2_router import (
 __all__ = [
     "CANCEL_HARD_DEADLINE_S",
     "CANCEL_INTERRUPT_WINDOW_S",
+    "DEFAULT_V2_HARNESSES",
     "HARNESSD_FAIL_CLOSED_PHASES",
     "M2_V2_HARNESSES",
     "MAX_NDJSON_LINE_BYTES",

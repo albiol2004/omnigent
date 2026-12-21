@@ -33,6 +33,15 @@ from omnigent.runner.harnessd import (
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer
 
+_V2_CAPS: tuple[str, ...] = (
+    "structured-harness-v1",
+    "event-ack-v2",
+    "harness-v2:claude",
+    "harness-v2:codex",
+    "harness-v2:opencode",
+)
+_V2_BROKER_BODY: dict[str, Any] = {"labels": {"omnigent.runner.adapter": "v2"}}
+
 
 async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
     for worker in list(dispatcher._workers):
@@ -64,8 +73,17 @@ async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
         "cursor-agent",
     ],
 )
-def test_should_route_harness_v2_defaults_off_for_every_harness(harness_id: str) -> None:
-    assert should_route_harness_v2(harness_id, env={}) is False
+def test_should_route_harness_v2_defaults_for_every_harness(harness_id: str) -> None:
+    expected_default = harness_id in {
+        "opencode",
+        "opencode-native",
+        "claude",
+        "codex",
+        "codex-native",
+        "native-codex",
+    }
+    assert should_route_harness_v2(harness_id, env={}) is expected_default
+    assert should_route_harness_v2(harness_id, env={HARNESS_V2_ENV_VAR: "off"}) is False
 
 
 def test_should_route_harness_v2_agy_flag_routes_only_antigravity_aliases() -> None:
@@ -123,7 +141,8 @@ def test_should_route_harness_v2_codex_flag_routes_only_codex_aliases() -> None:
 
 
 def test_has_routable_v2_harnesses_true_for_codex_flag() -> None:
-    assert has_routable_v2_harnesses(env={}) is False
+    assert has_routable_v2_harnesses(env={}) is True
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "off"}) is False
     assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "codex"}) is True
     assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "codex-native"}) is True
 
@@ -179,7 +198,8 @@ def test_should_route_harness_v2_all_only_routes_shipped_harnesses() -> None:
 def test_should_route_harness_v2_claude_flag_routes_only_claude_aliases() -> None:
     assert "claude" in ROUTABLE_V2_HARNESSES
     for alias in ("claude", "claude-native", "native-claude", "claude-sdk"):
-        assert should_route_harness_v2(alias, env={}) is False
+        assert should_route_harness_v2(alias, env={}) is True
+        assert should_route_harness_v2(alias, env={HARNESS_V2_ENV_VAR: "off"}) is False
 
     for flag_value in ("claude", "claude-native", "claude-sdk"):
         env = {HARNESS_V2_ENV_VAR: flag_value}
@@ -625,7 +645,7 @@ async def test_create_runner_app_delegates_opencode_turn_to_harnessd_v2_runner(
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
 
     async def handle_turn_start(
         _method: str,
@@ -657,7 +677,7 @@ async def test_create_runner_app_delegates_opencode_turn_to_harnessd_v2_runner(
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     try:
         async with (
@@ -714,18 +734,27 @@ async def test_create_runner_app_delegates_opencode_turn_to_harnessd_v2_runner(
         await server.stop()
 
 
-async def test_create_runner_app_returns_503_when_v2_enabled_without_runner(
+async def test_create_runner_app_falls_back_to_v1_for_new_session_without_runner(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from omnigent.runner.app import create_runner_app
+    import logging
+
+    from omnigent.runner import app as runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    v1_launch_calls: list[str] = []
+
+    async def _fake_launch_native_terminal(harness_name: str, *_args: Any, **_kwargs: Any) -> None:
+        v1_launch_calls.append(harness_name)
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     async with httpx.AsyncClient(
         base_url="http://broker.test", transport=broker_transport
     ) as broker:
-        app = create_runner_app(
+        app = runner_app.create_runner_app(
             process_manager=process_manager,  # type: ignore[arg-type]
             server_client=broker,
             harnessd_v2_runner=None,
@@ -735,26 +764,31 @@ async def test_create_runner_app_returns_503_when_v2_enabled_without_runner(
             base_url="http://runner.test",
             transport=asgi_transport,
         ) as http_client:
-            resp = await http_client.post(
-                "/v1/sessions/sess-app-503/events?stream=true",
-                json={
-                    "type": "message",
-                    "harness": "opencode-native",
-                    "content": [{"type": "text", "text": "say hi"}],
-                },
-            )
-    assert resp.status_code == 503
-    assert resp.json()["error"] == "harness_v2_unavailable"
-    assert process_manager.get_client_calls == 0
+            with caplog.at_level(logging.WARNING):
+                with pytest.raises(
+                    AssertionError,
+                    match=r"v1 process_manager\.get_client must not be called",
+                ):
+                    await http_client.post(
+                        "/v1/sessions/sess-app-fallback/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "opencode-native",
+                            "content": [{"type": "text", "text": "say hi"}],
+                        },
+                    )
+    assert v1_launch_calls == ["opencode-native"]
+    assert process_manager.get_client_calls == 1
+    assert any("falling back to v1 adapter" in rec.message for rec in caplog.records)
 
 
-async def test_create_runner_app_returns_503_when_both_managers_none_for_v2_and_501_for_v1(
+async def test_create_runner_app_returns_501_when_both_managers_none_for_new_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     async with httpx.AsyncClient(
         base_url="http://broker.test", transport=broker_transport
     ) as broker:
@@ -784,8 +818,8 @@ async def test_create_runner_app_returns_503_when_both_managers_none_for_v2_and_
                     "content": [{"type": "text", "text": "hi"}],
                 },
             )
-    assert v2_resp.status_code == 503
-    assert v2_resp.json()["error"] == "harness_v2_unavailable"
+    assert v2_resp.status_code == 501
+    assert v2_resp.json()["error"] == "not_implemented"
     assert v1_resp.status_code == 501
     assert v1_resp.json()["error"] == "not_implemented"
 
@@ -885,7 +919,7 @@ async def test_create_runner_app_routes_interrupt_to_v2_runner_not_v1(
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
-    server = _ConcurrentFakeHarnessdServer()
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
     turn_start_seen = asyncio.Event()
     release_turn_start = asyncio.Event()
 
@@ -927,7 +961,7 @@ async def test_create_runner_app_routes_interrupt_to_v2_runner_not_v1(
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     try:
         async with (
@@ -1054,7 +1088,7 @@ async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
     )
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "ws"))
@@ -1425,7 +1459,7 @@ async def test_create_runner_app_delegates_codex_native_turn_to_harnessd_v2_runn
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
 
     async def handle_turn_start(
         _method: str,
@@ -1457,7 +1491,7 @@ async def test_create_runner_app_delegates_codex_native_turn_to_harnessd_v2_runn
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     try:
         async with (
@@ -1511,13 +1545,13 @@ async def test_create_runner_app_delegates_codex_native_turn_to_harnessd_v2_runn
         await server.stop()
 
 
-async def test_create_runner_app_returns_503_for_codex_when_v2_enabled_without_runner(
+async def test_create_runner_app_falls_back_to_v1_for_codex_without_runner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     async with httpx.AsyncClient(
         base_url="http://broker.test", transport=broker_transport
@@ -1532,17 +1566,19 @@ async def test_create_runner_app_returns_503_for_codex_when_v2_enabled_without_r
             base_url="http://runner.test",
             transport=asgi_transport,
         ) as http_client:
-            resp = await http_client.post(
-                "/v1/sessions/sess-app-cx-503/events?stream=true",
-                json={
-                    "type": "message",
-                    "harness": "codex-native",
-                    "content": [{"type": "text", "text": "hi"}],
-                },
-            )
-    assert resp.status_code == 503
-    assert resp.json()["error"] == "harness_v2_unavailable"
-    assert process_manager.get_client_calls == 0
+            with pytest.raises(
+                AssertionError,
+                match=r"v1 process_manager\.get_client must not be called",
+            ):
+                await http_client.post(
+                    "/v1/sessions/sess-app-cx-fallback/events?stream=true",
+                    json={
+                        "type": "message",
+                        "harness": "codex-native",
+                        "content": [{"type": "text", "text": "hi"}],
+                    },
+                )
+    assert process_manager.get_client_calls == 1
 
 
 async def test_create_runner_app_routes_codex_interrupt_to_v2_runner_not_v1(
@@ -1551,7 +1587,7 @@ async def test_create_runner_app_routes_codex_interrupt_to_v2_runner_not_v1(
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = _ConcurrentFakeHarnessdServer()
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
     turn_start_seen = asyncio.Event()
     release_turn_start = asyncio.Event()
 
@@ -1593,7 +1629,7 @@ async def test_create_runner_app_routes_codex_interrupt_to_v2_runner_not_v1(
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     try:
         async with (
@@ -1665,8 +1701,8 @@ async def test_create_runner_app_leaves_codex_on_v1_path_when_flag_off(
 ) -> None:
     from omnigent.runner.app import create_runner_app
 
-    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
-    server = FakeHarnessdServer()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
     await server.start()
     dispatcher = RunnerEventDispatcher()
     broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
@@ -1743,7 +1779,7 @@ async def test_create_runner_app_forwards_codex_and_opencode_env_with_spawn_env_
         _fake_resolve_native_spawn_env,
     )
 
-    server = FakeHarnessdServer()
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
 
     async def handle_turn_start(
         _method: str,
@@ -1769,7 +1805,7 @@ async def test_create_runner_app_forwards_codex_and_opencode_env_with_spawn_env_
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     captured_envs: list[dict[str, str] | None] = []
     try:
@@ -2268,42 +2304,44 @@ async def test_switch_claude_account_enforces_flag_origin_isolation_and_rollback
         await server.stop()
 
 
-async def test_create_runner_app_claude_delegation_env_503_and_v1_off(
+async def test_create_runner_app_claude_delegation_env_fallback_and_v1_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runner import app as runner_app
 
-    # 1. Flag ON + missing runner -> 503.
+    # 1. Flag ON + missing runner on a NEW session -> falls back to v1 cleanly.
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
-    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
     process_manager = _NoV1ProcessManager()
     async with httpx.AsyncClient(
         base_url="http://broker.test", transport=broker_transport
     ) as broker:
-        app_503 = runner_app.create_runner_app(
+        app_fb = runner_app.create_runner_app(
             process_manager=process_manager,  # type: ignore[arg-type]
             server_client=broker,
             harnessd_v2_runner=None,
         )
         async with httpx.AsyncClient(
             base_url="http://runner.test",
-            transport=httpx.ASGITransport(app=app_503),
+            transport=httpx.ASGITransport(app=app_fb),
         ) as http_client:
-            resp_503 = await http_client.post(
-                "/v1/sessions/sess-cl-503/events?stream=true",
-                json={
-                    "type": "message",
-                    "harness": "claude-native",
-                    "content": [{"type": "text", "text": "hi"}],
-                },
-            )
-    assert resp_503.status_code == 503
-    assert resp_503.json()["error"] == "harness_v2_unavailable"
-    assert process_manager.get_client_calls == 0
+            with pytest.raises(
+                AssertionError,
+                match=r"v1 process_manager\.get_client must not be called",
+            ):
+                await http_client.post(
+                    "/v1/sessions/sess-cl-fallback/events?stream=true",
+                    json={
+                        "type": "message",
+                        "harness": "claude-native",
+                        "content": [{"type": "text", "text": "hi"}],
+                    },
+                )
+    assert process_manager.get_client_calls == 1
 
     # 2. Flag OFF -> v1 path untouched.
-    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
-    server = _ConcurrentFakeHarnessdServer()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
     turn_start_seen = asyncio.Event()
     release_turn_start = asyncio.Event()
 

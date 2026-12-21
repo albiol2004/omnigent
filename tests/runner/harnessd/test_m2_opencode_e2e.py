@@ -86,6 +86,12 @@ async def test_real_local_opencode_turn_e2e_steer_tui_and_default_off(
     """Real broker turn over WS tunnel -> _entry.create_app -> harnessd -> opencode."""
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
+    assert should_route_harness_v2("opencode") is True
+    assert should_route_harness_v2("opencode-native") is True
+    assert should_route_harness_v2("agy") is False
+    assert should_route_harness_v2("cursor") is False
+    assert should_route_harness_v2("deepseek") is False
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
     assert should_route_harness_v2("opencode") is False
     assert should_route_harness_v2("opencode-native") is False
 

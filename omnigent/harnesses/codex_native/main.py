@@ -1258,9 +1258,9 @@ async def _prepare_codex_terminal(
         # or ``off`` — it dropped ``unix://`` — so a ``unix://`` listen
         # exits immediately and the terminal (and the web-UI Terminal
         # pill) never appears.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
-            _probe.bind(("127.0.0.1", 0))
-            codex_ws_url = f"ws://127.0.0.1:{_probe.getsockname()[1]}"
+        from omnigent.harnesses.codex_native.app_server import _allocate_loopback_port
+
+        codex_ws_url = f"ws://127.0.0.1:{_allocate_loopback_port()}"
         app_server = build_codex_native_server(
             session_id=session_id,
             socket_path=socket_path,

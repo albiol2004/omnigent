@@ -542,6 +542,11 @@ def _rotate_claude_account_runner_ack(runner_result: Any) -> dict[str, object]:
         raise OmnigentError(
             f"Claude account rotation unavailable{suffix}", code=ErrorCode.CONFLICT
         )
+    if runner_result.status_code == 503:
+        raise OmnigentError(
+            f"Claude account rotation failed{suffix}",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
     raise OmnigentError(
         f"Claude account rotation failed: runner returned {runner_result.status_code}{suffix}",
         code=ErrorCode.INTERNAL_ERROR,

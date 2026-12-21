@@ -172,19 +172,76 @@ def default_policy_verdict_for_phase(
     )
 
 
-def _normalize_codex_user_content(raw_content: Any) -> list[dict[str, Any]]:
-    """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
+def _has_non_empty_content(raw_content: Any) -> bool:
+    """Return True if a Codex message ``content`` list has any non-empty payload."""
     if not isinstance(raw_content, list):
-        return []
-    blocks: list[dict[str, Any]] = []
+        return False
     for block in raw_content:
         if not isinstance(block, Mapping):
             continue
-        btype = block.get("type")
-        if btype in ("text", "input_text") and isinstance(block.get("text"), str):
-            blocks.append({"type": "input_text", "text": block["text"]})
-        elif isinstance(btype, str):
-            blocks.append(dict(block))
+        text = block.get("text")
+        if isinstance(text, str):
+            if text.strip():
+                return True
+            continue
+        if isinstance(block.get("type"), str):
+            return True
+    return False
+
+
+def _is_empty_started_codex_message(raw_item: Any) -> bool:
+    """Return True only for empty ``phase="started"`` Codex message placeholders."""
+    if not isinstance(raw_item, Mapping) or raw_item.get("phase") != "started":
+        return False
+    if raw_item.get("type") not in ("agentMessage", "userMessage"):
+        return False
+    text = raw_item.get("text")
+    if isinstance(text, str) and text.strip():
+        return False
+    return not _has_non_empty_content(raw_item.get("content"))
+
+
+def _stable_codex_message_source_id(
+    raw_item: Mapping[str, Any],
+    *,
+    source_id: str,
+    turn_id: str | None,
+    event_item_id: str | None = None,
+) -> str:
+    """Keep Codex message ``source_id`` stable across ``started`` and ``completed`` phases."""
+    if raw_item.get("type") in ("agentMessage", "userMessage") and raw_item.get("phase") in (
+        "started",
+        "completed",
+    ):
+        for candidate in (raw_item.get("item_id"), raw_item.get("id"), event_item_id):
+            if isinstance(candidate, str) and candidate.strip():
+                item_id = candidate.strip()
+                return f"{turn_id}:{item_id}" if isinstance(turn_id, str) and turn_id else item_id
+        phase = str(raw_item["phase"])
+        suffix = f":{phase}"
+        if source_id.endswith(suffix) and len(source_id) > len(suffix):
+            return source_id[: -len(suffix)]
+    return source_id
+
+
+def _normalize_codex_user_content(
+    raw_content: Any,
+    *,
+    raw_text: Any = None,
+) -> list[dict[str, Any]]:
+    """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
+    blocks: list[dict[str, Any]] = []
+    if isinstance(raw_content, list):
+        for block in raw_content:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype in ("text", "input_text") and isinstance(block.get("text"), str):
+                blocks.append({"type": "input_text", "text": block["text"]})
+            elif isinstance(btype, str):
+                blocks.append(dict(block))
+    if not blocks and isinstance(raw_text, str) and raw_text:
+        blocks.append({"type": "input_text", "text": raw_text})
     return blocks
 
 
@@ -193,6 +250,7 @@ def _normalize_turn_item_for_broker(
     *,
     source_id: str,
     turn_id: str | None,
+    event_item_id: str | None = None,
 ) -> dict[str, Any]:
     """Normalize an ACP or Codex ``turn.item`` payload to ``omg-broker``'s schema.
 
@@ -230,7 +288,13 @@ def _normalize_turn_item_for_broker(
                 normalized["response_id"] = response_id
             data = normalized
         elif item_type_tag == "agentMessage":
-            text = str(data.get("text", ""))
+            raw_text = data.get("text")
+            if isinstance(raw_text, str) and raw_text:
+                content = [{"type": "output_text", "text": raw_text}]
+            elif isinstance(data.get("content"), list) and data["content"]:
+                content = [dict(block) for block in data["content"] if isinstance(block, Mapping)]
+            else:
+                content = [{"type": "output_text", "text": ""}]
             model = data.get("model")
             agent = model if isinstance(model, str) and model else "codex"
             normalized = {
@@ -238,7 +302,7 @@ def _normalize_turn_item_for_broker(
                 "item_data": {
                     "role": "assistant",
                     "agent": agent,
-                    "content": [{"type": "output_text", "text": text}],
+                    "content": content,
                 },
             }
             if response_id is not None:
@@ -249,7 +313,10 @@ def _normalize_turn_item_for_broker(
                 "item_type": "message",
                 "item_data": {
                     "role": "user",
-                    "content": _normalize_codex_user_content(data.get("content")),
+                    "content": _normalize_codex_user_content(
+                        data.get("content"),
+                        raw_text=data.get("text"),
+                    ),
                 },
             }
             if response_id is not None:
@@ -263,7 +330,12 @@ def _normalize_turn_item_for_broker(
             if response_id is not None:
                 normalized["response_id"] = response_id
             data = normalized
-    data["source_id"] = source_id
+    data["source_id"] = _stable_codex_message_source_id(
+        raw_item,
+        source_id=source_id,
+        turn_id=turn_id,
+        event_item_id=event_item_id,
+    )
     if isinstance(turn_id, str) and "turn_id" not in data:
         data["turn_id"] = turn_id
     return data
@@ -282,16 +354,15 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
         if not isinstance(source_id, str) or not source_id:
             return None
         raw_item = event.get("item")
-        if isinstance(raw_item, Mapping) and (
-            raw_item.get("phase") == "started"
-            and raw_item.get("type") in ("agentMessage", "userMessage")
-        ):
+        if _is_empty_started_codex_message(raw_item):
             return None
         turn_id = event.get("turn_id")
+        event_item_id = event.get("item_id")
         data = _normalize_turn_item_for_broker(
             raw_item if isinstance(raw_item, Mapping) else {},
             source_id=source_id,
             turn_id=turn_id if isinstance(turn_id, str) else None,
+            event_item_id=event_item_id if isinstance(event_item_id, str) else None,
         )
         return {"type": "external_conversation_item", "data": data}
 
@@ -1360,12 +1431,8 @@ class HarnessdSessionBridge:
 
         broker_event = translate_session_event(envelope)
         if broker_event is None:
-            raw_item = envelope.event.get("item")
-            if (
-                event_type == "turn.item"
-                and isinstance(raw_item, Mapping)
-                and raw_item.get("phase") == "started"
-                and raw_item.get("type") in ("agentMessage", "userMessage")
+            if event_type == "turn.item" and _is_empty_started_codex_message(
+                envelope.event.get("item")
             ):
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)

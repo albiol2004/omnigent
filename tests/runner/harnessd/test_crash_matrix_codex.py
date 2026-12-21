@@ -139,13 +139,17 @@ class _CodexCrashStack:
         external_session_id: str | None = None,
         native_usage_baseline: dict[str, Any] | None = None,
         sandbox_mode: str = "workspace-write",
+        approval_policy: str = "on-request",
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "session_id": session_id,
             "harness": "codex",
             "cwd": str(self.cwd),
             "model": self.fake_responses.model_id,
-            "env": self.gateway_env(sandbox_mode=sandbox_mode),
+            "env": self.gateway_env(
+                sandbox_mode=sandbox_mode,
+                approval_policy=approval_policy,
+            ),
         }
         if external_session_id is not None:
             params["external_session_id"] = external_session_id
@@ -428,72 +432,147 @@ async def test_codex_k3_both_sigkill_post_fsync_pre_ack_c3_approval_and_c4_polic
     """K3 x C3+C4: Post-fsync / pre-Ack replay keeps 1 approval card and fails policy closed."""
     sentinel = codex_stack.cwd / "codex-k3-c4-should-not-exist.txt"
     outside_target = codex_stack.root / "codex-k3-outside.txt"
-    call_idx = 0
+    phase_a_calls = 0
+    phase_b_calls = 0
 
-    def _handler(_req: Any) -> Any:
-        nonlocal call_idx
-        call_idx += 1
-        if call_idx == 1:
+    def _phase_a_handler(_req: Any) -> Any:
+        nonlocal phase_a_calls
+        phase_a_calls += 1
+        if phase_a_calls == 1:
             return FakeResponsesFunctionCallStep(
                 call_id="call_codex_k3_app",
                 name="exec_command",
-                arguments={"cmd": f"touch {json.dumps(str(outside_target))}"},
+                arguments={
+                    "cmd": f"touch {json.dumps(str(outside_target))}",
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Test K3 approval replay outside sandbox",
+                },
             )
-        if call_idx == 2:
+        return FakeResponsesTextStep(text="codex-k3-phase-a-done")
+
+    def _phase_b_handler(_req: Any) -> Any:
+        nonlocal phase_b_calls
+        phase_b_calls += 1
+        if phase_b_calls == 1:
             return FakeResponsesFunctionCallStep(
                 call_id="call_codex_k3_tc_fail",
                 name="exec_command",
                 arguments={"cmd": f"touch {json.dumps(str(sentinel))}"},
             )
-        return FakeResponsesTextStep(text="codex-k3-done")
+        return FakeResponsesTextStep(text="codex-k3-phase-b-done")
 
-    codex_stack.set_handler(_handler)
     w1, sid = await codex_stack.start()
     sse = await codex_stack.broker.open_sse_observer(sid)
     try:
-        # Start read-only so writing outside cwd prompts approval when PHASE_TOOL_CALL allows.
-        await codex_stack.open_codex(w1, sid, sandbox_mode="read-only")
+        # Phase A (K3 x C3): allow PHASE_TOOL_CALL with on-request + read-only so codex emits
+        # item/commandExecution/requestApproval, journal post-fsync / pre-Ack, kill both, replay.
+        codex_stack.set_handler(_phase_a_handler)
+        opened = await codex_stack.open_codex(
+            w1,
+            sid,
+            sandbox_mode="read-only",
+            approval_policy="on-request",
+        )
+        ext_id = opened["external_session_id"]
 
         await w1.send_cmd("arm_breakpoint", kind="hold_broker_sends")
         await w1.send_cmd("arm_breakpoint", kind="after_event", event_type="turn.done", pause=True)
         await w1.send_cmd(
             "configure_policy",
             mode="allow",
-            phase_modes={"PHASE_TOOL_CALL": "raise"},
+            phase_modes={"PHASE_TOOL_CALL": "allow"},
         )
-        await w1.send_cmd("start_turn", session_id=sid, turn_id="t1", prompt="trigger k3 c4")
-        await w1.wait_milestone("after_event:turn.done", timeout=_CODEX_TIMEOUT_S)
-        assert not sentinel.exists()
-        assert not outside_target.exists()
+        await w1.send_cmd("start_turn", session_id=sid, turn_id="t1", prompt="trigger k3 c3")
 
-        # Check daemon journal has fail-closed policy.verdict_applied BEFORE broker commit.
-        journal_before = codex_stack.daemon.read_journal_records(sid)
-        verdicts_before = [
-            r["event"] for r in journal_before if r["kind"] == "policy.verdict_applied"
-        ]
-        assert any(v["action"] == "POLICY_ACTION_DENY" for v in verdicts_before)
+        cards_seen = await sse.wait_for(
+            lambda ev: ev.get("type") == "response.elicitation_request",
+            count=1,
+            timeout=_CODEX_TIMEOUT_S,
+        )
+        elicit_id = cards_seen[0]["elicitation_id"]
+        assert isinstance(elicit_id, str) and elicit_id
+        await codex_stack.broker.resolve_elicitation(sid, elicit_id, action="decline")
+        await w1.wait_milestone("after_event:turn.done", timeout=_CODEX_TIMEOUT_S)
+
+        journal_a = codex_stack.daemon.read_journal_records(sid)
+        approval_reqs = [r for r in journal_a if r["kind"] == "approval.request"]
+        assert len(approval_reqs) >= 1
+        assert any(r["kind"] == "approval.verdict_applied" for r in journal_a)
         assert codex_stack.broker.sqlite_items(sid) == []
+        assert not outside_target.exists()
 
         await w1.sigkill_and_wait()
         await codex_stack.daemon.sigkill_and_wait()
 
         await codex_stack.daemon.start()
         w2 = await codex_stack.spawn_worker(connect_daemon=True)
-        attached = await w2.send_cmd("attach_session", session_id=sid, ack_floor=0)
-        assert attached["open_approvals"] == []
+        attached_a = await w2.send_cmd("attach_session", session_id=sid, ack_floor=0)
+        assert attached_a["open_approvals"] == []
         await w2.send_cmd(
             "wait_settled",
             session_id=sid,
             turn_id="t1",
-            expect_event_types=["policy.verdict_applied", "turn.done"],
-            min_ack_floor=attached["latest_seq"],
+            expect_event_types=["approval.request", "approval.verdict_applied", "turn.done"],
+            min_ack_floor=attached_a["latest_seq"],
             timeout=_CODEX_TIMEOUT_S,
         )
 
-        # Confirm zero duplicate approval cards appeared on SSE during replay.
         cards = sse.matching(lambda ev: ev.get("type") == "response.elicitation_request")
-        assert len(cards) <= 1
-        assert codex_stack.daemon.read_ack_floor(sid) == attached["latest_seq"]
+        assert len(cards) == 1
+        assert cards[0]["elicitation_id"] == elicit_id
+        assert codex_stack.daemon.read_ack_floor(sid) == attached_a["latest_seq"]
+        assert not outside_target.exists()
+
+        # Phase B (K3 x C4): PHASE_TOOL_CALL="raise" fails closed post-fsync / pre-Ack.
+        codex_stack.set_handler(_phase_b_handler)
+        reopened = await codex_stack.open_codex(
+            w2,
+            sid,
+            external_session_id=ext_id,
+            sandbox_mode="read-only",
+            approval_policy="on-request",
+        )
+        floor_before_b = reopened["latest_seq"]
+        items_before_b = len(codex_stack.broker.sqlite_items(sid))
+
+        await w2.send_cmd("arm_breakpoint", kind="hold_broker_sends")
+        await w2.send_cmd("arm_breakpoint", kind="after_event", event_type="turn.done", pause=True)
+        await w2.send_cmd(
+            "configure_policy",
+            mode="allow",
+            phase_modes={"PHASE_TOOL_CALL": "raise"},
+        )
+        await w2.send_cmd("start_turn", session_id=sid, turn_id="t2", prompt="trigger k3 c4")
+        await w2.wait_milestone("after_event:turn.done", timeout=_CODEX_TIMEOUT_S)
+        assert not sentinel.exists()
+
+        journal_b = codex_stack.daemon.read_journal_records(sid)
+        verdicts_b = [
+            r["event"]
+            for r in journal_b
+            if r["kind"] == "policy.verdict_applied" and r["seq"] > floor_before_b
+        ]
+        assert any(
+            v["phase"] == "PHASE_TOOL_CALL" and v["action"] == "POLICY_ACTION_DENY"
+            for v in verdicts_b
+        )
+        assert len(codex_stack.broker.sqlite_items(sid)) == items_before_b
+
+        await w2.sigkill_and_wait()
+        await codex_stack.daemon.sigkill_and_wait()
+
+        await codex_stack.daemon.start()
+        w3 = await codex_stack.spawn_worker(connect_daemon=True)
+        attached_b = await w3.send_cmd("attach_session", session_id=sid, ack_floor=floor_before_b)
+        await w3.send_cmd(
+            "wait_settled",
+            session_id=sid,
+            turn_id="t2",
+            expect_event_types=["policy.verdict_applied", "turn.done"],
+            min_ack_floor=attached_b["latest_seq"],
+            timeout=_CODEX_TIMEOUT_S,
+        )
+        assert codex_stack.daemon.read_ack_floor(sid) == attached_b["latest_seq"]
         assert not sentinel.exists()
         assert not outside_target.exists()
     finally:

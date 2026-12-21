@@ -17,6 +17,7 @@ from omnigent.runner.harnessd.bridge import (
     PolicyVerdict,
     RecoveryAdmissionResult,
     default_policy_verdict_for_phase,
+    translate_session_event,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdRpcError
@@ -2364,3 +2365,175 @@ async def test_cancelled_open_session_releases_in_flight_and_drains_buffered_eve
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param({"type": "userMessage", "phase": "started", "content": []}, id="user-empty"),
+        pytest.param(
+            {"type": "userMessage", "phase": "started", "content": [{"type": "text", "text": ""}]},
+            id="user-blank-text",
+        ),
+        pytest.param({"type": "agentMessage", "phase": "started", "text": ""}, id="agent-empty"),
+        pytest.param({"type": "agentMessage", "phase": "started", "text": "   "}, id="agent-ws"),
+    ],
+)
+async def test_empty_started_codex_messages_suppressed_and_commit_local_seq(
+    item: dict[str, Any],
+) -> None:
+    envelope = SessionEventEnvelope(
+        session_id="sess-started-empty",
+        seq=1,
+        ts_ms=1_700_000_000_001,
+        event={
+            "type": "turn.item",
+            "turn_id": "t-1",
+            "source_id": "codex:t-1:item-1:started",
+            "item": item,
+        },
+    )
+    assert translate_session_event(envelope) is None
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-started-empty", "codex", "/tmp/work")
+                await server.emit_session_event("sess-started-empty", 1, dict(envelope.event))
+                await client.ping()
+                await bridge.flush()
+
+                assert sent_events == []
+                state = bridge.get_session("sess-started-empty")
+                assert state is not None
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.floor == 1
+                assert server.ack_floors.get("sess-started-empty", 0) == 0
+
+                # A following broker-applied event advances the contiguous daemon ackFloor past 1.
+                await server.emit_session_event(
+                    "sess-started-empty",
+                    2,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t-1",
+                        "status": "completed",
+                        "turn_edge_id": "edge-empty-started-done",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert server.ack_floors["sess-started-empty"] == 2
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_non_empty_started_user_message_emits_with_stable_source_id() -> None:
+    started_env = SessionEventEnvelope(
+        session_id="sess-started-nonempty",
+        seq=1,
+        ts_ms=1_700_000_000_001,
+        event={
+            "type": "turn.item",
+            "turn_id": "t-1",
+            "source_id": "codex:t-1:item-hello:started",
+            "item": {
+                "id": "item-hello",
+                "type": "userMessage",
+                "phase": "started",
+                "text": "hello",
+            },
+        },
+    )
+    completed_env = SessionEventEnvelope(
+        session_id="sess-started-nonempty",
+        seq=2,
+        ts_ms=1_700_000_000_002,
+        event={
+            "type": "turn.item",
+            "turn_id": "t-1",
+            "source_id": "codex:t-1:item-hello:completed",
+            "item": {
+                "id": "item-hello",
+                "type": "userMessage",
+                "phase": "completed",
+                "content": [{"type": "text", "text": "hello"}],
+            },
+        },
+    )
+
+    started_out = translate_session_event(started_env)
+    completed_out = translate_session_event(completed_env)
+    assert started_out is not None
+    assert completed_out is not None
+    assert started_out["type"] == "external_conversation_item"
+    assert completed_out["type"] == "external_conversation_item"
+    assert started_out["data"]["item_type"] == "message"
+    assert started_out["data"]["item_data"] == {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+    assert completed_out["data"]["item_data"] == started_out["data"]["item_data"]
+    assert started_out["data"]["source_id"] == "t-1:item-hello"
+    assert completed_out["data"]["source_id"] == started_out["data"]["source_id"]
+
+    # Also verify fallback when item has no id/item_id and source_id carries a :phase suffix.
+    started_suffix = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-started-nonempty",
+            seq=3,
+            ts_ms=1_700_000_000_003,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": "codex:msg-99:started",
+                "item": {
+                    "type": "userMessage",
+                    "phase": "started",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+        )
+    )
+    completed_suffix = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-started-nonempty",
+            seq=4,
+            ts_ms=1_700_000_000_004,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": "codex:msg-99:completed",
+                "item": {
+                    "type": "userMessage",
+                    "phase": "completed",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+        )
+    )
+    assert started_suffix is not None and completed_suffix is not None
+    assert started_suffix["data"]["source_id"] == "codex:msg-99"
+    assert completed_suffix["data"]["source_id"] == "codex:msg-99"

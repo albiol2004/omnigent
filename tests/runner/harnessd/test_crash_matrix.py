@@ -1044,7 +1044,7 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c1_stream(crash_stack: _CrashS
 async def test_k3_both_sigkill_post_fsync_pre_ack_c2_usage_budget(
     crash_stack: _CrashStack,
 ) -> None:
-    """K3 x C2: Both killed post-fsync / pre-Ack replays usage & enforces session_cost_budget."""
+    """K3 x C2: Baseline-dominant 3-way max(vendor=0.40, journal=0.60, baseline=1.50) & budget."""
     w1, sid = await crash_stack.start()
     opened = await w1.send_cmd(
         "open_session", session_id=sid, cwd=str(crash_stack.cwd), model="fake-model"
@@ -1057,23 +1057,40 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c2_usage_budget(
         "start_turn",
         session_id=sid,
         turn_id="t1",
-        prompt="k3-usage",
+        prompt="k3-usage-baseline-dominant",
         input_items=_fake_script(
             [
                 {
+                    "op": "write_vendor_usage",
+                    "model": "fake-model",
+                    "input_tokens": 100,
+                    "output_tokens": 40,
+                    "cost_usd": 0.40,
+                    "cumulative": True,
+                },
+                {
                     "op": "usage",
                     "model": "fake-model",
-                    "input_tokens": 200,
-                    "output_tokens": 80,
-                    "cost_usd": 1.20,
+                    "input_tokens": 150,
+                    "output_tokens": 60,
+                    "cost_usd": 0.60,
+                    "cumulative": True,
+                    "write_vendor_file": False,
                     "turn_edge_id": "k3-c2-u1",
-                }
+                },
             ]
         ),
     )
     await w1.wait_milestone("after_event:turn.done")
 
-    assert any(r["kind"] == "usage.report" for r in crash_stack.daemon.read_journal_records(sid))
+    vendor_path = crash_stack.daemon.session_dir(sid) / "vendor-usage.json"
+    vendor_payload = json.loads(vendor_path.read_text(encoding="utf-8"))
+    assert vendor_payload["fake-model"]["cost_usd"] == pytest.approx(0.40)
+    journal_usage_records = [
+        r for r in crash_stack.daemon.read_journal_records(sid) if r["kind"] == "usage.report"
+    ]
+    assert len(journal_usage_records) == 1
+    assert journal_usage_records[0]["event"]["cost_usd"] == pytest.approx(0.60)
     assert crash_stack.broker.sqlite_daily_cost() == pytest.approx(0.0)
 
     await w1.sigkill_and_wait()
@@ -1087,21 +1104,42 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c2_usage_budget(
         max_cost_usd=1.00,
         expensive_models=["fake-model"],
     )
-    attached = await w2.send_cmd("attach_session", session_id=sid, ack_floor=0)
-    await w2.send_cmd(
+    # Three-way reconciliation where native_usage_baseline ($1.50) dominates BOTH
+    # vendor ($0.40) and journal ($0.60); $1.50 >= $1.00 budget while $0.40/$0.60 would not.
+    attached = await w2.send_cmd(
+        "attach_session",
+        session_id=sid,
+        ack_floor=0,
+        native_usage_baseline={
+            "model": "fake-model",
+            "input_tokens": 350,
+            "output_tokens": 140,
+            "cost_usd": 1.50,
+            "usage_seq": 2,
+        },
+    )
+    assert attached["reconciled_usage"] is not None
+    assert attached["reconciled_usage"]["cost_usd"] == pytest.approx(1.50)
+    assert attached["reconciled_usage"]["input_tokens"] == 350
+    assert attached["reconciled_usage"]["output_tokens"] == 140
+    meta_usage = crash_stack.daemon.read_meta(sid)["usage_by_model"]["fake-model"]
+    assert meta_usage["cost_usd"] == pytest.approx(1.50)
+
+    settled = await w2.send_cmd(
         "wait_settled",
         session_id=sid,
         expect_event_types=["usage.report", "turn.done"],
         min_ack_floor=attached["latest_seq"],
     )
+    # Journal's $0.60 report replayed to chat.db without regressing bridge/daemon $1.50 baseline.
+    assert crash_stack.broker.sqlite_daily_cost() == pytest.approx(0.60)
+    assert settled["last_usage"] is not None
+    assert settled["last_usage"]["cost_usd"] == pytest.approx(1.50)
+    assert settled["last_usage"]["input_tokens"] == 350
+    assert settled["last_usage"]["output_tokens"] == 140
 
-    usage = crash_stack.broker.sqlite_session_usage(sid)
-    assert usage["total_cost_usd"] == pytest.approx(1.20)
-    assert usage["input_tokens"] == 200
-    assert usage["output_tokens"] == 80
-    assert crash_stack.broker.sqlite_daily_cost() == pytest.approx(1.20)
-
-    # Cold-resume fresh child and verify budget breach is denied ($1.20 >= $1.00).
+    # Cold-resume fresh child and verify budget breach is DENIED at $1.50 >= $1.00
+    # (both vendor $0.40 and journal $0.60 are below $1.00, proving baseline dominated!).
     reopened = await w2.send_cmd(
         "open_session", session_id=sid, cwd=str(crash_stack.cwd), model="fake-model"
     )
@@ -1110,7 +1148,7 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c2_usage_budget(
         "start_turn",
         session_id=sid,
         turn_id="t2",
-        prompt="budget-deny",
+        prompt="budget-deny-baseline",
         input_items=_fake_script(
             [
                 {
@@ -1131,10 +1169,12 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c2_usage_budget(
         expect_event_types=["policy.verdict_applied", "turn.done"],
         min_ack_floor=reopened["latest_seq"] + 3,
     )
-    assert any(
-        v["evaluation_id"] == "eval_k3_c2_budget" and v["action"] == "POLICY_ACTION_DENY"
-        for v in t2_settled["policy_verdicts"]
-    )
+    matching_verdicts = [
+        v for v in t2_settled["policy_verdicts"] if v["evaluation_id"] == "eval_k3_c2_budget"
+    ]
+    assert len(matching_verdicts) == 1
+    assert matching_verdicts[0]["action"] == "POLICY_ACTION_DENY"
+    assert matching_verdicts[0]["total_cost_usd"] == pytest.approx(1.50)
     assert "MUST_NOT_EXECUTE" not in _extract_texts(crash_stack.broker.sqlite_items(sid))
 
 
@@ -1682,3 +1722,84 @@ async def test_k4_both_sigkill_post_commit_pre_ack_floor_c5_cancel_done(
     ]
     assert len(cancel_edges) == 1
     assert crash_stack.daemon.read_ack_floor(sid) == attached["latest_seq"]
+
+
+# =============================================================================
+# Reopen regression: session.open with uncommitted journal tail
+# =============================================================================
+
+
+async def test_reopen_with_uncommitted_tail_replays_without_event_loss(
+    crash_stack: _CrashStack,
+) -> None:
+    """Reopening a kept session via session.open replays uncommitted tail before Turn 2."""
+    w1, sid = await crash_stack.start()
+    opened = await w1.send_cmd("open_session", session_id=sid, cwd=str(crash_stack.cwd))
+    crash_stack.track_child(opened["child_pid"])
+
+    # Step 1: Hold broker sends and complete Turn 1 so journal has [(1, turn.item), (2, turn.done)]
+    # while ack_floor stays 0 and SQLite has 0 items.
+    await w1.send_cmd("arm_breakpoint", kind="hold_broker_sends")
+    await w1.send_cmd("arm_breakpoint", kind="after_event", event_type="turn.done", pause=True)
+    await w1.send_cmd(
+        "start_turn",
+        session_id=sid,
+        turn_id="t1",
+        prompt="turn-1-uncommitted",
+        input_items=_fake_script(
+            [
+                _msg_item(
+                    "reopen-t1-item",
+                    "turn-1-uncommitted-before-reopen",
+                    response_id="resp-1",
+                )
+            ]
+        ),
+    )
+    await w1.wait_milestone("after_event:turn.done")
+    assert crash_stack.daemon.read_ack_floor(sid) == 0
+    assert crash_stack.broker.sqlite_items(sid) == []
+    journal_before = [(r["seq"], r["kind"]) for r in crash_stack.daemon.read_journal_records(sid)]
+    assert journal_before == [(1, "turn.item"), (2, "turn.done")]
+
+    # Step 2: SIGKILL Python worker 1 while Turn 1's 2 journal records are uncommitted.
+    await w1.sigkill_and_wait()
+
+    # Step 3: Fresh worker calls session.open directly on the existing kept session.
+    # Bridge MUST automatically replay (ack_floor=0, latest_seq=2] via session.attach!
+    w2 = await crash_stack.spawn_worker(connect_daemon=True)
+    reopened = await w2.send_cmd("open_session", session_id=sid, cwd=str(crash_stack.cwd))
+    assert reopened["reattached"] is True
+    assert reopened["ack_floor"] == 0
+    assert reopened["latest_seq"] == 2
+
+    # Step 4: Start Turn 2 (emits seq 3 turn.item + seq 4 turn.done).
+    await w2.send_cmd(
+        "start_turn",
+        session_id=sid,
+        turn_id="t2",
+        prompt="turn-2-after-reopen",
+        input_items=_fake_script(
+            [
+                _msg_item(
+                    "reopen-t2-item",
+                    "turn-2-after-reopen",
+                    response_id="resp-2",
+                )
+            ]
+        ),
+    )
+    settled = await w2.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        expect_event_types=["turn.item", "turn.done"],
+        min_ack_floor=4,
+    )
+
+    # Step 5: BOTH Turn 1 AND Turn 2 items are committed in SQLite, and ack_floor == latest_seq!
+    assert _extract_texts(crash_stack.broker.sqlite_items(sid)) == [
+        "turn-1-uncommitted-before-reopen",
+        "turn-2-after-reopen",
+    ]
+    assert settled["latest_seq"] == 4
+    assert crash_stack.daemon.read_ack_floor(sid) == settled["latest_seq"]

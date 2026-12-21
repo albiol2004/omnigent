@@ -1783,3 +1783,183 @@ async def test_ack_floor_advances_across_internal_journal_record_seq_gap() -> No
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+def test_ack_floor_tracker_mark_internal_gap_respects_blocked_until() -> None:
+    tracker = AckFloorTracker()
+    tracker.register(3)
+    assert tracker.mark_committed(3) == 0
+    assert tracker.is_committed(3) is True
+    assert tracker.is_committed(1) is False
+    assert tracker.is_committed(2) is False
+
+    # While blocked_until=2 exceeds floor=0, gap bridging MUST refuse to skip seqs 1..2.
+    assert tracker.mark_internal_gap(1, 3, blocked_until=2) == 0
+    assert tracker.floor == 0
+
+    # Once seqs 1 and 2 genuinely commit, the contiguous floor advances through 3.
+    tracker.register(1)
+    tracker.register(2)
+    assert tracker.mark_committed(1) == 1
+    assert tracker.mark_committed(2) == 3
+    assert tracker.floor == 3
+    assert tracker.has_uncommitted() is False
+
+
+async def test_reopen_with_uncommitted_tail_triggers_attach_replay_and_blocks_live_gap_skip() -> (
+    None
+):
+    """Reopen with reattached=True & latest_seq > ack_floor replays tail and blocks gap skips."""
+    server = FakeHarnessdServer()
+    attach_started = asyncio.Event()
+    attach_gate = asyncio.Event()
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{params['session_id']}",
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 2,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        attach_started.set()
+        await attach_gate.wait()
+        # Replay the uncommitted tail (seqs 1, 2) plus duplicate seq 3 (as real harnessd does).
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": "src-turn1",
+                "item": {"item_type": "message"},
+            },
+            writer=writer,
+        )
+        await server.emit_session_event(
+            params["session_id"],
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": "t-1",
+                "status": "completed",
+                "turn_edge_id": "edge-turn1-done",
+            },
+            writer=writer,
+        )
+        await server.emit_session_event(
+            params["session_id"],
+            3,
+            {
+                "type": "turn.item",
+                "turn_id": "t-2",
+                "source_id": "src-turn2",
+                "item": {"item_type": "message"},
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": int(params.get("ack_floor", 0)),
+            "latest_seq": 3,
+            "exited": False,
+            "child_start_time": 1_700_000_000,
+            "open_approvals": [],
+            "open_policies": [],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+    seq3_committed = asyncio.Event()
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+        if any(ev.get("data", {}).get("source_id") == "src-turn2" for ev in frame.events):
+            seq3_committed.set()
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                open_task = asyncio.create_task(
+                    bridge.open_session("sess-reopen", "fake", "/tmp/work")
+                )
+                await attach_started.wait()
+
+                # Live seq 3 arrives BEFORE session.attach completes its replay of (1, 2).
+                await server.emit_session_event(
+                    "sess-reopen",
+                    3,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-2",
+                        "source_id": "src-turn2",
+                        "item": {"item_type": "message"},
+                    },
+                )
+                await seq3_committed.wait()
+                await yield_loop(3)
+
+                # Unreplayed tail barrier MUST keep ack_floor pinned at 0 (no gap-skipping!).
+                state = bridge.get_session("sess-reopen")
+                assert state is not None
+                assert state.unreplayed_tail_until == 2
+                assert state.ack_tracker.floor == 0
+                assert server.ack_floors.get("sess-reopen", 0) == 0
+                assert [p for m, p in server.received_calls if m == "session.ack"] == []
+
+                # Allow session.attach replay to complete.
+                attach_gate.set()
+                open_res = await open_task
+                await bridge.flush()
+
+                assert open_res.reattached is True
+                assert state.unreplayed_tail_until == 0
+                assert server.ack_floors["sess-reopen"] == 3
+
+                source_ids = [
+                    ev["data"]["source_id"]
+                    for ev in sent_events
+                    if ev["type"] == "external_conversation_item"
+                ]
+                assert source_ids == ["src-turn2", "src-turn1"]
+                assert any(
+                    ev["type"] == "external_session_status"
+                    and ev["data"].get("turn_edge_id") == "edge-turn1-done"
+                    for ev in sent_events
+                )
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

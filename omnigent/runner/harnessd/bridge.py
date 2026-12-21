@@ -291,6 +291,23 @@ class AckFloorTracker:
             del self._entries[self.floor]
         return self.floor
 
+    def mark_internal_gap(self, start_seq: int, end_seq: int) -> int:
+        """Close non-stream journal gaps (e.g. internal ``*.verdict`` records).
+
+        ``omg-harnessd`` allocates monotonic ``seq`` numbers for internal-only journal
+        records (``approval.verdict``, ``approval.cancel``, ``policy.verdict``) that are
+        never emitted as UDS ``session.event`` notifications. Only sequences absent from
+        ``_entries`` are closed, so earlier uncommitted stream events are never skipped.
+        """
+        lower = max(start_seq, self.floor + 1)
+        for gap_seq in range(lower, end_seq):
+            if gap_seq not in self._entries:
+                self._entries[gap_seq] = True
+        while self._entries.get(self.floor + 1) is True:
+            self.floor += 1
+            del self._entries[self.floor]
+        return self.floor
+
     def has_uncommitted(self) -> bool:
         """Return whether any tracked ``seq`` above ``floor`` is still uncommitted."""
         return bool(self._entries)
@@ -330,6 +347,7 @@ class SessionBridgeState:
     status: str = "idle"
     process_loss_count: int = 0
     latest_seq: int = 0
+    last_stream_seq: int = 0
     last_usage: UsageSnapshot | None = None
     halted: bool = False
     halted_reason: str | None = None
@@ -567,6 +585,7 @@ class HarnessdSessionBridge:
             state.external_session_id = result.external_session_id
         state.ack_tracker.seed_floor(result.ack_floor)
         state.latest_seq = max(state.latest_seq, result.latest_seq)
+        state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
         state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
         return result
 
@@ -605,6 +624,7 @@ class HarnessdSessionBridge:
             native_usage_baseline=native_usage_baseline,
         )
         state.ack_tracker.seed_floor(result.ack_floor)
+        state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
         if (
             state.ack_tracker.floor > state.ack_tracker.acked_floor
             and state.last_broker_committed_seq > state.ack_tracker.acked_floor
@@ -1028,6 +1048,12 @@ class HarnessdSessionBridge:
     async def _on_session_event(self, envelope: SessionEventEnvelope) -> None:
         session_id = envelope.session_id
         state = self._ensure_session(session_id)
+        if envelope.seq > state.last_stream_seq + 1:
+            state.ack_tracker.mark_internal_gap(
+                max(state.ack_tracker.floor, state.last_stream_seq) + 1,
+                envelope.seq,
+            )
+        state.last_stream_seq = max(state.last_stream_seq, envelope.seq)
         state.latest_seq = max(state.latest_seq, envelope.seq)
         event_type = envelope.event_type
 

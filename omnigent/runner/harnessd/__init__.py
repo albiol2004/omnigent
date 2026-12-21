@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from omnigent.runner.harnessd.bridge import (
+    HARNESSD_FAIL_CLOSED_PHASES,
     POLICY_ACTION_ALLOW,
     POLICY_ACTION_DENY,
     AckFloorTracker,
@@ -90,10 +91,19 @@ from omnigent.runner.harnessd.pty_proxy import (
     PtyExitListener,
     PtyOutputListener,
 )
+from omnigent.runner.harnessd.v2_router import (
+    M2_V2_HARNESSES,
+    BrokerPolicyEvaluator,
+    HarnessdV2SessionRunner,
+    LegacyTuiFallbackRequiredError,
+    should_route_harness_v2,
+)
 
 __all__ = [
     "CANCEL_HARD_DEADLINE_S",
     "CANCEL_INTERRUPT_WINDOW_S",
+    "HARNESSD_FAIL_CLOSED_PHASES",
+    "M2_V2_HARNESSES",
     "MAX_NDJSON_LINE_BYTES",
     "MAX_PROCESS_LOSS",
     "MAX_RESENDS",
@@ -118,6 +128,7 @@ __all__ = [
     "ApprovalProxy",
     "ApprovalRequestPayload",
     "ApprovalVerdict",
+    "BrokerPolicyEvaluator",
     "CancelTurnResult",
     "ColdResumeHandler",
     "DaemonLossOutcome",
@@ -141,7 +152,9 @@ __all__ = [
     "HarnessdTurnStateError",
     "HarnessdUnauthorizedError",
     "HarnessdUnsupportedPlatformError",
+    "HarnessdV2SessionRunner",
     "HelloResult",
+    "LegacyTuiFallbackRequiredError",
     "OrphanedSession",
     "PingResult",
     "PolicyEvaluatePayload",
@@ -166,6 +179,7 @@ __all__ = [
     "read_private_token",
     "resolve_harnessd_paths",
     "rpc_error_from_payload",
+    "should_route_harness_v2",
     "translate_session_event",
     "verify_private_socket_dir",
 ]

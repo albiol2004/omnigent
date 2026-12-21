@@ -124,6 +124,7 @@ from omnigent.runner.bounded_queue import (
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -387,6 +388,17 @@ def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> N
         sub_agent_name,
         session_id,
     )
+
+
+def _should_delegate_harness_v2(harness_name: str | None) -> bool:
+    """Return whether *harness_name* routes through ``omg-harnessd`` v2.
+
+    Reads ``OMNIGENT_HARNESS_V2`` (and ``OMNIGENT_DSH_ACP_ENABLED`` for DeepSeek)
+    live on every call; always ``False`` when ``OMNIGENT_HARNESS_V2`` is OFF.
+    """
+    if not harness_name:
+        return False
+    return should_route_harness_v2(harness_name)
 
 
 def __getattr__(name: str) -> object:
@@ -8017,7 +8029,25 @@ def create_runner_app(
         if agent_version is not None:
             _version_cache[conv_id] = agent_version
 
-        if harness_name == "opencode-native":
+        if _should_delegate_harness_v2(harness_name):
+            _logger.info(
+                "Harness %r matches omg-harnessd v2 routing gate for session %s",
+                harness_name,
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            if getattr(app.state, "harnessd_v2_runner", None) is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "harness_v2_unavailable",
+                        "detail": (
+                            f"Harness {harness_name!r} is routed to omg-harnessd v2, "
+                            "but no HarnessdV2SessionRunner is configured."
+                        ),
+                    },
+                )
+        elif harness_name == "opencode-native":
             # Turn-path cold-boot: ensure the terminal exists before the turn.
             # A launch failure here aborts the turn with a 503 (reraise=True),
             # unlike the create-session arms that publish a start-error event.
@@ -10761,6 +10791,8 @@ def create_runner_app(
 
     app.state.request_session_compaction = _request_session_compaction
     app.state.withdraw_session_compactions = _withdraw_session_compactions
+    app.state.should_delegate_harness_v2 = _should_delegate_harness_v2
+    app.state.harnessd_v2_runner = None
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(

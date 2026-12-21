@@ -18,7 +18,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
@@ -49,6 +48,21 @@ _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "w
 
 POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
 POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
+
+# All three M2 enforcement phases fail closed on errors, timeouts, or stalls.
+HARNESSD_FAIL_CLOSED_PHASES: frozenset[str] = frozenset(
+    {
+        "PHASE_REQUEST",
+        "PHASE_TOOL_CALL",
+        "PHASE_TOOL_RESULT",
+    }
+)
+_HARNESSD_FAIL_OPEN_PHASES: frozenset[str] = frozenset(
+    {
+        "PHASE_LLM_REQUEST",
+        "PHASE_LLM_RESPONSE",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -145,16 +159,17 @@ def default_policy_verdict_for_phase(
 ) -> PolicyVerdict:
     """Return the phase-aware fallback verdict when policy evaluation fails or times out.
 
-    ``FAIL_CLOSED_PHASES`` (e.g. ``PHASE_TOOL_CALL``, ``PHASE_REQUEST``) fail CLOSED
-    with ``POLICY_ACTION_DENY``; advisory phases (``PHASE_LLM_REQUEST``,
-    ``PHASE_LLM_RESPONSE``, ``PHASE_TOOL_RESULT``) fail OPEN with ``POLICY_ACTION_ALLOW``.
+    ``HARNESSD_FAIL_CLOSED_PHASES`` (``PHASE_REQUEST``, ``PHASE_TOOL_CALL``,
+    ``PHASE_TOOL_RESULT``) and unknown phases fail CLOSED with ``POLICY_ACTION_DENY``.
+    Only advisory LLM phases (``PHASE_LLM_REQUEST``, ``PHASE_LLM_RESPONSE``) fail
+    OPEN with ``POLICY_ACTION_ALLOW``.
     """
-    if phase in FAIL_CLOSED_PHASES:
-        return PolicyVerdict(
-            action=POLICY_ACTION_DENY,
-            reason=reason or f"Policy evaluation unavailable; failing closed for {phase}.",
-        )
-    return PolicyVerdict(action=POLICY_ACTION_ALLOW, reason=None)
+    if phase in _HARNESSD_FAIL_OPEN_PHASES:
+        return PolicyVerdict(action=POLICY_ACTION_ALLOW, reason=None)
+    return PolicyVerdict(
+        action=POLICY_ACTION_DENY,
+        reason=reason or f"Policy evaluation unavailable; failing closed for {phase}.",
+    )
 
 
 def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
@@ -485,8 +500,11 @@ class HarnessdSessionBridge:
         interrupt_window_s: float = CANCEL_INTERRUPT_WINDOW_S,
         hard_cancel_deadline_s: float = CANCEL_HARD_DEADLINE_S,
         policy_timeout_s: float | None = None,
+        policy_eval_timeout_s: float | None = None,
         auto_handle_disconnect: bool = False,
     ) -> None:
+        if policy_eval_timeout_s is not None and policy_timeout_s is not None:
+            raise ValueError("Pass only one of policy_eval_timeout_s or policy_timeout_s")
         self._client = client
         self._dispatcher = dispatcher
         self._approval_proxy = approval_proxy
@@ -503,7 +521,9 @@ class HarnessdSessionBridge:
         self._sleep = sleep
         self._interrupt_window_s = interrupt_window_s
         self._hard_cancel_deadline_s = hard_cancel_deadline_s
-        self._policy_timeout_s = policy_timeout_s
+        self._policy_timeout_s = (
+            policy_eval_timeout_s if policy_eval_timeout_s is not None else policy_timeout_s
+        )
 
         self._sessions: dict[str, SessionBridgeState] = {}
         self._open_approvals: dict[tuple[str, str], _OpenApproval] = {}
@@ -1613,7 +1633,10 @@ class HarnessdSessionBridge:
                         payload.phase,
                         exc,
                     )
-                    verdict = default_policy_verdict_for_phase(payload.phase)
+                    verdict = default_policy_verdict_for_phase(
+                        payload.phase,
+                        reason=f"Policy evaluation failed for {payload.phase}: {exc}",
+                    )
 
             if key in self._resolved_policies:
                 state = self._sessions.get(session_id)
@@ -1688,6 +1711,7 @@ class HarnessdSessionBridge:
 
 
 __all__ = [
+    "HARNESSD_FAIL_CLOSED_PHASES",
     "POLICY_ACTION_ALLOW",
     "POLICY_ACTION_DENY",
     "AckFloorTracker",

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from omnigent.runner.harnessd.bridge import (
+    HARNESSD_FAIL_CLOSED_PHASES,
     POLICY_ACTION_ALLOW,
     POLICY_ACTION_DENY,
     AckFloorTracker,
@@ -15,6 +16,7 @@ from omnigent.runner.harnessd.bridge import (
     HarnessdSessionBridge,
     PolicyVerdict,
     RecoveryAdmissionResult,
+    default_policy_verdict_for_phase,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdRpcError
@@ -622,17 +624,23 @@ async def test_approval_verdict_applied_suppresses_duplicate_verdict_send() -> N
 @pytest.mark.parametrize(
     ("phase", "expected_action"),
     [
-        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
         ("PHASE_REQUEST", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_RESULT", POLICY_ACTION_DENY),
+        ("PHASE_UNKNOWN_FUTURE", POLICY_ACTION_DENY),
         ("PHASE_LLM_REQUEST", POLICY_ACTION_ALLOW),
         ("PHASE_LLM_RESPONSE", POLICY_ACTION_ALLOW),
-        ("PHASE_TOOL_RESULT", POLICY_ACTION_ALLOW),
     ],
 )
 async def test_policy_proxy_failure_respects_fail_closed_and_advisory_phases(
     phase: str,
     expected_action: str,
 ) -> None:
+    assert (
+        frozenset({"PHASE_REQUEST", "PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"})
+        == HARNESSD_FAIL_CLOSED_PHASES
+    )
+    assert default_policy_verdict_for_phase(phase).action == expected_action
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
@@ -685,7 +693,20 @@ async def test_policy_proxy_failure_respects_fail_closed_and_advisory_phases(
         await server.stop()
 
 
-async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_tool_call() -> None:
+@pytest.mark.parametrize(
+    ("phase", "expected_action"),
+    [
+        ("PHASE_REQUEST", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_RESULT", POLICY_ACTION_DENY),
+        ("PHASE_LLM_REQUEST", POLICY_ACTION_ALLOW),
+        ("PHASE_LLM_RESPONSE", POLICY_ACTION_ALLOW),
+    ],
+)
+async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_m2_phases(
+    phase: str,
+    expected_action: str,
+) -> None:
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
@@ -714,7 +735,7 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
                 policy_evaluator=hanging_evaluator,
                 clock=clock,
                 sleep=clock.sleep,
-                policy_timeout_s=10.0,
+                policy_eval_timeout_s=10.0,
             )
             try:
                 await bridge.open_session("sess-pol-to", "fake", "/tmp/work")
@@ -723,8 +744,8 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
                     1,
                     {
                         "type": "policy.evaluate",
-                        "evaluation_id": "eval-timeout",
-                        "phase": "PHASE_TOOL_CALL",
+                        "evaluation_id": f"eval-timeout-{phase}",
+                        "phase": phase,
                         "data": {"tool": "write_file"},
                     },
                 )
@@ -737,7 +758,8 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
 
                 verdict_calls = [p for m, p in server.received_calls if m == "policy.verdict"]
                 assert len(verdict_calls) == 1
-                assert verdict_calls[0]["action"] == POLICY_ACTION_DENY
+                assert verdict_calls[0]["action"] == expected_action
+                assert verdict_calls[0]["phase"] == phase
             finally:
                 await bridge.close()
     finally:

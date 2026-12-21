@@ -19,6 +19,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 _logger = logging.getLogger(__name__)
 
 HARNESS_V2_ENV_VAR = "OMNIGENT_HARNESS_V2"
+DSH_ACP_FLAG_ENV_VAR = "OMNIGENT_DSH_ACP_ENABLED"
 
 SUPPORTED_V2_HARNESSES: tuple[str, ...] = (
     "agy",
@@ -33,6 +34,7 @@ SUPPORTED_V2_HARNESSES: tuple[str, ...] = (
 _SUPPORTED_SET: frozenset[str] = frozenset(SUPPORTED_V2_HARNESSES)
 
 _DISABLED_VALUES: frozenset[str] = frozenset({"", "none", "0", "false", "off", "no"})
+_ENABLED_BOOL_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 _HARNESS_V2_ALIASES: dict[str, str] = {
     "agy": "agy",
@@ -127,6 +129,19 @@ def is_harness_v2_enabled(harness_id: str, env: Mapping[str, str] | None = None)
     if canonical is None:
         return False
     return canonical in enabled_v2_harnesses(env=env)
+
+
+def is_dsh_acp_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return whether DeepSeek ``dsh`` ACP routing is explicitly opted in.
+
+    Reads ``OMNIGENT_DSH_ACP_ENABLED`` live at call time (default OFF). Only
+    ``"1"``, ``"true"``, ``"yes"``, and ``"on"`` (case-insensitive) enable it.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(DSH_ACP_FLAG_ENV_VAR)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _ENABLED_BOOL_VALUES
 
 
 def harness_v2_capabilities(env: Mapping[str, str] | None = None) -> list[str]:

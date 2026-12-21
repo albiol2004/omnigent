@@ -12,7 +12,11 @@ import json
 import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import (
+    EVENT_ACK_V2_CAPABILITY,
     EVENT_INGEST_CAPABILITY,
+    HARNESS_V2_CAPABILITY_PREFIX,
+    STRUCTURED_HARNESS_V1_CAPABILITY,
+    AckOutcome,
     EventAckFrame,
     EventBatchFrame,
     EventReadyFrame,
@@ -70,11 +74,113 @@ def test_event_ingest_frames_round_trip() -> None:
         {"kind": "event.ack", "id": "b", "applied": -1},
         {"kind": "event.ack", "id": "b", "applied": True},
         {"kind": "event.ack", "id": "b", "applied": 0, "error": 123},
+        {"kind": "event.ack", "id": "b", "applied": 0, "status": "409"},
+        {"kind": "event.ack", "id": "b", "applied": 0, "status": True},
+        {"kind": "event.ack", "id": "b", "applied": 0, "status": -1},
+        {"kind": "event.ack", "id": "b", "applied": 0, "status": 65536},
+        {"kind": "event.ack", "id": "b", "applied": 0, "outcome": "unknown"},
+        {"kind": "event.ack", "id": "b", "applied": 0, "outcome": 202},
     ],
 )
 def test_event_ingest_rejects_malformed_frames(frame: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         decode_frame(json.dumps(frame))
+
+
+def test_event_ack_status_enforces_u16_bounds() -> None:
+    min_u16 = EventAckFrame(id="batch-min", applied=0, status=0, outcome="rejected")
+    max_u16 = EventAckFrame(id="batch-max", applied=0, status=65535, outcome="rejected")
+    assert decode_frame(encode_frame(min_u16)) == min_u16
+    assert decode_frame(encode_frame(max_u16)) == max_u16
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        decode_frame(json.dumps({"kind": "event.ack", "id": "b", "applied": 0, "status": 65536}))
+
+
+@pytest.mark.parametrize("bad_status", [True, False, -1, 65536, 1.5, "409"])
+def test_event_ack_rejects_invalid_status_on_construct_and_encode(bad_status: object) -> None:
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        EventAckFrame(id="batch-bad", applied=0, status=bad_status)  # type: ignore[arg-type]
+
+    frame = EventAckFrame(id="batch-mutated", applied=0)
+    frame.status = bad_status  # type: ignore[assignment]
+    with pytest.raises(ValueError, match=r"0\.\.=65535"):
+        encode_frame(frame)
+
+
+@pytest.mark.parametrize("bad_outcome", ["", "unknown", "APPLIED", "ok", 202])
+def test_event_ack_rejects_invalid_outcome_on_construct_and_encode(bad_outcome: object) -> None:
+    with pytest.raises(ValueError, match=r"invalid event\.ack outcome"):
+        EventAckFrame(id="batch-bad", applied=0, outcome=bad_outcome)  # type: ignore[arg-type]
+
+    frame = EventAckFrame(id="batch-mutated", applied=0)
+    frame.outcome = bad_outcome  # type: ignore[assignment]
+    with pytest.raises(ValueError, match=r"invalid event\.ack outcome"):
+        encode_frame(frame)
+
+
+def test_event_ack_v2_capability_constants_match_wire_contract() -> None:
+    assert EVENT_ACK_V2_CAPABILITY == "event-ack-v2"
+    assert STRUCTURED_HARNESS_V1_CAPABILITY == "structured-harness-v1"
+    assert HARNESS_V2_CAPABILITY_PREFIX == "harness-v2:"
+
+
+def test_legacy_event_ack_without_status_or_outcome_decodes_cleanly() -> None:
+    legacy_wire = {"kind": "event.ack", "id": "batch-1", "applied": 2}
+    decoded = decode_frame(json.dumps(legacy_wire))
+    assert decoded == EventAckFrame(
+        id="batch-1",
+        applied=2,
+        error=None,
+        retryable=False,
+        status=None,
+        outcome=None,
+    )
+    reencoded = json.loads(encode_frame(decoded))
+    assert "status" not in reencoded
+    assert "outcome" not in reencoded
+
+
+def test_event_ack_explicit_null_status_and_outcome_decode_as_none() -> None:
+    wire = {
+        "kind": "event.ack",
+        "id": "batch-null",
+        "applied": 1,
+        "error": None,
+        "retryable": False,
+        "status": None,
+        "outcome": None,
+    }
+    assert decode_frame(json.dumps(wire)) == EventAckFrame(
+        id="batch-null", applied=1, status=None, outcome=None
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "error", "retryable"),
+    [
+        (202, "applied", None, False),
+        (409, "moved", "session_moved", False),
+        (404, "not_found", "not_found", False),
+        (422, "rejected", "invalid_event", False),
+        (503, "retry", "busy", True),
+    ],
+)
+def test_event_ack_v2_status_and_outcome_round_trip(
+    status: int, outcome: AckOutcome, error: str | None, retryable: bool
+) -> None:
+    frame = EventAckFrame(
+        id="batch-v2",
+        applied=0 if outcome != "applied" else 2,
+        error=error,
+        retryable=retryable,
+        status=status,
+        outcome=outcome,
+    )
+    raw = encode_frame(frame)
+    wire = json.loads(raw)
+    assert wire["status"] == status
+    assert wire["outcome"] == outcome
+    assert decode_frame(raw) == frame
 
 
 def test_hello_round_trip() -> None:

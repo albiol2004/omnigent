@@ -770,6 +770,7 @@ async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() 
                     bridge.cancel_turn("sess-cancel", "turn-fast", reason="user")
                 )
                 await clock.wait_until_sleeping()
+                await client.ping()
                 assert [m for m, _ in server.received_calls if m == "turn.interrupt"] == [
                     "turn.interrupt"
                 ]
@@ -800,6 +801,7 @@ async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() 
                 await clock.wait_until_sleeping()
                 await clock.advance(3.0)
                 await clock.wait_until_sleeping()
+                await client.ping()
                 assert [p for m, p in server.received_calls if m == "turn.cancel"] == [
                     {"session_id": "sess-cancel", "turn_id": "turn-mid", "reason": "user_cancel"}
                 ]
@@ -828,6 +830,7 @@ async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() 
                 )
                 await clock.wait_until_sleeping()
                 await clock.advance(2.9)
+                await client.ping()
                 assert [p["turn_id"] for m, p in server.received_calls if m == "turn.cancel"] == [
                     "turn-mid"
                 ]
@@ -835,6 +838,7 @@ async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() 
                 # Crossing 3.0s escalates to hard turn.cancel.
                 await clock.advance(0.1)
                 await clock.wait_until_sleeping()
+                await client.ping()
                 cancel_calls = [p for m, p in server.received_calls if m == "turn.cancel"]
                 assert cancel_calls[-1] == {
                     "session_id": "sess-cancel",
@@ -1051,6 +1055,579 @@ async def test_startup_reconcile_settles_orphaned_sessions_and_cancels_approvals
                 assert state is not None
                 assert state.process_loss_count == 2
                 assert state.status == "failed"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_ack_floor_tracker_never_skips_missing_sequence() -> None:
+    tracker = AckFloorTracker()
+    assert tracker.register(1) is True
+    assert tracker.register(3) is True
+
+    # Committing seq 3 then seq 1 must stop at 1 because seq 2 is missing.
+    assert tracker.mark_committed(3) == 0
+    assert tracker.mark_committed(1) == 1
+    assert tracker.floor == 1
+    assert tracker.has_uncommitted() is True
+
+    # Registering and committing the missing seq 2 advances contiguously to 3.
+    assert tracker.register(2) is True
+    assert tracker.mark_committed(2) == 3
+    assert tracker.floor == 3
+    assert tracker.has_uncommitted() is False
+
+
+async def test_local_control_events_never_call_session_ack_until_broker_applied() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-local", "fake", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-local",
+                    1,
+                    {"type": "mcp.status", "servers": [{"name": "fs", "status": "ready"}]},
+                )
+                await client.ping()
+                await bridge.flush()
+
+                # Local-only mcp.status must NEVER call session.ack without a broker commit.
+                ack_calls = [p for m, p in server.received_calls if m == "session.ack"]
+                assert ack_calls == []
+                assert server.ack_floors.get("sess-local", 0) == 0
+
+                # A subsequent broker-committed event advances daemon ackFloor through seq 2.
+                await server.emit_session_event(
+                    "sess-local",
+                    2,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "source_id": "src-after-mcp",
+                        "item": {"item_type": "message"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                ack_calls = [p for m, p in server.received_calls if m == "session.ack"]
+                assert ack_calls == [{"session_id": "sess-local", "ack_floor": 2}]
+                assert server.ack_floors["sess-local"] == 2
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_reattach_replayed_approval_request_does_not_stall_ack_floor() -> None:
+    server = FakeHarnessdServer()
+    elicit_id = "elicit_fake_dddddddddddddddddddddddddddddddd"
+    digest = "sha256:replay-approval"
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 1,
+            "exited": False,
+            "child_start_time": 1_700_000_000,
+            "open_approvals": [
+                {
+                    "elicitation_id": elicit_id,
+                    "request_digest": digest,
+                    "params": {"tool": "shell", "command": "pwd"},
+                    "turn_id": "t-replay",
+                }
+            ],
+            "open_policies": [],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    gate = asyncio.Event()
+    approval_proxy = _RecordingApprovalProxy(
+        verdict=ApprovalVerdict(action="accept", content={"ok": True}, verdict_seq=1),
+        gate=gate,
+    )
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                approval_proxy=approval_proxy,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.attach_session("sess-app-replay", ack_floor=0)
+                await approval_proxy.request_seen.wait()
+
+                # Daemon replays approval.request at seq 1 while elicitation is already open.
+                await server.emit_session_event(
+                    "sess-app-replay",
+                    1,
+                    {
+                        "type": "approval.request",
+                        "elicitation_id": elicit_id,
+                        "request_digest": digest,
+                        "params": {"tool": "shell", "command": "pwd"},
+                        "turn_id": "t-replay",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+
+                # Proxy delivers the verdict; daemon emits approval.verdict_applied at seq 2.
+                gate.set()
+                await bridge.flush()
+                await server.emit_session_event(
+                    "sess-app-replay",
+                    2,
+                    {
+                        "type": "approval.verdict_applied",
+                        "elicitation_id": elicit_id,
+                        "request_digest": digest,
+                        "action": "accept",
+                        "verdict_seq": 1,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-app-replay")
+                assert state is not None
+                assert state.ack_tracker.floor == 2
+                assert state.ack_tracker.has_uncommitted() is False
+                # No session.ack yet until a broker-committed event arrives.
+                assert [p for m, p in server.received_calls if m == "session.ack"] == []
+
+                # Broker-committed turn.done at seq 3 advances daemon ackFloor to 3.
+                await server.emit_session_event(
+                    "sess-app-replay",
+                    3,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t-replay",
+                        "status": "completed",
+                        "turn_edge_id": "edge-replay-done",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                verdict_calls = [p for m, p in server.received_calls if m == "approval.verdict"]
+                assert len(verdict_calls) == 1
+                assert len(approval_proxy.requests) == 1
+                ack_calls = [p for m, p in server.received_calls if m == "session.ack"]
+                assert ack_calls == [{"session_id": "sess-app-replay", "ack_floor": 3}]
+                assert server.ack_floors["sess-app-replay"] == 3
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_reattach_replayed_approval_and_policy_verdict_applied_settle_pending_seqs() -> None:
+    server = FakeHarnessdServer()
+    elicit_id = "elicit_fake_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    digest = "sha256:replay-verdict-first"
+    eval_id = "eval-replay-1"
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 2,
+            "exited": False,
+            "child_start_time": 1_700_000_000,
+            "open_approvals": [
+                {
+                    "elicitation_id": elicit_id,
+                    "request_digest": digest,
+                    "params": {"tool": "shell"},
+                    "turn_id": "t-both",
+                }
+            ],
+            "open_policies": [
+                {
+                    "evaluation_id": eval_id,
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": {"tool": "shell"},
+                }
+            ],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    approval_gate = asyncio.Event()
+    approval_proxy = _RecordingApprovalProxy(gate=approval_gate)
+    policy_started = asyncio.Event()
+    policy_gate = asyncio.Event()
+    policy_calls = 0
+
+    async def gated_policy_evaluator(
+        _sid: str,
+        _eval_id: str,
+        _phase: str,
+        _data: dict[str, Any],
+    ) -> PolicyVerdict:
+        nonlocal policy_calls
+        policy_calls += 1
+        policy_started.set()
+        await policy_gate.wait()
+        return PolicyVerdict(action=POLICY_ACTION_ALLOW)
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                approval_proxy=approval_proxy,
+                policy_evaluator=gated_policy_evaluator,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.attach_session("sess-both-replay", ack_floor=0)
+                await approval_proxy.request_seen.wait()
+                await policy_started.wait()
+
+                # Replay approval.request (seq 1) and policy.evaluate (seq 2) while in-flight.
+                await server.emit_session_event(
+                    "sess-both-replay",
+                    1,
+                    {
+                        "type": "approval.request",
+                        "elicitation_id": elicit_id,
+                        "request_digest": digest,
+                        "params": {"tool": "shell"},
+                        "turn_id": "t-both",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-both-replay",
+                    2,
+                    {
+                        "type": "policy.evaluate",
+                        "evaluation_id": eval_id,
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool": "shell"},
+                    },
+                )
+                # Daemon settles both via verdict_applied (seqs 3 & 4) before proxies finish.
+                await server.emit_session_event(
+                    "sess-both-replay",
+                    3,
+                    {
+                        "type": "approval.verdict_applied",
+                        "elicitation_id": elicit_id,
+                        "request_digest": digest,
+                        "action": "accept",
+                        "verdict_seq": 1,
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-both-replay",
+                    4,
+                    {
+                        "type": "policy.verdict_applied",
+                        "evaluation_id": eval_id,
+                        "phase": "PHASE_TOOL_CALL",
+                        "action": POLICY_ACTION_ALLOW,
+                    },
+                )
+                # Broker-committed turn.done at seq 5 must advance ackFloor to 5.
+                await server.emit_session_event(
+                    "sess-both-replay",
+                    5,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t-both",
+                        "status": "completed",
+                        "turn_edge_id": "edge-both-done",
+                    },
+                )
+                await client.ping()
+                approval_gate.set()
+                policy_gate.set()
+                await bridge.flush()
+
+                assert len(approval_proxy.requests) == 1
+                assert policy_calls == 1
+                assert [p for m, p in server.received_calls if m == "approval.verdict"] == []
+                assert [p for m, p in server.received_calls if m == "policy.verdict"] == []
+                assert server.ack_floors["sess-both-replay"] == 5
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_cancel_turn_escalates_when_turn_interrupt_rpc_hangs() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            interrupt_started = asyncio.Event()
+            interrupt_cancelled = asyncio.Event()
+            never = asyncio.Event()
+
+            async def hanging_turn_interrupt(
+                session_id: str,
+                *,
+                turn_id: str | None = None,
+            ) -> dict[str, Any]:
+                del session_id, turn_id
+                interrupt_started.set()
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    interrupt_cancelled.set()
+                    raise
+                return {"interrupted": True}
+
+            client.turn_interrupt = hanging_turn_interrupt  # type: ignore[method-assign]
+            try:
+                await bridge.open_session("sess-hang-int", "fake", "/tmp/work")
+                await bridge.start_turn("sess-hang-int", "t-hang-int", "work")
+
+                cancel_task = asyncio.create_task(
+                    bridge.cancel_turn("sess-hang-int", "t-hang-int", reason="user_cancel")
+                )
+                await interrupt_started.wait()
+                await clock.wait_until_sleeping()
+
+                await clock.advance(2.9)
+                assert not interrupt_cancelled.is_set()
+                assert [m for m, _ in server.received_calls if m == "turn.cancel"] == []
+                assert not cancel_task.done()
+
+                # Crossing 3.0s cancels the hanging turn_interrupt and escalates to turn_cancel.
+                await clock.advance(0.1)
+                await clock.wait_until_sleeping()
+                await client.ping()
+                assert interrupt_cancelled.is_set()
+                assert [p for m, p in server.received_calls if m == "turn.cancel"] == [
+                    {
+                        "session_id": "sess-hang-int",
+                        "turn_id": "t-hang-int",
+                        "reason": "user_cancel",
+                    }
+                ]
+
+                await clock.advance(1.0)
+                await server.emit_session_event(
+                    "sess-hang-int",
+                    1,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "t-hang-int",
+                        "turn_edge_id": "edge-hang-int",
+                        "reason": "user_cancel",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+                result = await cancel_task
+                assert result.stage == "cancelled"
+                assert result.emitted_synthetic_status is False
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_cancel_turn_emits_synthetic_status_when_both_cancel_rpcs_hang() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_statuses: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_statuses.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            interrupt_started = asyncio.Event()
+            interrupt_cancelled = asyncio.Event()
+            cancel_started = asyncio.Event()
+            cancel_cancelled = asyncio.Event()
+            never = asyncio.Event()
+
+            async def hanging_turn_interrupt(
+                session_id: str,
+                *,
+                turn_id: str | None = None,
+            ) -> dict[str, Any]:
+                del session_id, turn_id
+                interrupt_started.set()
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    interrupt_cancelled.set()
+                    raise
+                return {"interrupted": True}
+
+            async def hanging_turn_cancel(
+                session_id: str,
+                *,
+                turn_id: str | None = None,
+                reason: str | None = None,
+            ) -> dict[str, Any]:
+                del session_id, turn_id, reason
+                cancel_started.set()
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    cancel_cancelled.set()
+                    raise
+                return {"cancelled": True}
+
+            client.turn_interrupt = hanging_turn_interrupt  # type: ignore[method-assign]
+            client.turn_cancel = hanging_turn_cancel  # type: ignore[method-assign]
+            try:
+                await bridge.open_session("sess-hang-both", "fake", "/tmp/work")
+                await bridge.start_turn("sess-hang-both", "t-hang-both", "work")
+
+                cancel_task = asyncio.create_task(
+                    bridge.cancel_turn("sess-hang-both", "t-hang-both", reason="hard_timeout")
+                )
+                await interrupt_started.wait()
+                await clock.wait_until_sleeping()
+
+                # At 3.0s, hanging turn_interrupt is cancelled and turn_cancel starts.
+                await clock.advance(3.0)
+                await cancel_started.wait()
+                await clock.wait_until_sleeping()
+                assert interrupt_cancelled.is_set()
+                assert not cancel_cancelled.is_set()
+                assert not cancel_task.done()
+                assert sent_statuses == []
+
+                # At 5.0s, hanging turn_cancel is cancelled and synthetic cancel status is emitted.
+                await clock.advance(2.0)
+                result = await cancel_task
+                assert cancel_cancelled.is_set()
+                assert result.stage == "deadline_exceeded"
+                assert result.emitted_synthetic_status is True
+                assert len(sent_statuses) == 1
+                assert sent_statuses[0]["type"] == "external_session_status"
+                assert sent_statuses[0]["data"]["status"] == "idle"
+                assert sent_statuses[0]["data"]["cancelled"] is True
+                assert sent_statuses[0]["data"]["turn_id"] == "t-hang-both"
+
+                # Single 6.0s clock jump while both RPCs hang also settles cleanly.
+                sent_statuses.clear()
+                interrupt_started.clear()
+                interrupt_cancelled.clear()
+                cancel_started.clear()
+                cancel_cancelled.clear()
+                await bridge.start_turn("sess-hang-both", "t-hang-jump", "work")
+                jump_task = asyncio.create_task(
+                    bridge.cancel_turn("sess-hang-both", "t-hang-jump", reason="jump_timeout")
+                )
+                await interrupt_started.wait()
+                await clock.wait_until_sleeping()
+                await clock.advance(6.0)
+                jump_result = await jump_task
+                assert interrupt_cancelled.is_set()
+                assert cancel_started.is_set()
+                assert cancel_cancelled.is_set()
+                assert jump_result.stage == "deadline_exceeded"
+                assert jump_result.emitted_synthetic_status is True
+                assert len(sent_statuses) == 1
+                assert sent_statuses[0]["data"]["turn_id"] == "t-hang-jump"
             finally:
                 await bridge.close()
     finally:

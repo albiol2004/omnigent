@@ -1,0 +1,550 @@
+"""M5 real-process E2E suite for Antigravity (``agy``) and Cursor (``cursor``).
+
+Marked ``@pytest.mark.realproc``. Uses the module-scoped isolated ``omnigentd``
+broker and a private temp ``OMG_HARNESSD_STATE_DIR`` / workspace — never touches
+live broker ``127.0.0.1:6767``, ``~/.omnigent/chat.db``, ``~/.gemini``, or
+``~/.cursor``. Existing host logins are inherited read-only by ``omg-harnessd``
+so real ``agy acp`` and ``cursor-agent acp`` can authenticate without mutating
+user configs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import shutil
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from omnigent.runner._entry import create_app as create_runner_entry_app
+from omnigent.runner.harness_v2_config import (
+    DSH_ACP_FLAG_ENV_VAR,
+    HARNESS_V2_ENV_VAR,
+)
+from omnigent.runner.harnessd import (
+    POLICY_ACTION_ALLOW,
+    SOCKET_PATH_ENV_VAR,
+    TOKEN_FILE_ENV_VAR,
+    HarnessdClient,
+    HarnessdSessionBridge,
+    HarnessdV2Lifecycle,
+    HarnessdV2SessionRunner,
+    PolicyVerdict,
+    should_route_harness_v2,
+)
+from omnigent.runner.identity import token_bound_runner_id
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.frames import (
+    EventAckFrame,
+    EventBatchFrame,
+    decode_frame,
+)
+from omnigent.runner.transports.ws_tunnel.serve import serve_tunnel
+from tests.runner.harnessd import _broker_harness
+from tests.runner.harnessd._broker_harness import (
+    BrokerProcess,
+    HarnessdProcess,
+    make_short_temp_dir,
+    shared_broker,  # noqa: F401
+)
+
+pytestmark = [
+    pytest.mark.realproc,
+    pytest.mark.asyncio(loop_scope="module"),
+]
+
+_TURN_TIMEOUT_S = 90.0
+_PHASE_REQUEST_TIMEOUT_S = 45.0
+_AGY_E2E_MARKER = "M5_AGY_E2E_OK"
+_CURSOR_E2E_MARKER = "M5_CURSOR_E2E_OK"
+
+
+def _resolve_agy_bin() -> Path:
+    found = shutil.which("agy")
+    if found:
+        return Path(found)
+    fallback = Path.home() / ".local" / "bin" / "agy"
+    if fallback.is_file():
+        return fallback
+    raise FileNotFoundError(f"Real agy binary not found on PATH or at {fallback}")
+
+
+def _resolve_cursor_bin() -> Path:
+    found = shutil.which("cursor-agent")
+    if found:
+        return Path(found)
+    fallback = Path("/usr/local/bin/cursor-agent")
+    if fallback.is_file():
+        return fallback
+    raise FileNotFoundError(f"Real cursor-agent binary not found on PATH or at {fallback}")
+
+
+def _snapshot_path_stat(path: Path) -> tuple[bool, int | None, int | None]:
+    if not path.exists():
+        return (False, None, None)
+    try:
+        st = path.stat()
+    except OSError:
+        return (False, None, None)
+    return (True, st.st_mtime_ns, st.st_size)
+
+
+def _snapshot_dir_entries(path: Path) -> tuple[bool, tuple[tuple[str, int, int], ...]]:
+    if not path.exists():
+        return (False, ())
+    entries: list[tuple[str, int, int]] = []
+    try:
+        for child in sorted(path.iterdir(), key=lambda p: p.name):
+            with contextlib.suppress(OSError):
+                st = child.stat()
+                entries.append((child.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return (False, ())
+    return (True, tuple(entries))
+
+
+def _extract_assistant_texts(sqlite_items: list[dict[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for row in sqlite_items:
+        data = row.get("data", {})
+        if data.get("role") != "assistant":
+            continue
+        for block in data.get("content", []):
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+    return texts
+
+
+@contextlib.asynccontextmanager
+async def _start_harnessd_with_host_env(
+    daemon: HarnessdProcess,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> AsyncIterator[HarnessdProcess]:
+    """Start *daemon* preserving host auth env read-only with isolated daemon state."""
+    orig_isolated_env = _broker_harness._isolated_env
+    saved_env = {
+        key: os.environ.get(key)
+        for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH")
+    }
+
+    def _host_auth_env(root: Path) -> dict[str, str]:
+        env = orig_isolated_env(root)
+        for key, value in saved_env.items():
+            if value is not None:
+                env[key] = value
+            else:
+                env.pop(key, None)
+        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
+        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    _broker_harness._isolated_env = _host_auth_env
+    try:
+        await daemon.start()
+    finally:
+        _broker_harness._isolated_env = orig_isolated_env
+    try:
+        yield daemon
+    finally:
+        with contextlib.suppress(Exception):
+            await daemon.stop()
+
+
+async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
+    for worker in list(dispatcher._workers):
+        worker.cancel()
+    if dispatcher._workers:
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def _verify_real_phase_request_fail_closed(
+    v2_runner: HarnessdV2SessionRunner,
+    bridge: HarnessdSessionBridge,
+    *,
+    session_id: str,
+    harness: str,
+    cwd: Path,
+    session_env: dict[str, str],
+) -> None:
+    await v2_runner.open_session(session_id, harness, str(cwd), env=session_env)
+    orig_evaluator = bridge._policy_evaluator
+    orig_timeout_s = bridge._policy_timeout_s
+    hang_gate = asyncio.Event()
+    try:
+        for failure_mode in ("error", "stalled"):
+            phases_seen: list[str] = []
+
+            async def _fail_request(
+                _sid: str,
+                _eval_id: str,
+                phase: str,
+                _data: dict[str, Any],
+                *,
+                _phases: list[str] = phases_seen,
+                _mode: str = failure_mode,
+            ) -> PolicyVerdict:
+                _phases.append(phase)
+                if phase == "PHASE_REQUEST":
+                    if _mode == "error":
+                        raise RuntimeError(f"simulated PHASE_REQUEST failure for {harness}")
+                    await hang_gate.wait()
+                return PolicyVerdict(action=POLICY_ACTION_ALLOW)
+
+            bridge._policy_evaluator = _fail_request
+            bridge._policy_timeout_s = 0.05 if failure_mode == "stalled" else None
+
+            done = await asyncio.wait_for(
+                v2_runner.run_turn(
+                    session_id,
+                    f"t-{harness}-req-fail-{failure_mode}",
+                    "This prompt must be blocked before any model call.",
+                ),
+                timeout=_PHASE_REQUEST_TIMEOUT_S,
+            )
+            await bridge.flush()
+            assert done.event_type == "turn.done"
+            assert done.event["status"] == "failed"
+            assert "PHASE_REQUEST" in phases_seen
+    finally:
+        hang_gate.set()
+        bridge._policy_evaluator = orig_evaluator
+        bridge._policy_timeout_s = orig_timeout_s
+
+
+async def _run_broker_e2e_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    broker: BrokerProcess,
+    *,
+    harness: str,
+    agent_name: str,
+    harness_override: str,
+    marker: str,
+    prompt: str,
+    token: str,
+    daemon_env: dict[str, str],
+    session_env: dict[str, str],
+    tmp_prefix: str,
+) -> None:
+    root = make_short_temp_dir(tmp_prefix)
+    cwd = root / "work"
+    runner_data = root / "runner-data"
+    cwd.mkdir(parents=True, exist_ok=True)
+    runner_data.mkdir(parents=True, exist_ok=True)
+
+    runner_id = token_bound_runner_id(token)
+    daemon = HarnessdProcess(root / "harnessd")
+    broker_acks: list[EventAckFrame] = []
+    ack_received = asyncio.Event()
+    idle_ack_applied = asyncio.Event()
+    tunnel_ready = asyncio.Event()
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    sse_observer: Any = None
+    lifespan_cm: Any = None
+    app: Any = None
+
+    try:
+        async with _start_harnessd_with_host_env(daemon, extra_env=daemon_env):
+            monkeypatch.setenv(HARNESS_V2_ENV_VAR, harness)
+            monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
+            assert should_route_harness_v2(harness) is True
+            assert should_route_harness_v2(harness_override) is True
+
+            monkeypatch.setenv("RUNNER_SERVER_URL", broker.base_url)
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+            monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", token)
+            monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(cwd))
+            monkeypatch.setenv("OMNIGENT_DATA_DIR", str(runner_data))
+            monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(daemon.socket_path))
+            monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(daemon.token_path))
+            for key, value in daemon_env.items():
+                monkeypatch.setenv(key, value)
+
+            class _ReadySignalingDispatcher(RunnerEventDispatcher):
+                def ready(self, send_text: Any) -> None:
+                    super().ready(send_text)
+                    tunnel_ready.set()
+
+            event_dispatcher = _ReadySignalingDispatcher()
+
+            async def _on_ack_applied(
+                _session_id: str,
+                _batch_id: str,
+                events: list[dict[str, Any]],
+                ack: EventAckFrame,
+            ) -> None:
+                broker_acks.append(ack)
+                if ack.outcome == "applied":
+                    ack_received.set()
+                    if any(
+                        ev.get("type") == "external_session_status"
+                        and isinstance(ev.get("data"), dict)
+                        and ev["data"].get("status") == "idle"
+                        for ev in events
+                    ):
+                        idle_ack_applied.set()
+
+            event_dispatcher.register_applied_listener(_on_ack_applied)
+
+            app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+            app.state.runner_event_dispatcher = event_dispatcher
+            lifespan_cm = app.router.lifespan_context(app)
+            await lifespan_cm.__aenter__()
+
+            lifecycle: HarnessdV2Lifecycle | None = getattr(
+                app.state, "harnessd_v2_lifecycle", None
+            )
+            v2_runner: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            assert lifecycle is not None
+            assert v2_runner is not None
+            assert lifecycle.client.hello_result is not None
+            assert f"harness-v2:{harness}" in lifecycle.client.hello_result.capabilities
+
+            tunnel_task = asyncio.create_task(
+                serve_tunnel(
+                    app,
+                    server_url=broker.base_url,
+                    runner_id=runner_id,
+                    runner_version="0.25.0",
+                    tunnel_token=token,
+                    event_dispatcher=event_dispatcher,
+                    shutdown_event=shutdown_event,
+                ),
+                name=f"m5-e2e-{harness}-tunnel",
+            )
+            await asyncio.wait_for(tunnel_ready.wait(), timeout=15.0)
+
+            assert broker._http is not None
+            agent_id = await broker.get_agent_id(agent_name)
+            create_resp = await broker._http.post(
+                "/v1/sessions",
+                json={"agent_id": agent_id, "harness_override": harness_override},
+            )
+            assert create_resp.status_code in (200, 201), create_resp.text
+            sid = str(create_resp.json()["id"])
+            await broker.bind_runner(sid, runner_id)
+
+            # Pre-open with explicit harness env (app.py only forwards OMNIGENT_OPENCODE_*).
+            opened = await v2_runner.open_session(sid, harness, str(cwd), env=session_env)
+            assert opened.external_session_id is not None and len(opened.external_session_id) > 0
+
+            sse_observer = await broker.open_sse_observer(sid)
+
+            post_resp = await broker._http.post(
+                f"/v1/sessions/{sid}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": prompt}],
+                    },
+                },
+            )
+            assert post_resp.status_code in (200, 202), post_resp.text
+            assert post_resp.json().get("queued") is True
+
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=_TURN_TIMEOUT_S)
+            await sse_observer.wait_for(
+                lambda ev: ev.get("type") == "session.status" and ev.get("status") == "idle",
+                timeout=_TURN_TIMEOUT_S,
+            )
+            await lifecycle.bridge.flush()
+            await asyncio.wait_for(ack_received.wait(), timeout=15.0)
+
+            assert any(ack.outcome == "applied" for ack in broker_acks)
+            assert daemon.read_ack_floor(sid) > 0
+            assert broker.sqlite_live_status(sid) == "idle"
+            joined = "".join(_extract_assistant_texts(broker.sqlite_items(sid))).strip()
+            assert marker.lower() in joined.lower(), f"Expected {marker!r} in {joined!r}"
+    finally:
+        shutdown_event.set()
+        if sse_observer is not None:
+            with contextlib.suppress(Exception):
+                await sse_observer.close()
+        if tunnel_task is not None and not tunnel_task.done():
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None and app is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+            assert getattr(app.state, "harnessd_v2_runner", None) is None
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_broker: BrokerProcess,  # noqa: F811
+) -> None:
+    """Default-OFF isolation, daemon capabilities, and real PHASE_REQUEST deny for both CLIs."""
+    real_gemini_dir = Path.home() / ".gemini"
+    real_hooks_file = real_gemini_dir / "config" / "hooks.json"
+    real_cursor_dir = Path.home() / ".cursor"
+    gemini_before = _snapshot_dir_entries(real_gemini_dir)
+    hooks_before = _snapshot_path_stat(real_hooks_file)
+    cursor_before = _snapshot_dir_entries(real_cursor_dir)
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
+    for harness_id in (
+        "agy",
+        "antigravity",
+        "antigravity-native",
+        "cursor",
+        "cursor-agent",
+        "cursor-native",
+    ):
+        assert should_route_harness_v2(harness_id) is False
+
+    root = make_short_temp_dir("omg-m5p-")
+    cwd = root / "work"
+    runner_data = root / "runner-data"
+    cwd.mkdir(parents=True, exist_ok=True)
+    runner_data.mkdir(parents=True, exist_ok=True)
+
+    agy_bin = _resolve_agy_bin()
+    cursor_bin = _resolve_cursor_bin()
+    daemon = HarnessdProcess(root / "harnessd")
+    token = "m5-phase-request-token"
+    runner_id = token_bound_runner_id(token)
+    dispatcher = RunnerEventDispatcher()
+
+    async def _ack_sender(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(_ack_sender)
+
+    try:
+        monkeypatch.setenv("RUNNER_SERVER_URL", shared_broker.base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(cwd))
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(runner_data))
+        off_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        async with off_app.router.lifespan_context(off_app):
+            assert getattr(off_app.state, "harnessd_v2_runner", None) is None
+
+        extra_env = {
+            "OMNIGENT_AGY_PATH": str(agy_bin),
+            "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+            "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
+        }
+        async with _start_harnessd_with_host_env(daemon, extra_env=extra_env):
+            monkeypatch.setenv(HARNESS_V2_ENV_VAR, "agy,cursor")
+            assert should_route_harness_v2("agy") is True
+            assert should_route_harness_v2("cursor") is True
+
+            async with HarnessdClient(
+                socket_path=daemon.socket_path,
+                token_path=daemon.token_path,
+            ) as client:
+                hello = client.hello_result
+                assert hello is not None
+                assert "harness-v2:agy" in hello.capabilities
+                assert "harness-v2:cursor" in hello.capabilities
+
+                bridge = HarnessdSessionBridge(client, dispatcher)
+                v2_runner = HarnessdV2SessionRunner(bridge, client=client)
+                try:
+                    await _verify_real_phase_request_fail_closed(
+                        v2_runner,
+                        bridge,
+                        session_id="m5-phase-req-agy",
+                        harness="agy",
+                        cwd=cwd,
+                        session_env={"OMNIGENT_AGY_PATH": str(agy_bin)},
+                    )
+                    await _verify_real_phase_request_fail_closed(
+                        v2_runner,
+                        bridge,
+                        session_id="m5-phase-req-cursor",
+                        harness="cursor",
+                        cwd=cwd,
+                        session_env={
+                            "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+                            "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
+                        },
+                    )
+                finally:
+                    v2_runner.close()
+                    await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        shutil.rmtree(root, ignore_errors=True)
+
+    assert _snapshot_dir_entries(real_gemini_dir) == gemini_before
+    assert _snapshot_path_stat(real_hooks_file) == hooks_before
+    assert _snapshot_dir_entries(real_cursor_dir) == cursor_before
+
+
+async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_broker: BrokerProcess,  # noqa: F811
+) -> None:
+    """Full-stack broker -> Python runner -> omg-harnessd -> real ``agy acp`` single turn."""
+    real_gemini_dir = Path.home() / ".gemini"
+    real_hooks_file = real_gemini_dir / "config" / "hooks.json"
+    gemini_before = _snapshot_dir_entries(real_gemini_dir)
+    hooks_before = _snapshot_path_stat(real_hooks_file)
+
+    agy_bin = _resolve_agy_bin()
+    env = {"OMNIGENT_AGY_PATH": str(agy_bin)}
+    await _run_broker_e2e_turn(
+        monkeypatch,
+        shared_broker,
+        harness="agy",
+        agent_name="antigravity-native-ui",
+        harness_override="antigravity",
+        marker=_AGY_E2E_MARKER,
+        prompt=f"Reply with exactly {_AGY_E2E_MARKER} and nothing else. Do not call any tools.",
+        token="m5-e2e-real-agy-token",
+        daemon_env=env,
+        session_env=env,
+        tmp_prefix="omg-m5a-",
+    )
+
+    assert _snapshot_dir_entries(real_gemini_dir) == gemini_before
+    assert _snapshot_path_stat(real_hooks_file) == hooks_before
+
+
+async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_broker: BrokerProcess,  # noqa: F811
+) -> None:
+    """Full-stack broker -> Python runner -> omg-harnessd -> real ``cursor-agent acp`` turn."""
+    real_cursor_dir = Path.home() / ".cursor"
+    cursor_before = _snapshot_dir_entries(real_cursor_dir)
+
+    cursor_bin = _resolve_cursor_bin()
+    env = {
+        "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+        "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
+    }
+    await _run_broker_e2e_turn(
+        monkeypatch,
+        shared_broker,
+        harness="cursor",
+        agent_name="cursor-native-ui",
+        harness_override="cursor",
+        marker=_CURSOR_E2E_MARKER,
+        prompt=f"Reply with exactly {_CURSOR_E2E_MARKER} and nothing else. Do not call any tools.",
+        token="m5-e2e-real-cursor-token",
+        daemon_env=env,
+        session_env=env,
+        tmp_prefix="omg-m5c-",
+    )
+
+    assert _snapshot_dir_entries(real_cursor_dir) == cursor_before

@@ -9,6 +9,7 @@ GET /v1/agents/{id}/contents for out-of-process use).
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import errno
@@ -580,8 +581,11 @@ _CLAUDE_CSWAP_SWITCH_LOCKS: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 _CLAUDE_CSWAP_SWITCH_EPOCH: int = 0
 _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S: float = 60.0
+_CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S: float = 45.0
 _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S: float = 300.0
+_CLAUDE_CSWAP_SWITCH_FENCE_HISTORY_MAX: int = 1024
 _CLAUDE_CSWAP_SWITCH_FENCE: _ClaudeCswapSwitchFence | None = None
+_CLAUDE_CSWAP_USED_FENCE_IDS: collections.OrderedDict[str, None] = collections.OrderedDict()
 _CLAUDE_CSWAP_CLOCK: Callable[[], float] = time.monotonic
 _CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
 _CLAUDE_CSWAP_IDLE_RETRY_S: float = 3.0
@@ -606,6 +610,14 @@ def _resolve_switch_fence_ttl(ttl_s: float | None) -> float:
     return min(float(ttl_s), _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S)
 
 
+def _record_used_switch_fence_id(fence_id: str) -> None:
+    """Remember *fence_id* in a bounded FIFO so a later prepare cannot silently reuse it."""
+    _CLAUDE_CSWAP_USED_FENCE_IDS[fence_id] = None
+    _CLAUDE_CSWAP_USED_FENCE_IDS.move_to_end(fence_id)
+    while len(_CLAUDE_CSWAP_USED_FENCE_IDS) > _CLAUDE_CSWAP_SWITCH_FENCE_HISTORY_MAX:
+        _CLAUDE_CSWAP_USED_FENCE_IDS.popitem(last=False)
+
+
 async def prepare_claude_cswap_switch_fence(
     *,
     fence_id: str | None = None,
@@ -617,7 +629,7 @@ async def prepare_claude_cswap_switch_fence(
     effective_ttl = _resolve_switch_fence_ttl(ttl_s)
     async with _claude_cswap_switch_lock():
         existing = _active_switch_fence()
-        if existing is not None and existing.fence_id != effective_fence_id:
+        if existing is not None:
             return (
                 409,
                 {
@@ -628,6 +640,18 @@ async def prepare_claude_cswap_switch_fence(
                     ),
                 },
             )
+        if effective_fence_id in _CLAUDE_CSWAP_USED_FENCE_IDS:
+            return (
+                409,
+                {
+                    "error": "claude_switch_fence_reused",
+                    "detail": (
+                        "Global Claude account switch fence id was already used. "
+                        "Please retry with a new fence id."
+                    ),
+                },
+            )
+        _record_used_switch_fence_id(effective_fence_id)
         _CLAUDE_CSWAP_SWITCH_FENCE = _ClaudeCswapSwitchFence(
             fence_id=effective_fence_id,
             expires_at=_CLAUDE_CSWAP_CLOCK() + effective_ttl,
@@ -638,6 +662,60 @@ async def prepare_claude_cswap_switch_fence(
         {
             "status": "prepared",
             "fence_id": effective_fence_id,
+            "blocking_sessions": [sess.session_id for sess in live_sessions],
+            "flagged_sessions": [],
+        },
+    )
+
+
+async def confirm_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+    ttl_s: float = _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S,
+) -> tuple[int, dict[str, object]]:
+    """Phase 2 of broker-coordinated switch: verify fence, re-list sessions, and extend TTL."""
+    if not fence_id:
+        return (
+            409,
+            {
+                "error": "claude_switch_fence_expired",
+                "detail": (
+                    "Global Claude account switch fence id is missing. Please retry the switch."
+                ),
+            },
+        )
+    effective_ttl = _resolve_switch_fence_ttl(ttl_s)
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is None:
+            return (
+                409,
+                {
+                    "error": "claude_switch_fence_expired",
+                    "detail": (
+                        "Global Claude account switch fence expired before commit. "
+                        "Please retry the switch."
+                    ),
+                },
+            )
+        if existing.fence_id != fence_id:
+            return (
+                409,
+                {
+                    "error": "claude_switch_in_progress",
+                    "detail": (
+                        "Another global Claude account switch is already in progress. "
+                        "Please retry in a moment."
+                    ),
+                },
+            )
+        existing.expires_at = max(existing.expires_at, _CLAUDE_CSWAP_CLOCK() + effective_ttl)
+        live_sessions = list_live_default_profile_claude_sessions()
+    return (
+        200,
+        {
+            "status": "confirmed",
+            "fence_id": existing.fence_id,
             "blocking_sessions": [sess.session_id for sess in live_sessions],
             "flagged_sessions": [],
         },

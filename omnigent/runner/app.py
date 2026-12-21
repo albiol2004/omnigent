@@ -3331,7 +3331,9 @@ def create_runner_app(
     async def switch_claude_account(request: Request) -> JSONResponse:
         from omnigent.harnesses.claude_native.cswap import parse_account_selector, parse_bool_flag
         from omnigent.runner.native.orchestration import (
+            _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S,
             _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+            confirm_claude_cswap_switch_fence,
             prepare_claude_cswap_switch_fence,
             release_claude_cswap_switch_fence,
             switch_global_claude_cswap_slot,
@@ -3355,6 +3357,18 @@ def create_runner_app(
         fence_id = raw_fence_id if isinstance(raw_fence_id, str) and raw_fence_id else None
         if phase == "release":
             status_code, payload = await release_claude_cswap_switch_fence(fence_id=fence_id)
+            return JSONResponse(status_code=status_code, content=payload)
+        if phase == "confirm":
+            raw_ttl = body.get("fence_ttl_s")
+            ttl_s = (
+                float(raw_ttl)
+                if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                else _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S
+            )
+            status_code, payload = await confirm_claude_cswap_switch_fence(
+                fence_id=fence_id,
+                ttl_s=ttl_s,
+            )
             return JSONResponse(status_code=status_code, content=payload)
         if phase == "prepare":
             raw_ttl = body.get("fence_ttl_s")

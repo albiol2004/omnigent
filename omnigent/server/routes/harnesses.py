@@ -167,32 +167,93 @@ def create_harnesses_router(
             )
             return JSONResponse(status_code=status_code, content=data)
 
-        # Two-phase multi-runner switch:
-        # 1. prepare: fence new default-profile launches on every runner and collect
-        #    live default-profile sessions.
-        # 2. if none (or force), flag non-last runners (when force) and switch on
-        #    the last runner.
-        # 3. release: clear fences on every prepared runner (also on failure).
-        fence_id = uuid.uuid4().hex
-        fenced_runners: list[tuple[str, httpx.AsyncClient]] = []
+        # Coordinated multi-runner switch:
+        # 1. prepare: fence new default-profile launches on every runner and record
+        #    each runner's fence id and live default-profile sessions.
+        # 2. confirm: immediately before flagging/commit, verify every participating
+        #    fence is still active, re-list live default-profile sessions, and extend
+        #    each fence to cover the switch. Any failure aborts with 409.
+        # 3. commit: flag non-last runners (when force) and switch on the last runner.
+        # 4. release: clear fences on every prepared runner (also on failure).
+        fenced_runners: list[tuple[str, httpx.AsyncClient, str]] = []
         blocking: list[str] = []
         seen_blocking: set[str] = set()
         details: list[str] = []
+
+        def _collect_blocking(data: dict[str, Any]) -> None:
+            for sid in data.get("blocking_sessions") or ():
+                if isinstance(sid, str) and sid not in seen_blocking:
+                    seen_blocking.add(sid)
+                    blocking.append(sid)
+            detail = data.get("detail")
+            if isinstance(detail, str) and detail:
+                details.append(detail)
+
         try:
             for rid, client in runners:
+                req_fence_id = uuid.uuid4().hex
                 st, data = await _call_runner(
-                    rid, client, {"phase": "prepare", "fence_id": fence_id}
+                    rid, client, {"phase": "prepare", "fence_id": req_fence_id}
                 )
                 if not 200 <= st < 300:
                     return JSONResponse(status_code=st, content=data)
-                fenced_runners.append((rid, client))
-                for sid in data.get("blocking_sessions") or ():
-                    if isinstance(sid, str) and sid not in seen_blocking:
-                        seen_blocking.add(sid)
-                        blocking.append(sid)
-                detail = data.get("detail")
-                if isinstance(detail, str) and detail:
-                    details.append(detail)
+                raw_fence_id = data.get("fence_id")
+                if not isinstance(raw_fence_id, str) or not raw_fence_id:
+                    fenced_runners.append((rid, client, req_fence_id))
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "runner_invalid_fence",
+                            "detail": (
+                                f"Runner {rid} did not return a valid switch fence id."
+                            ),
+                        },
+                    )
+                fenced_runners.append((rid, client, raw_fence_id))
+                _collect_blocking(data)
+
+            if blocking and not force:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "claude_default_profile_in_use",
+                        "detail": " | ".join(details)
+                        or "Live default-profile Claude sessions block this switch.",
+                        "blocking_sessions": blocking,
+                    },
+                )
+
+            for rid, client, runner_fence_id in fenced_runners:
+                st, data = await _call_runner(
+                    rid,
+                    client,
+                    {"phase": "confirm", "fence_id": runner_fence_id},
+                    timeout=10.0,
+                )
+                if not 200 <= st < 300:
+                    payload = (
+                        data
+                        if data.get("error")
+                        else {
+                            "error": "claude_switch_fence_expired",
+                            "detail": data.get("detail")
+                            or f"Switch fence confirmation failed on runner {rid}.",
+                        }
+                    )
+                    return JSONResponse(status_code=409, content=payload)
+                confirmed_fence_id = data.get("fence_id")
+                if confirmed_fence_id != runner_fence_id:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "claude_switch_fence_expired",
+                            "detail": (
+                                f"Switch fence mismatch during confirmation on runner {rid}. "
+                                "Please retry the switch."
+                            ),
+                        },
+                    )
+                _collect_blocking(data)
 
             if blocking and not force:
                 return JSONResponse(
@@ -208,7 +269,7 @@ def create_harnesses_router(
             flagged: list[str] = []
             seen_flagged: set[str] = set()
             if force:
-                for rid, client in runners[:-1]:
+                for rid, client, runner_fence_id in fenced_runners[:-1]:
                     st, data = await _call_runner(
                         rid,
                         client,
@@ -216,7 +277,7 @@ def create_harnesses_router(
                             "target": selector,
                             "force": True,
                             "skip_switch": True,
-                            "fence_id": fence_id,
+                            "fence_id": runner_fence_id,
                         },
                     )
                     if not 200 <= st < 300:
@@ -226,7 +287,7 @@ def create_harnesses_router(
                             seen_flagged.add(sid)
                             flagged.append(sid)
 
-            last_rid, last_client = runners[-1]
+            last_rid, last_client, last_fence_id = fenced_runners[-1]
             last_st, last_data = await _call_runner(
                 last_rid,
                 last_client,
@@ -234,7 +295,7 @@ def create_harnesses_router(
                     "target": selector,
                     "force": force,
                     "skip_switch": False,
-                    "fence_id": fence_id,
+                    "fence_id": last_fence_id,
                 },
             )
             for sid in last_data.get("flagged_sessions") or ():
@@ -245,11 +306,11 @@ def create_harnesses_router(
                 last_data["flagged_sessions"] = flagged
             return JSONResponse(status_code=last_st, content=last_data)
         finally:
-            for rid, client in fenced_runners:
+            for rid, client, runner_fence_id in fenced_runners:
                 await _call_runner(
                     rid,
                     client,
-                    {"phase": "release", "fence_id": fence_id},
+                    {"phase": "release", "fence_id": runner_fence_id},
                     timeout=10.0,
                 )
 

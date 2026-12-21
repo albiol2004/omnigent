@@ -2188,10 +2188,12 @@ def create_app(
                 _run_wake_sweeper(),
                 name="runner-parent-wake-sweeper",
             )
-        from omnigent.runner.harness_v2_config import enabled_v2_harnesses
+        from omnigent.runner.harnessd.v2_router import (
+            create_and_start_harnessd_v2_runner,
+            has_routable_v2_harnesses,
+        )
 
-        if enabled_v2_harnesses():
-            from omnigent.runner.harnessd.v2_router import create_and_start_harnessd_v2_runner
+        if has_routable_v2_harnesses():
             from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 
             _event_dispatcher = getattr(app.state, "runner_event_dispatcher", None)

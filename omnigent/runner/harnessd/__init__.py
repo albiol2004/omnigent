@@ -103,6 +103,7 @@ from omnigent.runner.harnessd.v2_router import (
     HarnessdV2SessionRunner,
     LegacyTuiFallbackRequiredError,
     create_and_start_harnessd_v2_runner,
+    has_routable_v2_harnesses,
     should_route_harness_v2,
 )
 
@@ -187,6 +188,7 @@ __all__ = [
     "UsageSnapshot",
     "create_and_start_harnessd_v2_runner",
     "default_policy_verdict_for_phase",
+    "has_routable_v2_harnesses",
     "monotonic_merge_usage",
     "read_private_token",
     "resolve_harnessd_paths",

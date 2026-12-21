@@ -22,7 +22,6 @@ from typing import Any
 import httpx
 
 from omnigent.runner.harness_v2_config import (
-    enabled_v2_harnesses,
     is_dsh_acp_flag_enabled,
     is_harness_v2_enabled,
     normalize_v2_harness_id,
@@ -72,13 +71,18 @@ def should_route_harness_v2(
     (including ``"dsh"``), ``OMNIGENT_DSH_ACP_ENABLED`` must also be enabled.
     """
     canonical = normalize_v2_harness_id(harness_id)
-    if canonical not in M2_V2_HARNESSES:
+    if canonical is None or canonical not in M2_V2_HARNESSES:
         return False
     if not is_harness_v2_enabled(canonical, env=env):
         return False
     if canonical == "deepseek":
         return is_dsh_acp_flag_enabled(env=env)
     return True
+
+
+def has_routable_v2_harnesses(env: Mapping[str, str] | None = None) -> bool:
+    """Return whether any M2 harness is currently eligible for v2 routing."""
+    return any(should_route_harness_v2(h, env=env) for h in M2_V2_HARNESSES)
 
 
 class BrokerPolicyEvaluator:
@@ -250,24 +254,34 @@ class HarnessdV2SessionRunner:
     ) -> SessionOpenResult:
         """Open or resume an ``opencode`` or ``deepseek`` session on ``omg-harnessd``."""
         canonical = normalize_v2_harness_id(harness)
-        if canonical not in M2_V2_HARNESSES:
+        if canonical is None or canonical not in M2_V2_HARNESSES:
             raise ValueError(
                 f"Unsupported M2 v2 harness {harness!r}; expected one of {sorted(M2_V2_HARNESSES)}"
             )
-        result = await self._bridge.open_session(
-            session_id,
-            canonical,
-            cwd,
-            env=env,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            account_key=account_key,
-            tools_key=tools_key,
-            mcp_config=mcp_config,
-            native_usage_baseline=native_usage_baseline,
-            cost_control_mode=cost_control_mode,
-            external_session_id=external_session_id,
-        )
+
+        async def open_bridge_session() -> SessionOpenResult:
+            return await self._bridge.open_session(
+                session_id,
+                canonical,
+                cwd,
+                env=env,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                account_key=account_key,
+                tools_key=tools_key,
+                mcp_config=mcp_config,
+                native_usage_baseline=native_usage_baseline,
+                cost_control_mode=cost_control_mode,
+                external_session_id=external_session_id,
+            )
+
+        if not self._client.connected:
+            await self._client.connect()
+        try:
+            result = await open_bridge_session()
+        except HarnessdDisconnectedError:
+            await self._client.connect()
+            result = await open_bridge_session()
         # Replace isolated TUI env on every open/reopen so stale OPENCODE_DB/XDG_* never leak.
         isolated = _extract_isolated_tui_env(env)
         if isolated:
@@ -513,7 +527,7 @@ async def create_and_start_harnessd_v2_runner(
     Reads ``OMNIGENT_HARNESS_V2`` live on every call; performs zero path
     resolution and zero daemon I/O when disabled.
     """
-    if not enabled_v2_harnesses(env=env):
+    if not has_routable_v2_harnesses(env=env):
         return None
 
     resolved_socket = (
@@ -550,5 +564,6 @@ __all__ = [
     "HarnessdV2SessionRunner",
     "LegacyTuiFallbackRequiredError",
     "create_and_start_harnessd_v2_runner",
+    "has_routable_v2_harnesses",
     "should_route_harness_v2",
 ]

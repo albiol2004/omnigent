@@ -264,6 +264,35 @@ async def test_runner_executes_turn_steer_cancel_and_resume_against_fake_daemon(
         await server.stop()
 
 
+async def test_existing_runner_reconnects_after_daemon_restarts() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    replacement = None
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                runtime_dir = server.runtime_dir
+                await server.stop()
+                replacement = FakeHarnessdServer(runtime_dir=runtime_dir)
+                await replacement.start()
+                result = await runner.open_session("sess-reconnected", "opencode", "/tmp/project")
+                assert result.external_session_id == "ext-sess-reconnected"
+                assert any(method == "session.open" for method, _ in replacement.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        if replacement is not None:
+            await replacement.stop()
+        await server.stop()
+
+
 async def test_runner_tui_attach_opens_detached_pty_and_requires_legacy_opt_out() -> None:
     server = FakeHarnessdServer()
     await server.start()
@@ -883,6 +912,27 @@ def test_extract_v2_prompt_handles_nested_history_messages() -> None:
     assert _extract_v2_prompt({"content": [{"type": "text", "text": "flat"}]}) == "flat"
 
 
+async def test_entry_bootstrap_skips_unroutable_deepseek(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from omnigent.runner._entry import create_app
+    from omnigent.runner.harnessd import SOCKET_PATH_ENV_VAR, TOKEN_FILE_ENV_VAR
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "deepseek")
+    monkeypatch.setenv(DSH_ACP_FLAG_ENV_VAR, "0")
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(tmp_path / "missing.sock"))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(tmp_path / "missing.token"))
+    app = create_app(auth_token_factory=None, auth_resolved=True)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "harnessd_v2_runner", None) is None
+
+
 async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
@@ -894,6 +944,7 @@ async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
         create_and_start_harnessd_v2_runner,
     )
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))

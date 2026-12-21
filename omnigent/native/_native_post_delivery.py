@@ -19,10 +19,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
+import random
+import re
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -33,8 +37,490 @@ from omnigent.native._native_forwarder_health import (
     record_post_failure as record_native_post_failure,
 )
 from omnigent.native.failure_telemetry import normalize_failure_context
+from omnigent.util.backoff import retry_delay
+from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
+
+# HTTP status codes that trigger an authoritative session-existence check
+# before evicting a session poller. A single 404 or 409 is never treated as
+# terminal proof on its own.
+SESSION_GONE_CANDIDATE_STATUS_CODES: frozenset[int] = frozenset({404, 409})
+POLLER_RETRY_BASE_S = 1.0
+POLLER_RETRY_MAX_S = 30.0
+_SESSION_CONFIRM_PARAMS: dict[str, str] = {
+    "include_items": "false",
+    "include_liveness": "false",
+    "include_live_status": "false",
+    "include_usage": "false",
+}
+_MOVED_ERROR_CODES: frozenset[str] = frozenset(
+    {"moved", "session_moved", "runner_not_bound", "session_not_bound"}
+)
+_MOVED_MESSAGE_PHRASES: tuple[str, ...] = (
+    "not bound to this runner",
+    "bound to another runner",
+    "moved to another runner",
+    "owned by another runner",
+    "another runner owns",
+)
+_SESSION_EVENTS_URL_RE = re.compile(r"/v1/sessions/([^/?#]+)/events(?:\?|$)")
+
+
+@dataclass(frozen=True)
+class SessionTerminalEvidence:
+    """Authoritative verdict on whether a session is permanently gone or moved.
+
+    ``confirmed`` is ``True`` only when authoritative evidence proves the
+    session should be evicted: ``GET /v1/sessions/{id}`` returned 404
+    (deleted), the session snapshot is archived or closed, or the broker
+    response/snapshot confirms another runner owns it.
+    """
+
+    confirmed: bool
+    reason: str | None = None
+    status_code: int | None = None
+
+
+class SessionDeliveryTerminalError(httpx.HTTPStatusError):
+    """Raised when authoritative broker evidence confirms a session is gone or moved."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        session_id: str,
+        request: httpx.Request,
+        response: httpx.Response,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(message, request=request, response=response)
+        self.session_id = session_id
+        self.status_code = response.status_code
+        self.reason = reason
+
+
+def is_session_gone_candidate_status(status_code: int | None) -> bool:
+    """Return whether *status_code* warrants an authoritative session-state check."""
+    return status_code in SESSION_GONE_CANDIDATE_STATUS_CODES
+
+
+def response_indicates_session_moved(response: httpx.Response | None) -> bool:
+    """Return whether *response* explicitly says another runner owns the session."""
+    if response is None:
+        return False
+    moved_header = (response.headers.get("x-omnigent-session-moved") or "").strip().lower()
+    if moved_header in {"1", "true", "yes"}:
+        return True
+    messages: list[str] = []
+    parsed: object = None
+    try:
+        parsed = response.json()
+    except Exception:  # noqa: BLE001 - non-JSON error bodies are inspected as text below
+        parsed = None
+    if isinstance(parsed, dict):
+        if parsed.get("moved") is True:
+            return True
+        if str(parsed.get("status", "")).strip().lower() == "moved":
+            return True
+        if str(parsed.get("code", "")).strip().lower() in _MOVED_ERROR_CODES:
+            return True
+        if str(parsed.get("reason", "")).strip().lower() in _MOVED_ERROR_CODES:
+            return True
+        for key in ("error", "detail", "message"):
+            value = parsed.get(key)
+            if isinstance(value, dict):
+                code = str(value.get("code", "")).strip().lower()
+                if code in _MOVED_ERROR_CODES:
+                    return True
+                for nested_key in ("message", "detail", "reason"):
+                    nested = value.get(nested_key)
+                    if isinstance(nested, str) and nested:
+                        messages.append(nested)
+            elif isinstance(value, str) and value:
+                if value.strip().lower() in _MOVED_ERROR_CODES:
+                    return True
+                messages.append(value)
+    else:
+        with contextlib.suppress(Exception):
+            text = response.text
+            if text:
+                messages.append(text)
+    for message in messages:
+        lowered = message.lower()
+        if "another server replica" in lowered or "cannot be moved" in lowered:
+            continue
+        if any(phrase in lowered for phrase in _MOVED_MESSAGE_PHRASES):
+            return True
+    return False
+
+
+def is_session_gone_candidate_error(exc: BaseException) -> bool:
+    """Return whether *exc* is a 404/409 or moved rejection needing confirmation."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    return is_session_gone_candidate_status(
+        exc.response.status_code
+    ) or response_indicates_session_moved(exc.response)
+
+
+def snapshot_indicates_session_terminal(
+    snapshot: Mapping[str, object],
+    *,
+    expected_runner_id: str | None = None,
+) -> str | None:
+    """Inspect a ``GET /v1/sessions/{id}`` JSON snapshot for terminal session state."""
+    if snapshot.get("archived") is True:
+        return "archived"
+    if snapshot.get("closed") is True:
+        return "closed"
+    raw_status = snapshot.get("status")
+    if isinstance(raw_status, str):
+        normalized_status = raw_status.strip().lower()
+        if normalized_status == "archived":
+            return "archived"
+        if normalized_status == "closed":
+            return "closed"
+    raw_labels = snapshot.get("labels")
+    labels = (
+        {k: v for k, v in raw_labels.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_labels, Mapping)
+        else None
+    )
+    raw_title = snapshot.get("title")
+    title = raw_title if isinstance(raw_title, str) else None
+    if is_session_closed(labels, title):
+        return "closed"
+    if expected_runner_id:
+        owner_runner = snapshot.get("runner_id")
+        if isinstance(owner_runner, str) and owner_runner and owner_runner != expected_runner_id:
+            return "moved"
+    return None
+
+
+def _session_id_from_events_url(url: str) -> str | None:
+    match = _SESSION_EVENTS_URL_RE.search(url)
+    if match is None:
+        return None
+    return unquote(match.group(1))
+
+
+async def confirm_session_terminal(
+    session_id: str,
+    *,
+    response: httpx.Response | None = None,
+    exc: BaseException | None = None,
+    client: httpx.AsyncClient | None = None,
+    get: Callable[..., Awaitable[httpx.Response]] | None = None,
+    get_session: Callable[[str], Awaitable[httpx.Response]] | None = None,
+    expected_runner_id: str | None = None,
+) -> SessionTerminalEvidence:
+    """Confirm whether a session is authoritatively gone or moved before evicting.
+
+    A single 404 or 409 from an event POST is never treated as proof by itself.
+    Eviction is confirmed only when:
+    - the broker's response explicitly says the session moved to another runner,
+    - ``GET /v1/sessions/{session_id}`` returns HTTP 404 (deleted), or
+    - the snapshot reports the session is archived, closed, or bound to another runner.
+
+    Otherwise returns ``confirmed=False`` so the caller backs off (1-30 s jitter)
+    and keeps retrying.
+    """
+    if isinstance(exc, SessionDeliveryTerminalError):
+        return SessionTerminalEvidence(
+            confirmed=True,
+            reason=exc.reason or "confirmed",
+            status_code=exc.status_code,
+        )
+    resp = response
+    if resp is None and isinstance(exc, httpx.HTTPStatusError):
+        resp = exc.response
+    status_code = resp.status_code if resp is not None else None
+
+    if response_indicates_session_moved(resp):
+        return SessionTerminalEvidence(
+            confirmed=True,
+            reason="moved",
+            status_code=status_code,
+        )
+    if not is_session_gone_candidate_status(status_code):
+        return SessionTerminalEvidence(
+            confirmed=False,
+            reason=None,
+            status_code=status_code,
+        )
+
+    probe_resp: httpx.Response | None = None
+    try:
+        if get_session is not None:
+            probe_resp = await get_session(session_id)
+        elif get is not None:
+            probe_resp = await get(
+                f"/v1/sessions/{quote(session_id, safe='')}",
+                params=_SESSION_CONFIRM_PARAMS,
+            )
+        elif client is not None and callable(getattr(client, "get", None)):
+            probe_resp = await client.get(
+                f"/v1/sessions/{quote(session_id, safe='')}",
+                params=_SESSION_CONFIRM_PARAMS,
+            )
+        else:
+            return SessionTerminalEvidence(
+                confirmed=False,
+                reason="unconfirmed",
+                status_code=status_code,
+            )
+    except Exception:  # noqa: BLE001 - failed probe must not evict a live session
+        return SessionTerminalEvidence(
+            confirmed=False,
+            reason="probe_error",
+            status_code=status_code,
+        )
+
+    if probe_resp.status_code == 404:
+        return SessionTerminalEvidence(
+            confirmed=True,
+            reason="deleted",
+            status_code=404,
+        )
+    if response_indicates_session_moved(probe_resp):
+        return SessionTerminalEvidence(
+            confirmed=True,
+            reason="moved",
+            status_code=probe_resp.status_code,
+        )
+    if probe_resp.is_success:
+        try:
+            body = probe_resp.json()
+        except Exception:  # noqa: BLE001 - unparseable snapshot does not prove deletion
+            return SessionTerminalEvidence(
+                confirmed=False,
+                reason="probe_unconfirmed",
+                status_code=status_code,
+            )
+        if isinstance(body, Mapping):
+            terminal_reason = snapshot_indicates_session_terminal(
+                body,
+                expected_runner_id=expected_runner_id,
+            )
+            if terminal_reason is not None:
+                return SessionTerminalEvidence(
+                    confirmed=True,
+                    reason=terminal_reason,
+                    status_code=status_code,
+                )
+        return SessionTerminalEvidence(
+            confirmed=False,
+            reason="live",
+            status_code=status_code,
+        )
+    return SessionTerminalEvidence(
+        confirmed=False,
+        reason="probe_unconfirmed",
+        status_code=status_code,
+    )
+
+
+def _retry_after_from_error(exc: BaseException | None) -> float | None:
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+        return None
+    raw = exc.response.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def capped_jittered_backoff(
+    attempts: int,
+    *,
+    base_seconds: float = POLLER_RETRY_BASE_S,
+    max_seconds: float = POLLER_RETRY_MAX_S,
+    retry_after_s: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Return a capped jittered backoff delay in ``[base_seconds, max_seconds]``."""
+    delay = retry_delay(
+        attempts,
+        base_seconds=base_seconds,
+        max_seconds=max_seconds,
+        rng=rng,
+    )
+    if retry_after_s is not None and math.isfinite(retry_after_s) and retry_after_s > 0.0:
+        return min(max_seconds, max(delay, retry_after_s))
+    return delay
+
+
+@dataclass(frozen=True)
+class PollerFailureOutcome:
+    """Classification and backoff outcome for one poller/publisher failure."""
+
+    terminal: bool
+    delay_s: float
+    state_changed: bool
+    status_code: int | None
+    attempts: int
+    reason: str | None = None
+
+
+@dataclass
+class _PollerSessionState:
+    failures: int = 0
+    next_attempt_at: float = 0.0
+    in_retry_state: bool = False
+
+
+class SessionPollerRetryGate:
+    """Evict sessions after authoritative confirmation and gate retries with jittered backoff."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
+        base_seconds: float = POLLER_RETRY_BASE_S,
+        max_seconds: float = POLLER_RETRY_MAX_S,
+        on_evict: Callable[[str, int], object] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._rng = rng
+        self._base_seconds = base_seconds
+        self._max_seconds = max_seconds
+        self._on_evict = on_evict
+        self._evicted: dict[str, int] = {}
+        self._retry: dict[str, _PollerSessionState] = {}
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def is_evicted(self, session_id: str) -> bool:
+        """Return whether *session_id* was authoritatively evicted."""
+        return session_id in self._evicted
+
+    def next_attempt_at(self, session_id: str) -> float:
+        """Return the monotonic deadline for the next retry, or ``0.0`` when ready."""
+        state = self._retry.get(session_id)
+        return state.next_attempt_at if state is not None else 0.0
+
+    def failures(self, session_id: str) -> int:
+        """Return consecutive retryable failure count for *session_id*."""
+        state = self._retry.get(session_id)
+        return state.failures if state is not None else 0
+
+    def should_skip(self, session_id: str) -> bool:
+        """Return whether a poll attempt for *session_id* should be skipped right now."""
+        if session_id in self._evicted:
+            return True
+        state = self._retry.get(session_id)
+        return state is not None and self._now() < state.next_attempt_at
+
+    def evict(self, session_id: str, status_code: int) -> bool:
+        """Mark *session_id* terminally evicted; return ``True`` on the first transition."""
+        first = session_id not in self._evicted
+        self._evicted[session_id] = status_code
+        self._retry.pop(session_id, None)
+        if first and self._on_evict is not None:
+            self._on_evict(session_id, status_code)
+        return first
+
+    def record_success(self, session_id: str) -> bool:
+        """Clear retry state on success; return ``True`` if recovering from a retry state."""
+        state = self._retry.pop(session_id, None)
+        return bool(state is not None and state.in_retry_state)
+
+    def record_failure(
+        self,
+        session_id: str,
+        exc: BaseException | None = None,
+        *,
+        status_code: int | None = None,
+        retry_after_s: float | None = None,
+        confirmed_terminal: bool = False,
+        terminal_reason: str | None = None,
+    ) -> PollerFailureOutcome:
+        """Record a failure: evict only when *confirmed_terminal*, else back off."""
+        resolved_status = status_code
+        if resolved_status is None and isinstance(exc, httpx.HTTPStatusError):
+            resolved_status = exc.response.status_code
+        if confirmed_terminal:
+            evict_status = resolved_status if resolved_status is not None else 404
+            first = self.evict(session_id, evict_status)
+            return PollerFailureOutcome(
+                terminal=True,
+                delay_s=0.0,
+                state_changed=first,
+                status_code=evict_status,
+                attempts=1,
+                reason=terminal_reason,
+            )
+        state = self._retry.get(session_id)
+        if state is None:
+            state = _PollerSessionState()
+            self._retry[session_id] = state
+        state.failures += 1
+        effective_retry_after = (
+            retry_after_s if retry_after_s is not None else _retry_after_from_error(exc)
+        )
+        delay_s = capped_jittered_backoff(
+            state.failures,
+            base_seconds=self._base_seconds,
+            max_seconds=self._max_seconds,
+            retry_after_s=effective_retry_after,
+            rng=self._rng,
+        )
+        state.next_attempt_at = self._now() + delay_s
+        state_changed = not state.in_retry_state
+        state.in_retry_state = True
+        return PollerFailureOutcome(
+            terminal=False,
+            delay_s=delay_s,
+            state_changed=state_changed,
+            status_code=resolved_status,
+            attempts=state.failures,
+            reason=terminal_reason,
+        )
+
+    async def record_failure_with_confirmation(
+        self,
+        session_id: str,
+        exc: BaseException | None = None,
+        *,
+        response: httpx.Response | None = None,
+        client: httpx.AsyncClient | None = None,
+        get: Callable[..., Awaitable[httpx.Response]] | None = None,
+        get_session: Callable[[str], Awaitable[httpx.Response]] | None = None,
+        expected_runner_id: str | None = None,
+        retry_after_s: float | None = None,
+    ) -> PollerFailureOutcome:
+        """Confirm 404/409 authoritatively before evicting; otherwise apply backoff."""
+        evidence = await confirm_session_terminal(
+            session_id,
+            response=response,
+            exc=exc,
+            client=client,
+            get=get,
+            get_session=get_session,
+            expected_runner_id=expected_runner_id,
+        )
+        return self.record_failure(
+            session_id,
+            exc,
+            status_code=evidence.status_code,
+            retry_after_s=retry_after_s,
+            confirmed_terminal=evidence.confirmed,
+            terminal_reason=evidence.reason,
+        )
+
+    def clear(self, session_id: str) -> None:
+        """Remove all eviction and retry state for *session_id*."""
+        self._evicted.pop(session_id, None)
+        self._retry.pop(session_id, None)
+
 
 # Dead-letter sink for permanently-undeliverable forward payloads (#1120).
 _DEAD_LETTER_FILE = "dead_letter.jsonl"
@@ -180,6 +666,7 @@ async def post_external_session_status(
     failure_detail: str | None = None,
     failure_context: object = None,
     turn_completed: bool | None = None,
+    on_terminal: Callable[[str, int], object] | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
 
@@ -241,6 +728,26 @@ async def post_external_session_status(
         f"/v1/sessions/{session_id}/events",
         json={"type": "external_session_status", "data": data},
     )
+    if is_session_gone_candidate_status(resp.status_code) or response_indicates_session_moved(
+        resp
+    ):
+        evidence = await confirm_session_terminal(
+            session_id,
+            response=resp,
+            client=client,
+        )
+        if evidence.confirmed:
+            evict_status = evidence.status_code or resp.status_code
+            if on_terminal is not None:
+                on_terminal(session_id, evict_status)
+            raise SessionDeliveryTerminalError(
+                f"Broker rejected session status for {session_id!r} with confirmed "
+                f"terminal state ({evidence.reason}, HTTP {evict_status})",
+                session_id=session_id,
+                request=resp.request,
+                response=resp,
+                reason=evidence.reason,
+            )
     resp.raise_for_status()
 
 
@@ -325,6 +832,24 @@ async def post_session_event_with_retry(
         note_native_post_success()
         if response.status_code < 400:
             return response
+        if is_session_gone_candidate_status(
+            response.status_code
+        ) or response_indicates_session_moved(response):
+            resolved_session_id = _session_id_from_events_url(url)
+            if resolved_session_id is not None:
+                evidence = await confirm_session_terminal(
+                    resolved_session_id,
+                    response=response,
+                    client=client,
+                )
+                if evidence.confirmed:
+                    return response
+            elif response_indicates_session_moved(response):
+                return response
+            if attempt >= max_attempts:
+                return response
+            await sleep(retry_delay(attempt))
+            continue
         if response.status_code not in retry_status_codes:
             return response
         if attempt >= max_attempts:

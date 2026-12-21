@@ -1335,3 +1335,221 @@ async def test_older_forwarder_stays_wakeable_after_a_newer_one_exits() -> None:
         older.clear()
         forwarder.wake_forwarder("conv_test")
         assert older.is_set()
+
+
+def _seed_forwarder_bridge(tmp_path: Path) -> Path:
+    """Create a minimal Claude native bridge with one assistant item and a status model."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "msg-1",
+                "message": {
+                    "id": "asst-1",
+                    "role": "assistant",
+                    "model": "claude-opus-4-8",
+                    "content": [{"type": "text", "text": "hello from claude"}],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (bridge_dir / "state.json").write_text(
+        json.dumps({"transcript_path": str(transcript)}),
+        encoding="utf-8",
+    )
+    (bridge_dir / "context.json").write_text(
+        json.dumps({"model": "claude-opus-4-8"}),
+        encoding="utf-8",
+    )
+    return bridge_dir
+
+
+@pytest.mark.asyncio
+async def test_supervise_forwarder_transient_404_keeps_delivering_after_live_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Public-seam test: a transient 404 on a live session backs off and recovers on 202."""
+    import random
+
+    bridge_dir = _seed_forwarder_bridge(tmp_path)
+    now = 100.0
+    evicted: list[tuple[str, int]] = []
+    supervisor_sleeps: list[float] = []
+    seen_gets: list[str] = []
+    delivered_types: list[str] = []
+    first_post_failed = False
+    delivered_enough = asyncio.Event()
+
+    def fake_clock() -> float:
+        return now
+
+    async def fake_wake(_event: asyncio.Event, delay: float) -> bool:
+        nonlocal now
+        now += max(delay, 35.0)
+        await asyncio.sleep(0)
+        return False
+
+    async def fake_supervisor_sleep(seconds: float) -> None:
+        supervisor_sleeps.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal first_post_failed
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_live":
+            seen_gets.append(request.url.path)
+            return httpx.Response(
+                200,
+                json={"id": "conv_live", "status": "running", "archived": False},
+                request=request,
+            )
+        if request.method == "POST" and request.url.path == "/v1/sessions/conv_live/events":
+            body = json.loads(request.content.decode("utf-8"))
+            if not first_post_failed:
+                first_post_failed = True
+                return httpx.Response(404, json={"detail": "transient not found"}, request=request)
+            delivered_types.append(str(body.get("type")))
+            if (
+                "external_conversation_item" in delivered_types
+                and "external_model_change" in delivered_types
+            ):
+                delivered_enough.set()
+            return httpx.Response(202, json={}, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    monkeypatch.setattr(forwarder, "_wait_for_forwarder_wake", fake_wake)
+    monkeypatch.setattr(forwarder, "_supervisor_sleep", fake_supervisor_sleep)
+
+    task = asyncio.create_task(
+        forwarder.supervise_forwarder(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.0,
+            on_session_terminal=lambda sid, code: evicted.append((sid, code)),
+            clock=fake_clock,
+            rng=random.Random(1),
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    try:
+        await asyncio.wait_for(delivered_enough.wait(), timeout=5.0)
+        assert not task.done(), "Forwarder must stay alive after transient 404 on a live session"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert seen_gets == ["/v1/sessions/conv_live"]
+    assert evicted == []
+    assert supervisor_sleeps == []
+    assert "external_conversation_item" in delivered_types
+    assert "external_model_change" in delivered_types
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "post_response", "get_response", "expected_status", "expect_get"),
+    [
+        pytest.param(
+            "deleted",
+            (404, {"detail": "not found"}),
+            (404, {"detail": "not found"}),
+            404,
+            True,
+            id="confirmed-deleted-404",
+        ),
+        pytest.param(
+            "archived",
+            (404, {"detail": "not found"}),
+            (200, {"id": "conv_gone", "status": "idle", "archived": True}),
+            404,
+            True,
+            id="confirmed-archived",
+        ),
+        pytest.param(
+            "moved",
+            (409, {"detail": "session is not bound to this runner"}),
+            None,
+            409,
+            False,
+            id="confirmed-moved-409",
+        ),
+    ],
+)
+async def test_supervise_forwarder_stops_on_authoritative_terminal_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    post_response: tuple[int, dict[str, object]],
+    get_response: tuple[int, dict[str, object]] | None,
+    expected_status: int,
+    expect_get: bool,
+) -> None:
+    """Public-seam test: supervise_forwarder stops once deletion/archive/move is confirmed."""
+    import random
+
+    del case
+    bridge_dir = _seed_forwarder_bridge(tmp_path)
+    now = 100.0
+    evicted: list[tuple[str, int]] = []
+    supervisor_sleeps: list[float] = []
+    post_count = 0
+    get_count = 0
+
+    def fake_clock() -> float:
+        return now
+
+    async def fake_wake(_event: asyncio.Event, delay: float) -> bool:
+        nonlocal now
+        now += max(delay, 35.0)
+        await asyncio.sleep(0)
+        return False
+
+    async def fake_supervisor_sleep(seconds: float) -> None:
+        supervisor_sleeps.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_count, get_count
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_gone":
+            get_count += 1
+            assert get_response is not None
+            code, body = get_response
+            return httpx.Response(code, json=body, request=request)
+        if request.method == "POST" and request.url.path == "/v1/sessions/conv_gone/events":
+            post_count += 1
+            code, body = post_response
+            return httpx.Response(code, json=body, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    monkeypatch.setattr(forwarder, "_wait_for_forwarder_wake", fake_wake)
+    monkeypatch.setattr(forwarder, "_supervisor_sleep", fake_supervisor_sleep)
+
+    await asyncio.wait_for(
+        forwarder.supervise_forwarder(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_gone",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.0,
+            on_session_terminal=lambda sid, code: evicted.append((sid, code)),
+            clock=fake_clock,
+            rng=random.Random(1),
+            transport=httpx.MockTransport(handler),
+        ),
+        timeout=5.0,
+    )
+
+    assert post_count == 1
+    assert get_count == (1 if expect_get else 0)
+    assert evicted == [("conv_gone", expected_status)]
+    assert supervisor_sleeps == []

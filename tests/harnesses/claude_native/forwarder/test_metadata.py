@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import random
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -373,6 +375,7 @@ async def test_forwarder_retries_title_post_after_transient_failure(tmp_path: Pa
                 return httpx.Response(500, json={})
         return httpx.Response(202, json={})
 
+    now = 100.0
     transport = httpx.MockTransport(_handle_request)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         state = await forwarder._forward_available_items(
@@ -383,14 +386,16 @@ async def test_forwarder_retries_title_post_after_transient_failure(tmp_path: Pa
             state=state,
             retry_tracker=retry_tracker,
             dedupe=dedupe,
+            clock=lambda: now,
         )
         # The POST failed, so the baseline stays behind the observation.
         assert len(title_posts) == 1
         assert dedupe.observed_title == "auth-refactor"
         assert dedupe.posted_title is None
 
-        # Next poll: no new rename in the window, but the retry still fires.
+        # Next poll after backoff: no new rename in the window, but the retry still fires.
         fail_titles = False
+        now += 1.0
         with transcript_path.open("a", encoding="utf-8") as fh:
             fh.write(
                 json.dumps(
@@ -406,6 +411,7 @@ async def test_forwarder_retries_title_post_after_transient_failure(tmp_path: Pa
             state=state,
             retry_tracker=retry_tracker,
             dedupe=dedupe,
+            clock=lambda: now,
         )
 
     assert len(title_posts) == 2
@@ -468,6 +474,7 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
                 return httpx.Response(503, json={"error": "transient"})
         return httpx.Response(202, json={})
 
+    now = 200.0
     transport = httpx.MockTransport(_handle_request)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
 
@@ -481,6 +488,7 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
                 state=state,
                 retry_tracker=retry_tracker,
                 dedupe=dedupe,
+                clock=lambda: now,
             )
 
         # Poll 1: the launch report is attempted and fails transiently.
@@ -489,7 +497,8 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
         assert dedupe.posted_model is None  # NOT advanced — POST failed
         assert dedupe.observed_model == "claude-opus-4-8"  # but remembered
 
-        # Poll 2: a plain user turn (no message.model) still retries the drop.
+        # Poll 2 after backoff: a plain user turn (no message.model) still retries the drop.
+        now += 1.0
         with transcript_path.open("a", encoding="utf-8") as fh:
             fh.write(_user("u1") + "\n")
         await _poll()
@@ -1457,3 +1466,388 @@ async def test_forward_pane_signals_interrupts_a_rejected_api_retry_only_after_r
         *(["escape"] * escape_count),
     ]
     assert len(sent_keys) == int(should_interrupt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_model_mirror_confirms_404_and_409_before_evicting_and_recovers_if_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Live 404/409 backs off and recovers; confirmed deletion evicts once."""
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: {"model": "claude-opus-4-8"}
+    )
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+
+    # Live session: first POST gets 404/409, GET confirms live -> backs off and recovers on 202.
+    live_posts = 0
+    live_gets = 0
+
+    def live_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_posts, live_gets
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_live":
+            live_gets += 1
+            return httpx.Response(
+                200,
+                json={"id": "conv_live", "status": "running", "archived": False},
+                request=request,
+            )
+        live_posts += 1
+        if live_posts == 1:
+            return httpx.Response(status_code, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    live_dedupe = forwarder._ForwardDedupeState()
+    now = 10.0
+
+    def fake_clock() -> float:
+        return now
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(live_handler), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_model_from_status(
+            client,
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            dedupe=live_dedupe,
+            clock=fake_clock,
+            rng=random.Random(1),
+        )
+        assert live_dedupe.session_terminal_status is None
+        assert live_dedupe.model_retry_not_before > now
+        # Suppressed while in backoff window.
+        await forwarder._forward_model_from_status(
+            client,
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            dedupe=live_dedupe,
+            clock=fake_clock,
+            rng=random.Random(1),
+        )
+        assert live_posts == 1
+        # After backoff window, recovers on 202.
+        now = live_dedupe.model_retry_not_before + 0.01
+        await forwarder._forward_model_from_status(
+            client,
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            dedupe=live_dedupe,
+            clock=fake_clock,
+            rng=random.Random(1),
+        )
+
+    assert live_posts == 2
+    assert live_gets == 1
+    assert live_dedupe.session_terminal_status is None
+    assert live_dedupe.posted_model == "claude-opus-4-8"
+
+    # Confirmed deleted session: GET 404 evicts once and suppresses further POSTs.
+    gone_posts = 0
+    gone_gets = 0
+
+    def gone_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gone_posts, gone_gets
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_gone":
+            gone_gets += 1
+            return httpx.Response(404, request=request)
+        gone_posts += 1
+        return httpx.Response(status_code, request=request)
+
+    dedupe = forwarder._ForwardDedupeState()
+    caplog.clear()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(gone_handler), base_url="http://ap"
+    ) as client:
+        with caplog.at_level(logging.WARNING, logger=forwarder._logger.name):
+            for _ in range(5):
+                await forwarder._forward_model_from_status(
+                    client,
+                    session_id="conv_gone",
+                    bridge_dir=bridge_dir,
+                    dedupe=dedupe,
+                    clock=fake_clock,
+                )
+                now += 60.0
+
+    assert gone_posts == 1
+    assert gone_gets == 1
+    assert dedupe.session_terminal_status == 404
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_model_mirror_retryable_errors_use_capped_jittered_backoff_and_log_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: model mirror retried 5xx on every 0.25s poll with no backoff and logged every time."""
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: {"model": "claude-opus-4-8"}
+    )
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) <= 7:
+            return httpx.Response(503, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    dedupe = forwarder._ForwardDedupeState()
+    now = 100.0
+    rng = random.Random(19)
+    delays: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        with caplog.at_level(logging.INFO, logger=forwarder._logger.name):
+            for _ in range(7):
+                before = len(requests)
+                await forwarder._forward_model_from_status(
+                    client,
+                    session_id="conv_retry",
+                    bridge_dir=bridge_dir,
+                    dedupe=dedupe,
+                    clock=fake_clock,
+                    rng=rng,
+                )
+                assert len(requests) == before + 1
+                delay = dedupe.model_retry_not_before - now
+                delays.append(delay)
+                now += delay - 0.05
+                await forwarder._forward_model_from_status(
+                    client,
+                    session_id="conv_retry",
+                    bridge_dir=bridge_dir,
+                    dedupe=dedupe,
+                    clock=fake_clock,
+                    rng=rng,
+                )
+                assert len(requests) == before + 1
+                now += 0.06
+            await forwarder._forward_model_from_status(
+                client,
+                session_id="conv_retry",
+                bridge_dir=bridge_dir,
+                dedupe=dedupe,
+                clock=fake_clock,
+                rng=rng,
+            )
+
+    assert len(requests) == 8
+    assert dedupe.posted_model == "claude-opus-4-8"
+    assert delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in delays)
+    assert delays[-1] >= 24.0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert len(recoveries) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_cost_forwarder_confirms_404_and_409_before_evicting_and_recovers_if_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Live 404/409 backs off and recovers; confirmed deletion evicts once."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    parent.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: {"total_cost_usd": 0.42}
+    )
+
+    live_posts = 0
+
+    def live_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_posts
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_live":
+            return httpx.Response(
+                200,
+                json={"id": "conv_live", "status": "running", "archived": False},
+                request=request,
+            )
+        live_posts += 1
+        if live_posts == 1:
+            return httpx.Response(status_code, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    live_dedupe = forwarder._ForwardDedupeState()
+    now = 10.0
+
+    def fake_clock() -> float:
+        return now
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(live_handler), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=parent,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=live_dedupe,
+            cost_cache={},
+            clock=fake_clock,
+            rng=random.Random(2),
+        )
+        assert live_dedupe.session_terminal_status is None
+        assert live_dedupe.cost_retry_not_before > now
+        now = live_dedupe.cost_retry_not_before + 0.01
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_live",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=parent,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=live_dedupe,
+            cost_cache={},
+            clock=fake_clock,
+            rng=random.Random(2),
+        )
+
+    assert live_posts == 2
+    assert live_dedupe.session_terminal_status is None
+    assert live_dedupe.posted_cost == pytest.approx(0.42)
+
+    gone_posts = 0
+
+    def gone_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gone_posts
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_gone":
+            return httpx.Response(404, request=request)
+        gone_posts += 1
+        return httpx.Response(status_code, request=request)
+
+    dedupe = forwarder._ForwardDedupeState()
+    caplog.clear()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(gone_handler), base_url="http://ap"
+    ) as client:
+        with caplog.at_level(logging.WARNING, logger=forwarder._logger.name):
+            for _ in range(4):
+                await forwarder._forward_session_cost(
+                    client=client,
+                    session_id="conv_gone",
+                    bridge_dir=bridge_dir,
+                    parent_transcript_path=parent,
+                    subagent_state=forwarder.SubagentForwardState(subagents={}),
+                    dedupe=dedupe,
+                    cost_cache={},
+                    clock=fake_clock,
+                )
+                now += 60.0
+
+    assert gone_posts == 1
+    assert dedupe.session_terminal_status == 404
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_cost_forwarder_retryable_errors_use_capped_jittered_backoff_and_log_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: _forward_session_cost logged warnings on every retry attempt without jitter."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    parent = tmp_path / "sess.jsonl"
+    parent.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        forwarder, "read_claude_context_state", lambda _bridge: {"total_cost_usd": 0.42}
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) <= 7:
+            return httpx.Response(503, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    dedupe = forwarder._ForwardDedupeState()
+    now = 50.0
+    rng = random.Random(23)
+    delays: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        with caplog.at_level(logging.INFO, logger=forwarder._logger.name):
+            for _ in range(7):
+                before = len(requests)
+                await forwarder._forward_session_cost(
+                    client=client,
+                    session_id="conv_retry",
+                    bridge_dir=bridge_dir,
+                    parent_transcript_path=parent,
+                    subagent_state=forwarder.SubagentForwardState(subagents={}),
+                    dedupe=dedupe,
+                    cost_cache={},
+                    clock=fake_clock,
+                    rng=rng,
+                )
+                assert len(requests) == before + 1
+                delay = dedupe.cost_retry_not_before - now
+                delays.append(delay)
+                now += delay - 0.05
+                await forwarder._forward_session_cost(
+                    client=client,
+                    session_id="conv_retry",
+                    bridge_dir=bridge_dir,
+                    parent_transcript_path=parent,
+                    subagent_state=forwarder.SubagentForwardState(subagents={}),
+                    dedupe=dedupe,
+                    cost_cache={},
+                    clock=fake_clock,
+                    rng=rng,
+                )
+                assert len(requests) == before + 1
+                now += 0.06
+            await forwarder._forward_session_cost(
+                client=client,
+                session_id="conv_retry",
+                bridge_dir=bridge_dir,
+                parent_transcript_path=parent,
+                subagent_state=forwarder.SubagentForwardState(subagents={}),
+                dedupe=dedupe,
+                cost_cache={},
+                clock=fake_clock,
+                rng=rng,
+            )
+
+    assert len(requests) == 8
+    assert dedupe.posted_cost == pytest.approx(0.42)
+    assert delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in delays)
+    assert delays[-1] >= 24.0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert len(recoveries) == 1

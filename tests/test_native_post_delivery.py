@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 
 import httpx
@@ -13,10 +14,13 @@ from omnigent.native._native_post_delivery import (
     _DEAD_LETTER_FILE,
     _DEAD_LETTER_MAX_BYTES,
     RepostResult,
+    SessionDeliveryTerminalError,
+    SessionPollerRetryGate,
     _dead_letter_record_replayable,
     append_dead_letter,
     post_external_session_status,
     post_may_have_been_delivered,
+    post_session_event_with_retry,
     replay_dead_letters,
 )
 
@@ -709,3 +713,196 @@ async def test_optional_failure_context_cannot_break_utf8_status_delivery() -> N
         "failure_detail": "Original error",
         "failure_context": {"native_error_message": "synthetic?detail"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_post_external_session_status_confirms_404_and_409_before_terminal_error(
+    status_code: int,
+) -> None:
+    """Bug: a single 404/409 evicted live sessions; must confirm deletion/archive/move first."""
+    terminal_events: list[tuple[str, int]] = []
+
+    def live_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_live":
+            return httpx.Response(
+                200,
+                json={"id": "conv_live", "status": "running", "archived": False},
+                request=request,
+            )
+        return httpx.Response(status_code, request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(live_handler), base_url="http://ap"
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError) as live_exc:
+            await post_external_session_status(
+                client,
+                session_id="conv_live",
+                status="idle",
+                on_terminal=lambda sid, code: terminal_events.append((sid, code)),
+            )
+        assert not isinstance(live_exc.value, SessionDeliveryTerminalError)
+        assert terminal_events == []
+
+    def deleted_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_gone":
+            return httpx.Response(404, request=request)
+        return httpx.Response(status_code, request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(deleted_handler), base_url="http://ap"
+    ) as client:
+        with pytest.raises(SessionDeliveryTerminalError) as exc_info:
+            await post_external_session_status(
+                client,
+                session_id="conv_gone",
+                status="idle",
+                on_terminal=lambda sid, code: terminal_events.append((sid, code)),
+            )
+
+    assert exc_info.value.session_id == "conv_gone"
+    assert exc_info.value.status_code == status_code
+    assert exc_info.value.reason == "deleted"
+    assert terminal_events == [("conv_gone", 404)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 409])
+async def test_post_session_event_with_retry_retries_live_404_409_and_stops_on_confirmed(
+    status_code: int,
+) -> None:
+    """Live 404/409 retries to recovery; confirmed deletion stops immediately."""
+    live_posts = 0
+    live_sleeps: list[float] = []
+
+    def live_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal live_posts
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_live":
+            return httpx.Response(
+                200,
+                json={"id": "conv_live", "status": "running", "archived": False},
+                request=request,
+            )
+        live_posts += 1
+        if live_posts == 1:
+            return httpx.Response(status_code, request=request)
+        return httpx.Response(202, json={}, request=request)
+
+    async def fake_live_sleep(seconds: float) -> None:
+        live_sleeps.append(seconds)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(live_handler), base_url="http://ap"
+    ) as client:
+        live_resp = await post_session_event_with_retry(
+            client=client,
+            url="/v1/sessions/conv_live/events",
+            payload={"type": "external_session_status", "data": {"status": "idle"}},
+            event_type="external_session_status",
+            max_attempts=3,
+            retry_status_codes=frozenset({408, 429, 503}),
+            sleep=fake_live_sleep,
+            retry_delay=lambda attempt: float(attempt),
+            logger_name=__name__,
+        )
+
+    assert live_resp is not None and live_resp.status_code == 202
+    assert live_posts == 2
+    assert live_sleeps == [1.0]
+
+    gone_posts = 0
+    gone_sleeps: list[float] = []
+
+    def gone_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gone_posts
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_gone":
+            return httpx.Response(404, request=request)
+        gone_posts += 1
+        return httpx.Response(status_code, request=request)
+
+    async def fake_gone_sleep(seconds: float) -> None:
+        gone_sleeps.append(seconds)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(gone_handler), base_url="http://ap"
+    ) as client:
+        response = await post_session_event_with_retry(
+            client=client,
+            url="/v1/sessions/conv_gone/events",
+            payload={"type": "external_session_status", "data": {"status": "idle"}},
+            event_type="external_session_status",
+            max_attempts=3,
+            retry_status_codes=frozenset({408, 409, 429, 503}),
+            sleep=fake_gone_sleep,
+            retry_delay=lambda attempt: float(attempt),
+            logger_name=__name__,
+        )
+
+    assert response is not None and response.status_code == status_code
+    assert gone_posts == 1
+    assert gone_sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_session_poller_retry_gate_confirms_and_backs_off_with_fake_clock() -> None:
+    """Gate backs off unconfirmed 404/409 and 5xx (1-30s jitter); evicts after confirmation."""
+    now = 10.0
+    evicted: list[tuple[str, int]] = []
+    gate = SessionPollerRetryGate(
+        clock=lambda: now,
+        rng=random.Random(3),
+        on_evict=lambda sid, code: evicted.append((sid, code)),
+    )
+
+    delays: list[float] = []
+    state_changes: list[bool] = []
+    for _ in range(7):
+        outcome = gate.record_failure("conv_retry", status_code=503)
+        assert not outcome.terminal
+        delays.append(outcome.delay_s)
+        state_changes.append(outcome.state_changed)
+        assert gate.should_skip("conv_retry")
+        now += outcome.delay_s
+        assert not gate.should_skip("conv_retry")
+
+    assert delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in delays)
+    assert delays[-1] >= 24.0
+    assert state_changes == [True, False, False, False, False, False, False]
+    assert gate.record_success("conv_retry") is True
+    assert gate.record_success("conv_retry") is False
+
+    # Unconfirmed 404 on a live session backs off instead of evicting.
+    req = httpx.Request("POST", "http://ap/v1/sessions/conv_live/events")
+    resp_404 = httpx.Response(404, request=req)
+    live_outcome = await gate.record_failure_with_confirmation(
+        "conv_live",
+        response=resp_404,
+        get_session=lambda _sid: _async_response(
+            httpx.Response(200, json={"id": "conv_live", "archived": False})
+        ),
+    )
+    assert not live_outcome.terminal
+    assert not gate.is_evicted("conv_live")
+    assert 1.0 <= live_outcome.delay_s <= 30.0
+
+    # Confirmed deletion via GET 404 evicts once.
+    term1 = await gate.record_failure_with_confirmation(
+        "conv_gone",
+        response=resp_404,
+        get_session=lambda _sid: _async_response(httpx.Response(404)),
+    )
+    term2 = await gate.record_failure_with_confirmation(
+        "conv_gone",
+        response=resp_404,
+        get_session=lambda _sid: _async_response(httpx.Response(404)),
+    )
+    assert term1.terminal and term1.state_changed and term1.reason == "deleted"
+    assert term2.terminal and not term2.state_changed
+    assert gate.is_evicted("conv_gone") and gate.should_skip("conv_gone")
+    assert evicted == [("conv_gone", 404)]
+
+
+async def _async_response(response: httpx.Response) -> httpx.Response:
+    return response

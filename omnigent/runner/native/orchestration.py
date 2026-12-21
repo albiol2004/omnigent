@@ -12513,6 +12513,9 @@ async def _auto_create_claude_terminal(
                 start_at_offset=resume_prefix_bytes,
                 auth=_runner_auth,
                 event_dispatcher=event_dispatcher,
+                on_session_terminal=lambda sid, status: resource_registry.evict_session_poller(
+                    sid, reason=f"http_{status}"
+                ),
             )
         finally:
             if cswap_monitor_task is not None:

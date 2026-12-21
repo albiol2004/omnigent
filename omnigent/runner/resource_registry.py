@@ -44,6 +44,10 @@ from omnigent.entities.session_resources import (
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.sandbox import contained_realpath, containment_prefix, resolve_sandbox
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
+from omnigent.native._native_post_delivery import (
+    SessionTerminalEvidence,
+    confirm_session_terminal,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, EXECUTION_SOURCES
@@ -51,6 +55,8 @@ from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
 if TYPE_CHECKING:
+    import httpx
+
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
     from omnigent.harnesses.claude_native.program_status import ClaudeProgramStatusPoller
     from omnigent.harnesses.claude_native.status_file import SessionStatusPoller
@@ -684,6 +690,9 @@ class SessionResourceRegistry:
         # Per-session pollers need re-arming after reconnects or forwarded
         # idle statuses because they keep their own edge/mtime baselines.
         self._status_pollers: dict[str, SessionStatusPoller | ClaudeProgramStatusPoller] = {}
+        # Sessions whose broker-side state disappeared (HTTP 404/409); their
+        # status/background pollers are evicted so they stop publishing.
+        self._evicted_status_sessions: set[str] = set()
         # Each Claude poller's background-agent reader, for the agents a
         # ``waiting`` edge names. Only read while that poller holds.
         self._background_agent_readers: dict[str, BackgroundAgentsAfterTurnReader] = {}
@@ -957,6 +966,77 @@ class SessionResourceRegistry:
         # Replayed native state is guarded separately from genuine transitions.
         if status != "failed" and poller is not None:
             poller.resync()
+
+    def is_session_poller_evicted(self, session_id: str) -> bool:
+        """Return whether *session_id*'s status poller was terminally evicted."""
+        with self._lock:
+            return session_id in self._evicted_status_sessions
+
+    def evict_session_poller(
+        self,
+        session_id: str,
+        *,
+        reason: str | None = None,
+    ) -> bool:
+        """Evict and retire session status/background pollers after confirmed terminal evidence.
+
+        Callers must confirm deletion/archive/close/move via
+        :func:`confirm_session_terminal` (or call :meth:`evict_session_poller_if_terminal`)
+        before evicting. Logs once on the state transition into evicted; repeat
+        calls are no-ops.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param reason: Optional diagnostic reason, e.g. ``"deleted"`` or ``"http_404"``.
+        :returns: ``True`` on the first eviction for *session_id*, ``False`` if
+            already evicted.
+        """
+        with self._lock:
+            already_evicted = session_id in self._evicted_status_sessions
+            self._evicted_status_sessions.add(session_id)
+            poller = self._status_pollers.pop(session_id, None)
+            self._background_agent_readers.pop(session_id, None)
+            self._published_session_status.pop(session_id, None)
+            self._active_session_turns.discard(session_id)
+            self._last_session_status.pop(session_id, None)
+        if poller is not None:
+            poller.retire()
+        if not already_evicted:
+            _logger.info(
+                "Evicted session status poller: session=%s reason=%s",
+                session_id,
+                reason or "terminal_broker_status",
+                extra={"session_id": session_id},
+            )
+            return True
+        return False
+
+    async def evict_session_poller_if_terminal(
+        self,
+        session_id: str,
+        *,
+        response: httpx.Response | None = None,
+        exc: BaseException | None = None,
+        client: httpx.AsyncClient | None = None,
+        get: Callable[..., Awaitable[httpx.Response]] | None = None,
+        get_session: Callable[[str], Awaitable[httpx.Response]] | None = None,
+        expected_runner_id: str | None = None,
+    ) -> SessionTerminalEvidence:
+        """Confirm terminal session evidence before evicting status/background pollers."""
+        evidence = await confirm_session_terminal(
+            session_id,
+            response=response,
+            exc=exc,
+            client=client,
+            get=get,
+            get_session=get_session,
+            expected_runner_id=expected_runner_id,
+        )
+        if evidence.confirmed:
+            reason = evidence.reason or (
+                f"http_{evidence.status_code}" if evidence.status_code else None
+            )
+            self.evict_session_poller(session_id, reason=reason)
+        return evidence
 
     def resync_session_statuses(self) -> None:
         """Re-arm every status source so it republishes what it already sent.
@@ -1951,7 +2031,7 @@ class SessionResourceRegistry:
             failure_detail: str | None = None,
             observation: tuple[object, ...] | None = None,
         ) -> None:
-            if not _owns_terminal():
+            if self.is_session_poller_evicted(session_id) or not _owns_terminal():
                 return
             if status == "failed" and failure_detail is not None and failure_publisher is not None:
                 failure_publisher(session_id, failure_detail)
@@ -1978,7 +2058,7 @@ class SessionResourceRegistry:
             replay_activity_epoch: int | None = None,
             observation: tuple[object, ...] | None = None,
         ) -> None:
-            if status_publisher is None:
+            if status_publisher is None or self.is_session_poller_evicted(session_id):
                 return
             if record_activity and observation is None:
                 observation = _status_observation()
@@ -2059,6 +2139,8 @@ class SessionResourceRegistry:
             return status_poller is not None and status_poller.active
 
         def _may_report_background(running: bool) -> bool:
+            if self.is_session_poller_evicted(session_id):
+                return False
             # Only the session's current, running terminal reports shells. A
             # replacement, or the session a pane moved to, reports its own; a
             # terminal that stopped may still clear them, never set them.
@@ -2190,7 +2272,7 @@ class SessionResourceRegistry:
 
         def _on_tick() -> None:
             nonlocal native_input_ready
-            if not _owns_terminal():
+            if not _owns_terminal() or self.is_session_poller_evicted(session_id):
                 return
             if status_poller is not None:
                 status_poller.tick()
@@ -2848,6 +2930,7 @@ class SessionResourceRegistry:
             status_poller = self._status_pollers.get(session_id)
         self._take_session_status_memo(session_id)
         with self._lock:
+            self._evicted_status_sessions.discard(session_id)
             self._session_activity_epoch.pop(session_id, None)
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)

@@ -133,19 +133,47 @@ def _agy_ask_question_params(
         "ask_user_question": {"questions": _agy_questions_to_ask_user_question(spec)},
         "ask_question": spec,
     }
+    message = "Antigravity needs your input"
+    if isinstance(spec, dict):
+        cur_q = spec.get("current_question")
+        total_q = spec.get("total_questions")
+        if isinstance(cur_q, int) and isinstance(total_q, int) and total_q > 1:
+            message = f"Antigravity needs your input (Question {cur_q}/{total_q})"
+            extras["current_question"] = cur_q
+            extras["total_questions"] = total_q
     if isinstance(trajectory_id, str) and trajectory_id:
         extras["trajectory_id"] = trajectory_id
     if isinstance(step_index, int):
         extras["step_index"] = step_index
     return ElicitationRequestParams(
         mode="form",
-        message="Antigravity needs your input",
+        message=message,
         requestedSchema=None,
         url=None,
         phase="agy_ask_question",
         policy_name="agy_native_ask_question",
         **extras,
     )
+
+
+_FILE_ACCESS_ACTION_NAMES = frozenset(
+    {"file", "file_access", "read_file", "view_file", "write_file", "edit_file", "access_file"}
+)
+
+
+def _is_file_access_permission(spec: object) -> bool:
+    """Return whether a permission *spec* represents a file-access approval."""
+    if not isinstance(spec, dict):
+        return False
+    resource = spec.get("resource")
+    if isinstance(resource, dict):
+        action = resource.get("action")
+        if isinstance(action, str) and action.lower() in _FILE_ACCESS_ACTION_NAMES:
+            return True
+    desc = spec.get("actionDescription")
+    if isinstance(desc, str) and "allow access to this" in desc.lower():
+        return True
+    return False
 
 
 # agy marks a permission prompt as carrying an "always allow" choice with this
@@ -217,13 +245,23 @@ def _agy_permission_params(
         if isinstance(described, str) and described:
             action_description = described
 
-    message = "Antigravity wants to run a command"
-    if command:
-        message = f"Antigravity wants to run: {command}"
+    file_access = _is_file_access_permission(spec)
+    if file_access:
+        message = (
+            f"Antigravity wants to access file: {command}"
+            if command
+            else "Antigravity wants to access a file"
+        )
+    else:
+        message = "Antigravity wants to run a command"
+        if command:
+            message = f"Antigravity wants to run: {command}"
 
     extras: dict[str, Any] = {
         "permission_spec": spec,
     }
+    if file_access:
+        extras["permission_kind"] = "file_access"
     if command:
         extras["command"] = command
     if action_description:
@@ -385,6 +423,7 @@ def _agy_permission_response(result: ElicitationResult) -> dict[str, Any]:
 # Digits typed into the agy pane for each permission verdict; see
 # ``to_tui_selection_keys`` for the live-verified menu these map onto.
 _AGY_TUI_PERMISSION_APPROVE_OPTION = "1"
+_AGY_TUI_PERMISSION_DENY_FILE_OPTION = "2"
 _AGY_TUI_PERMISSION_SESSION_ALLOW_OPTION = "2"
 _AGY_TUI_PERMISSION_PERSIST_ALLOW_OPTION = "3"
 _AGY_TUI_PERMISSION_REJECT_OPTION = "4"
@@ -429,6 +468,8 @@ def to_tui_selection_keys(
     """
     if kind == "permission":
         if result.action != "accept":
+            if _is_file_access_permission(spec) and _suggested_persist_pattern(spec) is None:
+                return [_AGY_TUI_PERMISSION_DENY_FILE_OPTION, _AGY_TUI_CONFIRM_KEY]
             return [_AGY_TUI_PERMISSION_REJECT_OPTION, _AGY_TUI_CONFIRM_KEY]
         persist = result.meta.get("persist") if result.meta is not None else None
         if _suggested_persist_pattern(spec) is not None:
@@ -478,3 +519,104 @@ def _agy_ask_question_tui_keys(
     if not selected:
         return ["Escape"]
     return [*selected, _AGY_TUI_CONFIRM_KEY]
+
+
+def _find_write_in_option_id(question: dict[str, Any]) -> str | None:
+    """Return the option id for a ``Write-in`` option in *question*, or ``None``."""
+    raw_options = question.get("options")
+    if not isinstance(raw_options, list):
+        return None
+    for opt in raw_options:
+        if not isinstance(opt, dict):
+            continue
+        opt_id = opt.get("id")
+        if not isinstance(opt_id, str) or not opt_id:
+            continue
+        if opt.get("write_in") is True:
+            return opt_id
+        text = opt.get("text")
+        if isinstance(text, str) and text.strip().lower().startswith("write-in"):
+            return opt_id
+    return None
+
+
+def to_tui_answer_actions(
+    kind: str,
+    result: ElicitationResult,
+    spec: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Map an elicitation verdict to ordered TUI ``("key", ...)`` / ``("text", ...)`` actions.
+
+    Unlike :func:`to_tui_selection_keys` (which emits bare tmux key names for
+    legacy single-question post-RPC dismissal), this helper handles:
+
+    * **file-access and command permissions** (delegating to
+      :func:`to_tui_selection_keys`);
+    * **multi-question ask_question prompts**, answering every question in
+      order;
+    * **write-in answers**, selecting the ``Write-in`` option, typing the
+      literal response text (sent with ``tmux send-keys -l``), and submitting.
+
+    :param kind: Interaction kind — ``"ask_question"`` or ``"permission"``.
+    :param result: The web-submitted elicitation verdict.
+    :param spec: The consented ``askQuestion`` / ``permission`` block.
+    :returns: Ordered ``("key", key_name)`` and ``("text", literal_text)`` pairs.
+    :raises ValueError: When ``kind`` is not ``"ask_question"`` or ``"permission"``.
+    """
+    if kind == "permission":
+        return [("key", key) for key in to_tui_selection_keys(kind, result, spec)]
+    if kind != "ask_question":
+        raise ValueError(f"Unsupported agy interaction kind: {kind!r}")
+    if result.action != "accept" or not isinstance(result.content, dict):
+        return [("key", "Escape")]
+    questions_raw = spec.get("questions")
+    if not isinstance(questions_raw, list) or not questions_raw:
+        return [("key", "Escape")]
+
+    actions: list[tuple[str, str]] = []
+    content = result.content
+    for i, question in enumerate(questions_raw):
+        if not isinstance(question, dict):
+            continue
+        question_text = question.get("question")
+        if not isinstance(question_text, str) or not question_text:
+            continue
+        answer = content.get(str(i))
+        if answer is None:
+            answer = content.get(question_text)
+        labels = _answer_labels(answer)
+        if not labels:
+            actions.append(("key", "Escape"))
+            continue
+
+        text_to_id: dict[str, str] = {}
+        raw_options = question.get("options")
+        if isinstance(raw_options, list):
+            for opt in raw_options:
+                if isinstance(opt, dict):
+                    opt_text = opt.get("text")
+                    opt_id = opt.get("id")
+                    if isinstance(opt_text, str) and isinstance(opt_id, str):
+                        text_to_id.setdefault(opt_text, opt_id)
+
+        selected_ids = [text_to_id[label] for label in labels if label in text_to_id]
+        write_ins = [label for label in labels if label not in text_to_id]
+        if write_ins:
+            write_in_id = _find_write_in_option_id(question)
+            write_in_text = write_ins[0] if len(write_ins) == 1 else ", ".join(write_ins)
+            if write_in_id is not None:
+                actions.append(("key", write_in_id))
+                actions.append(("key", _AGY_TUI_CONFIRM_KEY))
+                actions.append(("text", write_in_text))
+                actions.append(("key", _AGY_TUI_CONFIRM_KEY))
+            else:
+                actions.append(("key", "Escape"))
+            continue
+        if not selected_ids:
+            actions.append(("key", "Escape"))
+            continue
+        for oid in selected_ids:
+            actions.append(("key", oid))
+        actions.append(("key", _AGY_TUI_CONFIRM_KEY))
+
+    return actions or [("key", "Escape")]

@@ -5964,3 +5964,171 @@ async def test_pr_observer_does_not_block_reader_event_loop(
     )
     assert len(observer_threads) == 1
     assert observer_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_surfaces_multi_question_and_write_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI fallback surfaces Question 1/2 then Question 2/2 and answers both in order."""
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    q1_pane = (
+        "Question 1/2\n"
+        "Which deployment target should we use?\n"
+        "> 1. (Recommended) Staging cluster\n"
+        "  2. Production cluster\n"
+        "  3. Local container\n"
+        "  4. Write-in…\n"
+        "↑/↓ Navigate · → Next · enter Select · esc Skip\n"
+        "⚑ 1 needs you\n"
+    )
+    q2_pane = (
+        "Question 2/2\n"
+        "Which environment name should be used?\n"
+        "> 1. dev\n"
+        "  2. qa\n"
+        "  3. Write-in…\n"
+        "↑/↓ Navigate · → Next · enter Select · esc Skip\n"
+        "⚑ 1 needs you\n"
+    )
+    state = {"pane": q1_pane, "done": False}
+    surfaced: list[tuple[str, ElicitationRequestParams]] = []
+    injected: list[list[tuple[str, str]]] = []
+    withdrawn: list[str] = []
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _capture() -> str:
+        return state["pane"]
+
+    async def _request(
+        _sid: str, eid: str, params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        surfaced.append((eid, params))
+        if len(surfaced) == 1:
+            return ElicitationResult(
+                action="accept", content={"0": "(Recommended) Staging cluster"}
+            )
+        return ElicitationResult(action="accept", content={"0": "canary-east"})
+
+    async def _inject(actions: list[tuple[str, str]]) -> None:
+        injected.append(actions)
+        if len(injected) == 1:
+            state["pane"] = q2_pane
+        else:
+            state["pane"] = "> \n? for shortcuts"
+            state["done"] = True
+
+    async def _withdraw(_sid: str, eid: str) -> None:
+        withdrawn.append(eid)
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 0},
+            capture_pane=_capture,
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=lambda: state["done"],
+        ),
+        timeout=5.0,
+    )
+
+    assert len(surfaced) == 2
+    assert "Question 1/2" in surfaced[0][1].message
+    assert "Question 2/2" in surfaced[1][1].message
+    assert injected == [
+        [("key", "1"), ("key", "Enter")],
+        [("key", "3"), ("key", "Enter"), ("text", "canary-east"), ("key", "Enter")],
+    ]
+    assert withdrawn == []
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_surfaces_file_access_and_withdraws_on_dismiss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File-access prompt surfaces with path and deny sends option 2; RPC active skips."""
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    file_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.git\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    state = {"pane": file_pane, "done": False}
+    surfaced: list[ElicitationRequestParams] = []
+    injected: list[list[tuple[str, str]]] = []
+    withdrawn: list[str] = []
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _request(
+        _sid: str, _eid: str, params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        surfaced.append(params)
+        return ElicitationResult(action="decline")
+
+    async def _inject(actions: list[tuple[str, str]]) -> None:
+        injected.append(actions)
+        state["pane"] = "> \n? for shortcuts"
+        state["done"] = True
+
+    async def _withdraw(_sid: str, eid: str) -> None:
+        withdrawn.append(eid)
+
+    # When RPC already owns an active interaction, TUI watcher must stay silent.
+    ticks = {"n": 0}
+
+    def _stop_after_two() -> bool:
+        ticks["n"] += 1
+        return ticks["n"] > 2
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 1},
+            capture_pane=lambda: asyncio.sleep(0, result=file_pane),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=_stop_after_two,
+        ),
+        timeout=5.0,
+    )
+    assert surfaced == []
+
+    # Without an active RPC interaction, file-access prompt surfaces and deny presses "2".
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 0},
+            capture_pane=lambda: asyncio.sleep(0, result=state["pane"]),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=lambda: state["done"],
+        ),
+        timeout=5.0,
+    )
+    assert len(surfaced) == 1
+    assert "/workspace/example-repo/.git" in surfaced[0].message
+    assert injected == [[("key", "2"), ("key", "Enter")]]
+    assert withdrawn == []

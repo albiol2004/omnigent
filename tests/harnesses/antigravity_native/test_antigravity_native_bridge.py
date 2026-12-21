@@ -3696,3 +3696,95 @@ def test_pending_user_prompt_ignores_stale_scrollback_when_composer_mounted() ->
     assert _mod._pane_has_pending_user_prompt(pane_with_composer) is False
     assert _mod._pane_has_pending_user_prompt(_PERMISSION_PROMPT_PANE) is True
 
+
+_MULTI_QUESTION_CHOOSER_PANE = """\
+Question 1/2
+Which deployment target should we use?
+> 1. (Recommended) Staging cluster
+  2. Production cluster
+  3. Local container
+  4. Write-in…
+↑/↓ Navigate · → Next · enter Select · esc Skip
+⚑ 1 needs you
+"""
+
+_FILE_ACCESS_PROMPT_PANE = """\
+Allow access to this file?
+/workspace/example-repo/.git
+> 1. Yes, allow access
+  2. No, deny access
+"""
+
+
+def test_parse_agy_multi_question_chooser_and_file_access_snapshots() -> None:
+    """Captured agy question chooser and file-access TUI snapshots are both detected."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+    )
+
+    assert _mod._pane_has_pending_user_prompt(_MULTI_QUESTION_CHOOSER_PANE) is True
+    q_pending = parse_agy_tui_prompt(_MULTI_QUESTION_CHOOSER_PANE)
+    assert q_pending is not None
+    assert q_pending["kind"] == "ask_question"
+    assert q_pending["spec"]["current_question"] == 1
+    assert q_pending["spec"]["total_questions"] == 2
+    questions = q_pending["spec"]["questions"]
+    assert isinstance(questions, list) and len(questions) == 1
+    assert questions[0]["question"] == "Which deployment target should we use?"
+    options = questions[0]["options"]
+    assert [opt["text"] for opt in options] == [
+        "(Recommended) Staging cluster",
+        "Production cluster",
+        "Local container",
+        "Write-in…",
+    ]
+    assert options[3].get("write_in") is True
+    assert tui_prompt_elicitation_id(q_pending).startswith("elicit_agy_tui_")
+
+    assert _mod._pane_has_pending_user_prompt(_FILE_ACCESS_PROMPT_PANE) is True
+    f_pending = parse_agy_tui_prompt(_FILE_ACCESS_PROMPT_PANE)
+    assert f_pending is not None
+    assert f_pending["kind"] == "permission"
+    assert f_pending["spec"]["resource"] == {
+        "action": "file_access",
+        "target": "/workspace/example-repo/.git",
+    }
+    assert tui_prompt_elicitation_id(f_pending).startswith("elicit_agy_tui_")
+
+
+def test_send_interaction_actions_via_tui_coalesces_keys_and_uses_literal_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Write-in responses use ``tmux send-keys -l`` while keys stay non-literal."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mod.send_interaction_actions_via_tui(
+        bridge_dir,
+        [("key", "4"), ("key", "Enter"), ("text", "custom env value"), ("key", "Enter")],
+    )
+    assert calls == [
+        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"],
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            "send-keys",
+            "-l",
+            "-t",
+            "main",
+            "custom env value",
+        ],
+        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"],
+    ]

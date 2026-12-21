@@ -1891,13 +1891,19 @@ def _pane_has_pending_user_prompt(pane: str) -> bool:
         return False
     if _is_first_run_setup_pane(pane):
         return False
-    tail_lines = [line.strip() for line in pane.splitlines() if line.strip()][-20:]
+    tail_lines = [line.strip() for line in pane.splitlines() if line.strip()][-25:]
     tail = "\n".join(tail_lines)
-    return (
+    if (
         "Requesting permission for:" in tail
         or "Run this command?" in tail
+        or "Allow access to this file?" in tail
+        or "Allow access to this directory?" in tail
         or "↑/↓ Navigate" in tail
-    )
+    ):
+        return True
+    from omnigent.harnesses.antigravity_native.tui_prompts import parse_agy_tui_prompt
+
+    return parse_agy_tui_prompt(pane) is not None
 
 
 def has_pending_user_prompt(bridge_dir: Path) -> bool:
@@ -2341,6 +2347,51 @@ def send_interaction_keys_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+def send_interaction_actions_via_tui(
+    bridge_dir: Path,
+    actions: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+) -> None:
+    """Send ordered ``("key", key_name)`` and ``("text", literal_text)`` actions to agy.
+
+    Adjacent ``("key", ...)`` actions are coalesced into one ``tmux send-keys``
+    call; ``("text", ...)`` actions use ``-l`` so write-in responses containing
+    spaces or special characters are typed literally rather than parsed as key
+    names.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :param actions: Ordered ``(kind, value)`` action pairs.
+    :raises RuntimeError: When the tmux target is missing/dead or ``send-keys``
+        fails.
+    """
+    if not actions:
+        raise RuntimeError("antigravity-native TUI answer requires at least one action")
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        raise RuntimeError(
+            "antigravity-native tmux target not advertised (is the agy terminal running?)"
+        )
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        raise RuntimeError(
+            "the agy terminal is no longer running (the TUI exited); restart the session"
+        )
+    key_batch: list[str] = []
+    for action_kind, value in actions:
+        if action_kind == "key":
+            key_batch.append(value)
+        elif action_kind == "text":
+            if key_batch:
+                _run_tmux(socket_path, "send-keys", "-t", tmux_target, *key_batch)
+                key_batch.clear()
+            if value:
+                _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, value)
+        else:
+            raise ValueError(f"Unsupported TUI action kind: {action_kind!r}")
+    if key_batch:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, *key_batch)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

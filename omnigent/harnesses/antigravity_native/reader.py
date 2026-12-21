@@ -3674,6 +3674,144 @@ async def _rotate_session_for_cascade(
     return new_session_id
 
 
+_TUI_PROMPT_POLL_INTERVAL_S = 1.0
+
+
+async def _watch_tui_prompts(
+    *,
+    bridge_dir: Path,
+    get_session_id: Callable[[], str],
+    rpc_active: dict[str, int],
+    capture_pane: Callable[[], Awaitable[str]],
+    request_elicitation: Callable[
+        [str, str, ElicitationRequestParams], Awaitable[ElicitationResult | None]
+    ],
+    inject_actions: Callable[[list[tuple[str, str]]], Awaitable[None]],
+    withdraw_elicitation: Callable[[str, str], Awaitable[None]],
+    poll_interval_s: float = _TUI_PROMPT_POLL_INTERVAL_S,
+    stop: StopPredicate | None = None,
+) -> None:
+    """Fallback watcher that surfaces agy TUI prompts missing from RPC.
+
+    Captures the agy pane periodically whenever no RPC-backed interaction is
+    already active. Recognized prompts (multi-question chooser with write-in,
+    file-access approval, command permission) are surfaced via
+    ``request_elicitation`` and answered via ``inject_actions`` after
+    re-checking that the exact same prompt is still on screen. When a surfaced
+    prompt disappears (answered directly in the TUI), its parked card is
+    withdrawn via ``withdraw_elicitation``.
+    """
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+    )
+    from omnigent.server.routes._antigravity_elicitation import (
+        to_elicitation_params,
+        to_tui_answer_actions,
+    )
+
+    del bridge_dir
+    should_stop: StopPredicate = stop if stop is not None else (lambda: False)
+    active_eid: str | None = None
+    active_session_id: str | None = None
+    active_task: asyncio.Task[None] | None = None
+    # Remember prompts already resolved (answered or declined) while they briefly
+    # remain visible during agy's redraw so they are not immediately re-surfaced.
+    completed_eids: set[str] = set()
+
+    async def _cancel_active(*, withdraw: bool) -> None:
+        nonlocal active_eid, active_session_id, active_task
+        task = active_task
+        eid = active_eid
+        sid = active_session_id
+        active_task = None
+        active_eid = None
+        active_session_id = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if withdraw and eid is not None and sid is not None:
+            await withdraw_elicitation(sid, eid)
+
+    async def _drive_prompt(
+        sid: str,
+        eid: str,
+        pending: PendingInteraction,
+    ) -> None:
+        nonlocal active_eid, active_session_id, active_task
+        params = to_elicitation_params(dict(pending))
+        try:
+            result = await request_elicitation(sid, eid, params)
+            if result is None:
+                return
+            # Re-check the pane before typing so we never send keys into a
+            # closed prompt or live composer.
+            fresh_pane = await capture_pane()
+            fresh_pending = parse_agy_tui_prompt(fresh_pane)
+            if fresh_pending is None or tui_prompt_elicitation_id(fresh_pending) != eid:
+                _logger.info(
+                    "agy TUI prompt %s disappeared before verdict delivery; skipping keystrokes",
+                    eid,
+                )
+                return
+            actions = to_tui_answer_actions(pending["kind"], result, pending["spec"])
+            try:
+                await inject_actions(actions)
+            except Exception as exc:
+                _logger.warning(
+                    "agy TUI prompt answer delivery failed (elicitation_id=%s): %r",
+                    eid,
+                    exc,
+                )
+            else:
+                completed_eids.add(eid)
+        finally:
+            if active_eid == eid:
+                active_eid = None
+                active_session_id = None
+                active_task = None
+
+    try:
+        while not should_stop():
+            if rpc_active.get("count", 0) > 0:
+                await _cancel_active(withdraw=False)
+                await _sleep(poll_interval_s)
+                continue
+            try:
+                pane = await capture_pane()
+            except Exception:
+                await _sleep(poll_interval_s)
+                continue
+            pending = parse_agy_tui_prompt(pane)
+            if pending is None:
+                completed_eids.clear()
+                if active_eid is not None:
+                    await _cancel_active(withdraw=True)
+                await _sleep(poll_interval_s)
+                continue
+            eid = tui_prompt_elicitation_id(pending)
+            if eid in completed_eids:
+                await _sleep(poll_interval_s)
+                continue
+            if eid == active_eid:
+                await _sleep(poll_interval_s)
+                continue
+            # A new prompt replaced the previous one (e.g. Question 1/2 -> 2/2).
+            if active_eid is not None:
+                await _cancel_active(withdraw=True)
+            sid = get_session_id()
+            active_eid = eid
+            active_session_id = sid
+            active_task = asyncio.create_task(
+                _drive_prompt(sid, eid, pending),
+                name=f"antigravity-tui-prompt-{eid}",
+            )
+            await _sleep(poll_interval_s)
+    finally:
+        await _cancel_active(withdraw=False)
+
+
 async def run_reader_with_bridge(
     *,
     base_url: str,
@@ -3748,6 +3886,7 @@ async def run_reader_with_bridge(
         auth=auth,
         timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
     ) as client:
+        rpc_active = {"count": 0}
 
         async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
             """Drive the interaction bridge for one WAITING interaction."""
@@ -3762,71 +3901,120 @@ async def run_reader_with_bridge(
             async def _get_steps() -> list[dict[str, object]]:
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
-            await bridge_interaction(
-                cascade_id,
-                pending,
-                port=port,
-                get_steps=_get_steps,
-                request_elicitation=_request_elicitation,
-                # Bind the injector to THIS reader's bridge dir. The default
-                # resolves it from the harness spawn env, which the runner process
-                # hosting this reader does not carry — that failed every web
-                # approval and left agy's own prompt open in the pane.
-                inject_tui=tui_injector_for(bridge_dir),
+            rpc_active["count"] += 1
+            try:
+                await bridge_interaction(
+                    cascade_id,
+                    pending,
+                    port=port,
+                    get_steps=_get_steps,
+                    request_elicitation=_request_elicitation,
+                    # Bind the injector to THIS reader's bridge dir. The default
+                    # resolves it from the harness spawn env, which the runner process
+                    # hosting this reader does not carry — that failed every web
+                    # approval and left agy's own prompt open in the pane.
+                    inject_tui=tui_injector_for(bridge_dir),
+                )
+            finally:
+                rpc_active["count"] = max(0, rpc_active["count"] - 1)
+
+        async def _capture_tui_pane() -> str:
+            from omnigent.harnesses.antigravity_native.bridge import _capture_pane
+            from omnigent.harnesses.antigravity_native.tui_prompts import resolve_tui_prompt_target
+
+            target = await asyncio.to_thread(resolve_tui_prompt_target, bridge_dir)
+            if target is None:
+                return ""
+            socket_path, tmux_target = target
+            return await asyncio.to_thread(_capture_pane, socket_path, tmux_target)
+
+        async def _request_tui_elicitation(
+            sid: str, eid: str, params: ElicitationRequestParams
+        ) -> ElicitationResult | None:
+            return await _request_agy_elicitation(client, sid, elicitation_id=eid, params=params)
+
+        async def _inject_tui_actions(actions: list[tuple[str, str]]) -> None:
+            from omnigent.harnesses.antigravity_native.bridge import (
+                send_interaction_actions_via_tui,
             )
+
+            await asyncio.to_thread(send_interaction_actions_via_tui, bridge_dir, actions)
+
+        async def _withdraw_tui_elicitation(sid: str, eid: str) -> None:
+            await _post_external_elicitation_resolved(client, sid, eid)
+
+        tui_watcher = asyncio.create_task(
+            _watch_tui_prompts(
+                bridge_dir=bridge_dir,
+                get_session_id=lambda: current["session_id"],
+                rpc_active=rpc_active,
+                capture_pane=_capture_tui_pane,
+                request_elicitation=_request_tui_elicitation,
+                inject_actions=_inject_tui_actions,
+                withdraw_elicitation=_withdraw_tui_elicitation,
+            ),
+            name=f"antigravity-tui-prompt-watch-{session_id}",
+        )
 
         # Cascades a prior rotation attempt failed to bind — the detector skips them
         # so a persistent rotation failure does not hot-loop detect→fail→detect.
         failed_rotations: set[str] = set()
-        while True:
-            committed_steps_out: list[int] = []
-            new_cascade_id = await supervise_reader(
-                bridge_dir,
-                current["session_id"],
-                client=client,
-                on_pending_interaction=_on_pending,
-                skip_cascade_ids=frozenset(failed_rotations),
-                committed_steps_out=committed_steps_out,
-            )
-            if new_cascade_id is None:
-                # The reader body ended on its own (cancelled / bounded stop): done.
-                return
-            bound_committed_turns = committed_steps_out[0] if committed_steps_out else 0
-            if bound_committed_turns == 0:
-                # FIRST-CASCADE ADOPTION (not a /clear): the bound cascade was the
-                # cold-start StartCascade phantom (or any binding that never
-                # committed a turn), and the agy TUI minted its OWN cascade on the
-                # first typed turn. Adopt that cascade in the SAME Omnigent session
-                # so the user's current session starts mirroring — forking here
-                # would strand the current session empty while the turn filled a
-                # new one (the web/mobile UI watches the current session). The agy
-                # TUI and the web mirror then share ONE cascade (#1156/#1158).
-                _adopt_cascade_in_place(bridge_dir, current["session_id"], new_cascade_id)
-                # Record the adopted (TUI-minted) cascade as the session's
-                # external_session_id so a later --resume / omnigent server
-                # restart relaunches agy with --conversation <this cascade> and
-                # continues THIS conversation — NOT the headless cold-start
-                # StartCascade phantom the cold-start used to record, which a
-                # resume loaded as an EMPTY conversation (the whole chat silently
-                # vanished). external_session_id is set-once; the cold-start no
-                # longer records the phantom, so this first adoption sets it.
-                await _record_external_session_id(client, current["session_id"], new_cascade_id)
-                continue
-            # GENUINE /clear (the bound cascade HAD turns): move Omnigent ownership
-            # onto a fresh conversation bound to the new cascade, then rebind by
-            # re-entering supervise_reader (which rediscovers from bridge state).
-            new_session_id = await _rotate_session_for_cascade(
-                client=client,
-                old_session_id=current["session_id"],
-                new_cascade_id=new_cascade_id,
-                bridge_dir=bridge_dir,
-            )
-            if new_session_id is None:
-                # Rotation failed — keep serving the old binding, but never re-fire
-                # on this same cascade (it would just fail again every few seconds).
-                failed_rotations.add(new_cascade_id)
-                continue
-            # A cold relaunch of the replacement session (idle reap, runner restart,
-            # --resume) resumes agy only from external_session_id.
-            await _record_external_session_id(client, new_session_id, new_cascade_id)
-            current["session_id"] = new_session_id
+        try:
+            while True:
+                committed_steps_out: list[int] = []
+                new_cascade_id = await supervise_reader(
+                    bridge_dir,
+                    current["session_id"],
+                    client=client,
+                    on_pending_interaction=_on_pending,
+                    skip_cascade_ids=frozenset(failed_rotations),
+                    committed_steps_out=committed_steps_out,
+                )
+                if new_cascade_id is None:
+                    # The reader body ended on its own (cancelled / bounded stop): done.
+                    return
+                bound_committed_turns = committed_steps_out[0] if committed_steps_out else 0
+                if bound_committed_turns == 0:
+                    # FIRST-CASCADE ADOPTION (not a /clear): the bound cascade was the
+                    # cold-start StartCascade phantom (or any binding that never
+                    # committed a turn), and the agy TUI minted its OWN cascade on the
+                    # first typed turn. Adopt that cascade in the SAME Omnigent session
+                    # so the user's current session starts mirroring — forking here
+                    # would strand the current session empty while the turn filled a
+                    # new one (the web/mobile UI watches the current session). The agy
+                    # TUI and the web mirror then share ONE cascade (#1156/#1158).
+                    _adopt_cascade_in_place(bridge_dir, current["session_id"], new_cascade_id)
+                    # Record the adopted (TUI-minted) cascade as the session's
+                    # external_session_id so a later --resume / omnigent server
+                    # restart relaunches agy with --conversation <this cascade> and
+                    # continues THIS conversation — NOT the headless cold-start
+                    # StartCascade phantom the cold-start used to record, which a
+                    # resume loaded as an EMPTY conversation (the whole chat silently
+                    # vanished). external_session_id is set-once; the cold-start no
+                    # longer records the phantom, so this first adoption sets it.
+                    await _record_external_session_id(
+                        client, current["session_id"], new_cascade_id
+                    )
+                    continue
+                # GENUINE /clear (the bound cascade HAD turns): move Omnigent ownership
+                # onto a fresh conversation bound to the new cascade, then rebind by
+                # re-entering supervise_reader (which rediscovers from bridge state).
+                new_session_id = await _rotate_session_for_cascade(
+                    client=client,
+                    old_session_id=current["session_id"],
+                    new_cascade_id=new_cascade_id,
+                    bridge_dir=bridge_dir,
+                )
+                if new_session_id is None:
+                    # Rotation failed — keep serving the old binding, but never re-fire
+                    # on this same cascade (it would just fail again every few seconds).
+                    failed_rotations.add(new_cascade_id)
+                    continue
+                # A cold relaunch of the replacement session (idle reap, runner restart,
+                # --resume) resumes agy only from external_session_id.
+                await _record_external_session_id(client, new_session_id, new_cascade_id)
+                current["session_id"] = new_session_id
+        finally:
+            tui_watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await tui_watcher

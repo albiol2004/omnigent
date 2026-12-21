@@ -2008,6 +2008,8 @@ def _pinned_source_store() -> _ConversationStore:
             "omnigent.claude_account_org": "org-aaa",
             "omnigent.claude_account_rotated_at": "2026-12-01T00:00:00Z",
             "omnigent.claude_account_over_threshold": "true",
+            "omnigent.claude_profile": "default",
+            "omnigent.claude_profile_invalidated": "true",
         }
     )
     return _ConversationStore(
@@ -2036,6 +2038,8 @@ async def test_fork_starts_unpinned_by_dropping_claude_account_labels() -> None:
         "omnigent.claude_account_org",
         "omnigent.claude_account_rotated_at",
         "omnigent.claude_account_over_threshold",
+        "omnigent.claude_profile",
+        "omnigent.claude_profile_invalidated",
     } <= set(dropped)
     assert "team" not in dropped
     assert not any(

@@ -1,20 +1,26 @@
 """Per-session Claude Code account pinning and rotation via ``cswap``.
 
 When ``OMNIGENT_CLAUDE_CSWAP_ROTATION`` is enabled, Omnigent replaces global
-out-of-band ``cswap auto`` credential mutation with per-session isolated
-``CLAUDE_CONFIG_DIR`` profiles:
+out-of-band ``cswap auto`` credential mutation with per-session
+``CLAUDE_CONFIG_DIR`` pinning:
 
-- Each ``claude-native`` launch picks the best healthy ``cswap`` slot and pins
-  the tmux pane to that slot's own isolated config directory via ``cswap``'s
-  ``SessionManager.setup_session(..., share_history=False)`` — never the shared
-  default config directory — so global ``cswap`` switches never change a live
-  session's account and ``projects/`` transcripts stay isolated per account.
-- When the pinned slot nears its usage limit (or on explicit manual rotation),
-  the runner waits for an idle turn boundary (no active turn, no background
-  subagents), mints a fresh ``external_session_id`` UUID, synthesizes a clean
-  verbatim transcript without ``thinking`` blocks or signatures into the target
-  slot's ``CLAUDE_CONFIG_DIR``, and relaunches Claude Code seamlessly inside the
-  same Omnigent conversation.
+- Each ``claude-native`` launch picks a healthy ``cswap`` slot and pins the
+  session to its ``(slot, email, org)`` identity with fail-closed startup
+  verification against ``.claude.json``.
+- The currently active ``cswap`` slot launches on the default profile (the live
+  login, labeled ``omnigent.claude_profile=default``) so a second copy of a
+  live refresh token is never created; guarded global switches refuse while
+  default-profile sessions are live unless forced (flagging them to refuse on
+  next resume).
+- Every non-active slot uses its own isolated config directory via ``cswap``'s
+  ``SessionManager.setup_session(..., share_history=False)`` (labeled
+  ``omnigent.claude_profile=isolated``) so ``projects/`` transcripts stay
+  isolated per account and global switches never affect them.
+- On explicit manual rotation, the runner waits for an idle turn boundary (no
+  active turn, no background subagents), mints a fresh ``external_session_id``
+  UUID, synthesizes a clean verbatim transcript without ``thinking`` blocks or
+  signatures into the target slot's ``CLAUDE_CONFIG_DIR``, and relaunches
+  Claude Code seamlessly inside the same Omnigent conversation.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,9 +47,23 @@ CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
 CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
 CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
 CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: str = "omnigent.claude_account_over_threshold"
-# Every account-pin label shares this prefix; a fork drops all of them so it
-# starts unpinned (see ``fork_session``).
+CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY: str = "omnigent.claude_account_external_session_id"
+CLAUDE_PROFILE_LABEL_KEY: str = "omnigent.claude_profile"
+CLAUDE_PROFILE_DEFAULT_VALUE: str = "default"
+CLAUDE_PROFILE_ISOLATED_VALUE: str = "isolated"
+CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: str = "omnigent.claude_profile_invalidated"
+# Every account-pin label shares this prefix (plus the claude_profile labels);
+# a fork drops all of them so it starts unpinned (see ``fork_session``).
 CLAUDE_ACCOUNT_LABEL_PREFIX: str = "omnigent.claude_account_"
+
+
+def is_claude_account_label_key(key: str) -> bool:
+    """Return whether *key* is a session-scoped Claude account/profile pin label."""
+    return key.startswith(CLAUDE_ACCOUNT_LABEL_PREFIX) or key in (
+        CLAUDE_PROFILE_LABEL_KEY,
+        CLAUDE_PROFILE_INVALIDATED_LABEL_KEY,
+    )
+
 
 # Environment variables configuring Omnigent-managed cswap rotation.
 CSWAP_ROTATION_ENV_VAR: str = "OMNIGENT_CLAUDE_CSWAP_ROTATION"
@@ -227,13 +247,13 @@ class CswapInventory:
 
 @dataclass(frozen=True)
 class PreparedCswapProfile:
-    """Isolated ``CLAUDE_CONFIG_DIR`` prepared for a specific cswap slot.
+    """Prepared ``CLAUDE_CONFIG_DIR`` for a specific cswap slot.
 
     :param slot: Account slot bound to this config directory.
     :param config_dir: Resolved directory to pass as ``CLAUDE_CONFIG_DIR``.
-    :param is_default_profile: Legacy flag; always ``False`` because every slot
-        uses its own isolated session directory rather than the shared default
-        config directory.
+    :param is_default_profile: ``True`` when using the shared default Claude
+        config directory (cswap's active live login), ``False`` when using an
+        isolated per-slot session directory.
     """
 
     slot: CswapAccountSlot
@@ -247,6 +267,43 @@ class CswapError(RuntimeError):
 
 class CswapPinnedAccountError(CswapError):
     """Raised when a session's pinned slot now holds a different account."""
+
+
+class CswapSwitchBlockedError(CswapError):
+    """Raised when a global cswap switch is refused because default-profile sessions are live."""
+
+    def __init__(self, message: str, *, blocking_sessions: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.blocking_sessions: tuple[str, ...] = tuple(blocking_sessions)
+
+
+@dataclass(frozen=True)
+class DefaultProfileSession:
+    """One live Claude session currently bound to the shared default profile.
+
+    :param session_id: Omnigent session identifier.
+    :param slot_number: Pinned cswap slot number when known.
+    :param email: Pinned account email when known.
+    """
+
+    session_id: str
+    slot_number: int | None = None
+    email: str | None = None
+
+
+@dataclass(frozen=True)
+class GlobalSwitchResult:
+    """Outcome of a guarded global ``cswap switch``.
+
+    :param slot: Target slot after the switch.
+    :param switched: ``True`` when ``cswap switch`` executed; ``False`` when
+        *slot* was already the active slot.
+    :param flagged_sessions: Default-profile session IDs flagged on ``force=True``.
+    """
+
+    slot: CswapAccountSlot
+    switched: bool
+    flagged_sessions: tuple[str, ...] = ()
 
 
 def _parse_float_env(
@@ -390,8 +447,19 @@ def parse_cswap_list_json(raw_json: str) -> CswapInventory:
         org_uuid = entry.get("organizationUuid")
         if not isinstance(org_uuid, str) or not org_uuid.strip():
             org_uuid = None
-        plan = entry.get("plan")
-        if not isinstance(plan, str) or not plan.strip():
+        raw_plan = entry.get("plan")
+        if isinstance(raw_plan, str) and raw_plan.strip():
+            plan: str | None = raw_plan
+        elif isinstance(raw_plan, dict):
+            plan = next(
+                (
+                    val.strip()
+                    for key in ("label", "planDisplayName", "tier")
+                    if isinstance((val := raw_plan.get(key)), str) and val.strip()
+                ),
+                None,
+            )
+        else:
             plan = None
         usage_status = entry.get("usageStatus")
         if not isinstance(usage_status, str) or not usage_status.strip():
@@ -791,26 +859,43 @@ def prepare_slot_config_dir(
     default_config_dir: Path | None = None,
     cswap_bin: str | None = None,
     timeout_s: float = 30.0,
+    require_default_profile: bool = False,
 ) -> PreparedCswapProfile:
     """Prepare a ``CLAUDE_CONFIG_DIR`` for *slot*.
 
-    Invokes ``cswap``'s ``SessionManager.setup_session(slot, share=True,
-    share_history=False)`` so the session uses the slot's canonical isolated
-    directory (``~/.local/share/claude-swap/sessions/<n>-<email>/``). If *slot*
-    is currently ``cswap``'s active live login and has no pre-existing valid
-    session directory, ``setup_session`` refuses to duplicate the live refresh
-    token; we raise :class:`CswapError` with setup instructions rather than
-    falling back to the mutable shared default directory.
+    - When *slot* is currently ``cswap``'s active live login (or
+      *require_default_profile* is ``True`` on resume of a default-profile
+      session), returns the default Claude config directory directly so a
+      second copy of the live refresh token is never created and startup
+      identity verification checks the default profile fail-closed.
+    - For every non-active slot, invokes ``cswap``'s
+      ``SessionManager.setup_session(slot, share=True, share_history=False)``
+      so the session uses the slot's canonical isolated directory
+      (``~/.local/share/claude-swap/sessions/<n>-<email>/``).
 
     :param slot: Target account slot.
     :param inventory: Inventory from which *slot* was selected.
-    :param default_config_dir: Unused; retained for call-site compatibility.
+    :param default_config_dir: Optional override for the default Claude config
+        directory (tests).
     :param cswap_bin: Optional explicit path to ``cswap`` (tests).
     :param timeout_s: Subprocess timeout in seconds.
+    :param require_default_profile: When ``True``, keep a session bound to the
+        default profile on that directory so startup verification refuses if
+        its identity drifted after a global switch.
     :returns: :class:`PreparedCswapProfile` pointing at the slot's config dir.
     :raises CswapError: If ``cswap`` is missing or profile setup fails.
     """
-    _ = default_config_dir
+    is_active_slot = slot.active or (
+        inventory.active_account_number is not None
+        and slot.number == inventory.active_account_number
+    )
+    if is_active_slot or require_default_profile:
+        return PreparedCswapProfile(
+            slot=slot,
+            config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
+            is_default_profile=True,
+        )
+
     binary = resolve_cswap_binary(cswap_bin)
     if binary is None:
         raise CswapError("cswap executable was not found on PATH")
@@ -829,16 +914,13 @@ def prepare_slot_config_dir(
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
-        is_active_slot = slot.active or (
-            inventory.active_account_number is not None
-            and slot.number == inventory.active_account_number
-        )
-        if is_active_slot and "stored login is the live login right now" in detail.lower():
-            raise CswapError(
-                f"slot {slot.number} ({slot.display_name}) has no isolated profile; "
-                f"switch claude-swap to another slot, then back "
-                f"(`claude-swap switch <other-slot>` then `claude-swap switch {slot.number}`) "
-                f"so slot {slot.number} is no longer the live login."
+        if "stored login is the live login right now" in detail.lower():
+            # Slot became cswap's live login between inventory read and setup_session;
+            # use the default profile directly and let startup verification check identity.
+            return PreparedCswapProfile(
+                slot=slot,
+                config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
+                is_default_profile=True,
             )
         raise CswapError(
             f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
@@ -879,6 +961,7 @@ async def prepare_slot_config_dir_async(
     default_config_dir: Path | None = None,
     cswap_bin: str | None = None,
     timeout_s: float = 30.0,
+    require_default_profile: bool = False,
 ) -> PreparedCswapProfile:
     """Async wrapper around :func:`prepare_slot_config_dir`.
 
@@ -887,6 +970,8 @@ async def prepare_slot_config_dir_async(
     :param default_config_dir: Optional override for default Claude config dir.
     :param cswap_bin: Optional explicit path to ``cswap``.
     :param timeout_s: Subprocess timeout in seconds.
+    :param require_default_profile: Keep a default-profile session on the
+        default config dir so identity verification catches global switches.
     :returns: Prepared :class:`PreparedCswapProfile`.
     """
     return await asyncio.to_thread(
@@ -896,7 +981,46 @@ async def prepare_slot_config_dir_async(
         default_config_dir=default_config_dir,
         cswap_bin=cswap_bin,
         timeout_s=timeout_s,
+        require_default_profile=require_default_profile,
     )
+
+
+def parse_profile_label(labels: Mapping[str, str] | None) -> str | None:
+    """Parse ``omnigent.claude_profile`` from session labels.
+
+    :param labels: Session label mapping, or ``None``.
+    :returns: Lowercased profile string (e.g. ``"default"`` / ``"isolated"``),
+        or ``None`` if absent.
+    """
+    if not labels:
+        return None
+    raw = labels.get(CLAUDE_PROFILE_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip().lower()
+
+
+def is_profile_invalidated_label(labels: Mapping[str, str] | None) -> bool:
+    """Return whether ``omnigent.claude_profile_invalidated`` marks the session invalidated."""
+    if not labels:
+        return False
+    raw = labels.get(CLAUDE_PROFILE_INVALIDATED_LABEL_KEY)
+    return isinstance(raw, str) and raw.strip().lower() in _TRUTHY_VALUES
+
+
+def parse_rotated_external_session_id(labels: Mapping[str, str] | None) -> str | None:
+    """Parse ``omnigent.claude_account_external_session_id`` from session labels.
+
+    When a session rotates accounts, the server's write-once ``external_session_id``
+    column cannot be overwritten, so the freshly minted Claude UUID is stored on
+    this label and preferred on subsequent resumes.
+    """
+    if not labels:
+        return None
+    raw = labels.get(CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip()
 
 
 def parse_slot_label(labels: Mapping[str, str] | None) -> int | None:
@@ -931,14 +1055,42 @@ def parse_pinned_account_identity(
     return email, org
 
 
-def read_config_dir_account_identity(config_dir: Path) -> tuple[str | None, str | None]:
+def _resolve_config_json_path(
+    config_dir: Path,
+    *,
+    is_default_profile: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve the ``.claude.json`` file holding ``oauthAccount`` for *config_dir*.
+
+    When *is_default_profile* is ``True`` and ``CLAUDE_CONFIG_DIR`` is unset,
+    Claude stores ``.claude.json`` in ``$HOME`` rather than inside ``~/.claude``.
+    """
+    direct = config_dir / ".claude.json"
+    if not is_default_profile or direct.exists():
+        return direct
+    source = os.environ if env is None else env
+    configured = (source.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if not configured and config_dir.expanduser() == (Path.home() / ".claude"):
+        from omnigent.harnesses.claude_native.bridge import claude_global_config_path
+
+        return claude_global_config_path(env=source)
+    return direct
+
+
+def read_config_dir_account_identity(
+    config_dir: Path,
+    *,
+    is_default_profile: bool = False,
+) -> tuple[str | None, str | None]:
     """Read ``(email, organization_uuid)`` from *config_dir*'s ``.claude.json``.
 
     :param config_dir: Claude Code ``CLAUDE_CONFIG_DIR`` path.
+    :param is_default_profile: Whether *config_dir* is the default profile.
     :returns: Tuple of ``(emailAddress, organizationUuid)``, each ``None`` if
         absent or unreadable.
     """
-    claude_json = config_dir / ".claude.json"
+    claude_json = _resolve_config_json_path(config_dir, is_default_profile=is_default_profile)
     try:
         raw = claude_json.read_text(encoding="utf-8")
         data = json.loads(raw)
@@ -956,14 +1108,19 @@ def read_config_dir_account_identity(config_dir: Path) -> tuple[str | None, str 
     return email, org
 
 
-def read_config_dir_account_email(config_dir: Path) -> str | None:
+def read_config_dir_account_email(
+    config_dir: Path,
+    *,
+    is_default_profile: bool = False,
+) -> str | None:
     """Read the OAuth account email configured inside *config_dir* (``.claude.json``).
 
     :param config_dir: Claude Code ``CLAUDE_CONFIG_DIR`` path.
+    :param is_default_profile: Whether *config_dir* is the default profile.
     :returns: Non-empty ``oauthAccount.emailAddress`` string, or ``None`` if
         absent or unreadable.
     """
-    email, _ = read_config_dir_account_identity(config_dir)
+    email, _ = read_config_dir_account_identity(config_dir, is_default_profile=is_default_profile)
     return email
 
 
@@ -973,6 +1130,7 @@ def verify_config_dir_account_email(
     *,
     expected_org: str | None = None,
     session_id: str | None = None,
+    is_default_profile: bool = False,
 ) -> str | None:
     """Verify that *config_dir*'s ``.claude.json`` matches the expected identity.
 
@@ -984,24 +1142,28 @@ def verify_config_dir_account_email(
         skips the email check (an inventory entry without an email).
     :param expected_org: Optional organization UUID expected from the pin or slot.
     :param session_id: Optional Omnigent session ID for error context.
+    :param is_default_profile: Whether *config_dir* is the default profile.
     :returns: Actual email read from *config_dir*, or ``None`` if not present.
     :raises CswapPinnedAccountError: When the profile holds another account's email or org.
     :raises CswapError: When the profile's identity cannot be read.
     """
-    actual_email, actual_org = read_config_dir_account_identity(config_dir)
+    claude_json = _resolve_config_json_path(config_dir, is_default_profile=is_default_profile)
+    actual_email, actual_org = read_config_dir_account_identity(
+        config_dir, is_default_profile=is_default_profile
+    )
     norm_expected_email = (expected_email or "").strip()
     if norm_expected_email:
         if not actual_email:
             raise CswapError(
                 f"Claude account email could not be confirmed at startup for session "
                 f"{session_id or '?'}: expected {norm_expected_email}, but "
-                f"{config_dir}/.claude.json is missing, malformed, or has no "
+                f"{claude_json} is missing, malformed, or has no "
                 f"oauthAccount.emailAddress"
             )
         if actual_email.lower() != norm_expected_email.lower():
             raise CswapPinnedAccountError(
                 f"Claude account email mismatch at startup for session {session_id or '?'}: "
-                f"expected {expected_email}, but {config_dir}/.claude.json has {actual_email}"
+                f"expected {expected_email}, but {claude_json} has {actual_email}"
             )
     norm_expected_org = (expected_org or "").strip()
     if norm_expected_org:
@@ -1009,14 +1171,14 @@ def verify_config_dir_account_email(
             raise CswapError(
                 f"Claude account organization could not be confirmed at startup for session "
                 f"{session_id or '?'}: expected {norm_expected_org}, but "
-                f"{config_dir}/.claude.json is missing, malformed, or has no "
+                f"{claude_json} is missing, malformed, or has no "
                 f"oauthAccount.organizationUuid"
             )
         if actual_org != norm_expected_org:
             raise CswapPinnedAccountError(
                 f"Claude account organization mismatch at startup for session "
                 f"{session_id or '?'}: expected {norm_expected_org}, "
-                f"but {config_dir}/.claude.json has {actual_org}"
+                f"but {claude_json} has {actual_org}"
             )
     return actual_email
 
@@ -1142,6 +1304,8 @@ def build_account_labels(
     rotated: bool = False,
     actual_email: str | None = None,
     actual_org: str | None = None,
+    is_default_profile: bool | None = None,
+    rotated_external_session_id: str | None = None,
 ) -> dict[str, str]:
     """Build session labels identifying the pinned Claude account.
 
@@ -1151,6 +1315,11 @@ def build_account_labels(
         takes precedence over ``slot.email`` when provided.
     :param actual_org: Actual OAuth organization UUID; takes precedence over
         ``slot.organization_uuid`` when provided.
+    :param is_default_profile: When provided, stamps ``omnigent.claude_profile``
+        to ``"default"`` or ``"isolated"``.
+    :param rotated_external_session_id: Fresh Claude session UUID minted for an
+        account rotation, stored as a mutable label because ``external_session_id``
+        on the conversation row is write-once.
     :returns: Dict of label keys and string values safe to PATCH onto a session.
     """
     effective_email = (actual_email or "").strip() or slot.email
@@ -1160,11 +1329,180 @@ def build_account_labels(
         labels[CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] = effective_email
     if effective_org:
         labels[CLAUDE_ACCOUNT_ORG_LABEL_KEY] = effective_org
+    if is_default_profile is not None:
+        labels[CLAUDE_PROFILE_LABEL_KEY] = (
+            CLAUDE_PROFILE_DEFAULT_VALUE if is_default_profile else CLAUDE_PROFILE_ISOLATED_VALUE
+        )
     if rotated:
         labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = datetime.now(UTC).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+    if rotated_external_session_id and rotated_external_session_id.strip():
+        labels[CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY] = rotated_external_session_id.strip()
     return labels
+
+
+def check_global_switch_allowed(
+    target_slot: CswapAccountSlot,
+    inventory: CswapInventory,
+    live_default_sessions: Sequence[DefaultProfileSession],
+    *,
+    force: bool = False,
+) -> tuple[DefaultProfileSession, ...]:
+    """Check whether switching the global cswap login to *target_slot* is safe.
+
+    Switching away from the active login rewrites the shared default profile
+    directory beneath any live sessions bound to ``omnigent.claude_profile=default``.
+    Unless *force* is ``True``, raises :class:`CswapSwitchBlockedError` listing
+    the live sessions; when *force* is ``True``, returns the affected sessions so
+    the caller can flag them to fail closed on their next resume.
+
+    :param target_slot: Destination cswap slot.
+    :param inventory: Current cswap inventory.
+    :param live_default_sessions: Live sessions currently running on the default profile.
+    :param force: When ``True``, allow switching and return affected sessions to flag.
+    :returns: Affected default-profile sessions (empty when already active or none live).
+    :raises CswapSwitchBlockedError: When live default-profile sessions block the switch.
+    """
+    already_active = target_slot.active or (
+        inventory.active_account_number is not None
+        and inventory.active_account_number == target_slot.number
+    )
+    if already_active:
+        return ()
+
+    affected = tuple(
+        sess
+        for sess in live_default_sessions
+        if sess.slot_number is None or sess.slot_number != target_slot.number
+    )
+    if affected and not force:
+        described = ", ".join(
+            f"{sess.session_id} ({sess.email or f'slot #{sess.slot_number}'})"
+            if (sess.email or sess.slot_number is not None)
+            else sess.session_id
+            for sess in affected
+        )
+        raise CswapSwitchBlockedError(
+            f"Cannot switch global Claude login to slot #{target_slot.number} "
+            f"({target_slot.display_name}): live session(s) running on the default "
+            f"profile: {described}. Stop those sessions first or pass force=True "
+            f"(forced sessions will be flagged and refuse to resume).",
+            blocking_sessions=tuple(sess.session_id for sess in affected),
+        )
+    return affected
+
+
+def run_cswap_switch(
+    target_slot: CswapAccountSlot,
+    *,
+    cswap_bin: str | None = None,
+    timeout_s: float = 30.0,
+) -> None:
+    """Execute ``cswap switch <slot>`` to change the global live Claude login.
+
+    :param target_slot: Destination cswap slot.
+    :param cswap_bin: Optional explicit path to ``cswap`` executable.
+    :param timeout_s: Subprocess timeout in seconds.
+    :raises CswapError: If ``cswap`` is missing or exits non-zero.
+    """
+    binary = resolve_cswap_binary(cswap_bin)
+    if binary is None:
+        raise CswapError("cswap executable was not found on PATH")
+    try:
+        proc = subprocess.run(
+            [binary, "switch", str(target_slot.number)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CswapError(f"cswap switch {target_slot.number} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        raise CswapError(
+            f"cswap switch {target_slot.number} exited with code {proc.returncode}: {detail}"
+        )
+
+
+async def switch_global_cswap_slot_async(
+    target: int | str,
+    *,
+    live_default_sessions: Sequence[DefaultProfileSession],
+    flag_session: Callable[[DefaultProfileSession], Awaitable[None]] | None = None,
+    force: bool = False,
+    inventory: CswapInventory | None = None,
+    cswap_bin: str | None = None,
+    timeout_s: float = 30.0,
+    run_switch: Callable[[CswapAccountSlot], Awaitable[None]] | None = None,
+) -> GlobalSwitchResult:
+    """Switch the global cswap active slot after guarding live default-profile sessions.
+
+    Refuses with :class:`CswapSwitchBlockedError` if any live session is using
+    the default profile unless *force* is ``True``. On *force*, flags every
+    affected session via *flag_session* BEFORE mutating the global login so a
+    flagging failure aborts fail-closed.
+
+    :param target: Destination slot number or account email.
+    :param live_default_sessions: Live sessions currently using the default profile.
+    :param flag_session: Async callback that marks an affected session invalidated.
+    :param force: When ``True``, flag live default-profile sessions and switch anyway.
+    :param inventory: Optional pre-loaded cswap inventory (tests).
+    :param cswap_bin: Optional explicit path to ``cswap`` executable.
+    :param timeout_s: Subprocess timeout in seconds.
+    :param run_switch: Optional async override for running ``cswap switch`` (tests).
+    :returns: :class:`GlobalSwitchResult`.
+    :raises CswapSwitchBlockedError: When blocked by live default-profile sessions.
+    :raises CswapError: If inventory is unavailable, target is invalid/unusable,
+        flagging fails, or ``cswap switch`` fails.
+    """
+    inv = (
+        inventory
+        if inventory is not None
+        else await load_cswap_inventory_async(cswap_bin=cswap_bin)
+    )
+    if inv is None:
+        raise CswapError("Cannot switch global Claude login: cswap inventory is unavailable.")
+
+    target_slot = find_account_slot(inv, target)
+    if target_slot is None:
+        raise CswapError(
+            f"Cannot switch global Claude login: account {target!r} not found in cswap inventory."
+        )
+    if not target_slot.is_usable():
+        raise CswapError(
+            f"Cannot switch global Claude login: slot #{target_slot.number} "
+            f"({target_slot.display_name}) is unavailable "
+            f"(status={target_slot.usage_status or 'unusable'})."
+        )
+
+    affected = check_global_switch_allowed(target_slot, inv, live_default_sessions, force=force)
+    if affected:
+        if flag_session is None:
+            raise CswapError(
+                "Cannot force global Claude switch without a session flagger to invalidate "
+                "affected default-profile sessions."
+            )
+        for sess in affected:
+            await flag_session(sess)
+
+    already_active = target_slot.active or (
+        inv.active_account_number is not None and inv.active_account_number == target_slot.number
+    )
+    if not already_active:
+        if run_switch is not None:
+            await run_switch(target_slot)
+        else:
+            await asyncio.to_thread(
+                run_cswap_switch, target_slot, cswap_bin=cswap_bin, timeout_s=timeout_s
+            )
+
+    return GlobalSwitchResult(
+        slot=target_slot,
+        switched=not already_active,
+        flagged_sessions=tuple(sess.session_id for sess in affected),
+    )
 
 
 def format_rotation_note(

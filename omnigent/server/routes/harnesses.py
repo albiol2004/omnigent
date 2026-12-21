@@ -1,18 +1,27 @@
-"""Read-only routes for installed harness catalog metadata and session-hook limits."""
+"""Routes for installed harness catalog metadata, session-hook limits, and Claude accounts."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import httpx
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 from omnigent.harness_plugins import harness_catalog, harness_setup_steps_by_spelling
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.session_hooks import session_hook_limits
 
+if TYPE_CHECKING:
+    from omnigent.runner.routing import RunnerRouter
 
-def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> APIRouter:
+
+def create_harnesses_router(
+    *,
+    auth_provider: AuthProvider | None = None,
+    runner_router: RunnerRouter | None = None,
+) -> APIRouter:
     """Build the router for harness catalog, session-hook limits and Claude account routes."""
     router = APIRouter()
 
@@ -67,5 +76,146 @@ def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> API
             "active_slot": inventory.active_account_number,
             "data": [account_to_wire(slot) for slot in inventory.accounts],
         }
+
+    @router.post("/claude-accounts/switch")
+    async def switch_claude_account(request: Request) -> JSONResponse:
+        """Guarded global ``cswap switch`` coordinated across online runners.
+
+        Refuses with HTTP 409 listing live default-profile Claude sessions unless
+        ``force=true`` is passed. On ``force=true``, flags affected sessions on
+        their runner(s) before mutating the global login so resume fails closed.
+        """
+        user_id = require_user(request, auth_provider)
+        from omnigent.harnesses.claude_native.cswap import parse_account_selector
+        from omnigent.runner.native.orchestration import switch_global_claude_cswap_slot
+
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "invalid_claude_account",
+                    "detail": "Request body must be a JSON object with slot, email, or target.",
+                },
+            )
+        raw_selector = (
+            body.get("target")
+            if body.get("target") is not None
+            else (
+                body.get("slot")
+                if body.get("slot") is not None
+                else (body.get("index") if body.get("index") is not None else body.get("email"))
+            )
+        )
+        try:
+            selector = parse_account_selector(raw_selector)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "invalid_claude_account", "detail": str(exc)},
+            )
+        force = bool(body.get("force", False))
+
+        runners = (
+            runner_router.online_runner_clients_for_owner(user_id)
+            if runner_router is not None
+            else []
+        )
+        if not runners:
+            status_code, payload = await switch_global_claude_cswap_slot(selector, force=force)
+            return JSONResponse(status_code=status_code, content=payload)
+
+        async def _call_runner(
+            runner_id: str,
+            client: httpx.AsyncClient,
+            req_body: dict[str, object],
+        ) -> tuple[int, dict[str, Any]]:
+            try:
+                resp = await client.post(
+                    "/v1/claude-accounts/switch",
+                    json=req_body,
+                    timeout=40.0,
+                )
+            except httpx.HTTPError as exc:
+                return (
+                    503,
+                    {
+                        "error": "runner_unavailable",
+                        "detail": (
+                            f"Cannot verify live Claude sessions on runner {runner_id}: {exc}"
+                        ),
+                    },
+                )
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            return resp.status_code, data
+
+        if len(runners) == 1:
+            rid, client = runners[0]
+            status_code, data = await _call_runner(
+                rid, client, {"target": selector, "force": force}
+            )
+            return JSONResponse(status_code=status_code, content=data)
+
+        # Multi-runner coordination: check all runners before flagging or switching.
+        if not force:
+            blocking: list[str] = []
+            seen_blocking: set[str] = set()
+            details: list[str] = []
+            for rid, client in runners:
+                st, data = await _call_runner(
+                    rid, client, {"target": selector, "force": False, "dry_run": True}
+                )
+                if st == 409:
+                    for sid in data.get("blocking_sessions") or ():
+                        if isinstance(sid, str) and sid not in seen_blocking:
+                            seen_blocking.add(sid)
+                            blocking.append(sid)
+                    detail = data.get("detail")
+                    if isinstance(detail, str) and detail:
+                        details.append(detail)
+                elif not 200 <= st < 300:
+                    return JSONResponse(status_code=st, content=data)
+            if blocking:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "claude_default_profile_in_use",
+                        "detail": " | ".join(details)
+                        or "Live default-profile Claude sessions block this switch.",
+                        "blocking_sessions": blocking,
+                    },
+                )
+
+        flagged: list[str] = []
+        seen_flagged: set[str] = set()
+        for rid, client in runners[:-1]:
+            st, data = await _call_runner(
+                rid, client, {"target": selector, "force": force, "skip_switch": True}
+            )
+            if not 200 <= st < 300:
+                return JSONResponse(status_code=st, content=data)
+            for sid in data.get("flagged_sessions") or ():
+                if isinstance(sid, str) and sid not in seen_flagged:
+                    seen_flagged.add(sid)
+                    flagged.append(sid)
+        last_rid, last_client = runners[-1]
+        last_st, last_data = await _call_runner(
+            last_rid, last_client, {"target": selector, "force": force, "skip_switch": False}
+        )
+        for sid in last_data.get("flagged_sessions") or ():
+            if isinstance(sid, str) and sid not in seen_flagged:
+                seen_flagged.add(sid)
+                flagged.append(sid)
+        if 200 <= last_st < 300:
+            last_data["flagged_sessions"] = flagged
+        return JSONResponse(status_code=last_st, content=last_data)
 
     return router

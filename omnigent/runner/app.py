@@ -3327,6 +3327,50 @@ def create_runner_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.post("/v1/claude-accounts/switch")
+    async def switch_claude_account(request: Request) -> JSONResponse:
+        from omnigent.harnesses.claude_native.cswap import parse_account_selector
+        from omnigent.runner.native.orchestration import switch_global_claude_cswap_slot
+
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "invalid_claude_account",
+                    "detail": "Request body must be a JSON object with slot, email, or target.",
+                },
+            )
+        raw_selector = (
+            body.get("target")
+            if body.get("target") is not None
+            else (
+                body.get("slot")
+                if body.get("slot") is not None
+                else (body.get("index") if body.get("index") is not None else body.get("email"))
+            )
+        )
+        try:
+            selector = parse_account_selector(raw_selector)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "invalid_claude_account", "detail": str(exc)},
+            )
+        force = bool(body.get("force", False))
+        dry_run = bool(body.get("dry_run", False))
+        skip_switch = bool(body.get("skip_switch", False))
+        status_code, payload = await switch_global_claude_cswap_slot(
+            selector,
+            force=force,
+            dry_run=dry_run,
+            skip_switch=skip_switch,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+
     @app.post(
         "/v1/sessions/{conversation_id}/background-title",
         response_model=BackgroundSessionTitleResponse,

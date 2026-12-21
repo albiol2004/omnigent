@@ -364,6 +364,20 @@ class RunnerRouter:
         """
         return self._registry.get(runner_id) is not None
 
+    def online_runner_clients_for_owner(
+        self, user_id: str | None
+    ) -> list[tuple[str, httpx.AsyncClient]]:
+        """Return ``(runner_id, client)`` pairs for online runners visible to *user_id*."""
+        result: list[tuple[str, httpx.AsyncClient]] = []
+        for runner_id in self._registry.online_runner_ids():
+            session = self._registry.get(runner_id)
+            if session is None:
+                continue
+            if user_id is not None and session.owner is not None and session.owner != user_id:
+                continue
+            result.append((runner_id, self._client_for_runner(runner_id)))
+        return result
+
     def runner_has_capability(self, runner_id: str, capability: str) -> bool:
         """
         Return whether connected runner *runner_id* advertised *capability*.

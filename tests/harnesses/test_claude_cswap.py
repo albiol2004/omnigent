@@ -1943,64 +1943,149 @@ async def test_active_slot_launch_starts_on_default_profile_with_pin_labels(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches fresh launches on the active cswap slot failing instead of using default profile."""
-    from types import SimpleNamespace
+    """End-to-end active-slot launch through runner HTTP seam with fake claude binary."""
+    import asyncio
+    import os
+    import stat
+    from typing import Any
 
     import httpx
 
+    from omnigent.runner.app import create_runner_app
+    from omnigent.terminals.registry import TerminalRegistry
+
+    sid = "conv_active_launch_e2e"
     workspace = tmp_path / "repo"
     workspace.mkdir()
     default_dir = tmp_path / "default-claude"
     _write_claude_identity(default_dir, "alice@example.com", "org-a")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+    monkeypatch.setenv("OMNIGENT_CLAUDE_CSWAP_ROTATION", "1")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://broker.test")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    env_record = tmp_path / "claude_env.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys, time\n"
+        "if '--version' in sys.argv or '-v' in sys.argv:\n"
+        "    print('2.1.0 (Claude Code)')\n"
+        "    sys.exit(0)\n"
+        "if '--help' in sys.argv or '-h' in sys.argv:\n"
+        "    print('--effort --permission-mode --plugin-dir --settings --append-system-prompt')\n"
+        "    sys.exit(0)\n"
+        "if '-p' in sys.argv or '--print' in sys.argv:\n"
+        "    sys.exit(0)\n"
+        f"pathlib.Path({str(env_record)!r}).write_text(\n"
+        "    json.dumps({'CLAUDE_CONFIG_DIR': os.environ.get('CLAUDE_CONFIG_DIR'), "
+        "'HOME': os.environ.get('HOME'), 'argv': sys.argv[1:]}),\n"
+        "    encoding='utf-8',\n"
+        ")\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(fake_claude))
 
     inv = _healthy_active_slot_inventory(active_slot=1)
-    registry = MagicMock()
-    registry.get_launch_metadata.return_value = SimpleNamespace(
-        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    patched_payloads: list[dict[str, Any]] = []
+
+    def _broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": sid,
+                    "object": "session",
+                    "workspace": str(workspace),
+                    "metadata": {"workspace": str(workspace)},
+                    "labels": {},
+                },
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{sid}":
+            patched_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": sid})
+        return httpx.Response(200, json={"data": []})
+
+    server_client = httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_broker_handler),
     )
-    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("stop-at-launch"))
-    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_active_launch")
-    server_client = MagicMock()
-    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
 
-    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_active_launch", None)
-    with (
-        patch("omnigent.inference_config.binding_for_harness", return_value=None),
-        patch(
-            "omnigent.inference_config.load_runtime_inference_config",
-            return_value=MagicMock(),
-        ),
-        patch(
-            "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
-            return_value=True,
-        ),
-        patch(
-            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
-            new=AsyncMock(return_value=inv),
-        ),
-        patch("subprocess.run") as setup_subprocess,
-        pytest.raises(RuntimeError, match="stop-at-launch"),
-    ):
-        await orchestration._auto_create_claude_terminal(
-            "conv_active_launch",
-            registry,
-            MagicMock(),
-            auth_token_factory=lambda: None,
-            server_client=server_client,
-            session_init=_launch_session_init(workspace),
-        )
+    terminal_registry = TerminalRegistry()
+    app = create_runner_app(
+        server_client=server_client,
+        terminal_registry=terminal_registry,
+    )
+    transport = httpx.ASGITransport(app=app)
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+    orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)
+    try:
+        with (
+            patch("omnigent.inference_config.binding_for_harness", return_value=None),
+            patch(
+                "omnigent.inference_config.load_runtime_inference_config",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.prepare_slot_config_dir",
+                wraps=cswap.prepare_slot_config_dir,
+            ) as prepare_spy,
+            patch(
+                "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
+                new=AsyncMock(side_effect=asyncio.CancelledError()),
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://runner.test"
+            ) as client:
+                resp = await client.post(
+                    f"/v1/sessions/{sid}/resources/terminals",
+                    json={
+                        "terminal": "claude",
+                        "session_key": "main",
+                        "ensure_native_terminal": True,
+                    },
+                )
 
-    # Never invokes setup_session for the active live slot (no refresh-token duplication).
-    setup_subprocess.assert_not_called()
-    assert server_client.patch.await_args is not None
-    labels = server_client.patch.await_args.kwargs["json"]["labels"]
-    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "1"
-    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "alice@example.com"
-    assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == "org-a"
-    assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_DEFAULT_VALUE
-    launched_spec = registry.launch_required_terminal.await_args.kwargs["spec"]
-    assert launched_spec.env["CLAUDE_CONFIG_DIR"] == str(default_dir)
+            assert resp.status_code == 200, resp.text
+            prepare_spy.assert_called_once()
+            # Pin labels were persisted before the terminal started.
+            pin_patches = [p for p in patched_payloads if "labels" in p]
+            assert pin_patches, patched_payloads
+            labels = pin_patches[-1]["labels"]
+            assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "1"
+            assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "alice@example.com"
+            assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == "org-a"
+            assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_DEFAULT_VALUE
+
+            # Live default-profile session is registered and visible to the switch guard.
+            live = orchestration.list_live_default_profile_claude_sessions()
+            assert any(s.session_id == sid and s.slot_number == 1 for s in live)
+
+            # Wait deterministically for the fake claude process to write its env snapshot.
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not env_record.exists() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            assert env_record.exists(), "fake claude binary did not run"
+            recorded = json.loads(env_record.read_text(encoding="utf-8"))
+            assert recorded["CLAUDE_CONFIG_DIR"] == str(default_dir)
+    finally:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://runner.test"
+        ) as client:
+            await client.post(f"/v1/sessions/{sid}/reset-state")
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+        orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)
+        await server_client.aclose()
 
 
 @pytest.mark.asyncio
@@ -2701,3 +2786,293 @@ def test_runner_503_rotation_failure_maps_to_runner_unavailable_not_500() -> Non
 
     assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
     assert "cswap inventory unavailable" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_runner_switch_route_refuses_live_default_session_and_flags_on_force(
+    tmp_path: Path,
+) -> None:
+    """Runner POST /v1/claude-accounts/switch guards live default-profile sessions."""
+    import httpx
+
+    from omnigent.runner.app import create_runner_app
+
+    sid = "conv_route_guard"
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    req = httpx.Request("PATCH", f"http://test/v1/sessions/{sid}")
+    patch_mock = AsyncMock(return_value=httpx.Response(200, request=req))
+
+    handle = _rotation_handle(tmp_path, sid, inv.accounts[0])
+    handle.is_default_profile = True
+    handle.server_client.patch = patch_mock
+    orchestration._CLAUDE_CSWAP_SESSIONS[sid] = handle
+    switched_slots: list[int] = []
+    try:
+        app = create_runner_app(server_client=handle.server_client)
+        transport = httpx.ASGITransport(app=app)
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.run_cswap_switch",
+                side_effect=lambda slot, **_kw: switched_slots.append(slot.number),
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://runner.test"
+            ) as client:
+                bad = await client.post("/v1/claude-accounts/switch", json={"slot": 0})
+                assert bad.status_code == 422
+
+                refused = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+                assert refused.status_code == 409, refused.text
+                body = refused.json()
+                assert body["error"] == "claude_default_profile_in_use"
+                assert sid in body["blocking_sessions"]
+                patch_mock.assert_not_awaited()
+                assert switched_slots == []
+
+                forced = await client.post(
+                    "/v1/claude-accounts/switch", json={"slot": 2, "force": True}
+                )
+                assert forced.status_code == 200, forced.text
+                fbody = forced.json()
+                assert fbody["status"] == "switched"
+                assert sid in fbody["flagged_sessions"]
+                assert handle.profile_invalidated is True
+                patch_mock.assert_awaited_once()
+                assert switched_slots == [2]
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_server_switch_route_coordinates_multiple_runners() -> None:
+    """Server POST /v1/claude-accounts/switch coordinates checks and force-flagging."""
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    seen_calls: list[tuple[str, dict[str, object]]] = []
+
+    def _make_runner_client(name: str, *, blocking: list[str]) -> httpx.AsyncClient:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_calls.append((name, body))
+            if body.get("dry_run"):
+                if blocking:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "error": "claude_default_profile_in_use",
+                            "detail": f"blocked on {name}",
+                            "blocking_sessions": blocking,
+                        },
+                    )
+                return httpx.Response(
+                    200, json={"status": "allowed", "slot": 2, "flagged_sessions": []}
+                )
+            flagged = blocking if body.get("force") else []
+            return httpx.Response(
+                200,
+                json={
+                    "status": "flagged" if body.get("skip_switch") else "switched",
+                    "slot": 2,
+                    "flagged_sessions": flagged,
+                },
+            )
+
+        return httpx.AsyncClient(
+            base_url=f"http://{name}.test",
+            transport=httpx.MockTransport(_handler),
+        )
+
+    r1 = _make_runner_client("r1", blocking=[])
+    r2 = _make_runner_client("r2", blocking=["conv_on_r2"])
+    fake_router = MagicMock()
+    fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
+
+    app = FastAPI()
+    app.include_router(create_harnesses_router(runner_router=fake_router), prefix="/v1")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server.test"
+        ) as client:
+            refused = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["blocking_sessions"] == ["conv_on_r2"]
+            # No runner was told to flag or switch during the refused request.
+            assert all(call[1].get("dry_run") is True for call in seen_calls)
+
+            seen_calls.clear()
+            forced = await client.post(
+                "/v1/claude-accounts/switch", json={"slot": 2, "force": True}
+            )
+            assert forced.status_code == 200, forced.text
+            assert forced.json()["flagged_sessions"] == ["conv_on_r2"]
+            assert seen_calls == [
+                ("r1", {"target": 2, "force": True, "skip_switch": True}),
+                ("r2", {"target": 2, "force": True, "skip_switch": False}),
+            ]
+    finally:
+        await r1.aclose()
+        await r2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_switch_catches_session_registered_during_inventory_load(
+    tmp_path: Path,
+) -> None:
+    """Deterministic interleaving: session added during inventory load is never missed."""
+    from typing import Any
+
+    import httpx
+
+    sid = "conv_race_inject"
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    req = httpx.Request("PATCH", f"http://test/v1/sessions/{sid}")
+    handle = _rotation_handle(tmp_path, sid, inv.accounts[0])
+    handle.is_default_profile = True
+    handle.server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+    run_switch = AsyncMock()
+
+    async def _inventory_injects_session(**_kw: Any) -> Any:
+        # Simulate a session appearing mid-inventory load.
+        orchestration._CLAUDE_CSWAP_SESSIONS[sid] = handle
+        return inv
+
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+    try:
+        with patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            side_effect=_inventory_injects_session,
+        ):
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2, force=False, run_switch=run_switch
+            )
+        assert code == 409, payload
+        assert sid in payload["blocking_sessions"]
+        run_switch.assert_not_awaited()
+
+        # On force=True, the session must be flagged before switch runs (never 200 unflagged).
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+        handle.profile_invalidated = False
+        with patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            side_effect=_inventory_injects_session,
+        ):
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2, force=True, run_switch=run_switch
+            )
+        assert code == 200, payload
+        assert sid in payload["flagged_sessions"]
+        assert handle.profile_invalidated is True
+        server_client = handle.server_client
+        assert server_client.patch.await_count == 1
+        run_switch.assert_awaited_once()
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_launch_and_switch_are_serialized_without_unflagged_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deterministic interleaving: switch during launch inventory load forces launch re-read."""
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any
+
+    sid = "conv_concurrent_launch"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv_before = _healthy_active_slot_inventory(active_slot=1)
+    inv_after = _healthy_active_slot_inventory(active_slot=2)
+
+    launch_loaded_first = asyncio.Event()
+    switch_done = asyncio.Event()
+    load_count = 0
+
+    async def _launch_inventory_loader(**_kw: Any) -> Any:
+        nonlocal load_count
+        load_count += 1
+        if load_count == 1:
+            launch_loaded_first.set()
+            await switch_done.wait()
+            return inv_before
+        # By the retry load, the switch has completed and rotated the default profile to Bob.
+        _write_claude_identity(default_dir, "bob@example.com", "org-b")
+        return inv_after
+
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock()
+    server_client = MagicMock()
+    server_client.patch = AsyncMock()
+
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+    orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)
+    run_switch = AsyncMock()
+    try:
+        with (
+            patch("omnigent.inference_config.binding_for_harness", return_value=None),
+            patch(
+                "omnigent.inference_config.load_runtime_inference_config",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+                return_value=True,
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                side_effect=_launch_inventory_loader,
+            ),
+        ):
+            launch_task = asyncio.create_task(
+                orchestration._auto_create_claude_terminal(
+                    sid,
+                    registry,
+                    MagicMock(),
+                    server_client=server_client,
+                    session_init=_launch_session_init(
+                        workspace,
+                        labels={
+                            cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                            cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                            cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                            cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                        },
+                        external_session_id="ext-1",
+                    ),
+                )
+            )
+            await launch_loaded_first.wait()
+            # Switch runs while launch is between inventory load and lock registration.
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2, force=False, inventory=inv_before, run_switch=run_switch
+            )
+            assert code == 200, payload
+            run_switch.assert_awaited_once()
+            switch_done.set()
+
+            # Launch must detect the epoch bump, reload inventory (slot 2 active),
+            # refuse to launch on the stale default profile for Alice, and NOT
+            # invoke launch_required_terminal.
+            with pytest.raises(cswap.CswapError):
+                await launch_task
+            assert load_count == 2
+            registry.launch_required_terminal.assert_not_awaited()
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+        orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)

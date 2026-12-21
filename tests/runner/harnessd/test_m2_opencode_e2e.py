@@ -38,16 +38,19 @@ import httpx
 import pytest
 import websockets
 
-from omnigent.runner.app import create_runner_app
+from omnigent.runner._entry import create_app as create_runner_entry_app
 from omnigent.runner.harness_v2_config import (
     DSH_ACP_FLAG_ENV_VAR,
     HARNESS_V2_ENV_VAR,
 )
 from omnigent.runner.harnessd import (
     POLICY_ACTION_ALLOW,
+    SOCKET_PATH_ENV_VAR,
+    TOKEN_FILE_ENV_VAR,
     HarnessdClient,
     HarnessdRpcError,
     HarnessdSessionBridge,
+    HarnessdV2Lifecycle,
     HarnessdV2SessionRunner,
     LegacyTuiFallbackRequiredError,
     PolicyVerdict,
@@ -71,6 +74,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.serve import serve_tunnel
 from tests.runner.harnessd._broker_harness import (
     BrokerProcess,
     HarnessdProcess,
@@ -525,20 +529,34 @@ async def test_phase_tool_result_fails_closed_withholds_canary_secret(
 
 
 async def test_real_local_opencode_turn_e2e_steer_tui_and_default_off(
-    e2e_stack: _InProcessStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real turn via create_runner_app + isolated omnigentd + omg-harnessd + opencode v2.0.20."""
+    """Real broker-originated turn over WS tunnel -> _entry.create_app -> harnessd -> opencode."""
     # Default-OFF isolation check.
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
     assert should_route_harness_v2("opencode") is False
     assert should_route_harness_v2("opencode-native") is False
 
-    # Enable ONLY opencode v2 routing.
-    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
-    assert should_route_harness_v2("opencode") is True
-    assert should_route_harness_v2("claude") is False
+    root = make_short_temp_dir("omg-m2e-")
+    cwd = root / "work"
+    runner_data = root / "runner-data"
+    cwd.mkdir(parents=True, exist_ok=True)
+    runner_data.mkdir(parents=True, exist_ok=True)
+    token = "m2-e2e-real-tunnel-token"
+    runner_id = token_bound_runner_id(token)
+    opencode_bin = resolve_opencode_bin()
+    broker = BrokerProcess(root / "broker")
+    daemon = HarnessdProcess(root / "harnessd")
+    fake_openai = FakeOpenAiServer()
+    broker_acks: list[EventAckFrame] = []
+    ack_received = asyncio.Event()
+    idle_ack_applied = asyncio.Event()
+    tunnel_ready = asyncio.Event()
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    sse_observer: Any = None
+    lifespan_cm: Any = None
 
     first_seen = asyncio.Event()
     first_release = asyncio.Event()
@@ -566,95 +584,185 @@ async def test_real_local_opencode_turn_e2e_steer_tui_and_default_off(
             completion_tokens=5,
         )
 
-    e2e_stack.fake_openai.set_handler(_handler)
-    sid = await e2e_stack.start()
-    assert e2e_stack.runner is not None
-    assert e2e_stack.bridge is not None
-    assert e2e_stack.http is not None
+    fake_openai.set_handler(_handler)
 
-    opened = await e2e_stack.runner.open_session(
-        sid,
-        "opencode",
-        str(e2e_stack.cwd),
-        env=e2e_stack.gateway_env(),
-        model="fake/fake-model",
-    )
-    assert opened.external_session_id is not None
+    try:
+        await fake_openai.start()
+        await broker.start()
+        await daemon.start()
 
-    process_manager = _NoV1ProcessManager()
-    app = create_runner_app(
-        process_manager=process_manager,  # type: ignore[arg-type]
-        server_client=e2e_stack.http,
-        harnessd_v2_runner=e2e_stack.runner,
-    )
-    async with httpx.AsyncClient(
-        base_url="http://runner.test",
-        transport=httpx.ASGITransport(app=app),
-        timeout=_OPENCODE_TIMEOUT_S,
-    ) as runner_http:
-        resp = await runner_http.post(
-            f"/v1/sessions/{sid}/events?stream=true",
+        # Enable ONLY opencode v2 routing on the real production runner app.
+        monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+        assert should_route_harness_v2("opencode") is True
+        assert should_route_harness_v2("claude") is False
+
+        monkeypatch.setenv("RUNNER_SERVER_URL", broker.base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(cwd))
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(runner_data))
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(daemon.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(daemon.token_path))
+        for key, value in opencode_gateway_env(
+            fake_openai.base_url,
+            opencode_path=opencode_bin,
+        ).items():
+            monkeypatch.setenv(key, value)
+
+        class _ReadySignalingDispatcher(RunnerEventDispatcher):
+            def ready(self, send_text: Any) -> None:
+                super().ready(send_text)
+                tunnel_ready.set()
+
+        event_dispatcher = _ReadySignalingDispatcher()
+
+        async def _on_ack_applied(
+            _session_id: str,
+            _batch_id: str,
+            events: list[dict[str, Any]],
+            ack: EventAckFrame,
+        ) -> None:
+            broker_acks.append(ack)
+            if ack.outcome == "applied":
+                ack_received.set()
+                if any(
+                    ev.get("type") == "external_session_status"
+                    and isinstance(ev.get("data"), dict)
+                    and ev["data"].get("status") == "idle"
+                    for ev in events
+                ):
+                    idle_ack_applied.set()
+
+        event_dispatcher.register_applied_listener(_on_ack_applied)
+
+        # Build the real production runner app from _entry.py; its lifespan wires
+        # app.state.harnessd_v2_runner via create_and_start_harnessd_v2_runner().
+        app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        app.state.runner_event_dispatcher = event_dispatcher
+        lifespan_cm = app.router.lifespan_context(app)
+        await lifespan_cm.__aenter__()
+
+        lifecycle: HarnessdV2Lifecycle | None = getattr(app.state, "harnessd_v2_lifecycle", None)
+        v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
+        assert lifecycle is not None
+        assert v2_runner is not None
+        assert v2_runner is lifecycle.runner
+
+        # Connect using the real serve_tunnel WS client + dispatch_via_asgi.
+        tunnel_task = asyncio.create_task(
+            serve_tunnel(
+                app,
+                server_url=broker.base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=token,
+                event_dispatcher=event_dispatcher,
+                shutdown_event=shutdown_event,
+            ),
+            name="m2-e2e-real-serve-tunnel",
+        )
+        await asyncio.wait_for(tunnel_ready.wait(), timeout=15.0)
+
+        # Create session on isolated omnigentd with harness_override="opencode" so
+        # POST /v1/sessions/{sid}/events takes the broker SDK runner forward path.
+        assert broker._http is not None
+        agent_id = await broker.get_agent_id("opencode-native-ui")
+        create_resp = await broker._http.post(
+            "/v1/sessions",
+            json={"agent_id": agent_id, "harness_override": "opencode"},
+        )
+        assert create_resp.status_code in (200, 201), create_resp.text
+        sid = str(create_resp.json()["id"])
+        await broker.bind_runner(sid, runner_id)
+
+        sse_observer = await broker.open_sse_observer(sid)
+
+        # Initiate the turn through the REAL isolated omnigentd HTTP API.
+        post_resp = await broker._http.post(
+            f"/v1/sessions/{sid}/events",
             json={
                 "type": "message",
-                "harness": "opencode-native",
-                "content": [{"type": "text", "text": "Say hello end to end"}],
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Say hello end to end"}],
+                },
             },
         )
-    assert resp.status_code == 200
-    assert process_manager.get_client_calls == 0
+        assert post_resp.status_code in (200, 202), post_resp.text
+        assert post_resp.json().get("queued") is True
 
-    sse_events = [
-        json.loads(line.removeprefix("data: "))
-        for line in resp.text.splitlines()
-        if line.startswith("data: ")
-    ]
-    event_types = [ev["type"] for ev in sse_events]
-    assert event_types[0] == "response.created"
-    assert "response.output_text.delta" in event_types
-    assert event_types[-1] == "response.completed"
-    combined_delta = "".join(
-        str(ev.get("delta", "")) for ev in sse_events if ev["type"] == "response.output_text.delta"
-    )
-    assert "E2E reply from real opencode!" in combined_delta
+        # Wait (event-driven, zero sleeps) for broker to apply the turn's idle ack + SSE idle.
+        await asyncio.wait_for(idle_ack_applied.wait(), timeout=_OPENCODE_TIMEOUT_S)
+        await sse_observer.wait_for(
+            lambda ev: ev.get("type") == "session.status" and ev.get("status") == "idle",
+            timeout=_OPENCODE_TIMEOUT_S,
+        )
+        await lifecycle.bridge.flush()
+        await asyncio.wait_for(ack_received.wait(), timeout=15.0)
 
-    await e2e_stack.bridge.flush()
-    assert any(ack.outcome == "applied" for ack in e2e_stack.broker_acks)
-    assert e2e_stack.daemon.read_ack_floor(sid) >= 1
-    assert "E2E reply from real opencode!" in _extract_assistant_texts(
-        e2e_stack.broker.sqlite_items(sid)
-    )
-    assert e2e_stack.broker.sqlite_live_status(sid) == "idle"
+        assert any(ack.outcome == "applied" for ack in broker_acks)
+        assert daemon.read_ack_floor(sid) >= 1
+        assert "E2E reply from real opencode!" in _extract_assistant_texts(
+            broker.sqlite_items(sid)
+        )
+        assert broker.sqlite_live_status(sid) == "idle"
 
-    # Steer against the live OpenCode session.
-    steer_task = asyncio.create_task(
-        e2e_stack.runner.run_turn(sid, "t-steer-e2e", "Start slow turn")
-    )
-    await asyncio.wait_for(first_seen.wait(), timeout=_OPENCODE_TIMEOUT_S)
-    await e2e_stack.runner.steer_turn(sid, "STEER_M2_DIRECTIVE", turn_id="t-steer-e2e")
-    first_release.set()
-    steer_done = await asyncio.wait_for(steer_task, timeout=_OPENCODE_TIMEOUT_S)
-    await e2e_stack.bridge.flush()
-    assert steer_done.event_type == "turn.done"
-    assert steer_done.event["status"] == "completed"
-    assert any(
-        "STEER_M2_DIRECTIVE" in r.raw_body for r in e2e_stack.fake_openai.non_title_requests
-    )
+        # Verify session was opened via the real tunnelled turn (never bypassed).
+        state = lifecycle.bridge.get_session(sid)
+        assert state is not None
+        assert state.external_session_id is not None
 
-    # TUI attach: LegacyTuiFallbackRequiredError + real detached pty.open.
-    with pytest.raises(LegacyTuiFallbackRequiredError):
-        await e2e_stack.runner.open_tui_attach(sid, legacy_server_url_required=True)
+        # Steer against the live OpenCode session.
+        steer_task = asyncio.create_task(
+            v2_runner.run_turn(sid, "t-steer-e2e", "Start slow turn")
+        )
+        await asyncio.wait_for(first_seen.wait(), timeout=_OPENCODE_TIMEOUT_S)
+        await v2_runner.steer_turn(sid, "STEER_M2_DIRECTIVE", turn_id="t-steer-e2e")
+        first_release.set()
+        steer_done = await asyncio.wait_for(steer_task, timeout=_OPENCODE_TIMEOUT_S)
+        await lifecycle.bridge.flush()
+        assert steer_done.event_type == "turn.done"
+        assert steer_done.event["status"] == "completed"
+        assert any(
+            "STEER_M2_DIRECTIVE" in r.raw_body for r in fake_openai.non_title_requests
+        )
 
-    pty_handle = await e2e_stack.runner.open_tui_attach(
-        sid,
-        command="/bin/sh",
-        args=["-c", "echo M2_PTY_OK"],
-        cols=80,
-        rows=24,
-    )
-    try:
-        assert pty_handle.pid > 1
+        # TUI attach: LegacyTuiFallbackRequiredError + real detached pty.open.
+        with pytest.raises(LegacyTuiFallbackRequiredError):
+            await v2_runner.open_tui_attach(sid, legacy_server_url_required=True)
+
+        pty_handle = await v2_runner.open_tui_attach(
+            sid,
+            command="/bin/sh",
+            args=["-c", "echo M2_PTY_OK"],
+            cols=80,
+            rows=24,
+        )
+        try:
+            assert pty_handle.pid > 1
+        finally:
+            await pty_handle.close()
     finally:
-        await pty_handle.close()
+        first_release.set()
+        shutdown_event.set()
+        if sse_observer is not None:
+            with contextlib.suppress(Exception):
+                await sse_observer.close()
+        if tunnel_task is not None and not tunnel_task.done():
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+            assert getattr(app.state, "harnessd_v2_runner", None) is None
+        with contextlib.suppress(Exception):
+            await daemon.stop()
+        with contextlib.suppress(Exception):
+            await broker.stop()
+        with contextlib.suppress(Exception):
+            await fake_openai.stop()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 # =============================================================================

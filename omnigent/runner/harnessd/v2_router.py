@@ -11,18 +11,24 @@ untouched.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from omnigent.runner.harness_v2_config import (
+    enabled_v2_harnesses,
     is_dsh_acp_flag_enabled,
     is_harness_v2_enabled,
     normalize_v2_harness_id,
 )
 from omnigent.runner.harnessd.bridge import (
+    ApprovalVerdict,
     CancelTurnResult,
     HarnessdSessionBridge,
     PolicyVerdict,
@@ -30,12 +36,14 @@ from omnigent.runner.harnessd.bridge import (
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdDisconnectedError, HarnessdError
+from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
     SessionEventEnvelope,
     SessionOpenResult,
     UsageSnapshot,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyHandle
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 
 _logger = logging.getLogger(__name__)
 
@@ -408,10 +416,139 @@ class HarnessdV2SessionRunner:
         self._turn_waiters.clear()
 
 
+class BrokerApprovalProxy:
+    """Broker-backed approval proxy calling ``/hooks/native-permission-request``."""
+
+    def __init__(self, server_client: httpx.AsyncClient) -> None:
+        self._server_client = server_client
+
+    async def request_approval(
+        self,
+        session_id: str,
+        elicitation_id: str,
+        request_digest: str,
+        params: dict[str, Any],
+        *,
+        turn_id: str | None = None,
+    ) -> ApprovalVerdict:
+        del turn_id
+        tool = str(params.get("tool_name") or params.get("tool") or "tool")
+        body = {
+            "elicitation_id": elicitation_id,
+            "agent": "Harness",
+            "message": f"Harness wants approval to run {tool}",
+            "policy_name": "native_permission",
+            "content_preview": json.dumps(
+                {"request_digest": request_digest, "params": params},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        }
+        response = await self._server_client.post(
+            f"/v1/sessions/{session_id}/hooks/native-permission-request",
+            json=body,
+            timeout=None,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Broker approval hook returned HTTP {response.status_code}: {response.text}"
+            )
+        if not response.content:
+            return ApprovalVerdict(action="cancel")
+        parsed = response.json()
+        action = str(parsed.get("action", "decline"))
+        if action not in ("accept", "decline", "cancel"):
+            action = "decline"
+        raw_content = parsed.get("content")
+        return ApprovalVerdict(
+            action=action,  # type: ignore[arg-type]
+            content=dict(raw_content) if isinstance(raw_content, Mapping) else None,
+        )
+
+    async def cancel_approval(
+        self,
+        session_id: str,
+        elicitation_id: str,
+        *,
+        reason: str = "daemon_lost",
+    ) -> None:
+        _logger.debug(
+            "Cancelling v2 approval session=%s elicitation=%s reason=%s",
+            session_id,
+            elicitation_id,
+            reason,
+            extra={"session_id": session_id},
+        )
+
+
+@dataclass
+class HarnessdV2Lifecycle:
+    """Owns the runner's live ``omg-harnessd`` client, bridge, and v2 session runner."""
+
+    client: HarnessdClient
+    bridge: HarnessdSessionBridge
+    runner: HarnessdV2SessionRunner
+
+    async def aclose(self) -> None:
+        """Close the runner, bridge, and IPC client in reverse startup order."""
+        with contextlib.suppress(Exception):
+            self.runner.close()
+        with contextlib.suppress(Exception):
+            await self.bridge.close()
+        with contextlib.suppress(Exception):
+            await self.client.close()
+
+
+async def create_and_start_harnessd_v2_runner(
+    *,
+    server_client: httpx.AsyncClient,
+    event_dispatcher: RunnerEventDispatcher,
+    env: Mapping[str, str] | None = None,
+    socket_path: Path | str | None = None,
+    token_path: Path | str | None = None,
+    policy_eval_timeout_s: float | None = _DEFAULT_POLICY_EVAL_TIMEOUT_S,
+) -> HarnessdV2Lifecycle | None:
+    """Start and return the runner's v2 lifecycle, or ``None`` when v2 is OFF.
+
+    Reads ``OMNIGENT_HARNESS_V2`` live on every call; performs zero path
+    resolution and zero daemon I/O when disabled.
+    """
+    if not enabled_v2_harnesses(env=env):
+        return None
+
+    resolved_socket = (
+        Path(socket_path) if socket_path is not None else resolve_socket_path(env=env)
+    )
+    resolved_token = Path(token_path) if token_path is not None else resolve_token_path(env=env)
+    client = HarnessdClient(socket_path=resolved_socket, token_path=resolved_token)
+    await client.connect()
+    bridge: HarnessdSessionBridge | None = None
+    try:
+        bridge = HarnessdSessionBridge(
+            client,
+            event_dispatcher,
+            approval_proxy=BrokerApprovalProxy(server_client),
+            policy_evaluator=BrokerPolicyEvaluator(server_client, timeout_s=policy_eval_timeout_s),
+            policy_eval_timeout_s=policy_eval_timeout_s,
+        )
+        runner = HarnessdV2SessionRunner(bridge, client=client)
+        return HarnessdV2Lifecycle(client=client, bridge=bridge, runner=runner)
+    except Exception:
+        if bridge is not None:
+            with contextlib.suppress(Exception):
+                await bridge.close()
+        with contextlib.suppress(Exception):
+            await client.close()
+        raise
+
+
 __all__ = [
     "M2_V2_HARNESSES",
+    "BrokerApprovalProxy",
     "BrokerPolicyEvaluator",
+    "HarnessdV2Lifecycle",
     "HarnessdV2SessionRunner",
     "LegacyTuiFallbackRequiredError",
+    "create_and_start_harnessd_v2_runner",
     "should_route_harness_v2",
 ]

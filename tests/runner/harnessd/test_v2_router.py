@@ -855,3 +855,83 @@ async def test_create_runner_app_routes_interrupt_to_v2_runner_not_v1(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+def test_extract_v2_prompt_handles_nested_history_messages() -> None:
+    from omnigent.runner.app import _extract_v2_prompt
+
+    history_body = {
+        "content": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first prompt"}],
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "prior reply"}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "text", "text": "latest prompt"}],
+            },
+        ]
+    }
+    assert _extract_v2_prompt(history_body) == "latest prompt"
+    assert _extract_v2_prompt({"content": [{"type": "text", "text": "flat"}]}) == "flat"
+
+
+async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from omnigent.runner._entry import create_app
+    from omnigent.runner.harnessd import (
+        SOCKET_PATH_ENV_VAR,
+        TOKEN_FILE_ENV_VAR,
+        create_and_start_harnessd_v2_runner,
+    )
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    # Point to a non-existent socket to prove OFF path performs zero daemon I/O.
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(tmp_path / "missing.sock"))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(tmp_path / "missing.token"))
+
+    dispatcher = RunnerEventDispatcher()
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:9") as http_client:
+        assert (
+            await create_and_start_harnessd_v2_runner(
+                server_client=http_client,
+                event_dispatcher=dispatcher,
+            )
+            is None
+        )
+
+    app_off = create_app(auth_token_factory=None, auth_resolved=True)
+    async with app_off.router.lifespan_context(app_off):
+        assert getattr(app_off.state, "harnessd_v2_runner", None) is None
+        assert getattr(app_off.state, "harnessd_v2_lifecycle", None) is None
+
+    server = FakeHarnessdServer()
+    await server.start()
+    try:
+        monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(server.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(server.token_path))
+
+        app_on = create_app(auth_token_factory=None, auth_resolved=True)
+        async with app_on.router.lifespan_context(app_on):
+            runner = getattr(app_on.state, "harnessd_v2_runner", None)
+            assert isinstance(runner, HarnessdV2SessionRunner)
+            assert any(m == "daemon.hello" for m, _ in server.received_calls)
+        assert getattr(app_on.state, "harnessd_v2_runner", None) is None
+        assert getattr(app_on.state, "harnessd_v2_lifecycle", None) is None
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

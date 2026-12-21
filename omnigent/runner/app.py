@@ -392,6 +392,17 @@ def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> N
     )
 
 
+def _extract_v2_content_text(items: list[object]) -> str:
+    parts: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, Mapping):
+            if item.get("type") in ("text", "input_text") and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+    return "\n".join(parts)
+
+
 def _extract_v2_prompt(body: Mapping[str, object]) -> str:
     """Extract prompt text from a runner turn request body for ``omg-harnessd`` v2."""
     raw_prompt = body.get("prompt")
@@ -403,16 +414,18 @@ def _extract_v2_prompt(body: Mapping[str, object]) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, Mapping):
-                if item.get("type") in ("text", "input_text") and isinstance(
-                    item.get("text"), str
-                ):
-                    parts.append(item["text"])
-        return "\n".join(parts)
+        for item in reversed(content):
+            if (
+                isinstance(item, Mapping)
+                and item.get("type") == "message"
+                and item.get("role", "user") == "user"
+            ):
+                nested = item.get("content")
+                if isinstance(nested, str):
+                    return nested
+                if isinstance(nested, list):
+                    return _extract_v2_content_text(nested)
+        return _extract_v2_content_text(content)
     return ""
 
 
@@ -3887,29 +3900,30 @@ def create_runner_app(
             harness_name = "runner-test-default"
             spawn_env = None
 
-        try:
-            await process_manager.get_client(
-                session_id,
-                harness_name,
-                env=spawn_env,
-            )
-        except RuntimeError as exc:
-            _logger.error(
-                "Runner session initialization failed",
-                extra=debug_event(
-                    "runner_session_init_failed",
-                    stage="session_init",
+        if not _should_delegate_harness_v2(harness_name):
+            try:
+                await process_manager.get_client(
+                    session_id,
+                    harness_name,
+                    env=spawn_env,
+                )
+            except RuntimeError as exc:
+                _logger.error(
+                    "Runner session initialization failed",
+                    extra=debug_event(
+                        "runner_session_init_failed",
+                        stage="session_init",
+                        status_code=503,
+                        error_code="harness_spawn_failed",
+                    ),
+                )
+                return JSONResponse(
                     status_code=503,
-                    error_code="harness_spawn_failed",
-                ),
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "harness_spawn_failed",
-                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
-                },
-            )
+                    content={
+                        "error": "harness_spawn_failed",
+                        "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                    },
+                )
 
         _session_start_cache.setdefault(session_id, time.time())
         # Keep the binding and cached spec in the same generation; an older
@@ -3954,7 +3968,7 @@ def create_runner_app(
         terminal_ready: bool | None = None
 
         _native_agent = native_coding_agent_for_harness(harness_name)
-        if _native_agent is not None:
+        if _native_agent is not None and not _should_delegate_harness_v2(harness_name):
             # Each native harness contributes only its launch parameters here;
             # a single _launch_native_terminal call at the end runs them. The
             # 8 uniform harnesses differ only in their lock dict and whether
@@ -8104,10 +8118,20 @@ def create_runner_app(
             _v2_turn_id = f"turn_{uuid.uuid4().hex}"
             _v2_response_id = f"resp_{uuid.uuid4().hex}"
             _v2_prompt = _extract_v2_prompt(body)
-            _v2_cwd = await _session_runtime_cwd(conv_id) or os.getcwd()
+            _v2_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
             _v2_model = cast(str | None, body.get("model_override"))
             _v2_harness = cast(str, harness_name)
-            _v2_spawn_env = spawn_env
+            _v2_spawn_env: dict[str, str] | None = dict(spawn_env) if spawn_env else None
+            _opencode_env_passthrough = {
+                key: value
+                for key, value in os.environ.items()
+                if key.startswith("OMNIGENT_OPENCODE_") and value
+            }
+            if _opencode_env_passthrough:
+                merged_env = dict(_opencode_env_passthrough)
+                if _v2_spawn_env:
+                    merged_env.update(_v2_spawn_env)
+                _v2_spawn_env = merged_env
 
             async def _v2_turn_stream() -> AsyncIterator[bytes]:
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()

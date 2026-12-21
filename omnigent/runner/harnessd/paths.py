@@ -27,6 +27,8 @@ MAX_SOCKET_PATH_BYTES = 96
 SOCKET_FILENAME = "harnessd.sock"
 TOKEN_FILENAME = "harnessd.token"
 STATE_DIR_ENV_VAR = "OMG_HARNESSD_STATE_DIR"
+SOCKET_PATH_ENV_VAR = "OMG_HARNESSD_SOCKET"
+TOKEN_FILE_ENV_VAR = "OMG_HARNESSD_TOKEN_FILE"
 
 
 def _require_supported_platform(platform: str | None = None) -> str:
@@ -98,7 +100,12 @@ def resolve_harnessd_paths(
         runtime_dir = preferred_dir
         socket_path = preferred_socket
 
-    token_path = runtime_dir / TOKEN_FILENAME
+    socket_override = (source.get(SOCKET_PATH_ENV_VAR) or "").strip()
+    token_override = (source.get(TOKEN_FILE_ENV_VAR) or "").strip()
+    if socket_override:
+        socket_path = Path(socket_override)
+        runtime_dir = socket_path.parent
+    token_path = Path(token_override) if token_override else runtime_dir / TOKEN_FILENAME
 
     state_override = (source.get(STATE_DIR_ENV_VAR) or "").strip()
     if state_override:
@@ -120,6 +127,28 @@ def resolve_harnessd_paths(
         token_path=token_path,
         state_dir=state_dir,
     )
+
+
+def resolve_socket_path(
+    *,
+    env: Mapping[str, str] | None = None,
+    uid: int | None = None,
+    platform: str | None = None,
+    home: Path | str | None = None,
+) -> Path:
+    """Resolve the ``omg-harnessd`` socket path (honors ``OMG_HARNESSD_SOCKET``)."""
+    return resolve_harnessd_paths(env=env, uid=uid, platform=platform, home=home).socket_path
+
+
+def resolve_token_path(
+    *,
+    env: Mapping[str, str] | None = None,
+    uid: int | None = None,
+    platform: str | None = None,
+    home: Path | str | None = None,
+) -> Path:
+    """Resolve the ``omg-harnessd`` token path (honors ``OMG_HARNESSD_TOKEN_FILE``)."""
+    return resolve_harnessd_paths(env=env, uid=uid, platform=platform, home=home).token_path
 
 
 def verify_private_socket_dir(
@@ -241,10 +270,14 @@ def read_private_token(
 __all__ = [
     "MAX_SOCKET_PATH_BYTES",
     "SOCKET_FILENAME",
+    "SOCKET_PATH_ENV_VAR",
     "STATE_DIR_ENV_VAR",
     "TOKEN_FILENAME",
+    "TOKEN_FILE_ENV_VAR",
     "HarnessdPaths",
     "read_private_token",
     "resolve_harnessd_paths",
+    "resolve_socket_path",
+    "resolve_token_path",
     "verify_private_socket_dir",
 ]

@@ -441,6 +441,20 @@ def register_resource_routes(
             # carried a spec (the CLI-wrapper launch path owns that case).
             and not (terminal_name == "antigravity" and body.get("spec"))
         ):
+            from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
+            if (
+                should_route_harness_v2(terminal_name)
+                and getattr(app.state, "harnessd_v2_runner", None) is not None
+            ):
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "terminal": terminal_name,
+                        "session_key": session_key,
+                        "status": "v2_managed",
+                    },
+                )
             # Each native harness contributes only the ensure hooks that differ
             # from the uniform base; a single _ensure_native_terminal call runs
             # them. pi/opencode/cursor/kimi/devin/goose/hermes/kiro/qwen/claude
@@ -839,6 +853,10 @@ def register_resource_routes(
         """
         terminal_name = native_terminal_name(harness_name)
         if terminal_name is None:
+            return
+        from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
+        if should_route_harness_v2(terminal_name):
             return
         terminal_registry = resource_registry.terminal_registry if resource_registry else None
         if terminal_registry is None:

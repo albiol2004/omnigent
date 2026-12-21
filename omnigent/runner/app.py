@@ -3409,12 +3409,41 @@ def create_runner_app(
         force = parse_bool_flag(body.get("force"))
         dry_run = parse_bool_flag(body.get("dry_run"))
         skip_switch = parse_bool_flag(body.get("skip_switch"))
+        raw_commit_deadline = body.get("commit_deadline")
+        commit_deadline: float | None = None
+        if raw_commit_deadline is not None:
+            if (
+                isinstance(raw_commit_deadline, bool)
+                or not isinstance(raw_commit_deadline, (int, float))
+                or not math.isfinite(float(raw_commit_deadline))
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "claude_switch_fence_expired",
+                        "detail": "Invalid commit deadline for global Claude account switch.",
+                    },
+                )
+            commit_deadline = float(raw_commit_deadline)
+        raw_switch_timeout = body.get("switch_timeout_s")
+        switch_timeout_s: float | None = (
+            float(raw_switch_timeout)
+            if (
+                isinstance(raw_switch_timeout, (int, float))
+                and not isinstance(raw_switch_timeout, bool)
+                and math.isfinite(float(raw_switch_timeout))
+                and float(raw_switch_timeout) > 0
+            )
+            else None
+        )
         status_code, payload = await switch_global_claude_cswap_slot(
             selector,
             force=force,
             dry_run=dry_run,
             skip_switch=skip_switch,
             fence_id=fence_id,
+            commit_deadline=commit_deadline,
+            switch_timeout_s=switch_timeout_s,
         )
         return JSONResponse(status_code=status_code, content=payload)
 

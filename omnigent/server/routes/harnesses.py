@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -22,8 +23,11 @@ def create_harnesses_router(
     *,
     auth_provider: AuthProvider | None = None,
     runner_router: RunnerRouter | None = None,
+    switch_safety_margin_s: float = 10.0,
 ) -> APIRouter:
     """Build the router for harness catalog, session-hook limits and Claude account routes."""
+    if not math.isfinite(switch_safety_margin_s) or switch_safety_margin_s <= 0:
+        raise ValueError("switch_safety_margin_s must be a finite positive number")
     router = APIRouter()
 
     @router.get("/harnesses")
@@ -192,6 +196,9 @@ def create_harnesses_router(
         try:
             for rid, client in runners:
                 req_fence_id = uuid.uuid4().hex
+                # Record before sending so any abort (including prepare timeout or
+                # error after the runner acquired its fence) sends an idempotent release.
+                fenced_runners.append((rid, client, req_fence_id))
                 st, data = await _call_runner(
                     rid, client, {"phase": "prepare", "fence_id": req_fence_id}
                 )
@@ -199,7 +206,6 @@ def create_harnesses_router(
                     return JSONResponse(status_code=st, content=data)
                 raw_fence_id = data.get("fence_id")
                 if not isinstance(raw_fence_id, str) or not raw_fence_id:
-                    fenced_runners.append((rid, client, req_fence_id))
                     return JSONResponse(
                         status_code=503,
                         content={
@@ -209,7 +215,7 @@ def create_harnesses_router(
                             ),
                         },
                     )
-                fenced_runners.append((rid, client, raw_fence_id))
+                fenced_runners[-1] = (rid, client, raw_fence_id)
                 _collect_blocking(data)
 
             if blocking and not force:
@@ -223,6 +229,7 @@ def create_harnesses_router(
                     },
                 )
 
+            confirm_expiries: list[float] = []
             for rid, client, runner_fence_id in fenced_runners:
                 st, data = await _call_runner(
                     rid,
@@ -253,6 +260,23 @@ def create_harnesses_router(
                             ),
                         },
                     )
+                raw_expires_at = data.get("fence_expires_at")
+                if (
+                    isinstance(raw_expires_at, bool)
+                    or not isinstance(raw_expires_at, (int, float))
+                    or not math.isfinite(float(raw_expires_at))
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "claude_switch_fence_expired",
+                            "detail": (
+                                f"Runner {rid} did not return a valid fence expiry during "
+                                "confirmation. Please retry the switch."
+                            ),
+                        },
+                    )
+                confirm_expiries.append(float(raw_expires_at))
                 _collect_blocking(data)
 
             if blocking and not force:
@@ -266,6 +290,11 @@ def create_harnesses_router(
                     },
                 )
 
+            from omnigent.runner.native.orchestration import _CLAUDE_CSWAP_SWITCH_TIMEOUT_S
+
+            commit_deadline = min(confirm_expiries) - switch_safety_margin_s
+            switch_timeout_s = min(_CLAUDE_CSWAP_SWITCH_TIMEOUT_S, switch_safety_margin_s * 0.8)
+
             flagged: list[str] = []
             seen_flagged: set[str] = set()
             if force:
@@ -278,6 +307,7 @@ def create_harnesses_router(
                             "force": True,
                             "skip_switch": True,
                             "fence_id": runner_fence_id,
+                            "commit_deadline": commit_deadline,
                         },
                     )
                     if not 200 <= st < 300:
@@ -296,6 +326,8 @@ def create_harnesses_router(
                     "force": force,
                     "skip_switch": False,
                     "fence_id": last_fence_id,
+                    "commit_deadline": commit_deadline,
+                    "switch_timeout_s": switch_timeout_s,
                 },
             )
             for sid in last_data.get("flagged_sessions") or ():

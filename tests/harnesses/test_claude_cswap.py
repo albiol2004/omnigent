@@ -2880,6 +2880,7 @@ async def test_server_switch_route_coordinates_multiple_runners() -> None:
                     json={
                         "status": "confirmed",
                         "fence_id": body.get("fence_id"),
+                        "fence_expires_at": 100.0 if name == "r1" else 120.0,
                         "blocking_sessions": blocking,
                         "flagged_sessions": [],
                     },
@@ -2948,8 +2949,27 @@ async def test_server_switch_route_coordinates_multiple_runners() -> None:
                 ("r2", {"phase": "prepare", "fence_id": f2}),
                 ("r1", {"phase": "confirm", "fence_id": f1}),
                 ("r2", {"phase": "confirm", "fence_id": f2}),
-                ("r1", {"target": 2, "force": True, "skip_switch": True, "fence_id": f1}),
-                ("r2", {"target": 2, "force": True, "skip_switch": False, "fence_id": f2}),
+                (
+                    "r1",
+                    {
+                        "target": 2,
+                        "force": True,
+                        "skip_switch": True,
+                        "fence_id": f1,
+                        "commit_deadline": 90.0,
+                    },
+                ),
+                (
+                    "r2",
+                    {
+                        "target": 2,
+                        "force": True,
+                        "skip_switch": False,
+                        "fence_id": f2,
+                        "commit_deadline": 90.0,
+                        "switch_timeout_s": 8.0,
+                    },
+                ),
                 ("r1", {"phase": "release", "fence_id": f1}),
                 ("r2", {"phase": "release", "fence_id": f2}),
             ]
@@ -3532,6 +3552,7 @@ async def test_staggered_prepare_fence_expiry_refuses_commit_via_injected_clock(
         ("r1", "unavailable", "runner_unavailable"),
         ("r2", "blocking", "claude_default_profile_in_use"),
         ("r1", "mismatch", "claude_switch_fence_expired"),
+        ("r2", "missing_expiry", "claude_switch_fence_expired"),
     ],
 )
 async def test_confirm_failure_aborts_with_409_and_releases_all_fences(
@@ -3585,6 +3606,16 @@ async def test_confirm_failure_aborts_with_409_and_releases_all_fences(
                             json={
                                 "status": "confirmed",
                                 "fence_id": "other-fence",
+                                "fence_expires_at": 100.0,
+                                "blocking_sessions": [],
+                            },
+                        )
+                    if fail_mode == "missing_expiry":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status": "confirmed",
+                                "fence_id": body.get("fence_id"),
                                 "blocking_sessions": [],
                             },
                         )
@@ -3593,6 +3624,7 @@ async def test_confirm_failure_aborts_with_409_and_releases_all_fences(
                         json={
                             "status": "confirmed",
                             "fence_id": body.get("fence_id"),
+                            "fence_expires_at": 100.0,
                             "blocking_sessions": ["conv_appeared_late"],
                         },
                     )
@@ -3601,6 +3633,7 @@ async def test_confirm_failure_aborts_with_409_and_releases_all_fences(
                     json={
                         "status": "confirmed",
                         "fence_id": body.get("fence_id"),
+                        "fence_expires_at": 100.0,
                         "blocking_sessions": [],
                     },
                 )
@@ -3677,6 +3710,7 @@ async def test_prepare_never_silently_recreates_fence_and_confirm_extends_ttl(
         assert cresp.status_code == 200, cresp.text
         assert cresp.json()["status"] == "confirmed"
         assert cresp.json()["fence_id"] == fid
+        assert cresp.json()["fence_expires_at"] == 240.0
         assert orchestration._CLAUDE_CSWAP_SWITCH_FENCE.expires_at == 240.0
 
         # After expiry, reusing the same fence_id must fail instead of silently re-creating.
@@ -3958,3 +3992,380 @@ async def test_concurrent_launch_and_switch_are_serialized_without_unflagged_200
     finally:
         orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
         orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_confirm_to_commit_deadline_refuses_r4_sequence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 sequence: prepare A@0, B@32, confirm A@32 (exp 77), B@40 (exp 92), commit@78 -> 409."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    now = [0.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    sid_a = "conv_r4_race_on_a"
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("launch-reached"))
+    server_client = MagicMock()
+    server_client.patch = AsyncMock()
+
+    runner_a_fence: list[orchestration._ClaudeCswapSwitchFence | None] = [None]
+    runner_b_fence: list[orchestration._ClaudeCswapSwitchFence | None] = [None]
+    switched_slots: list[int] = []
+    seen_commit_deadlines: list[float | None] = []
+    launch_at_78: list[str] = []
+
+    async def _run_on_runner(
+        slot_fence: list[orchestration._ClaudeCswapSwitchFence | None],
+        body: dict[str, object],
+    ) -> tuple[int, dict[str, object]]:
+        prev_fence = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = slot_fence[0]
+        try:
+            phase = body.get("phase")
+            if phase == "prepare":
+                return await orchestration.prepare_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+            if phase == "confirm":
+                return await orchestration.confirm_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+            if phase == "release":
+                return await orchestration.release_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+
+            raw_deadline = body.get("commit_deadline")
+            deadline = float(raw_deadline) if isinstance(raw_deadline, (int, float)) else None
+            seen_commit_deadlines.append(deadline)
+
+            async def _record_switch(slot: Any) -> None:
+                switched_slots.append(slot.number)
+
+            return await orchestration.switch_global_claude_cswap_slot(
+                int(str(body["target"])),
+                force=bool(body.get("force")),
+                skip_switch=bool(body.get("skip_switch")),
+                fence_id=str(body["fence_id"]),
+                commit_deadline=deadline,
+                switch_timeout_s=(
+                    float(body["switch_timeout_s"])
+                    if isinstance(body.get("switch_timeout_s"), (int, float))
+                    else None
+                ),
+                inventory=inv,
+                run_switch=_record_switch,
+            )
+        finally:
+            slot_fence[0] = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+            orchestration._CLAUDE_CSWAP_SWITCH_FENCE = prev_fence
+
+    class _AsyncHandlerTransport(httpx.AsyncBaseTransport):
+        def __init__(self, handler: Any) -> None:
+            self._handler = handler
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await self._handler(request)
+
+    async def _handle_a(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        phase = body.get("phase")
+        if phase == "prepare":
+            now[0] = 0.0
+        elif phase == "confirm":
+            now[0] = 32.0
+        st, payload = await _run_on_runner(runner_a_fence, body)
+        return httpx.Response(st, json=payload)
+
+    async def _handle_b(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        phase = body.get("phase")
+        if phase == "prepare":
+            now[0] = 32.0
+        elif phase == "confirm":
+            now[0] = 40.0
+        elif phase is None:
+            now[0] = 78.0
+            # A expired at 77s, so launching on A at 78s succeeds.
+            prev_fence = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+            orchestration._CLAUDE_CSWAP_SWITCH_FENCE = runner_a_fence[0]
+            try:
+                with pytest.raises(RuntimeError, match="launch-reached"):
+                    await orchestration._auto_create_claude_terminal(
+                        sid_a,
+                        registry,
+                        MagicMock(),
+                        server_client=server_client,
+                        session_init=_launch_session_init(
+                            workspace,
+                            labels={
+                                cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                                cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                                cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                                cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                            },
+                            external_session_id="ext-r4-race",
+                        ),
+                    )
+                launch_at_78.append("launched")
+            finally:
+                runner_a_fence[0] = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+                orchestration._CLAUDE_CSWAP_SWITCH_FENCE = prev_fence
+        st, payload = await _run_on_runner(runner_b_fence, body)
+        return httpx.Response(st, json=payload)
+
+    r1 = httpx.AsyncClient(base_url="http://r1.test", transport=_AsyncHandlerTransport(_handle_a))
+    r2 = httpx.AsyncClient(base_url="http://r2.test", transport=_AsyncHandlerTransport(_handle_b))
+    fake_router = MagicMock()
+    fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
+    server_app = FastAPI()
+    server_app.include_router(
+        create_harnesses_router(runner_router=fake_router, switch_safety_margin_s=10.0),
+        prefix="/v1",
+    )
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid_a, None)
+    orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid_a, None)
+    try:
+        with (
+            patch("omnigent.inference_config.binding_for_harness", return_value=None),
+            patch(
+                "omnigent.inference_config.load_runtime_inference_config",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+                return_value=True,
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server_app), base_url="http://server.test"
+            ) as client:
+                resp = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+
+        assert launch_at_78 == ["launched"]
+        assert seen_commit_deadlines == [67.0]
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["error"] == "claude_switch_fence_expired"
+        assert switched_slots == []
+        assert runner_a_fence[0] is None
+        assert runner_b_fence[0] is None
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid_a, None)
+        orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid_a, None)
+        await r1.aclose()
+        await r2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_switch_timeout_reports_failure_and_releases_fences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switch timeout fails without reporting switched, and bounds duration below margin."""
+    import asyncio
+    from typing import Any
+
+    now = [100.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    seen_timeouts: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _timeout_wait_for(aw: Any, timeout: float | None = None) -> Any:
+        seen_timeouts.append(timeout)
+        if hasattr(aw, "close"):
+            aw.close()
+        raise TimeoutError("simulated timeout")
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    try:
+        st, _ = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id="fence-timeout", ttl_s=60.0
+        )
+        assert st == 200
+        with patch.object(orchestration.asyncio, "wait_for", side_effect=_timeout_wait_for):
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2,
+                fence_id="fence-timeout",
+                commit_deadline=150.0,
+                switch_timeout_s=8.0,
+                inventory=inv,
+                run_switch=AsyncMock(),
+            )
+        assert seen_timeouts == [8.0]
+        assert seen_timeouts[0] is not None and seen_timeouts[0] < 10.0
+        assert code == 503, payload
+        assert payload["error"] == "claude_cswap_switch_failed"
+        assert payload.get("status") != "switched"
+        assert "timed out" in str(payload["detail"])
+        assert real_wait_for is asyncio.wait_for
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+
+
+@pytest.mark.asyncio
+async def test_fence_id_never_reused_after_1100_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After 1,024+ intervening prepare/release cycles, the original fence id is still rejected."""
+    now = [0.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    original_id = "fence-original-no-reuse"
+    try:
+        st1, body1 = await orchestration.prepare_claude_cswap_switch_fence(fence_id=original_id)
+        assert st1 == 200 and body1["fence_id"] == original_id
+        rel1, _ = await orchestration.release_claude_cswap_switch_fence(fence_id=original_id)
+        assert rel1 == 200
+
+        st_dup, body_dup = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id=original_id
+        )
+        assert st_dup == 409 and body_dup["error"] == "claude_switch_fence_reused"
+
+        for _ in range(1100):
+            st_n, body_n = await orchestration.prepare_claude_cswap_switch_fence()
+            assert st_n == 200
+            fid = str(body_n["fence_id"])
+            assert fid != original_id
+            rel_n, _ = await orchestration.release_claude_cswap_switch_fence(fence_id=fid)
+            assert rel_n == 200
+
+        st_after, body_after = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id=original_id
+        )
+        assert st_after == 409
+        assert body_after["error"] == "claude_switch_fence_reused"
+        assert orchestration._CLAUDE_CSWAP_SWITCH_FENCE is None
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+
+
+@pytest.mark.asyncio
+async def test_prepare_timeout_on_second_runner_releases_both_runners() -> None:
+    """When runner B acquires its fence and prepare times out, broker releases A and B."""
+    from typing import Any
+
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    seen_calls: list[tuple[str, dict[str, object]]] = []
+    fences: dict[str, orchestration._ClaudeCswapSwitchFence | None] = {"r1": None, "r2": None}
+
+    class _AsyncHandlerTransport(httpx.AsyncBaseTransport):
+        def __init__(self, handler: Any) -> None:
+            self._handler = handler
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await self._handler(request)
+
+    async def _dispatch(name: str, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_calls.append((name, body))
+        prev = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = fences[name]
+        try:
+            phase = body.get("phase")
+            if phase == "prepare":
+                await orchestration.prepare_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+                if name == "r2":
+                    raise httpx.ReadTimeout("timed out after B acquired fence")
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "prepared",
+                        "fence_id": body.get("fence_id"),
+                        "blocking_sessions": [],
+                        "flagged_sessions": [],
+                    },
+                )
+            if phase == "release":
+                st, payload = await orchestration.release_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+                return httpx.Response(st, json=payload)
+            raise AssertionError(f"unexpected call after prepare timeout: {name} {body}")
+        finally:
+            fences[name] = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+            orchestration._CLAUDE_CSWAP_SWITCH_FENCE = prev
+
+    r1 = httpx.AsyncClient(
+        base_url="http://r1.test",
+        transport=_AsyncHandlerTransport(lambda req: _dispatch("r1", req)),
+    )
+    r2 = httpx.AsyncClient(
+        base_url="http://r2.test",
+        transport=_AsyncHandlerTransport(lambda req: _dispatch("r2", req)),
+    )
+    fake_router = MagicMock()
+    fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
+    app = FastAPI()
+    app.include_router(create_harnesses_router(runner_router=fake_router), prefix="/v1")
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server.test"
+        ) as client:
+            resp = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"] == "runner_unavailable"
+        prep_ids = {
+            name: body["fence_id"]
+            for name, body in seen_calls
+            if body.get("phase") == "prepare"
+        }
+        releases = [
+            (name, body["fence_id"])
+            for name, body in seen_calls
+            if body.get("phase") == "release"
+        ]
+        assert releases == [("r1", prep_ids["r1"]), ("r2", prep_ids["r2"])]
+        assert fences["r1"] is None
+        assert fences["r2"] is None
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+        await r1.aclose()
+        await r2.aclose()

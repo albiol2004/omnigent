@@ -9,7 +9,6 @@ GET /v1/agents/{id}/contents for out-of-process use).
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import dataclasses
 import errno
@@ -583,9 +582,10 @@ _CLAUDE_CSWAP_SWITCH_EPOCH: int = 0
 _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S: float = 60.0
 _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S: float = 45.0
 _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S: float = 300.0
-_CLAUDE_CSWAP_SWITCH_FENCE_HISTORY_MAX: int = 1024
+_CLAUDE_CSWAP_SWITCH_SAFETY_MARGIN_S: float = 10.0
+_CLAUDE_CSWAP_SWITCH_TIMEOUT_S: float = 8.0
 _CLAUDE_CSWAP_SWITCH_FENCE: _ClaudeCswapSwitchFence | None = None
-_CLAUDE_CSWAP_USED_FENCE_IDS: collections.OrderedDict[str, None] = collections.OrderedDict()
+_CLAUDE_CSWAP_USED_FENCE_IDS: set[str] = set()
 _CLAUDE_CSWAP_CLOCK: Callable[[], float] = time.monotonic
 _CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
 _CLAUDE_CSWAP_IDLE_RETRY_S: float = 3.0
@@ -610,12 +610,13 @@ def _resolve_switch_fence_ttl(ttl_s: float | None) -> float:
     return min(float(ttl_s), _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S)
 
 
+class _SwitchFenceExpiredError(Exception):
+    """Internal signal raised when the switch clock crosses ``commit_deadline``."""
+
+
 def _record_used_switch_fence_id(fence_id: str) -> None:
-    """Remember *fence_id* in a bounded FIFO so a later prepare cannot silently reuse it."""
-    _CLAUDE_CSWAP_USED_FENCE_IDS[fence_id] = None
-    _CLAUDE_CSWAP_USED_FENCE_IDS.move_to_end(fence_id)
-    while len(_CLAUDE_CSWAP_USED_FENCE_IDS) > _CLAUDE_CSWAP_SWITCH_FENCE_HISTORY_MAX:
-        _CLAUDE_CSWAP_USED_FENCE_IDS.popitem(last=False)
+    """Retire *fence_id* permanently so a released or expired id is never accepted again."""
+    _CLAUDE_CSWAP_USED_FENCE_IDS.add(fence_id)
 
 
 async def prepare_claude_cswap_switch_fence(
@@ -710,12 +711,14 @@ async def confirm_claude_cswap_switch_fence(
                 },
             )
         existing.expires_at = max(existing.expires_at, _CLAUDE_CSWAP_CLOCK() + effective_ttl)
+        fence_expires_at = existing.expires_at
         live_sessions = list_live_default_profile_claude_sessions()
     return (
         200,
         {
             "status": "confirmed",
             "fence_id": existing.fence_id,
+            "fence_expires_at": fence_expires_at,
             "blocking_sessions": [sess.session_id for sess in live_sessions],
             "flagged_sessions": [],
         },
@@ -844,6 +847,8 @@ async def switch_global_claude_cswap_slot(
     dry_run: bool = False,
     skip_switch: bool = False,
     fence_id: str | None = None,
+    commit_deadline: float | None = None,
+    switch_timeout_s: float | None = None,
     inventory: Any = None,
     cswap_bin: str | None = None,
     run_switch: Callable[[Any], Awaitable[None]] | None = None,
@@ -863,6 +868,12 @@ async def switch_global_claude_cswap_slot(
         running ``cswap switch``.
     :param fence_id: Optional broker switch fence id; when provided, requires the
         matching fence to still be active.
+    :param commit_deadline: Optional absolute host-clock deadline
+        (``min(all confirm expiries) - safety_margin``). Refuses with HTTP 409
+        when the clock has reached or passed this deadline before starting.
+    :param switch_timeout_s: Optional upper bound on ``cswap switch`` duration,
+        clamped to ``_CLAUDE_CSWAP_SWITCH_TIMEOUT_S`` (strictly below the
+        default safety margin).
     :param inventory: Optional pre-loaded :class:`CswapInventory` (tests).
     :param cswap_bin: Optional explicit path to ``cswap`` executable.
     :param run_switch: Optional async override for running ``cswap switch`` (tests).
@@ -878,6 +889,31 @@ async def switch_global_claude_cswap_slot(
         run_cswap_switch,
         switch_global_cswap_slot_async,
     )
+
+    effective_switch_timeout = (
+        min(float(switch_timeout_s), _CLAUDE_CSWAP_SWITCH_TIMEOUT_S)
+        if switch_timeout_s is not None
+        and math.isfinite(switch_timeout_s)
+        and switch_timeout_s > 0
+        else _CLAUDE_CSWAP_SWITCH_TIMEOUT_S
+    )
+
+    def _is_past_commit_deadline() -> bool:
+        return commit_deadline is not None and (
+            not math.isfinite(commit_deadline) or _CLAUDE_CSWAP_CLOCK() >= commit_deadline
+        )
+
+    def _expired_deadline_response() -> tuple[int, dict[str, object]]:
+        return (
+            409,
+            {
+                "error": "claude_switch_fence_expired",
+                "detail": (
+                    "Global Claude account switch missed its commit deadline before starting. "
+                    "Please retry the switch."
+                ),
+            },
+        )
 
     try:
         async with _claude_cswap_switch_lock():
@@ -916,11 +952,15 @@ async def switch_global_claude_cswap_slot(
                         ),
                     },
                 )
+            if _is_past_commit_deadline():
+                return _expired_deadline_response()
             inv = (
                 inventory
                 if inventory is not None
                 else await load_cswap_inventory_async(cswap_bin=cswap_bin)
             )
+            if _is_past_commit_deadline():
+                return _expired_deadline_response()
             if inv is None:
                 raise CswapError(
                     "Cannot switch global Claude login: cswap inventory is unavailable."
@@ -956,15 +996,31 @@ async def switch_global_claude_cswap_slot(
                 global _CLAUDE_CSWAP_SWITCH_EPOCH
                 if skip_switch:
                     return
+                if _is_past_commit_deadline():
+                    raise _SwitchFenceExpiredError
                 # Bump epoch before mutating the live login so any waiting launch
                 # re-reads inventory even if the subprocess fails mid-flight.
                 _CLAUDE_CSWAP_SWITCH_EPOCH += 1
-                if run_switch is not None:
-                    await run_switch(slot)
-                else:
-                    await asyncio.to_thread(
-                        run_cswap_switch, slot, cswap_bin=cswap_bin
-                    )
+                try:
+                    if run_switch is not None:
+                        await asyncio.wait_for(
+                            run_switch(slot), timeout=effective_switch_timeout
+                        )
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.to_thread(
+                                run_cswap_switch,
+                                slot,
+                                cswap_bin=cswap_bin,
+                                timeout_s=effective_switch_timeout,
+                            ),
+                            timeout=effective_switch_timeout,
+                        )
+                except TimeoutError as exc:
+                    raise CswapError(
+                        f"cswap switch {slot.number} timed out after "
+                        f"{effective_switch_timeout:g}s"
+                    ) from exc
 
             result = await switch_global_cswap_slot_async(
                 target,
@@ -973,8 +1029,11 @@ async def switch_global_claude_cswap_slot(
                 force=force,
                 inventory=inv,
                 cswap_bin=cswap_bin,
+                timeout_s=effective_switch_timeout,
                 run_switch=_guarded_run_switch,
             )
+    except _SwitchFenceExpiredError:
+        return _expired_deadline_response()
     except CswapSwitchBlockedError as exc:
         return (
             409,

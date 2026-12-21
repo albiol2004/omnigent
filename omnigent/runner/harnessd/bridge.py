@@ -625,7 +625,7 @@ class HarnessdSessionBridge:
                 external_session_id=external_session_id,
             )
 
-            if result.external_session_id is not None:
+            if not result.reattached or result.external_session_id is not None:
                 state.external_session_id = result.external_session_id
             state.ack_tracker.seed_floor(result.ack_floor)
             state.latest_seq = max(state.latest_seq, result.latest_seq)

@@ -608,3 +608,250 @@ async def test_create_runner_app_returns_503_when_v2_enabled_without_runner(
     assert resp.status_code == 503
     assert resp.json()["error"] == "harness_v2_unavailable"
     assert process_manager.get_client_calls == 0
+
+
+async def test_create_runner_app_returns_503_when_both_managers_none_for_v2_and_501_for_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app = create_runner_app(
+            process_manager=None,
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        asgi_transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=asgi_transport,
+        ) as http_client:
+            v2_resp = await http_client.post(
+                "/v1/sessions/sess-both-none-v2/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "opencode-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+            v1_resp = await http_client.post(
+                "/v1/sessions/sess-both-none-v1/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+    assert v2_resp.status_code == 503
+    assert v2_resp.json()["error"] == "harness_v2_unavailable"
+    assert v1_resp.status_code == 501
+    assert v1_resp.json()["error"] == "not_implemented"
+
+
+class _ConcurrentFakeHarnessdServer(FakeHarnessdServer):
+    """Fake daemon that dispatches RPCs concurrently so interrupt arrives mid-turn.start."""
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        import contextlib
+        import hmac
+
+        from omnigent.runner.harnessd.errors import RPC_ERR_UNAUTHORIZED
+        from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+        self.connections_accepted += 1
+        self.connections.append(writer)
+        authenticated = False
+        write_lock = asyncio.Lock()
+        in_flight: set[asyncio.Task[None]] = set()
+
+        async def _send(obj: dict[str, Any]) -> None:
+            async with write_lock:
+                await self._write_json(writer, obj)
+
+        async def _run_rpc(req_id: Any, method: str, params: dict[str, Any]) -> None:
+            try:
+                result = await self._dispatch_method(method, params, writer)
+            except _RpcErrorSignal as err:
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": err.code, "message": err.message, "data": err.data},
+                    }
+                )
+            else:
+                await _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+        try:
+            while True:
+                raw_line = await reader.readline()
+                if not raw_line:
+                    break
+                msg = json.loads(raw_line.decode("utf-8"))
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                self.received_calls.append((method, params))
+
+                if not authenticated:
+                    if method != "daemon.hello" or not hmac.compare_digest(
+                        str(params.get("token", "")),
+                        self.token,
+                    ):
+                        await _send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": RPC_ERR_UNAUTHORIZED,
+                                    "message": "unauthorized",
+                                },
+                            }
+                        )
+                        break
+                    authenticated = True
+                    result = await self._dispatch_method(method, params, writer)
+                    await _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+                    continue
+
+                rpc_task = asyncio.create_task(_run_rpc(req_id, method, params))
+                in_flight.add(rpc_task)
+                rpc_task.add_done_callback(in_flight.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            for rpc_task in list(in_flight):
+                rpc_task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+            if writer in self.connections:
+                self.connections.remove(writer)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+async def test_create_runner_app_routes_interrupt_to_v2_runner_not_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    server = _ConcurrentFakeHarnessdServer()
+    turn_start_seen = asyncio.Event()
+    release_turn_start = asyncio.Event()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_start_seen.set()
+        await release_turn_start.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": "edge-int",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_turn_start.set()
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            "/v1/sessions/sess-int-v2/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "opencode-native",
+                                "content": [{"type": "text", "text": "slow turn"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    stream_task = asyncio.create_task(_stream_turn())
+                    await turn_start_seen.wait()
+
+                    int_resp = await http_client.post(
+                        "/v1/sessions/sess-int-v2/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert int_resp.status_code == 204
+                    raw_sse = await stream_task
+
+                assert process_manager.get_client_calls == 0
+                assert any(m == "turn.interrupt" for m, _ in server.received_calls)
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in raw_sse.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert sse_events[0]["type"] == "response.created"
+                assert sse_events[-1]["type"] == "response.cancelled"
+                assert all(ev["type"] != "response.completed" for ev in sse_events)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

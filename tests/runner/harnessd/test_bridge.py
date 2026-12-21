@@ -832,6 +832,72 @@ async def test_start_turn_does_not_resurrect_turn_when_done_arrives_before_rpc_r
         await server.stop()
 
 
+async def test_reopen_non_reattached_clears_stale_external_session_id() -> None:
+    from omnigent.runner.harnessd.v2_router import HarnessdV2SessionRunner
+
+    server = FakeHarnessdServer()
+    open_calls = 0
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal open_calls
+        open_calls += 1
+        ext_id = "ext-old" if open_calls == 1 else None
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": ext_id,
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 4242 + open_calls,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-reopen-ext",
+                    "opencode",
+                    "/tmp/old-cwd",
+                    env={"OPENCODE_DB": "/tmp/old.db"},
+                    external_session_id="ext-old",
+                )
+                state = bridge.get_session("sess-reopen-ext")
+                assert state is not None
+                assert state.external_session_id == "ext-old"
+
+                await runner.open_session(
+                    "sess-reopen-ext",
+                    "opencode",
+                    "/tmp/new-cwd",
+                    env={},
+                )
+                assert state.external_session_id is None
+                assert state.cwd == "/tmp/new-cwd"
+                with pytest.raises(ValueError, match="external_session_id"):
+                    await runner.open_tui_attach("sess-reopen-ext")
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
 async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() -> None:
     server = FakeHarnessdServer()
     await server.start()

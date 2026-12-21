@@ -4039,6 +4039,9 @@ def _validate_child_workspace(candidate: object, creator_workspace: object) -> P
     )
 
 
+_linked_workspace_clock = time.monotonic
+
+
 async def _check_linked_workspace_sessions(
     client: httpx.AsyncClient, workspace: Path, creator_id: str
 ) -> None:
@@ -4046,6 +4049,7 @@ async def _check_linked_workspace_sessions(
     rows: list[_JsonObject] = []
     after: str | None = None
     seen: set[str] = set()
+    deadline = _linked_workspace_clock() + 60.0
     try:
         while True:
             params: dict[str, str | int] = {
@@ -4057,7 +4061,8 @@ async def _check_linked_workspace_sessions(
             if after is not None:
                 params["after"] = after
             response = await wait_out_rate_limits(
-                lambda params=params: client.get("/v1/sessions", params=params, timeout=30.0)
+                lambda params=params: client.get("/v1/sessions", params=params, timeout=30.0),
+                budget_s=max(0.0, deadline - _linked_workspace_clock()),
             )
             response.raise_for_status()
             page = _parse_discovery_page(response.json())

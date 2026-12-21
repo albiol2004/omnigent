@@ -183,6 +183,55 @@ async def test_linked_workspace_rejects_other_session_tree(owner, git_scratch):
 
 
 @pytest.mark.asyncio
+async def test_linked_workspace_pages_share_rate_limit_budget(tmp_path, monkeypatch):
+    """Fresh retry budgets per page can exceed the tool dispatch deadline."""
+    repo = tmp_path / "repo"
+    worktree = tmp_path / "worktree"
+    state = SimpleNamespace(now=0.0, waits=[], attempts={}, posts=[])
+
+    async def pause(seconds):
+        state.waits.append(seconds)
+        state.now += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: state.now)
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    monkeypatch.setattr(tool_dispatch, "_validate_child_workspace", lambda *_: worktree)
+    monkeypatch.setattr(tool_dispatch, "_linked_workspace_clock", lambda: state.now, raising=False)
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+
+    def handler(request):
+        if request.url.path == "/v1/sessions" and request.method == "GET":
+            cursor = request.url.params.get("after", "0")
+            state.attempts[cursor] = state.attempts.get(cursor, 0) + 1
+            if state.attempts[cursor] == 1:
+                return httpx.Response(429, headers={"Retry-After": "55"})
+            next_page = int(cursor) + 1
+            return httpx.Response(
+                200, json={"data": [], "has_more": next_page < 6, "last_id": str(next_page)}
+            )
+        if request.method == "GET":
+            return httpx.Response(200, json={"workspace": str(repo)})
+        state.posts.append(request)
+        return httpx.Response(201, json={"id": "child", "agent_id": "worker"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "worker", "workspace": str(worktree)}),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert sum(state.waits) <= 60.0
+    assert state.attempts == {"0": 2, "1": 1}
+    assert "could not verify workspace sessions" in result["error"]
+    assert not state.posts
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["valid", "invalid", "occupied", "existing_id", "existing_name"])
 async def test_send_workspace_only_for_new_valid_child(case, git_scratch, monkeypatch):
     """Send must confine new workspaces and never change existing children."""

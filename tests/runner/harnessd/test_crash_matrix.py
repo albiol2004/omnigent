@@ -1,8 +1,9 @@
 """Real-OS-crash gate suite (``@pytest.mark.realproc``, ZERO sleeps).
 
-Exercises one high-signal real ``SIGKILL`` test per kill mode (K1..K4) against a
+Exercises high-signal real ``SIGKILL`` tests per kill mode (K1..K4) against a
 module-scoped isolated ``omnigentd`` broker and per-test ``omg-harnessd`` (Node) +
-``fake-harness-child.mjs`` + Python worker subprocesses.
+``fake-harness-child.mjs`` + Python worker subprocesses, including K4 post-commit
+stale-floor replay for C1 stream items, C2 usage/daily-cost dedup, and C5 cancel.
 
 All other 4x5 protocol, deduplication, and fail-closed policy cells live in the
 fast default in-process suite ``test_crash_invariants.py``.
@@ -467,6 +468,167 @@ async def test_k3_both_sigkill_post_fsync_pre_ack_c3_approval_and_c4_policy(
     assert len(cards) == 1
     assert _extract_texts(crash_stack.broker.sqlite_items(sid)) == ["migration-succeeded"]
     assert crash_stack.broker.sqlite_live_status(sid) == "failed"
+
+
+async def test_k4_both_sigkill_post_commit_pre_ack_floor_c1_stream_and_c2_usage(
+    crash_stack: _CrashStack,
+) -> None:
+    """K4 x C1+C2: Stale-floor replay dedups SQLite items, daily cost, and SSE counts."""
+    daily_before = crash_stack.broker.sqlite_daily_cost()
+    w1, sid = await crash_stack.start()
+    sse = await crash_stack.open_sse(sid)
+    opened = await w1.send_cmd(
+        "open_session", session_id=sid, cwd=str(crash_stack.cwd), model="fake-model"
+    )
+    crash_stack.track_child(opened["child_pid"])
+
+    # Phase 1 (K4 x C1): freeze before session.ack past seq 2 after turn.item commits.
+    await w1.send_cmd("arm_breakpoint", kind="before_session_ack", min_floor=2)
+    await w1.send_cmd("arm_breakpoint", kind="after_event", event_type="turn.done", pause=False)
+    await w1.send_cmd(
+        "start_turn",
+        session_id=sid,
+        turn_id="t1",
+        prompt="k4-stream",
+        input_items=_fake_script(
+            [
+                {"op": "delta", "delta": "streamed "},
+                _msg_item("c1-k4-item-1", "deduped-stream-item", response_id="resp-1"),
+            ]
+        ),
+    )
+    c1_milestone = await w1.wait_milestone("post_commit_pre_ack_floor")
+    await w1.wait_milestone("after_event:turn.done")
+    assert _extract_texts(crash_stack.broker.sqlite_items(sid)) == ["deduped-stream-item"]
+    stale_c1_floor = crash_stack.daemon.read_ack_floor(sid)
+    assert stale_c1_floor < c1_milestone["target_ack_floor"]
+
+    await w1.sigkill_and_wait()
+    await crash_stack.daemon.sigkill_and_wait()
+
+    await crash_stack.daemon.start()
+    w2 = await crash_stack.spawn_worker(connect_daemon=True)
+    attached_c1 = await w2.send_cmd("attach_session", session_id=sid, ack_floor=stale_c1_floor)
+    c1_settled = await w2.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        expect_event_types=["turn.item", "turn.done"],
+        min_ack_floor=attached_c1["latest_seq"],
+    )
+    floor_after_c1 = c1_settled["acked_floor"]
+    items = crash_stack.broker.sqlite_items(sid)
+    assert len(items) == 1
+    assert _extract_texts(items) == ["deduped-stream-item"]
+    assert crash_stack.daemon.read_ack_floor(sid) == attached_c1["latest_seq"]
+    assert (
+        len(
+            sse.matching(
+                lambda ev: ev.get("type") == "session.status" and ev.get("status") == "idle"
+            )
+        )
+        == 1
+    )
+
+    # Phase 2 (K4 x C2): freeze before session.ack past usage commit, replay, enforce budget.
+    reopened_c2 = await w2.send_cmd(
+        "open_session", session_id=sid, cwd=str(crash_stack.cwd), model="fake-model"
+    )
+    crash_stack.track_child(reopened_c2["child_pid"])
+    await w2.send_cmd("arm_breakpoint", kind="before_session_ack", min_floor=floor_after_c1 + 1)
+    await w2.send_cmd(
+        "start_turn",
+        session_id=sid,
+        turn_id="t2",
+        prompt="k4-usage",
+        input_items=_fake_script(
+            [
+                {
+                    "op": "usage",
+                    "model": "fake-model",
+                    "input_tokens": 200,
+                    "output_tokens": 80,
+                    "cost_usd": 1.20,
+                    "turn_edge_id": "k4-c2-u1",
+                }
+            ]
+        ),
+    )
+    await w2.wait_milestone("post_commit_pre_ack_floor")
+    assert crash_stack.broker.sqlite_daily_cost() - daily_before == pytest.approx(1.20)
+    assert crash_stack.daemon.read_ack_floor(sid) == floor_after_c1
+
+    await w2.sigkill_and_wait()
+    await crash_stack.daemon.sigkill_and_wait()
+
+    await crash_stack.daemon.start()
+    w3 = await crash_stack.spawn_worker(connect_daemon=True)
+    await w3.send_cmd(
+        "configure_policy",
+        mode="cost_budget",
+        max_cost_usd=1.00,
+        expensive_models=["fake-model"],
+    )
+    attached_c2 = await w3.send_cmd("attach_session", session_id=sid, ack_floor=floor_after_c1)
+    await w3.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        turn_id="t2",
+        expect_event_types=["usage.report", "turn.done"],
+        min_ack_floor=attached_c2["latest_seq"],
+    )
+
+    assert len(crash_stack.broker.sqlite_items(sid)) == 1
+    assert crash_stack.broker.sqlite_daily_cost() - daily_before == pytest.approx(1.20)
+    usage = crash_stack.broker.sqlite_session_usage(sid)
+    assert usage["total_cost_usd"] == pytest.approx(1.20)
+    assert usage["input_tokens"] == 200
+    assert usage["output_tokens"] == 80
+    assert len(sse.matching(lambda ev: ev.get("type") == "session.usage")) == 1
+    assert (
+        len(
+            sse.matching(
+                lambda ev: ev.get("type") == "session.status" and ev.get("status") == "idle"
+            )
+        )
+        == 2
+    )
+    assert crash_stack.daemon.read_ack_floor(sid) == attached_c2["latest_seq"]
+
+    # Confirm budget breach is enforced cleanly on cold resume ($1.20 >= $1.00).
+    reopened_budget = await w3.send_cmd(
+        "open_session", session_id=sid, cwd=str(crash_stack.cwd), model="fake-model"
+    )
+    crash_stack.track_child(reopened_budget["child_pid"])
+    await w3.send_cmd(
+        "start_turn",
+        session_id=sid,
+        turn_id="t3",
+        prompt="k4-budget-check",
+        input_items=_fake_script(
+            [
+                {
+                    "op": "policy",
+                    "evaluation_id": "eval_k4_c2_budget",
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": {"tool": "expensive_tool", "model": "fake-model"},
+                    "emit_verdict_item": False,
+                    "fail_on_deny": True,
+                },
+                _msg_item("k4-c2-blocked", "MUST_NOT_EXECUTE", response_id="resp-3"),
+            ]
+        ),
+    )
+    t3_settled = await w3.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        expect_event_types=["policy.verdict_applied", "turn.done"],
+        min_ack_floor=reopened_budget["latest_seq"] + 3,
+    )
+    assert any(
+        v["evaluation_id"] == "eval_k4_c2_budget" and v["action"] == "POLICY_ACTION_DENY"
+        for v in t3_settled["policy_verdicts"]
+    )
+    assert "MUST_NOT_EXECUTE" not in _extract_texts(crash_stack.broker.sqlite_items(sid))
 
 
 async def test_k4_both_sigkill_post_commit_pre_ack_floor_c5_cancel_done(

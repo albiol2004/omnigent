@@ -1,13 +1,15 @@
 """Real-OpenCode OS-crash gate suite (``@pytest.mark.realproc``, ZERO sleeps).
 
-Retains only the two OpenCode-specific ACP/process-kill cells against a shared
+Retains the three OpenCode-specific ACP/process-kill cells against a shared
 module-scoped ``omnigentd`` broker and ``FakeOpenAiServer``:
 1. ``test_oc_k1_python_sigkill_c1_stream``: real ``opencode`` survives Python
    ``SIGKILL`` and replays cleanly on reattach.
-2. ``test_oc_k4_both_sigkill_post_commit_pre_ack_floor_c5_cancel_done``: verifies
+2. ``test_oc_k2_daemon_sigkill_c2_usage_budget``: daemon ``SIGKILL`` reconciles
+   real ``OPENCODE_DB`` usage and enforces ``cost_budget`` on cold resume.
+3. ``test_oc_k4_both_sigkill_post_commit_pre_ack_floor_c5_cancel_done``: verifies
    cancel deduplication under real ``SIGKILL`` post-commit / pre-``ackFloor``.
 
-All other 18 daemon/broker matrix cells are covered harness-agnostically by
+All other daemon/broker matrix cells are covered harness-agnostically by
 ``test_crash_invariants.py`` and ``test_crash_matrix.py``.
 """
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -31,6 +34,7 @@ from tests.runner.harnessd._broker_harness import (
     HarnessdProcess,
     is_pid_alive,
     make_short_temp_dir,
+    pid_proc_state,
     runner_id_for_token,
     shared_broker,  # noqa: F401
     shared_fake_openai,  # noqa: F401
@@ -39,6 +43,8 @@ from tests.runner.harnessd._fake_openai_server import (
     FakeOpenAiHandler,
     FakeOpenAiServer,
     FakeOpenAiTextResponse,
+    FakeOpenAiToolCall,
+    FakeOpenAiToolCallResponse,
     opencode_gateway_env,
     resolve_opencode_bin,
 )
@@ -63,6 +69,10 @@ def _extract_assistant_texts(sqlite_items: list[dict[str, Any]]) -> list[str]:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     texts.append(block["text"])
     return texts
+
+
+def _read_child_opencode_db_exists(daemon: HarnessdProcess, session_id: str) -> Path:
+    return daemon.session_dir(session_id) / "opencode" / "opencode.db"
 
 
 class _OpenCodeCrashStack:
@@ -102,18 +112,78 @@ class _OpenCodeCrashStack:
         await self.broker.bind_runner(session_id, worker.runner_id)
         return worker, session_id
 
-    async def open_opencode(self, worker: CrashWorkerProcess, session_id: str) -> dict[str, Any]:
-        opened = await worker.send_cmd(
-            "open_session",
-            timeout=_OPENCODE_TIMEOUT_S,
-            session_id=session_id,
-            harness="opencode",
-            cwd=str(self.cwd),
-            model="fake/fake-model",
-            env=self.gateway_env(),
-        )
+    async def open_opencode(
+        self,
+        worker: CrashWorkerProcess,
+        session_id: str,
+        *,
+        external_session_id: str | None = None,
+        native_usage_baseline: dict[str, Any] | None = None,
+        prime_after_resume: int | bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "harness": "opencode",
+            "cwd": str(self.cwd),
+            "model": "fake/fake-model",
+            "env": self.gateway_env(),
+        }
+        if external_session_id is not None:
+            params["external_session_id"] = external_session_id
+        if native_usage_baseline is not None:
+            params["native_usage_baseline"] = native_usage_baseline
+        opened = await worker.send_cmd("open_session", timeout=_OPENCODE_TIMEOUT_S, **params)
         self.track_child(opened["child_pid"])
+        prime_count = (
+            1
+            if prime_after_resume is True
+            else (int(prime_after_resume) if prime_after_resume else 0)
+        )
+        for idx in range(prime_count):
+            # Workaround for omg-harnessd session/load on opencode v2.0.20: one
+            # prompt+cancel per replayed turn clears stalled prompt state.
+            prime_id = f"prime-{opened['latest_seq']}-{idx}"
+            await worker.send_cmd(
+                "start_turn",
+                session_id=session_id,
+                turn_id=prime_id,
+                prompt="resume-prime",
+            )
+            await worker.send_cmd(
+                "cancel_turn",
+                session_id=session_id,
+                turn_id=prime_id,
+                reason="resume_prime",
+            )
+            await worker.send_cmd(
+                "wait_settled",
+                session_id=session_id,
+                turn_id=prime_id,
+                expect_event_type_counts={"turn.cancelled": 1},
+                min_ack_floor=0,
+                timeout=_OPENCODE_TIMEOUT_S,
+            )
         return opened
+
+    async def k2_kill_daemon_and_verify_reap(self, child_pid: int) -> None:
+        """Freeze real ``opencode`` PID with SIGSTOP, SIGKILL daemon, restart, assert reaped."""
+        self.track_child(child_pid)
+        os.kill(child_pid, signal.SIGSTOP)
+        await self.daemon.sigkill_and_wait()
+        assert is_pid_alive(child_pid), "Stopped opencode child must survive daemon SIGKILL"
+        stale_records = self.daemon.provider_process_files()
+        assert len(stale_records) >= 1, "Expected dead daemon ownership records before restart"
+
+        await self.daemon.start()
+        assert not is_pid_alive(child_pid), (
+            f"OrphanReaper failed to reap surviving opencode pid={child_pid} "
+            f"(state={pid_proc_state(child_pid)!r})"
+        )
+        remaining_owners = {
+            json.loads(p.read_text(encoding="utf-8"))["owner"]["pid"]
+            for p in self.daemon.provider_process_files()
+        }
+        assert remaining_owners == {self.daemon.pid}
 
     async def spawn_worker(self, *, connect_daemon: bool = True) -> CrashWorkerProcess:
         worker = CrashWorkerProcess(
@@ -232,6 +302,134 @@ async def test_oc_k1_python_sigkill_c1_stream(oc_stack: _OpenCodeCrashStack) -> 
     texts = _extract_assistant_texts(oc_stack.broker.sqlite_items(sid))
     assert texts == ["opencode-k1-c1-reply-1", "opencode-k1-c1-reply-2"]
     assert oc_stack.daemon.read_ack_floor(sid) == latest_seq
+
+
+async def test_oc_k2_daemon_sigkill_c2_usage_budget(oc_stack: _OpenCodeCrashStack) -> None:
+    """K2 x C2: Daemon SIGKILL reconciles real OPENCODE_DB usage & enforces cost_budget."""
+    daily_before = oc_stack.broker.sqlite_daily_cost()
+    sentinel = oc_stack.cwd / "k2-c2-should-not-exist.txt"
+    req_2_seen = asyncio.Event()
+    req_2_release = asyncio.Event()
+    call_idx = 0
+
+    def _handler(_req: Any) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return FakeOpenAiTextResponse(
+                text="k2-c2-usage-1",
+                prompt_tokens=200,
+                completion_tokens=80,
+            )
+        if call_idx == 2:
+            return FakeOpenAiTextResponse(
+                text="k2-c2-in-flight",
+                on_request_seen=req_2_seen,
+                hold_before_start=req_2_release,
+            )
+        return FakeOpenAiToolCallResponse(
+            tool_calls=(
+                FakeOpenAiToolCall(
+                    id="call_k2_c2_budget",
+                    name="shell",
+                    arguments={"command": f"touch {json.dumps(str(sentinel))}"},
+                ),
+            )
+        )
+
+    oc_stack.set_openai_handler(_handler)
+    w1, sid = await oc_stack.start()
+    opened = await oc_stack.open_opencode(
+        w1,
+        sid,
+        native_usage_baseline={
+            "model": "fake/fake-model",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.40,
+            "usage_seq": 1,
+        },
+    )
+    ext_id = opened["external_session_id"]
+    child_pid = opened["child_pid"]
+
+    await w1.send_cmd("start_turn", session_id=sid, turn_id="t1", prompt="usage turn 1")
+    await w1.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        turn_id="t1",
+        expect_event_types=["usage.report", "turn.done"],
+        min_ack_floor=1,
+        timeout=_OPENCODE_TIMEOUT_S,
+    )
+    assert _read_child_opencode_db_exists(oc_stack.daemon, sid).is_file()
+
+    # Hold Turn 2 mid-request, then SIGKILL daemon and verify OrphanReaper reaps child.
+    await w1.send_cmd("start_turn", session_id=sid, turn_id="t2", prompt="mid-turn kill")
+    await asyncio.wait_for(req_2_seen.wait(), timeout=_OPENCODE_TIMEOUT_S)
+    await oc_stack.k2_kill_daemon_and_verify_reap(child_pid)
+    req_2_release.set()
+
+    await w1.send_cmd(
+        "connect_daemon",
+        socket_path=str(oc_stack.daemon.socket_path),
+        token_path=str(oc_stack.daemon.token_path),
+    )
+    await w1.send_cmd(
+        "configure_policy",
+        mode="allow",
+        phase_modes={"PHASE_TOOL_CALL": "cost_budget"},
+        max_cost_usd=1.00,
+        expensive_models=["fake/fake-model", "fake-model"],
+    )
+    reconciled = await w1.send_cmd(
+        "reconcile",
+        known_sessions=[{"session_id": sid, "status": "running"}],
+    )
+    assert reconciled["orphaned_sessions"][0]["process_loss_count"] == 1
+
+    # Cold-resume reconciles real OPENCODE_DB tokens + higher baseline cost ($1.50 >= $1.00).
+    reopened = await oc_stack.open_opencode(
+        w1,
+        sid,
+        external_session_id=ext_id,
+        native_usage_baseline={
+            "model": "fake/fake-model",
+            "input_tokens": 50,
+            "output_tokens": 20,
+            "cost_usd": 1.50,
+            "usage_seq": 2,
+        },
+        prime_after_resume=2,
+    )
+    await w1.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        expect_event_types=["usage.report"],
+        min_ack_floor=reopened["latest_seq"],
+        timeout=_OPENCODE_TIMEOUT_S,
+    )
+    usage = oc_stack.broker.sqlite_session_usage(sid)
+    assert usage["input_tokens"] >= 200
+    assert usage["output_tokens"] >= 80
+    assert usage["total_cost_usd"] == pytest.approx(1.50)
+    assert oc_stack.broker.sqlite_daily_cost() - daily_before == pytest.approx(1.50)
+
+    await w1.send_cmd("start_turn", session_id=sid, turn_id="t3", prompt="run gated shell")
+    t3_settled = await w1.send_cmd(
+        "wait_settled",
+        session_id=sid,
+        turn_id="t3",
+        expect_event_types=["policy.verdict_applied"],
+        expect_any_event_types=["turn.done", "turn.cancelled"],
+        min_policy_verdict_count=1,
+        timeout=_OPENCODE_TIMEOUT_S,
+    )
+    assert any(
+        v["phase"] == "PHASE_TOOL_CALL" and v["action"] == "POLICY_ACTION_DENY"
+        for v in t3_settled["policy_verdicts"]
+    )
+    assert not sentinel.exists()
 
 
 async def test_oc_k4_both_sigkill_post_commit_pre_ack_floor_c5_cancel_done(

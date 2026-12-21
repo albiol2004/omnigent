@@ -3,21 +3,18 @@
 Retains:
 1. ``test_real_local_opencode_turn_e2e_steer_tui_and_default_off``: full
    isolated broker -> real Python runner -> real ``omg-harnessd`` -> real
-   ``opencode v2.0.20`` turn + steer + TUI attach + live ``execute.after``
-   canary withholding + default-OFF isolation check.
+   ``opencode v2.0.20`` turn + steer + live ``execute.after`` canary
+   withholding + ``PHASE_REQUEST`` / ``PHASE_TOOL_CALL`` fail-closed checks
+   (error and stalled past timeout) + TUI attach + default-OFF isolation check.
 2. ``test_deepseek_dsh_flag_gating_over_real_harnessd``: verifies ``daemon.hello``
    omits ``harness-v2:deepseek`` and ``session.open`` rejects when unset.
-
-Redundant per-phase error/stalled policy subprocess tests were removed; bridge
-fail-closed fallback is covered in ``test_bridge.py`` and
-``test_crash_invariants.py``, and live OpenCode plugin withholding is verified in
-the surviving E2E smoke test.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import shutil
 from typing import Any
 
@@ -309,6 +306,106 @@ async def test_real_local_opencode_turn_e2e_steer_tui_and_default_off(
         follow_up_body = non_title[-1].raw_body
         assert "[Omnigent policy withheld this tool result:" in follow_up_body
         assert _CANARY_SECRET not in follow_up_body
+
+        # Fail-closed PHASE_TOOL_CALL (error and stalled past timeout) blocks shell sentinel.
+        orig_timeout_s = lifecycle.bridge._policy_timeout_s
+        orig_evaluator = lifecycle.bridge._policy_evaluator
+        policy_hang_gate = asyncio.Event()
+        try:
+            for failure_mode in ("error", "stalled"):
+                sentinel = cwd / f"tool-call-blocked-{failure_mode}.txt"
+                tc_phases: list[str] = []
+                tc_call_idx = 0
+
+                def _tc_handler(
+                    _req: Any,
+                    *,
+                    _sentinel: Any = sentinel,
+                    _mode: str = failure_mode,
+                ) -> Any:
+                    nonlocal tc_call_idx
+                    tc_call_idx += 1
+                    if tc_call_idx == 1:
+                        return FakeOpenAiToolCallResponse(
+                            tool_calls=(
+                                FakeOpenAiToolCall(
+                                    id=f"call_tc_{_mode}",
+                                    name="shell",
+                                    arguments={"command": f"touch {json.dumps(str(_sentinel))}"},
+                                ),
+                            )
+                        )
+                    return FakeOpenAiTextResponse(text="Tool call rejected by fail-closed policy.")
+
+                async def _fail_tool_call(
+                    _sid: str,
+                    _eval_id: str,
+                    phase: str,
+                    _data: dict[str, Any],
+                    *,
+                    _phases: list[str] = tc_phases,
+                    _mode: str = failure_mode,
+                ) -> PolicyVerdict:
+                    _phases.append(phase)
+                    if phase == "PHASE_TOOL_CALL":
+                        if _mode == "error":
+                            raise RuntimeError("simulated policy sidecar crash on tool call")
+                        await policy_hang_gate.wait()
+                    return PolicyVerdict(action=POLICY_ACTION_ALLOW)
+
+                fake_openai.set_handler(_tc_handler)
+                lifecycle.bridge._policy_evaluator = _fail_tool_call
+                lifecycle.bridge._policy_timeout_s = 0.05 if failure_mode == "stalled" else None
+
+                tc_done = await asyncio.wait_for(
+                    v2_runner.run_turn(sid, f"t-tc-fail-{failure_mode}", "Run shell sentinel"),
+                    timeout=_OPENCODE_TIMEOUT_S,
+                )
+                await lifecycle.bridge.flush()
+                assert tc_done.event_type in ("turn.done", "turn.cancelled")
+                assert "PHASE_TOOL_CALL" in tc_phases
+                assert not sentinel.exists()
+
+            # Fail-closed PHASE_REQUEST (error and stalled past timeout) blocks before HTTP call.
+            for failure_mode in ("error", "stalled"):
+                req_phases: list[str] = []
+                requests_before = len(fake_openai.non_title_requests)
+
+                async def _fail_request(
+                    _sid: str,
+                    _eval_id: str,
+                    phase: str,
+                    _data: dict[str, Any],
+                    *,
+                    _phases: list[str] = req_phases,
+                    _mode: str = failure_mode,
+                ) -> PolicyVerdict:
+                    _phases.append(phase)
+                    if phase == "PHASE_REQUEST":
+                        if _mode == "error":
+                            raise RuntimeError("simulated policy sidecar crash on request")
+                        await policy_hang_gate.wait()
+                    return PolicyVerdict(action=POLICY_ACTION_ALLOW)
+
+                fake_openai.set_handler(
+                    lambda _req: FakeOpenAiTextResponse(text="SHOULD_NEVER_BE_REACHED")
+                )
+                lifecycle.bridge._policy_evaluator = _fail_request
+                lifecycle.bridge._policy_timeout_s = 0.05 if failure_mode == "stalled" else None
+
+                req_done = await asyncio.wait_for(
+                    v2_runner.run_turn(sid, f"t-req-fail-{failure_mode}", "Blocked prompt"),
+                    timeout=_OPENCODE_TIMEOUT_S,
+                )
+                await lifecycle.bridge.flush()
+                assert req_done.event_type == "turn.done"
+                assert req_done.event["status"] == "failed"
+                assert "PHASE_REQUEST" in req_phases
+                assert len(fake_openai.non_title_requests) == requests_before
+        finally:
+            policy_hang_gate.set()
+            lifecycle.bridge._policy_evaluator = orig_evaluator
+            lifecycle.bridge._policy_timeout_s = orig_timeout_s
 
         # TUI attach: LegacyTuiFallbackRequiredError + real detached pty.open.
         with pytest.raises(LegacyTuiFallbackRequiredError):

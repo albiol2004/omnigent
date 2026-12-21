@@ -589,14 +589,64 @@ def _acknowledge_settings_rollback(response: Response) -> JSONResponse:
     )
 
 
-def _invalid_effort_response(effort: object) -> JSONResponse | None:
-    """Return the 400 for a non-string, non-null session-event effort, else ``None``."""
-    if effort is None or isinstance(effort, str):
-        return None
-    return JSONResponse(
-        status_code=400,
-        content={"error": "invalid_input", "detail": "Body 'effort' must be a string or null"},
+def _validate_harness_effort(effort: str, harness: str) -> str:
+    """Validate and canonicalize a non-empty *effort* for a v2 *harness*."""
+    from omnigent.runner.harness_v2_config import normalize_v2_harness_id
+    from omnigent.util.reasoning_effort import (
+        CODEX_NATIVE_EFFORTS,
+        EFFORT_VALUES,
+        efforts_for_harness,
+        validate_effort,
     )
+
+    canonical = normalize_v2_harness_id(harness) or harness
+    if canonical == "codex":
+        supported: frozenset[str] = CODEX_NATIVE_EFFORTS
+    else:
+        vocab_harness = {
+            "claude": "claude-native",
+            "opencode": "opencode-native",
+            "cursor": "cursor-native",
+            "agy": "antigravity-native",
+        }.get(canonical, canonical)
+        resolved = efforts_for_harness(vocab_harness)
+        if resolved is not None and not resolved:
+            raise ValueError(f"harness {canonical!r} does not support a reasoning-effort override")
+        supported = resolved if resolved is not None else EFFORT_VALUES
+    validated = validate_effort(effort, canonical, supported)
+    assert validated is not None
+    return validated
+
+
+def _invalid_effort_response(
+    effort: object,
+    *,
+    harness: str | None = None,
+) -> JSONResponse | None:
+    """Return the 400 for an invalid session-event effort, else ``None``.
+
+    When *harness* is given, non-empty strings are validated against that
+    harness's supported effort vocabulary; ``None`` and empty/whitespace
+    strings remain valid effort resets.
+    """
+    if effort is None:
+        return None
+    if not isinstance(effort, str):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_input", "detail": "Body 'effort' must be a string or null"},
+        )
+    normalized = effort.strip()
+    if not normalized or harness is None:
+        return None
+    try:
+        _validate_harness_effort(normalized, harness)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_input", "detail": str(exc)},
+        )
+    return None
 
 
 def _version_supports_waiting_status(server_version: str) -> bool:
@@ -1856,7 +1906,7 @@ def create_runner_app(
         session_id: str,
         effort: str | None,
     ) -> None:
-        normalized = effort if effort else ""
+        normalized = effort.strip() if isinstance(effort, str) and effort.strip() else ""
         await runner.set_effort(session_id, normalized)
         if normalized:
             _session_reasoning_effort[session_id] = normalized
@@ -10405,8 +10455,25 @@ def create_runner_app(
                 _should_delegate_harness_v2(harness)
                 or v2_runner_effort.bridge.get_session(conversation_id) is not None
             ):
+                v2_effort_state = v2_runner_effort.bridge.get_session(conversation_id)
+                v2_effort_harness = (
+                    harness
+                    or (v2_effort_state.harness if v2_effort_state is not None else None)
+                    or "unknown"
+                )
+                if (
+                    invalid := _invalid_effort_response(effort, harness=v2_effort_harness)
+                ) is not None:
+                    return invalid
+                validated_effort = (
+                    _validate_harness_effort(effort.strip(), v2_effort_harness)
+                    if isinstance(effort, str) and effort.strip()
+                    else None
+                )
                 try:
-                    await _apply_v2_effort_change(v2_runner_effort, conversation_id, effort)
+                    await _apply_v2_effort_change(
+                        v2_runner_effort, conversation_id, validated_effort
+                    )
                 except HarnessdError as exc:
                     return JSONResponse(
                         status_code=502,
@@ -10480,8 +10547,23 @@ def create_runner_app(
                     )
                 has_effort = isinstance(body, dict) and "effort" in body
                 effort = body["effort"] if has_effort else None
-                if has_effort and (invalid := _invalid_effort_response(effort)) is not None:
+                v2_model_state = v2_runner_model.bridge.get_session(conversation_id)
+                v2_model_harness = (
+                    harness
+                    or (v2_model_state.harness if v2_model_state is not None else None)
+                    or "unknown"
+                )
+                if (
+                    has_effort
+                    and (invalid := _invalid_effort_response(effort, harness=v2_model_harness))
+                    is not None
+                ):
                     return invalid
+                validated_effort = (
+                    _validate_harness_effort(effort.strip(), v2_model_harness)
+                    if has_effort and isinstance(effort, str) and effort.strip()
+                    else None
+                )
                 normalized_model = (
                     model.strip() if isinstance(model, str) and model.strip() else None
                 )
@@ -10490,7 +10572,9 @@ def create_runner_app(
                         await v2_runner_model.set_model(conversation_id, normalized_model)
                         _v2_session_applied_model[conversation_id] = normalized_model
                     if has_effort:
-                        await _apply_v2_effort_change(v2_runner_model, conversation_id, effort)
+                        await _apply_v2_effort_change(
+                            v2_runner_model, conversation_id, validated_effort
+                        )
                 except HarnessdError as exc:
                     return JSONResponse(
                         status_code=502,

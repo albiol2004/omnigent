@@ -1507,3 +1507,211 @@ async def test_local_path_image_input_items_at_request_boundary(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v2_effort_vocabulary_rejected_before_model_or_effort_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject unsupported effort strings before any set_model/set_effort RPC; allow resets."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "all")
+    server = FakeHarnessdServer()
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    codex_sid = "sess-effort-vocab-codex"
+    claude_sid = "sess-effort-vocab-claude"
+    opencode_sid = "sess-effort-vocab-opencode"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # Open Codex session with known model and effort, and establish remembered
+                    # effort via effort_change (matching the mid-session update flow).
+                    r_open = await http_client.post(
+                        f"/v1/sessions/{codex_sid}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "model_override": "gpt-5-initial",
+                            "reasoning": {"effort": "high"},
+                            "content": [{"type": "text", "text": "open codex"}],
+                        },
+                    )
+                    assert r_open.status_code == 200
+                    r_seed = await http_client.post(
+                        f"/v1/sessions/{codex_sid}/events",
+                        json={"type": "effort_change", "effort": "high"},
+                    )
+                    assert r_seed.status_code == 204
+                    set_efforts_after_seed = [
+                        p for m, p in server.received_calls if m == "session.set_effort"
+                    ]
+                    assert len(set_efforts_after_seed) == 1
+
+                    # model_change with unsupported effort must 400 with zero RPCs.
+                    r_bad_model = await http_client.post(
+                        f"/v1/sessions/{codex_sid}/events",
+                        json={
+                            "type": "model_change",
+                            "model": "gpt-5",
+                            "effort": "not-an-effort",
+                        },
+                    )
+                    assert r_bad_model.status_code == 400
+                    assert r_bad_model.json()["error"] == "invalid_input"
+                    assert [p for m, p in server.received_calls if m == "session.set_model"] == []
+                    assert [
+                        p for m, p in server.received_calls if m == "session.set_effort"
+                    ] == set_efforts_after_seed
+
+                    # effort_change with unsupported effort must 400 with zero RPCs.
+                    r_bad_effort = await http_client.post(
+                        f"/v1/sessions/{codex_sid}/events",
+                        json={"type": "effort_change", "effort": "not-an-effort"},
+                    )
+                    assert r_bad_effort.status_code == 400
+                    assert r_bad_effort.json()["error"] == "invalid_input"
+                    assert [p for m, p in server.received_calls if m == "session.set_model"] == []
+                    assert [
+                        p for m, p in server.received_calls if m == "session.set_effort"
+                    ] == set_efforts_after_seed
+
+                    # Follow-up turn confirms remembered model ("gpt-5-initial") and effort
+                    # ("high") are unchanged: re-sending model_override="gpt-5-initial" triggers
+                    # zero set_model RPCs because _v2_session_applied_model was untouched.
+                    r_check = await http_client.post(
+                        f"/v1/sessions/{codex_sid}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "model_override": "gpt-5-initial",
+                            "content": [{"type": "text", "text": "verify unchanged"}],
+                        },
+                    )
+                    assert r_check.status_code == 200
+                    assert [p for m, p in server.received_calls if m == "session.set_model"] == []
+                    codex_starts = [
+                        p
+                        for m, p in server.received_calls
+                        if m == "turn.start" and p["session_id"] == codex_sid
+                    ]
+                    assert codex_starts[-1]["model"] == "gpt-5-initial"
+                    assert codex_starts[-1]["reasoning_effort"] == "high"
+
+                    # None, "", and whitespace-only strings remain valid effort resets.
+                    for idx, (set_val, reset_val) in enumerate(
+                        [("max", None), ("ultra", ""), ("low", "   ")]
+                    ):
+                        r_set = await http_client.post(
+                            f"/v1/sessions/{codex_sid}/events",
+                            json={"type": "effort_change", "effort": set_val},
+                        )
+                        assert r_set.status_code == 204
+                        r_reset = await http_client.post(
+                            f"/v1/sessions/{codex_sid}/events",
+                            json={"type": "effort_change", "effort": reset_val},
+                        )
+                        assert r_reset.status_code == 204
+                        efforts_now = [
+                            p for m, p in server.received_calls if m == "session.set_effort"
+                        ]
+                        assert efforts_now[-2] == {
+                            "session_id": codex_sid,
+                            "reasoning_effort": set_val,
+                        }
+                        assert efforts_now[-1] == {
+                            "session_id": codex_sid,
+                            "reasoning_effort": "",
+                        }
+                        r_after = await http_client.post(
+                            f"/v1/sessions/{codex_sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": f"after reset {idx}"}],
+                            },
+                        )
+                        assert r_after.status_code == 200
+                        codex_starts = [
+                            p
+                            for m, p in server.received_calls
+                            if m == "turn.start" and p["session_id"] == codex_sid
+                        ]
+                        assert codex_starts[-1].get("reasoning_effort") is None
+
+                    # Claude rejects efforts outside the Anthropic ladder (e.g. "none") before RPC.
+                    r_cl_open = await http_client.post(
+                        f"/v1/sessions/{claude_sid}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "model_override": "claude-initial",
+                            "content": [{"type": "text", "text": "open claude"}],
+                        },
+                    )
+                    assert r_cl_open.status_code == 200
+                    r_cl_bad = await http_client.post(
+                        f"/v1/sessions/{claude_sid}/events",
+                        json={"type": "model_change", "model": "claude-next", "effort": "none"},
+                    )
+                    assert r_cl_bad.status_code == 400
+                    assert not [
+                        p
+                        for m, p in server.received_calls
+                        if m in ("session.set_model", "session.set_effort")
+                        and p["session_id"] == claude_sid
+                    ]
+
+                    # OpenCode has no effort ladder: non-empty effort fails closed; resets succeed.
+                    r_oc_open = await http_client.post(
+                        f"/v1/sessions/{opencode_sid}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "opencode-native",
+                            "content": [{"type": "text", "text": "open opencode"}],
+                        },
+                    )
+                    assert r_oc_open.status_code == 200
+                    for bad_effort in ("not-an-effort", "high"):
+                        r_oc_bad = await http_client.post(
+                            f"/v1/sessions/{opencode_sid}/events",
+                            json={"type": "effort_change", "effort": bad_effort},
+                        )
+                        assert r_oc_bad.status_code == 400
+                    assert not [
+                        p
+                        for m, p in server.received_calls
+                        if m == "session.set_effort" and p["session_id"] == opencode_sid
+                    ]
+                    r_oc_reset = await http_client.post(
+                        f"/v1/sessions/{opencode_sid}/events",
+                        json={"type": "effort_change", "effort": ""},
+                    )
+                    assert r_oc_reset.status_code == 204
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

@@ -1546,3 +1546,79 @@ async def test_stale_partial_applied_ack_after_rebind_does_not_notify_listeners(
         for worker in dispatcher._workers:
             worker.cancel()
         await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("applied_count", "expected_stale_ids"),
+    [
+        pytest.param(2, ["A1", "A2"], id="full-applied"),
+        pytest.param(1, ["A1"], id="partial-applied"),
+    ],
+)
+async def test_rebind_during_applied_listener_await_skips_subsequent_listeners(
+    applied_count: int, expected_stale_ids: list[str]
+) -> None:
+    listener1_started = asyncio.Event()
+    release_listener1 = asyncio.Event()
+    listener1_source_ids: list[str] = []
+    listener2_source_ids: list[str] = []
+
+    async def listener1(
+        _sid: str, _bid: str, evs: list[dict[str, Any]], _ack: EventAckFrame
+    ) -> None:
+        source_ids = [event["data"]["source_id"] for event in evs]
+        listener1_source_ids.extend(source_ids)
+        if "A1" in source_ids:
+            listener1_started.set()
+            await release_listener1.wait()
+
+    def listener2(_sid: str, _bid: str, evs: list[dict[str, Any]], _ack: EventAckFrame) -> None:
+        listener2_source_ids.extend(event["data"]["source_id"] for event in evs)
+
+    dispatcher = RunnerEventDispatcher(on_ack_applied=listener1)
+    dispatcher.register_applied_listener(listener2)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        source_id = frame.events[0]["data"]["source_id"]
+        ack_applied = applied_count if source_id == "A1" else len(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=ack_applied,
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    item_a1 = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A1"}}
+    item_a2 = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A2"}}
+    item_c = {**_ITEM, "data": {**_ITEM["data"], "source_id": "C"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [item_a1, item_a2]))
+    try:
+        await asyncio.wait_for(listener1_started.wait(), timeout=2)
+        assert listener2_source_ids == []
+
+        assert dispatcher.rebind_session("session-a") == 1
+        release_listener1.set()
+
+        first_ack = await asyncio.wait_for(first_task, timeout=2)
+        assert first_ack.outcome == "applied" and first_ack.applied == applied_count
+        assert listener1_source_ids == expected_stale_ids
+        assert listener2_source_ids == []
+
+        fresh_ack = await asyncio.wait_for(dispatcher.submit("session-a", [item_c]), timeout=2)
+        assert fresh_ack.outcome == "applied" and fresh_ack.status == 202
+        assert listener1_source_ids == [*expected_stale_ids, "C"]
+        assert listener2_source_ids == ["C"]
+    finally:
+        release_listener1.set()
+        await asyncio.wait_for(asyncio.gather(first_task, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)

@@ -245,8 +245,11 @@ class RunnerEventDispatcher:
         batch_id: str,
         events: list[dict[str, Any]],
         ack: EventAckFrame,
+        generation: int,
     ) -> None:
         for listener in list(self._applied_listeners):
+            if self._session_generations.get(session_id, 0) != generation:
+                break
             try:
                 maybe_awaitable = listener(session_id, batch_id, events, ack)
                 if inspect.isawaitable(maybe_awaitable):
@@ -509,7 +512,11 @@ class RunnerEventDispatcher:
                         if _is_broker_committed_applied(ack):
                             committed_events = list(remaining[: ack.applied])
                             await self._notify_ack_applied(
-                                batch.session_id, ack.id, committed_events, ack
+                                batch.session_id,
+                                ack.id,
+                                committed_events,
+                                ack,
+                                generation=batch.generation,
                             )
                     if not result.done():
                         result.set_result(final_ack)
@@ -541,7 +548,11 @@ class RunnerEventDispatcher:
                         if _is_broker_committed_applied(ack):
                             committed_events = list(remaining[: ack.applied])
                             await self._notify_ack_applied(
-                                batch.session_id, ack.id, committed_events, ack
+                                batch.session_id,
+                                ack.id,
+                                committed_events,
+                                ack,
+                                generation=batch.generation,
                             )
                     if not result.done():
                         result.set_result(

@@ -17,6 +17,7 @@ from omnigent.runner.harnessd.bridge import (
     RecoveryAdmissionResult,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
+from omnigent.runner.harnessd.errors import HarnessdRpcError
 from omnigent.runner.harnessd.protocol import SessionEventEnvelope, UsageSnapshot
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -24,7 +25,12 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     EventBatchFrame,
     decode_frame,
 )
-from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer, yield_loop
+from tests.runner.harnessd._fake_daemon import (
+    FakeClock,
+    FakeHarnessdServer,
+    _RpcErrorSignal,
+    yield_loop,
+)
 
 
 class _RecordingApprovalProxy:
@@ -1628,6 +1634,68 @@ async def test_cancel_turn_emits_synthetic_status_when_both_cancel_rpcs_hang() -
                 assert jump_result.emitted_synthetic_status is True
                 assert len(sent_statuses) == 1
                 assert sent_statuses[0]["data"]["turn_id"] == "t-hang-jump"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_failed_attach_session_does_not_corrupt_ack_floor() -> None:
+    server = FakeHarnessdServer()
+    server.ack_floors["s"] = 10
+    attach_floors: list[int] = []
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        requested_floor = int(params["ack_floor"])
+        attach_floors.append(requested_floor)
+        if requested_floor > 10:
+            raise _RpcErrorSignal(-32602, "invalid ack_floor")
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": requested_floor,
+            "latest_seq": 10,
+            "exited": False,
+            "child_start_time": 123456,
+            "open_approvals": [],
+            "open_policies": [],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("s", "fake", "/tmp/work")
+                state = bridge.get_session("s")
+                assert state is not None
+                assert state.ack_tracker.floor == 10
+                assert state.ack_tracker.acked_floor == 10
+
+                with pytest.raises(HarnessdRpcError) as exc_info:
+                    await bridge.attach_session("s", ack_floor=100)
+                assert exc_info.value.code == -32602
+                assert state.ack_tracker.floor == 10
+                assert state.ack_tracker.acked_floor == 10
+
+                retry_result = await bridge.attach_session("s")
+                assert retry_result.ack_floor == 10
+                assert state.ack_tracker.floor == 10
+                assert state.ack_tracker.acked_floor == 10
+                assert attach_floors == [100, 10]
             finally:
                 await bridge.close()
     finally:

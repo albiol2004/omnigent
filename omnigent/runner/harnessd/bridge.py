@@ -291,15 +291,24 @@ class AckFloorTracker:
             del self._entries[self.floor]
         return self.floor
 
-    def mark_internal_gap(self, start_seq: int, end_seq: int) -> int:
+    def mark_internal_gap(
+        self,
+        start_seq: int,
+        end_seq: int,
+        *,
+        blocked_until: int = 0,
+    ) -> int:
         """Close non-stream journal gaps (e.g. internal ``*.verdict`` records).
 
         ``omg-harnessd`` allocates monotonic ``seq`` numbers for internal-only journal
         records (``approval.verdict``, ``approval.cancel``, ``policy.verdict``) that are
         never emitted as UDS ``session.event`` notifications. Only sequences absent from
-        ``_entries`` are closed, so earlier uncommitted stream events are never skipped.
+        ``_entries`` and strictly above ``blocked_until`` are closed, so neither earlier
+        uncommitted stream events nor an unreplayed reopen tail can ever be skipped.
         """
-        lower = max(start_seq, self.floor + 1)
+        if blocked_until > self.floor:
+            return self.floor
+        lower = max(start_seq, self.floor + 1, blocked_until + 1)
         for gap_seq in range(lower, end_seq):
             if gap_seq not in self._entries:
                 self._entries[gap_seq] = True
@@ -307,6 +316,10 @@ class AckFloorTracker:
             self.floor += 1
             del self._entries[self.floor]
         return self.floor
+
+    def is_committed(self, seq: int) -> bool:
+        """Return whether *seq* is already committed at or above the contiguous floor."""
+        return seq <= self.floor or self._entries.get(seq) is True
 
     def has_uncommitted(self) -> bool:
         """Return whether any tracked ``seq`` above ``floor`` is still uncommitted."""
@@ -348,12 +361,17 @@ class SessionBridgeState:
     process_loss_count: int = 0
     latest_seq: int = 0
     last_stream_seq: int = 0
+    highest_stream_seq_seen: int = 0
+    unreplayed_tail_until: int = 0
+    open_in_flight: int = 0
+    buffered_open_events: list[SessionEventEnvelope] = field(default_factory=list)
     last_usage: UsageSnapshot | None = None
     halted: bool = False
     halted_reason: str | None = None
     ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
     last_broker_committed_seq: int = 0
     ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_forward_seqs: set[int] = field(default_factory=set)
     submitted_by_id: dict[int, int] = field(default_factory=dict)
     submitted_fifo: deque[_TrackedBrokerEvent] = field(default_factory=deque)
     forward_queue: asyncio.Queue[tuple[int, dict[str, Any]] | None] = field(
@@ -567,26 +585,58 @@ class HarnessdSessionBridge:
             )
             state.last_usage = monotonic_merge_usage(state.last_usage, baseline)
 
-        result = await self._client.session_open(
-            session_id,
-            harness,
-            cwd,
-            env=env,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            account_key=account_key,
-            tools_key=tools_key,
-            mcp_config=mcp_config,
-            native_usage_baseline=native_usage_baseline,
-            cost_control_mode=cost_control_mode,
-            external_session_id=external_session_id,
-        )
+        state.open_in_flight += 1
+        try:
+            result = await self._client.session_open(
+                session_id,
+                harness,
+                cwd,
+                env=env,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                account_key=account_key,
+                tools_key=tools_key,
+                mcp_config=mcp_config,
+                native_usage_baseline=native_usage_baseline,
+                cost_control_mode=cost_control_mode,
+                external_session_id=external_session_id,
+            )
+        except Exception:
+            state.open_in_flight -= 1
+            if state.open_in_flight == 0:
+                state.buffered_open_events.clear()
+            raise
+
         if result.external_session_id is not None:
             state.external_session_id = result.external_session_id
         state.ack_tracker.seed_floor(result.ack_floor)
         state.latest_seq = max(state.latest_seq, result.latest_seq)
-        state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
         state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
+
+        needs_tail_replay = result.reattached and result.latest_seq > result.ack_floor
+        if needs_tail_replay:
+            # Pin the unreplayed tail barrier BEFORE awaiting anything so concurrent live
+            # events with seq > latest_seq cannot bridge (ack_floor, latest_seq] as internal gaps.
+            state.unreplayed_tail_until = max(state.unreplayed_tail_until, result.latest_seq)
+            state.last_stream_seq = result.ack_floor
+        else:
+            state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
+
+        state.open_in_flight -= 1
+        if state.open_in_flight == 0 and state.buffered_open_events:
+            buffered = list(state.buffered_open_events)
+            state.buffered_open_events.clear()
+            for buffered_env in buffered:
+                await self._process_session_event(state, buffered_env)
+
+        if needs_tail_replay:
+            await self.attach_session(
+                session_id,
+                ack_floor=result.ack_floor,
+                account_key=account_key,
+                tools_key=tools_key,
+                native_usage_baseline=native_usage_baseline,
+            )
         return result
 
     async def attach_session(
@@ -624,12 +674,7 @@ class HarnessdSessionBridge:
             native_usage_baseline=native_usage_baseline,
         )
         state.ack_tracker.seed_floor(result.ack_floor)
-        state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
-        if (
-            state.ack_tracker.floor > state.ack_tracker.acked_floor
-            and state.last_broker_committed_seq > state.ack_tracker.acked_floor
-        ):
-            await self._send_ack_floor_if_advanced(state)
+        state.last_stream_seq = result.ack_floor
         state.latest_seq = max(state.latest_seq, result.latest_seq)
         if result.reconciled_usage is not None or baseline_snap is not None:
             state.last_usage = monotonic_merge_usage(
@@ -637,6 +682,25 @@ class HarnessdSessionBridge:
                 baseline_snap,
                 result.reconciled_usage,
             )
+
+        if state.unreplayed_tail_until > 0:
+            # Fence behind session.attach's replay flush so every pre-attach live event
+            # and every replayed stream event is registered before lifting the tail barrier.
+            await self._client.ping()
+            await self._client.flush_events()
+            state.unreplayed_tail_until = 0
+            if state.highest_stream_seq_seen > result.ack_floor + 1:
+                state.ack_tracker.mark_internal_gap(
+                    result.ack_floor + 1,
+                    state.highest_stream_seq_seen,
+                )
+            state.last_stream_seq = max(state.last_stream_seq, state.highest_stream_seq_seen)
+
+        if (
+            state.ack_tracker.floor > state.ack_tracker.acked_floor
+            and state.last_broker_committed_seq > state.ack_tracker.acked_floor
+        ):
+            await self._send_ack_floor_if_advanced(state)
 
         for approval in result.open_approvals:
             self._dispatch_approval_request(session_id, approval, seq=None)
@@ -1046,16 +1110,33 @@ class HarnessdSessionBridge:
         await self.handle_daemon_lost(reason=reason)
 
     async def _on_session_event(self, envelope: SessionEventEnvelope) -> None:
+        state = self._ensure_session(envelope.session_id)
+        if state.open_in_flight > 0:
+            state.buffered_open_events.append(envelope)
+            return
+        await self._process_session_event(state, envelope)
+
+    async def _process_session_event(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
         session_id = envelope.session_id
-        state = self._ensure_session(session_id)
-        if envelope.seq > state.last_stream_seq + 1:
+        tail_barrier_active = state.unreplayed_tail_until > 0
+        if not tail_barrier_active and envelope.seq > state.last_stream_seq + 1:
             state.ack_tracker.mark_internal_gap(
                 max(state.ack_tracker.floor, state.last_stream_seq) + 1,
                 envelope.seq,
+                blocked_until=state.unreplayed_tail_until,
             )
-        state.last_stream_seq = max(state.last_stream_seq, envelope.seq)
+        state.highest_stream_seq_seen = max(state.highest_stream_seq_seen, envelope.seq)
+        if not tail_barrier_active or envelope.seq <= state.unreplayed_tail_until:
+            state.last_stream_seq = max(state.last_stream_seq, envelope.seq)
         state.latest_seq = max(state.latest_seq, envelope.seq)
         event_type = envelope.event_type
+
+        if state.ack_tracker.is_committed(envelope.seq):
+            return
 
         self._update_session_state_from_envelope(state, envelope)
 
@@ -1131,8 +1212,11 @@ class HarnessdSessionBridge:
         if state.halted or self._dispatcher.is_session_halted(session_id):
             state.halted = True
             return
+        if envelope.seq in state.pending_forward_seqs:
+            return
 
         state.ack_tracker.register(envelope.seq)
+        state.pending_forward_seqs.add(envelope.seq)
         state.forward_queue.put_nowait((envelope.seq, broker_event))
         if state.forward_task is None or state.forward_task.done():
             state.forward_task = asyncio.create_task(
@@ -1224,6 +1308,9 @@ class HarnessdSessionBridge:
         except Exception:
             self._discard_uncommitted_entries(state, payloads)
             raise
+        finally:
+            for seq, _ in entries:
+                state.pending_forward_seqs.discard(seq)
 
         self._check_terminal_ack(state, ack)
         if ack.outcome != "applied":
@@ -1257,6 +1344,7 @@ class HarnessdSessionBridge:
                 break
             else:
                 state.forward_queue.task_done()
+        state.pending_forward_seqs.clear()
 
     async def _on_ack_applied(
         self,

@@ -23,9 +23,9 @@ _FOOTER_CHROME_RE = re.compile(
     r"(?:↑/↓\s*Navigate|enter\s+Select|esc\s+Skip|→\s*Next|⚑\s*\d+\s*needs you)",
     re.IGNORECASE,
 )
-_NEEDS_YOU_BADGE_RE = re.compile(r"⚑\s*\d+\s*needs you\b", re.IGNORECASE)
-_QUESTION_LINE_RE = re.compile(
-    r"^\s*(?:[⚑•·]\s*)?Question\s+\d+\s*/\s*\d+\b", re.IGNORECASE | re.MULTILINE
+_CHOOSER_FOOTER_RE = re.compile(
+    r"(?:↑/↓\s*Navigate|enter\s+Select|\besc\b)",
+    re.IGNORECASE,
 )
 _FILE_ACCESS_HEADLINE_RE = re.compile(r"^Allow access to this (?:file|directory)\?", re.IGNORECASE)
 _WORKSPACE_TRUST_HEADLINE_RE = re.compile(
@@ -301,7 +301,6 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
     tail = [line.rstrip() for line in clean.splitlines() if line.strip()][-30:]
     if not tail:
         return None
-    tail_text = "\n".join(tail)
 
     trust_pending = _parse_workspace_trust_prompt(tail)
     if trust_pending is not None:
@@ -374,13 +373,13 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
             )
 
     # 3. Question chooser (single or multi-question, optional Write-in).
-    has_question_marker = bool(
-        _QUESTION_LINE_RE.search(tail_text)
-        or "↑/↓ Navigate" in tail_text
-        or _NEEDS_YOU_BADGE_RE.search(tail_text)
-        or "enter Select" in tail_text
-    )
-    if has_question_marker:
+    # Require both a cursor marker on one of the numbered options and agy's
+    # interactive footer below them so plain numbered output never triggers.
+    option_lines = tail[opt_start : opt_start + len(options)]
+    after_opts_text = "\n".join(tail[opt_start + len(options) :])
+    has_cursor_on_option = any(_NUMBERED_CURSOR_RE.match(line) for line in option_lines)
+    has_interactive_footer = bool(_CHOOSER_FOOTER_RE.search(after_opts_text))
+    if has_cursor_on_option and has_interactive_footer:
         question_text, current_idx, total_count = _extract_question_text(tail, opt_start)
         q_entry: dict[str, object] = {
             "question": question_text,

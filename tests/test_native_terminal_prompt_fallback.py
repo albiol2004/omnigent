@@ -149,40 +149,43 @@ async def _false_async() -> bool:
     return False
 
 
-def test_send_tmux_actions_literal_leading_dash_with_real_tmux(tmp_path: Path) -> None:
+def test_send_tmux_actions_literal_leading_dash_with_real_tmux() -> None:
     """Real tmux accepts literal text starting with '-' (no 'unknown flag -d')."""
     import shutil
     import subprocess
+    import tempfile
     import time
 
     from omnigent.native.terminal_prompt_fallback import send_tmux_actions
 
     if shutil.which("tmux") is None:
         pytest.skip("tmux not installed")
-    socket_path = str(tmp_path / "tmux.sock")
-    target = "dash_test"
-    subprocess.run(
-        ["tmux", "-S", socket_path, "new-session", "-d", "-s", target, "cat"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    try:
-        send_tmux_actions(socket_path, target, [("text", "-draft"), ("key", "Enter")])
-        time.sleep(0.1)
-        captured = subprocess.run(
-            ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", target],
+    # Use a short /tmp dir so the Unix socket path stays below sun_path limits.
+    with tempfile.TemporaryDirectory(prefix="og-tx-", dir="/tmp") as sock_dir:
+        socket_path = str(Path(sock_dir) / "t.sock")
+        target = "dash_test"
+        subprocess.run(
+            ["tmux", "-S", socket_path, "new-session", "-d", "-s", target, "cat"],
             check=True,
             capture_output=True,
             text=True,
-        ).stdout
-        assert "-draft" in captured
-    finally:
-        subprocess.run(
-            ["tmux", "-S", socket_path, "kill-server"],
-            check=False,
-            capture_output=True,
         )
+        try:
+            send_tmux_actions(socket_path, target, [("text", "-draft"), ("key", "Enter")])
+            time.sleep(0.1)
+            captured = subprocess.run(
+                ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", target],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            assert "-draft" in captured
+        finally:
+            subprocess.run(
+                ["tmux", "-S", socket_path, "kill-server"],
+                check=False,
+                capture_output=True,
+            )
 
 
 @pytest.mark.asyncio

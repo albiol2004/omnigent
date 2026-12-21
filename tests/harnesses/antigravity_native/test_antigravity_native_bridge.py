@@ -3896,6 +3896,12 @@ def test_parse_agy_command_permission_and_rejects_prose_false_positives() -> Non
         "This change needs your review before merging:\n1. Run unit tests\n2. Update docs\n",
         "When agy prints Requesting permission for: or Run this command?, answer it.\n",
         "See Question 1/2 above for context:\n1. Alpha\n2. Beta\n",
+        "Question 1/2: What changed?\n1. Fixed the parser\n2. Added tests\nAll tests passed.\n",
+        (
+            "Question 1/2: What changed?\n> 1. Fixed the parser\n"
+            "  2. Added tests\nAll tests passed.\n"
+        ),
+        "Question 1/2: Choose one\n1. Alpha\n2. Beta\n↑/↓ Navigate · enter Select · esc Skip\n",
     ]
     for sample in prose_samples:
         assert parse_agy_tui_prompt(sample) is None

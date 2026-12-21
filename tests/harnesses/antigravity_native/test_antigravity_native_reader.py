@@ -6299,3 +6299,226 @@ async def test_watch_tui_prompts_resolved_unchanged_file_prompt_does_not_hold(
     assert surfaced[0] != surfaced[1]
     assert state["hold_after_resolve"] is False
     assert state["hold_while_pending"] is True
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_request_none_does_not_hold_reports_error_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When elicitation creation returns None, do not hold; report error and retry with backoff."""
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    file_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.git\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    bridge_dir = tmp_path / "bridge"
+    agy_bridge.write_tmux_target(
+        bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main"
+    )
+    monkeypatch.setattr(agy_bridge, "_session_alive", lambda _s, _t: True)
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda _s, _t: file_pane)
+
+    sleep_delays: list[float] = []
+    attempts = 0
+    hold_states_on_retry: list[bool] = []
+    reported_errors: list[tuple[str, str]] = []
+    injected: list[list[tuple[str, str]]] = []
+    done = False
+
+    async def _recording_sleep(seconds: float) -> None:
+        if seconds > 0:
+            sleep_delays.append(seconds)
+            hold_states_on_retry.append(agy_bridge.has_pending_user_prompt(bridge_dir))
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _recording_sleep)
+
+    async def _request(
+        _sid: str, _eid: str, _params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return None
+        return ElicitationResult(action="accept")
+
+    async def _report_error(sid: str, message: str) -> None:
+        reported_errors.append((sid, message))
+
+    async def _inject(actions: list[tuple[str, str]]) -> None:
+        nonlocal done
+        injected.append(actions)
+        done = True
+
+    async def _withdraw(_sid: str, _eid: str) -> None:
+        pass
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=bridge_dir,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 0, "seq": 0},
+            capture_pane=lambda: asyncio.sleep(0, result=file_pane),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            report_error=_report_error,
+            poll_interval_s=0.0,
+            retry_initial_backoff_s=1.0,
+            retry_max_backoff_s=8.0,
+            stop=lambda: done,
+        ),
+        timeout=5.0,
+    )
+
+    assert attempts == 3
+    assert sleep_delays == [1.0, 2.0]
+    assert hold_states_on_retry == [False, False]
+    assert len(reported_errors) == 1
+    assert reported_errors[0][0] == _SESSION_ID
+    assert "could not show approval card" in reported_errors[0][1]
+    assert injected == [[("key", "1"), ("key", "Enter")]]
+    assert agy_bridge.has_pending_user_prompt(bridge_dir) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient_handover", [False, True])
+async def test_watch_tui_prompts_rpc_active_during_fresh_pane_check_skips_tui_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transient_handover: bool,
+) -> None:
+    """If RPC activates during the fresh-pane check, TUI sends no answer keys."""
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    file_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.git\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    rpc_active = {"count": 0, "seq": 0}
+    captures = 0
+    injected: list[list[tuple[str, str]]] = []
+    done = False
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _capture() -> str:
+        nonlocal captures, done
+        captures += 1
+        if captures == 2:
+            # RPC activates during the fresh-pane check right before key delivery.
+            rpc_active["seq"] += 1
+            if not transient_handover:
+                rpc_active["count"] = 1
+            done = True
+        return file_pane
+
+    async def _request(
+        _sid: str, _eid: str, _params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        return ElicitationResult(action="decline")
+
+    async def _inject(actions: list[tuple[str, str]]) -> None:
+        injected.append(actions)
+
+    async def _withdraw(_sid: str, _eid: str) -> None:
+        pass
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active=rpc_active,
+            capture_pane=_capture,
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=lambda: done,
+        ),
+        timeout=5.0,
+    )
+
+    assert injected == []
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_sets_tui_delivering_event_while_injecting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-flight TUI delivery completes cleanly when RPC wakes up mid-inject."""
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    file_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.git\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    rpc_active = {"count": 0, "seq": 0}
+    tui_delivering: dict[str, asyncio.Event | None] = {"done": None}
+    release_inject = asyncio.Event()
+    observed_event: list[asyncio.Event | None] = []
+    finished = False
+    done = False
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _request(
+        _sid: str, _eid: str, _params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        return ElicitationResult(action="accept")
+
+    async def _inject(_actions: list[tuple[str, str]]) -> None:
+        nonlocal finished, done
+        observed_event.append(tui_delivering["done"])
+        # RPC wakes up while TUI keys are already being delivered.
+        rpc_active["count"] = 1
+        rpc_active["seq"] += 1
+        await release_inject.wait()
+        finished = True
+        done = True
+
+    async def _withdraw(_sid: str, _eid: str) -> None:
+        pass
+
+    watcher = asyncio.create_task(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active=rpc_active,
+            capture_pane=lambda: asyncio.sleep(0, result=file_pane),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            tui_delivering=tui_delivering,
+            poll_interval_s=0.0,
+            stop=lambda: done,
+        )
+    )
+    for _ in range(20):
+        if observed_event:
+            break
+        await asyncio.sleep(0)
+    assert len(observed_event) == 1
+    assert observed_event[0] is not None
+    assert not observed_event[0].is_set()
+    release_inject.set()
+    await asyncio.wait_for(watcher, timeout=5.0)
+    assert finished is True
+    assert observed_event[0].is_set()
+    assert tui_delivering["done"] is None

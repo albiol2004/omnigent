@@ -3231,6 +3231,7 @@ async def _post_agy_elicitation_request(
     *,
     elicitation_id: str,
     params: ElicitationRequestParams,
+    on_attempt_failed: Callable[[], None] | None = None,
 ) -> httpx.Response | None:
     """
     POST one agy elicitation to the Omnigent hook, re-POSTing across severed
@@ -3287,6 +3288,8 @@ async def _post_agy_elicitation_request(
                 response.status_code,
                 elicitation_id,
             )
+        if on_attempt_failed is not None:
+            on_attempt_failed()
         if loop.time() + backoff_s >= deadline:
             _logger.warning(
                 "Antigravity elicitation hook retry budget exhausted: elicitation_id=%s",
@@ -3303,6 +3306,7 @@ async def _request_agy_elicitation(
     *,
     elicitation_id: str,
     params: ElicitationRequestParams,
+    on_attempt_failed: Callable[[], None] | None = None,
 ) -> ElicitationResult | None:
     """
     Production ``request_elicitation`` for the agy interaction bridge.
@@ -3330,6 +3334,7 @@ async def _request_agy_elicitation(
         session_id,
         elicitation_id=elicitation_id,
         params=params,
+        on_attempt_failed=on_attempt_failed,
     )
     if response is None:
         return None
@@ -3675,6 +3680,11 @@ async def _rotate_session_for_cascade(
 
 
 _TUI_PROMPT_POLL_INTERVAL_S = 1.0
+_TUI_PROMPT_RETRY_INITIAL_BACKOFF_S = 1.0
+_TUI_PROMPT_RETRY_MAX_BACKOFF_S = 30.0
+_TUI_PROMPT_CARD_FAILURE_MESSAGE = (
+    "Antigravity prompt waiting in terminal (could not show approval card; retrying)"
+)
 
 
 async def _watch_tui_prompts(
@@ -3688,7 +3698,11 @@ async def _watch_tui_prompts(
     ],
     inject_actions: Callable[[list[tuple[str, str]]], Awaitable[None]],
     withdraw_elicitation: Callable[[str, str], Awaitable[None]],
+    report_error: Callable[[str, str], Awaitable[None]] | None = None,
+    tui_delivering: dict[str, asyncio.Event | None] | None = None,
     poll_interval_s: float = _TUI_PROMPT_POLL_INTERVAL_S,
+    retry_initial_backoff_s: float = _TUI_PROMPT_RETRY_INITIAL_BACKOFF_S,
+    retry_max_backoff_s: float = _TUI_PROMPT_RETRY_MAX_BACKOFF_S,
     stop: StopPredicate | None = None,
 ) -> None:
     """Fallback watcher that surfaces agy TUI prompts missing from RPC.
@@ -3697,9 +3711,11 @@ async def _watch_tui_prompts(
     already active. Recognized prompts (multi-question chooser with write-in,
     file-access approval, command permission) are surfaced via
     ``request_elicitation`` and answered via ``inject_actions`` after
-    re-checking that the exact same prompt is still on screen. When a surfaced
-    prompt disappears (answered directly in the TUI), its parked card is
-    withdrawn via ``withdraw_elicitation``.
+    re-checking that the exact same prompt is still on screen and that RPC has
+    not taken over. If elicitation creation returns ``None``, the prompt is
+    NOT held on the send path while retrying with backoff and a visible waiting
+    error is reported. When a surfaced prompt disappears (answered directly in
+    the TUI), its parked card is withdrawn via ``withdraw_elicitation``.
     """
     from omnigent.harnesses.antigravity_native.tui_prompts import (
         parse_agy_tui_prompt,
@@ -3715,18 +3731,34 @@ async def _watch_tui_prompts(
     active_eid: str | None = None
     active_session_id: str | None = None
     active_task: asyncio.Task[None] | None = None
+    sending_eid: str | None = None
     # Remember only the most recently completed prompt for its current
-    # uninterrupted appearance so A -> B -> A re-surfaces A, and mirror it to
-    # bridge_dir so send-path hold checks do not stall with zero pending cards.
+    # uninterrupted appearance so A -> B -> A re-surfaces A, and mirror it (or
+    # an uncreated card's eid) to bridge_dir so send-path hold checks do not
+    # stall with zero pending cards.
     last_completed_eid: str | None = None
+    unheld_eid: str | None = None
     write_resolved_tui_prompt_eid(bridge_dir, None)
 
     def _set_resolved_eid(eid: str | None) -> None:
-        nonlocal last_completed_eid
-        if last_completed_eid == eid:
+        nonlocal last_completed_eid, unheld_eid
+        if last_completed_eid == eid and unheld_eid is None:
             return
         last_completed_eid = eid
+        unheld_eid = None
         write_resolved_tui_prompt_eid(bridge_dir, eid)
+
+    def _set_unheld_eid(eid: str | None) -> None:
+        nonlocal unheld_eid
+        if eid is None and last_completed_eid is not None:
+            return
+        if unheld_eid == eid:
+            return
+        unheld_eid = eid
+        write_resolved_tui_prompt_eid(bridge_dir, eid)
+
+    def _rpc_took_over(start_rpc_seq: int) -> bool:
+        return rpc_active.get("count", 0) > 0 or rpc_active.get("seq", 0) != start_rpc_seq
 
     async def _cancel_active(*, withdraw: bool) -> None:
         nonlocal active_eid, active_session_id, active_task
@@ -3737,6 +3769,11 @@ async def _watch_tui_prompts(
         active_eid = None
         active_session_id = None
         if task is not None and not task.done():
+            if sending_eid == eid:
+                # Let an already-committed TUI delivery finish before RPC re-checks.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                return
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
@@ -3747,35 +3784,117 @@ async def _watch_tui_prompts(
         sid: str,
         eid: str,
         pending: PendingInteraction,
+        start_rpc_seq: int,
     ) -> None:
-        nonlocal active_eid, active_session_id, active_task
-        params = to_elicitation_params(dict(pending))
+        nonlocal active_eid, active_session_id, active_task, sending_eid
+        current_pending = pending
+        failure_count = 0
+        reported_error = False
         try:
-            result = await request_elicitation(sid, eid, params)
-            if result is None:
-                return
-            # Re-check the pane before typing so we never send keys into a
-            # closed prompt or live composer.
-            fresh_pane = await capture_pane()
-            fresh_pending = parse_agy_tui_prompt(fresh_pane)
-            if fresh_pending is None or tui_prompt_elicitation_id(fresh_pending) != eid:
-                _logger.info(
-                    "agy TUI prompt %s disappeared before verdict delivery; skipping keystrokes",
-                    eid,
+            while not should_stop():
+                if _rpc_took_over(start_rpc_seq):
+                    return
+                params = to_elicitation_params(dict(current_pending))
+                result = await request_elicitation(sid, eid, params)
+                if result is None:
+                    # Do not hold messages when no elicitation card exists.
+                    _set_unheld_eid(eid)
+                    if should_stop() or _rpc_took_over(start_rpc_seq):
+                        return
+                    try:
+                        check_pane = await capture_pane()
+                    except Exception:
+                        check_pane = ""
+                    check_pending = parse_agy_tui_prompt(check_pane) if check_pane else None
+                    if check_pending is None or tui_prompt_elicitation_id(check_pending) != eid:
+                        return
+                    failure_count += 1
+                    backoff_s = min(
+                        retry_initial_backoff_s * (2 ** (failure_count - 1)),
+                        retry_max_backoff_s,
+                    )
+                    _logger.warning(
+                        "agy TUI prompt %s elicitation returned None; "
+                        "not holding messages and retrying in %.1fs",
+                        eid,
+                        backoff_s,
+                    )
+                    if not reported_error and report_error is not None:
+                        reported_error = True
+                        try:
+                            await report_error(sid, _TUI_PROMPT_CARD_FAILURE_MESSAGE)
+                        except Exception as exc:
+                            _logger.warning(
+                                "agy TUI prompt waiting error report failed "
+                                "(elicitation_id=%s): %r",
+                                eid,
+                                exc,
+                            )
+                    await _sleep(backoff_s)
+                    if should_stop() or _rpc_took_over(start_rpc_seq):
+                        return
+                    try:
+                        retry_pane = await capture_pane()
+                    except Exception:
+                        continue
+                    retry_pending = parse_agy_tui_prompt(retry_pane)
+                    if retry_pending is None or tui_prompt_elicitation_id(retry_pending) != eid:
+                        return
+                    current_pending = retry_pending
+                    continue
+
+                if _rpc_took_over(start_rpc_seq):
+                    _logger.info(
+                        "agy RPC channel became active before fresh-pane check for %s; "
+                        "skipping keystrokes",
+                        eid,
+                    )
+                    return
+                # Re-check the pane before typing so we never send keys into a
+                # closed prompt or live composer.
+                fresh_pane = await capture_pane()
+                fresh_pending = parse_agy_tui_prompt(fresh_pane)
+                if fresh_pending is None or tui_prompt_elicitation_id(fresh_pending) != eid:
+                    _logger.info(
+                        "agy TUI prompt %s disappeared before verdict delivery; "
+                        "skipping keystrokes",
+                        eid,
+                    )
+                    return
+                actions = to_tui_answer_actions(
+                    fresh_pending["kind"], result, fresh_pending["spec"]
                 )
+                # Re-check RPC availability immediately before sending (no await
+                # between this check and inject_actions) for single-channel delivery.
+                if _rpc_took_over(start_rpc_seq):
+                    _logger.info(
+                        "agy RPC channel became active before TUI answer delivery for %s; "
+                        "skipping keystrokes",
+                        eid,
+                    )
+                    return
+                done_event: asyncio.Event | None = None
+                if tui_delivering is not None:
+                    done_event = asyncio.Event()
+                    tui_delivering["done"] = done_event
+                sending_eid = eid
+                try:
+                    await inject_actions(actions)
+                except Exception as exc:
+                    _logger.warning(
+                        "agy TUI prompt answer delivery failed (elicitation_id=%s): %r",
+                        eid,
+                        exc,
+                    )
+                else:
+                    if active_eid == eid:
+                        _set_resolved_eid(eid)
+                finally:
+                    sending_eid = None
+                    if done_event is not None and tui_delivering is not None:
+                        tui_delivering["done"] = None
+                        done_event.set()
                 return
-            actions = to_tui_answer_actions(fresh_pending["kind"], result, fresh_pending["spec"])
-            try:
-                await inject_actions(actions)
-            except Exception as exc:
-                _logger.warning(
-                    "agy TUI prompt answer delivery failed (elicitation_id=%s): %r",
-                    eid,
-                    exc,
-                )
-            else:
-                if active_eid == eid:
-                    _set_resolved_eid(eid)
         finally:
             if active_eid == eid:
                 active_eid = None
@@ -3804,18 +3923,19 @@ async def _watch_tui_prompts(
             if eid == last_completed_eid:
                 await _sleep(poll_interval_s)
                 continue
-            _set_resolved_eid(None)
             if eid == active_eid:
                 await _sleep(poll_interval_s)
                 continue
             # A new prompt replaced the previous one (e.g. Question 1/2 -> 2/2).
             if active_eid is not None:
-                await _cancel_active(withdraw=True)
+                await _cancel_active(withdraw=unheld_eid != active_eid)
+            _set_resolved_eid(None)
             sid = get_session_id()
+            start_rpc_seq = rpc_active.get("seq", 0)
             active_eid = eid
             active_session_id = sid
             active_task = asyncio.create_task(
-                _drive_prompt(sid, eid, pending),
+                _drive_prompt(sid, eid, pending, start_rpc_seq),
                 name=f"antigravity-tui-prompt-{eid}",
             )
             await _sleep(poll_interval_s)
@@ -3897,7 +4017,9 @@ async def run_reader_with_bridge(
         auth=auth,
         timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
     ) as client:
-        rpc_active = {"count": 0}
+        rpc_active = {"count": 0, "seq": 0}
+        tui_delivering: dict[str, asyncio.Event | None] = {"done": None}
+        error_report_tasks: set[asyncio.Task[None]] = set()
 
         async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
             """Drive the interaction bridge for one WAITING interaction."""
@@ -3913,7 +4035,19 @@ async def run_reader_with_bridge(
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
             rpc_active["count"] += 1
+            rpc_active["seq"] += 1
             try:
+                in_flight = tui_delivering["done"]
+                if in_flight is not None:
+                    await in_flight.wait()
+                    steps = await _get_steps()
+                    if pending_interaction(steps) is None:
+                        _logger.info(
+                            "agy TUI delivery already answered waiting step for cascade=%s; "
+                            "skipping RPC elicitation",
+                            cascade_id,
+                        )
+                        return
                 await bridge_interaction(
                     cascade_id,
                     pending,
@@ -3942,7 +4076,30 @@ async def run_reader_with_bridge(
         async def _request_tui_elicitation(
             sid: str, eid: str, params: ElicitationRequestParams
         ) -> ElicitationResult | None:
-            return await _request_agy_elicitation(client, sid, elicitation_id=eid, params=params)
+            from omnigent.harnesses.antigravity_native.tui_prompts import (
+                write_resolved_tui_prompt_eid,
+            )
+
+            reported = False
+
+            def _on_attempt_failed() -> None:
+                nonlocal reported
+                write_resolved_tui_prompt_eid(bridge_dir, eid)
+                if not reported:
+                    reported = True
+                    task = asyncio.create_task(
+                        _report_tui_prompt_error(sid, _TUI_PROMPT_CARD_FAILURE_MESSAGE)
+                    )
+                    error_report_tasks.add(task)
+                    task.add_done_callback(error_report_tasks.discard)
+
+            return await _request_agy_elicitation(
+                client,
+                sid,
+                elicitation_id=eid,
+                params=params,
+                on_attempt_failed=_on_attempt_failed,
+            )
 
         async def _inject_tui_actions(actions: list[tuple[str, str]]) -> None:
             from omnigent.harnesses.antigravity_native.bridge import (
@@ -3954,6 +4111,24 @@ async def run_reader_with_bridge(
         async def _withdraw_tui_elicitation(sid: str, eid: str) -> None:
             await _post_external_elicitation_resolved(client, sid, eid)
 
+        async def _report_tui_prompt_error(sid: str, message: str) -> None:
+            try:
+                await _post_event(
+                    client,
+                    sid,
+                    OutboundEvent(
+                        event_type="external_session_status",
+                        data={"status": "waiting", "blocked_on": message},
+                        step_index=0,
+                    ),
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "agy TUI prompt waiting error POST failed: session=%s error=%r",
+                    sid,
+                    exc,
+                )
+
         tui_watcher = asyncio.create_task(
             _watch_tui_prompts(
                 bridge_dir=bridge_dir,
@@ -3963,6 +4138,8 @@ async def run_reader_with_bridge(
                 request_elicitation=_request_tui_elicitation,
                 inject_actions=_inject_tui_actions,
                 withdraw_elicitation=_withdraw_tui_elicitation,
+                report_error=_report_tui_prompt_error,
+                tui_delivering=tui_delivering,
             ),
             name=f"antigravity-tui-prompt-watch-{session_id}",
         )

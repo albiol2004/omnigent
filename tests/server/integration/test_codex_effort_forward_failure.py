@@ -438,7 +438,13 @@ async def test_rejected_change_preserves_concurrent_selection_and_sibling_settin
     attempted: str,
     newer_effort: str | None,
 ) -> None:
-    """A delayed rejection does not undo settings another request wrote meanwhile."""
+    """
+    A delayed rejection does not undo settings another request wrote meanwhile.
+
+    Changed from base for [default-None]: the staged reset is no longer written before the
+    runner confirms (fu3 item 1: GET shows only confirmed values), so the refused reset leaves
+    the confirmed effort instead of a reset nobody confirmed.
+    """
     session = native_session
     if attempted != "default":
         session.codex.failure = "update_refused"
@@ -470,7 +476,7 @@ async def test_rejected_change_preserves_concurrent_selection_and_sibling_settin
     assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == newer_effort
+    assert saved.reasoning_effort == (newer_effort or "xhigh")
     assert saved.model_override == "gpt-5.5"
     assert saved.cost_control_mode_override == "off"
     assert saved.title == "A newer title"
@@ -521,7 +527,10 @@ async def test_rejected_change_restores_an_effort_the_terminal_reported_before_s
     resume = threading.Event()
 
     def pause_before_saving(store: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("reasoning_effort") == "high" and not resume.is_set():
+        # The staged pick rides in the PATCH's first write only as a size check.
+        if (kwargs.get("staged_overrides") or {}).get(
+            "reasoning_effort"
+        ) == "high" and not resume.is_set():
             saving.set()
             resume.wait(timeout=5.0)
         return real_update(store, *args, **kwargs)
@@ -623,12 +632,12 @@ async def test_overlapping_refused_changes_restore_the_applied_effort(
     assert bridge.read_codex_config_effort(session.bridge_dir) == "xhigh"
 
 
-async def test_legacy_runner_refusal_keeps_the_effort_it_cached(
+async def test_legacy_runner_refusal_is_an_error_that_stores_nothing(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older runner keeps a refused effort for its next turn, so the server keeps it too."""
+    """R2: only a 2xx confirms an effort, so an older runner's named failure stores nothing."""
     session = native_session
     session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
     session.remembered_efforts.pop(session.session_id, None)
@@ -653,34 +662,31 @@ async def test_legacy_runner_refusal_keeps_the_effort_it_cached(
         f"/v1/sessions/{session.session_id}", json={"reasoning_effort": "high"}
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["reasoning_effort"] == "high"
+    assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == "high"
-    assert session.remembered_efforts[session.session_id] == "high"
+    assert saved.reasoning_effort is None
 
 
 @pytest.mark.parametrize(
-    ("requested", "combined_model_change", "next_turn_effort"),
-    [
-        ("high", False, "high"),
-        ("high", True, "high"),
-        # Default keeps the target model's resolved level, as Codex reads null as unchanged.
-        ("default", False, "medium"),
-        ("default", True, "low"),
-    ],
+    ("requested", "combined_model_change"),
+    [("high", False), ("high", True), ("default", False), ("default", True)],
 )
-async def test_unconfirmed_effort_update_is_kept_for_the_next_turn(
+async def test_timed_out_update_is_an_error_that_keeps_the_previous_selection(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     requested: str,
     combined_model_change: bool,
-    next_turn_effort: str,
 ) -> None:
-    """A timed-out native update may still apply, so it is kept rather than rolled back."""
+    """
+    A timed-out native update is not confirmed, so it is refused and nothing is stored.
+
+    Changed from base (``..._is_kept_for_the_next_turn``): the contract now confirms a live
+    change on a 2xx only, Rust included (Codex timeout 504 is not a confirmation), so the
+    request answers 503 and the previous model and effort stay.
+    """
     from omnigent.runner import turn_routing
     from omnigent.server.routes._sessions import helpers as session_helpers
 
@@ -704,15 +710,12 @@ async def test_unconfirmed_effort_update_is_kept_for_the_next_turn(
         body["model_override"] = "gpt-6-sol"
     response = await client.patch(f"/v1/sessions/{session.session_id}", json=body)
 
-    assert response.status_code == 200, response.text
-    saved_effort = None if requested == "default" else requested
-    assert response.json()["reasoning_effort"] == saved_effort
+    assert response.status_code == 503, response.text
     saved = session.store.get_conversation(session.session_id)
     assert saved is not None
-    assert saved.reasoning_effort == saved_effort
-    assert saved.model_override == ("gpt-6-sol" if combined_model_change else "gpt-5.4")
-    # The next turn sends this explicitly instead of the private config's old level.
-    assert session.remembered_efforts[session.session_id] == next_turn_effort
+    assert (saved.model_override, saved.reasoning_effort) == ("gpt-5.4", "xhigh")
+    # The runner must not keep an effort the broker rejected for its next turn.
+    assert session.remembered_efforts[session.session_id] == "xhigh"
     notices.assert_not_called()
 
 

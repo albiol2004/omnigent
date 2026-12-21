@@ -21,7 +21,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.stores.conversation_store import sqlalchemy_store
+from omnigent.stores.conversation_store import ModelSettle, sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -312,3 +312,70 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
         assert "conversations.session_overrides = " in sql
         assert "CAST(" not in sql
         assert original in compiled.params.values()
+
+
+@pytest.fixture
+def session_id(store: SqlAlchemyConversationStore) -> str:
+    """A session whose settle writes are ordered by ticket."""
+    return store.create_conversation(title="settle").id
+
+
+def _confirmed_pick(
+    store: SqlAlchemyConversationStore, session_id: str, ticket: int, model: str
+) -> None:
+    """Settle a confirmed non-silent pick (the wait for the harness's report starts)."""
+    assert store.settle_live_settings(
+        session_id, ticket=ticket, model=ModelSettle(value=model, outcome="confirmed")
+    )
+
+
+def test_an_older_refusal_cannot_end_a_newer_picks_wait(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches overlapping identical picks: the older refusal deleting the newer pick's wait."""
+    _confirmed_pick(store, session_id, 20, "opus")
+    store.settle_live_settings(
+        session_id, ticket=10, model=ModelSettle(value="opus", outcome="refused")
+    )
+
+    replayed = store.apply_reported_model(session_id, "sonnet")
+
+    assert replayed.applied is False
+    assert store.get_conversation(session_id).model_override == "opus"
+
+
+def test_a_refusal_ends_the_wait_of_an_older_pick_only(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches a refused pick leaving its predecessor's wait to hide the CLI's own model."""
+    _confirmed_pick(store, session_id, 10, "opus")
+    store.settle_live_settings(
+        session_id, ticket=20, model=ModelSettle(value="haiku", outcome="refused")
+    )
+
+    assert store.apply_reported_model(session_id, "sonnet").applied is True
+    assert store.get_conversation(session_id).model_override == "sonnet"
+
+
+def test_an_older_confirmation_cannot_replace_a_newer_settled_pick(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches the order of replies, not of picks, deciding the model (wait already reported)."""
+    _confirmed_pick(store, session_id, 20, "opus")
+    assert store.apply_reported_model(session_id, "opus").applied is True
+
+    _confirmed_pick(store, session_id, 10, "haiku")
+
+    assert store.get_conversation(session_id).model_override == "opus"
+    assert store.apply_reported_model(session_id, "sonnet").applied is True
+
+
+def test_an_older_confirmed_effort_cannot_replace_a_newer_one(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches a slower, older effort PATCH overwriting the newer one a replica confirmed."""
+    store.settle_live_settings(session_id, ticket=20, effort=("high", True))
+    store.settle_live_settings(session_id, ticket=10, effort=("low", True))
+    store.settle_live_settings(session_id, ticket=30, effort=("max", False))
+
+    assert store.get_conversation(session_id).reasoning_effort == "high"

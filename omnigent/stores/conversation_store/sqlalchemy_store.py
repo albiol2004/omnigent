@@ -130,12 +130,15 @@ from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
     MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -157,6 +160,7 @@ from omnigent.stores.conversation_store import (
     DeletedConversation,
     DeliveryClaim,
     LoopSessionSupersededError,
+    ModelSettle,
     ProfileHostBinding,
     ReportedModelOutcome,
     SessionActivity,
@@ -624,14 +628,31 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
 
 
 def _delete_expected_model_label(session: Session, conversation_id: str) -> None:
-    """Drop the pending-model expectation inside the caller's transaction."""
+    """Drop the pending-model expectation (and its ticket) inside the caller's transaction."""
     session.execute(
         delete(SqlConversationLabel).where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
             SqlConversationLabel.conversation_id == conversation_id,
-            SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+            SqlConversationLabel.key.in_(
+                (MODEL_OVERRIDE_EXPECTED_LABEL_KEY, MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY)
+            ),
         )
     )
+
+
+def _label_ticket(session: Session, conversation_id: str, key: str) -> int:
+    """Return the ticket kept in label *key*, ``0`` (the oldest) when absent or unreadable."""
+    value = session.scalar(
+        select(SqlConversationLabel.value).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+            SqlConversationLabel.key == key,
+        )
+    )
+    try:
+        return int(value) if value else 0
+    except ValueError:
+        return 0
 
 
 def _upsert_labels(
@@ -5438,6 +5459,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        staged_overrides: dict[str, str | None] | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -5485,6 +5507,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``False`` unarchives, ``None`` leaves unchanged.
         :param label_updates: Labels to merge in the same transaction as model
             and effort settings. Omitted labels remain unchanged.
+        :param staged_overrides: Override values a later write will save (a live change the
+            runner has yet to confirm). Applied to a copy of the stored overrides only, so an
+            oversized blob is rejected before anything of this write is committed.
         :returns: The updated conversation and requested model-setting change
             flags, or ``None`` if the conversation does not exist.
         """
@@ -5562,6 +5587,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if overrides_changed:
                 row.session_overrides = _encode_session_overrides(overrides)
                 ap_changed = True
+            if staged_overrides:
+                _encode_session_overrides({**overrides, **staged_overrides})
             if archived is not None:
                 # archived lives on the AP conversations row; a visible state change.
                 # Record the archive time as a label on the false->true transition
@@ -5606,14 +5633,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Only a user pick sets an expectation; any other write, even of an
                 # equal value, retires the old one in the same transaction.
                 _delete_expected_model_label(ap_sess, conversation_id)
-            if label_updates:
-                if label_updates.get("omnigent.closed") == "true":
+            labels_to_upsert = label_updates
+            if label_updates and label_updates.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "":
+                # An empty expectation means none is pending: drop the row, never store "".
+                _delete_expected_model_label(ap_sess, conversation_id)
+                labels_to_upsert = {
+                    key: value
+                    for key, value in label_updates.items()
+                    if key != MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+                }
+                ap_changed = True
+            if labels_to_upsert:
+                if labels_to_upsert.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
                     if recovery is not None:
                         _write_session_recovery(
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
-                _upsert_labels(ap_sess, conversation_id, label_updates, now)
+                _upsert_labels(ap_sess, conversation_id, labels_to_upsert, now)
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
@@ -5807,53 +5844,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
-    def restore_session_settings_if_matches(
-        self,
-        conversation_id: str,
-        *,
-        previous: Conversation,
-        attempted: Conversation,
-        restore_effort: bool = True,
-        restore_model: bool = False,
-    ) -> None:
-        """Roll back refused settings under the row lock, retaining newer field values."""
-        settings: dict[str, tuple[str | None, str | None]] = {}
-        if restore_effort:
-            settings["reasoning_effort"] = (attempted.reasoning_effort, previous.reasoning_effort)
-        if restore_model:
-            settings["model_override"] = (attempted.model_override, previous.model_override)
-        if not settings:
-            return
-
-        def restore(session: Session) -> None:
-            query = select(SqlConversation).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == conversation_id,
-            )
-            if self._supports_for_update:
-                query = query.with_for_update()
-            row = session.scalar(query)
-            if row is None:
-                return
-            overrides = _decode_session_overrides(row.session_overrides)
-            changed = False
-            for key, (expected, original) in settings.items():
-                if overrides.get(key) == expected and expected != original:
-                    overrides[key] = original
-                    changed = True
-            if changed:
-                row.session_overrides = _encode_session_overrides(overrides)
-                row.updated_at = now_epoch()
-                if "model_override" in settings and (
-                    overrides.get("model_override") == settings["model_override"][1]
-                ):
-                    # The refused pick will never be reported.
-                    _delete_expected_model_label(session, conversation_id)
-
-        run_write_transaction(
-            self._conv_session_immediate, "restore_session_settings_if_matches", restore
-        )
-
     def clear_model_override_if_matches(
         self,
         conversation_id: str,
@@ -5897,6 +5887,85 @@ class SqlAlchemyConversationStore(ConversationStore):
             # A retired pick leaves no expectation behind to block fallback reports.
             _delete_expected_model_label(session, conversation_id)
             return True
+
+    def settle_live_settings(
+        self,
+        conversation_id: str,
+        *,
+        ticket: int,
+        model: ModelSettle | None = None,
+        effort: tuple[str | None, bool] | None = None,
+    ) -> Conversation | None:
+        """Save what the runner confirmed of a live change, ordered by *ticket*, in one write."""
+        now = now_epoch()
+
+        def write(session: Session) -> tuple[SqlConversation, dict[str, str]] | None:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = session.scalar(query)
+            if row is None:
+                return None
+            overrides = _decode_session_overrides(row.session_overrides)
+            changed = False
+            stamps: dict[str, str] = {}
+            if model is not None:
+                waiting_ticket = _label_ticket(
+                    session, conversation_id, MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY
+                )
+                waiting = session.scalar(
+                    select(SqlConversationLabel.value).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+                    )
+                )
+                settled = _label_ticket(
+                    session, conversation_id, MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY
+                )
+                # A newer pick's wait, or a newer pick already settled (the harness may have
+                # reported it and deleted the wait), makes this request an older one.
+                superseded = max(waiting_ticket, settled) > ticket
+                if model.outcome == "confirmed" and not superseded:
+                    overrides["model_override"] = model.value
+                    changed = True
+                    _delete_expected_model_label(session, conversation_id)
+                    if model.await_report and model.value:
+                        stamps[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] = model.value
+                        stamps[MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY] = str(ticket)
+                    stamps[MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY] = str(ticket)
+                elif (
+                    model.outcome == "refused" and waiting is not None and waiting_ticket <= ticket
+                ):
+                    # Only an older pick's wait ends: a newer one belongs to another request.
+                    _delete_expected_model_label(session, conversation_id)
+            if (
+                effort is not None
+                and effort[1]
+                and _label_ticket(
+                    session, conversation_id, REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY
+                )
+                <= ticket
+            ):
+                overrides["reasoning_effort"] = effort[0]
+                changed = True
+                stamps[REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY] = str(ticket)
+            if changed:
+                row.session_overrides = _encode_session_overrides(overrides)
+            if stamps:
+                _upsert_labels(session, conversation_id, stamps, now)
+            if changed or stamps:
+                row.updated_at = now
+            return row, _fetch_labels(session, conversation_id)
+
+        result = run_write_transaction(self._conv_session_immediate, "settle_live_settings", write)
+        if result is None:
+            return None
+        row, labels = result
+        return _to_conversation(row, self._get_meta(conversation_id), labels)
 
     def apply_reported_model(
         self, conversation_id: str, model: str, *, sync_override: bool = True

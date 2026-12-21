@@ -415,10 +415,12 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
-from omnigent.server.runner_session_init import (
-    RunnerSessionInitializer,
-    pinned_account_refusal_from_response,
+from omnigent.server.routes._sessions.runner_outcome import (
+    pinned_refusal_detail,
+    raise_if_pinned,
+    runner_failure,
 )
+from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -7812,10 +7814,8 @@ async def _ensure_runner_session_initialized(
             runner_inference_verified,
         )
 
-        pinned_refusal = pinned_account_refusal_from_response(resp)
-        if pinned_refusal is not None:
-            # The pinned Claude account moved: a definitive 409 the client can re-pin from.
-            raise OmnigentError(pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
+        # The pinned Claude account moved: a definitive 409 the client can re-pin from.
+        raise_if_pinned(resp)
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
@@ -8495,6 +8495,7 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
+    raise_if_pinned(resp)
     if resp.status_code >= 400:
         _logger.warning(
             "%s terminal message forward rejected for session=%s status=%s body=%s",
@@ -9574,14 +9575,8 @@ async def _forward_event_to_runner(
                 _reject_error,
                 failure_origin="runner_rejected_event",
             )
-            _pinned_refusal: str | None = None
-            with contextlib.suppress(ValueError, AttributeError, TypeError):
-                _pinned_refusal = pinned_account_refusal_from_response(_forward_resp)
-            if _pinned_refusal is not None:
-                raise OmnigentError(_pinned_refusal, code=ErrorCode.SESSION_ACCOUNT_PINNED)
-            raise OmnigentError(
-                f"Runner rejected the message: {_reject_detail}",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
+            raise runner_failure(
+                _forward_resp, message=f"Runner rejected the message: {_reject_detail}"
             )
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
@@ -9939,6 +9934,8 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
     :param resp: Non-2xx response from the parent runner's ``/events``.
     :returns: An :class:`OmnigentError` carrying the runner's detail message.
     """
+    if pinned_refusal_detail(resp) is not None:
+        return runner_failure(resp, message="")
     detail: str | None = None
     try:
         payload = resp.json()

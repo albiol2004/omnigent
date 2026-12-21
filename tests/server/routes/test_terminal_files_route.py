@@ -492,6 +492,45 @@ async def test_a_runner_that_cant_take_files_is_refused_before_the_body(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused_call", ["GET", "POST"])
+@pytest.mark.parametrize(
+    "pinned",
+    [
+        {"error": {"code": "session_account_pinned", "message": "Pinned account moved."}},
+        {"error": "session_account_pinned", "detail": "Pinned account moved."},
+    ],
+    ids=["nested", "flat"],
+)
+async def test_a_pinned_account_refusal_on_the_probe_or_the_upload_is_a_409(
+    runner_globals_reset: None,  # noqa: F811
+    data_dir: Path,
+    pinned: dict[str, Any],
+    refused_call: str,
+) -> None:
+    """
+    R5: the runner's pinned-account 409 stays 409 ``session_account_pinned`` on either request.
+
+    Catches the upload route turning it into 502 ``failed`` through its own refusal mapper.
+    """
+    del runner_globals_reset, data_dir
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.method == refused_call:
+            return httpx.Response(409, json=pinned)
+        return httpx.Response(200, json={"max_bytes": TERMINAL_FILE_MAX_BYTES})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://runner")
+    set_runner_router(_Router(client))  # type: ignore[arg-type]
+    try:
+        resp = await _post(_app())
+    finally:
+        await client.aclose()
+
+    assert resp.status_code == 409, resp.text
+    assert "session_account_pinned" in resp.text
+
+
+@pytest.mark.asyncio
 async def test_a_data_dir_staging_would_refuse_is_refused_at_the_probe(
     runner: list[httpx.Request], data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

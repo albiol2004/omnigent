@@ -1,9 +1,9 @@
 """V2 routing gate, broker policy evaluator, and session runner for ``omg-harnessd``.
 
-Routes M2-supported harnesses (``opencode`` and DeepSeek ``dsh``) through
-``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2`` explicitly enables them
-(with ``deepseek`` additionally gated on ``OMNIGENT_DSH_ACP_ENABLED`` until ACP
-compatibility fixtures pass). When ``OMNIGENT_HARNESS_V2`` is unset/OFF,
+Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, and ``codex``)
+through ``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2`` explicitly enables
+them (with ``deepseek`` additionally gated on ``OMNIGENT_DSH_ACP_ENABLED`` until
+ACP compatibility fixtures pass). When ``OMNIGENT_HARNESS_V2`` is unset/OFF,
 :func:`should_route_harness_v2` always returns ``False`` and v1 adapters stay
 untouched.
 """
@@ -46,9 +46,11 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispa
 
 _logger = logging.getLogger(__name__)
 
-# Harnesses eligible for v2 delegation in M2. Claude, Codex, Antigravity, and
-# Cursor stay on v1 adapters until M3-M5 regardless of OMNIGENT_HARNESS_V2=all.
-M2_V2_HARNESSES: frozenset[str] = frozenset({"opencode", "deepseek"})
+# Harnesses eligible for v2 delegation. Claude, Antigravity, and Cursor stay
+# on v1 adapters until M4-M5 regardless of OMNIGENT_HARNESS_V2=all.
+ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset({"opencode", "deepseek", "codex"})
+# Backwards-compatible alias kept for existing imports.
+M2_V2_HARNESSES: frozenset[str] = ROUTABLE_V2_HARNESSES
 
 _DEFAULT_POLICY_EVAL_TIMEOUT_S = 30.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
@@ -63,15 +65,15 @@ def should_route_harness_v2(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return whether *harness_id* should route through ``omg-harnessd`` in M2.
+    """Return whether *harness_id* should route through ``omg-harnessd``.
 
     Normalizes aliases via :func:`normalize_v2_harness_id`. Always returns
-    ``False`` for harnesses outside :data:`M2_V2_HARNESSES` and whenever
+    ``False`` for harnesses outside :data:`ROUTABLE_V2_HARNESSES` and whenever
     ``OMNIGENT_HARNESS_V2`` does not enable the harness. For ``"deepseek"``
     (including ``"dsh"``), ``OMNIGENT_DSH_ACP_ENABLED`` must also be enabled.
     """
     canonical = normalize_v2_harness_id(harness_id)
-    if canonical is None or canonical not in M2_V2_HARNESSES:
+    if canonical is None or canonical not in ROUTABLE_V2_HARNESSES:
         return False
     if not is_harness_v2_enabled(canonical, env=env):
         return False
@@ -81,8 +83,8 @@ def should_route_harness_v2(
 
 
 def has_routable_v2_harnesses(env: Mapping[str, str] | None = None) -> bool:
-    """Return whether any M2 harness is currently eligible for v2 routing."""
-    return any(should_route_harness_v2(h, env=env) for h in M2_V2_HARNESSES)
+    """Return whether any routable harness is currently eligible for v2 routing."""
+    return any(should_route_harness_v2(h, env=env) for h in ROUTABLE_V2_HARNESSES)
 
 
 class BrokerPolicyEvaluator:
@@ -191,19 +193,31 @@ class BrokerPolicyEvaluator:
         )
 
 
+def _validate_isolated_codex_home(codex_home: str) -> None:
+    """Reject a ``CODEX_HOME`` that resolves to the user's real ``~/.codex``."""
+    candidate = Path(codex_home).expanduser().resolve(strict=False)
+    real_codex = (Path.home() / ".codex").resolve(strict=False)
+    if candidate == real_codex:
+        raise ValueError(f"Refusing to use real ~/.codex ({real_codex}) as isolated CODEX_HOME")
+
+
 def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
-    """Preserve isolated OpenCode/XDG environment variables for detached TUI attach."""
+    """Preserve isolated harness/XDG environment variables for detached TUI attach."""
     if not env:
         return {}
-    return {
+    isolated = {
         key: value
         for key, value in env.items()
-        if key == "OPENCODE_DB" or key.startswith("XDG_") or key == "DSH_HOME"
+        if key == "OPENCODE_DB" or key.startswith("XDG_") or key in ("DSH_HOME", "CODEX_HOME")
     }
+    codex_home = isolated.get("CODEX_HOME")
+    if codex_home is not None and codex_home.strip():
+        _validate_isolated_codex_home(codex_home)
+    return isolated
 
 
 class HarnessdV2SessionRunner:
-    """Runs M2 v2-routed ``opencode`` and ``deepseek`` sessions over ``omg-harnessd``."""
+    """Runs v2-routed ``opencode``, ``deepseek``, and ``codex`` sessions over ``omg-harnessd``."""
 
     def __init__(
         self,
@@ -214,6 +228,7 @@ class HarnessdV2SessionRunner:
         self._bridge = bridge
         self._client = client if client is not None else bridge.client
         self._session_envs: dict[str, dict[str, str]] = {}
+        self._session_harnesses: dict[str, str] = {}
         self._turn_waiters: dict[tuple[str, str], asyncio.Future[SessionEventEnvelope]] = {}
         self._unregister_event = self._client.register_event_listener(self._on_session_event)
         self._unregister_disconnect = self._client.register_disconnect_listener(
@@ -252,12 +267,16 @@ class HarnessdV2SessionRunner:
         native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
         cost_control_mode: str | None = None,
     ) -> SessionOpenResult:
-        """Open or resume an ``opencode`` or ``deepseek`` session on ``omg-harnessd``."""
+        """Open or resume a routable v2 harness session on ``omg-harnessd``."""
         canonical = normalize_v2_harness_id(harness)
-        if canonical is None or canonical not in M2_V2_HARNESSES:
+        if canonical is None or canonical not in ROUTABLE_V2_HARNESSES:
             raise ValueError(
-                f"Unsupported M2 v2 harness {harness!r}; expected one of {sorted(M2_V2_HARNESSES)}"
+                f"Unsupported v2 harness {harness!r}; expected one of "
+                f"{sorted(ROUTABLE_V2_HARNESSES)}"
             )
+        # Validate and extract isolated env before contacting the daemon so a
+        # real ~/.codex path is rejected before session.open is sent.
+        isolated = _extract_isolated_tui_env(env)
 
         async def open_bridge_session() -> SessionOpenResult:
             return await self._bridge.open_session(
@@ -282,8 +301,9 @@ class HarnessdV2SessionRunner:
         except HarnessdDisconnectedError:
             await self._client.connect()
             result = await open_bridge_session()
-        # Replace isolated TUI env on every open/reopen so stale OPENCODE_DB/XDG_* never leak.
-        isolated = _extract_isolated_tui_env(env)
+        # Replace isolated TUI env and harness on every open/reopen so stale
+        # OPENCODE_DB/XDG_*/CODEX_HOME never leak.
+        self._session_harnesses[session_id] = canonical
         if isolated:
             self._session_envs[session_id] = isolated
         else:
@@ -381,21 +401,41 @@ class HarnessdV2SessionRunner:
         state = self._bridge.get_session(session_id)
         ext_id = external_session_id or (state.external_session_id if state is not None else None)
         effective_cwd = cwd or (state.cwd if state is not None else None) or "."
-        effective_command = command or "opencode"
-        if args is not None:
-            effective_args: list[str] = list(args)
-        elif ext_id:
-            effective_args = ["--session", ext_id]
-        elif command is None:
-            raise ValueError(
-                f"Cannot open OpenCode TUI attach for session {session_id!r} "
-                "without external_session_id"
-            )
+        session_harness = self._session_harnesses.get(session_id)
+        if session_harness is None and state is not None and state.harness:
+            session_harness = normalize_v2_harness_id(state.harness)
+        if session_harness == "codex":
+            effective_command = command or "codex"
+            if args is not None:
+                effective_args: list[str] = list(args)
+            elif ext_id:
+                effective_args = ["resume", ext_id]
+            elif command is None:
+                raise ValueError(
+                    f"Cannot open Codex TUI attach for session {session_id!r} "
+                    "without external_session_id"
+                )
+            else:
+                effective_args = []
         else:
-            effective_args = []
+            effective_command = command or "opencode"
+            if args is not None:
+                effective_args = list(args)
+            elif ext_id:
+                effective_args = ["--session", ext_id]
+            elif command is None:
+                raise ValueError(
+                    f"Cannot open OpenCode TUI attach for session {session_id!r} "
+                    "without external_session_id"
+                )
+            else:
+                effective_args = []
 
         merged_env = dict(self._session_envs.get(session_id, {}))
         if env is not None:
+            codex_home = env.get("CODEX_HOME")
+            if codex_home is not None and codex_home.strip():
+                _validate_isolated_codex_home(codex_home)
             merged_env.update(env)
 
         return await self._bridge.pty_proxy.open(
@@ -558,6 +598,7 @@ async def create_and_start_harnessd_v2_runner(
 
 __all__ = [
     "M2_V2_HARNESSES",
+    "ROUTABLE_V2_HARNESSES",
     "BrokerApprovalProxy",
     "BrokerPolicyEvaluator",
     "HarnessdV2Lifecycle",

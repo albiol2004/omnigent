@@ -97,6 +97,7 @@ from omnigent.runner.harnessd.pty_proxy import (
 )
 from omnigent.runner.harnessd.v2_router import (
     M2_V2_HARNESSES,
+    ROUTABLE_V2_HARNESSES,
     BrokerApprovalProxy,
     BrokerPolicyEvaluator,
     HarnessdV2Lifecycle,
@@ -119,6 +120,7 @@ __all__ = [
     "POLICY_ACTION_ALLOW",
     "POLICY_ACTION_DENY",
     "PROTOCOL_VERSION",
+    "ROUTABLE_V2_HARNESSES",
     "RPC_ERR_ELICITATION",
     "RPC_ERR_ENDPOINT_LOST",
     "RPC_ERR_POLICY_EVALUATION_NOT_FOUND",

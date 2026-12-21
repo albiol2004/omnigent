@@ -506,11 +506,11 @@ class RunnerEventDispatcher:
                     )
                     if not stale_generation:
                         self._reset_retry_backoff(batch.session_id)
-                    if _is_broker_committed_applied(ack):
-                        committed_events = list(remaining[: ack.applied])
-                        await self._notify_ack_applied(
-                            batch.session_id, ack.id, committed_events, ack
-                        )
+                        if _is_broker_committed_applied(ack):
+                            committed_events = list(remaining[: ack.applied])
+                            await self._notify_ack_applied(
+                                batch.session_id, ack.id, committed_events, ack
+                            )
                     if not result.done():
                         result.set_result(final_ack)
                 elif ack.outcome == "retry" or ack.retryable:
@@ -535,14 +535,14 @@ class RunnerEventDispatcher:
                     self._schedule_retry(batch, delay_s)
                     requeued = True
                 else:
-                    if _is_broker_committed_applied(ack):
-                        committed_events = list(remaining[: ack.applied])
-                        await self._notify_ack_applied(
-                            batch.session_id, ack.id, committed_events, ack
-                        )
                     batch.applied += ack.applied
                     if not stale_generation:
                         self._reset_retry_backoff(batch.session_id)
+                        if _is_broker_committed_applied(ack):
+                            committed_events = list(remaining[: ack.applied])
+                            await self._notify_ack_applied(
+                                batch.session_id, ack.id, committed_events, ack
+                            )
                     if not result.done():
                         result.set_result(
                             EventAckFrame(

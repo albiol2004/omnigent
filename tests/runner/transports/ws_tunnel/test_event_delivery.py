@@ -1304,3 +1304,245 @@ async def test_stale_retry_ack_after_rebind_does_not_mutate_rebound_backoff() ->
         for worker in dispatcher._workers:
             worker.cancel()
         await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def test_stale_queued_applied_ack_after_rebind_does_not_notify_listeners() -> None:
+    applied_source_ids: list[str] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda _sid, _bid, evs, _ack: applied_source_ids.extend(
+            event["data"]["source_id"] for event in evs
+        )
+    )
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        source_id = frame.events[0]["data"]["source_id"]
+        if source_id == "A":
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="session_moved",
+                    retryable=False,
+                    status=409,
+                    outcome="moved",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    item_a = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A"}}
+    item_b = {**_ITEM, "data": {**_ITEM["data"], "source_id": "B"}}
+    item_c = {**_ITEM, "data": {**_ITEM["data"], "source_id": "C"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [item_a]))
+    tasks: list[asyncio.Task[EventAckFrame]] = [first_task]
+    try:
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2)
+        second_task = asyncio.create_task(dispatcher.submit("session-a", [item_b]))
+        tasks.append(second_task)
+        queued = asyncio.Event()
+        asyncio.get_running_loop().call_soon(queued.set)
+        await queued.wait()
+        assert dispatcher._outstanding == 2
+        assert dispatcher._locks["session-a"].locked()
+
+        assert dispatcher.rebind_session("session-a") == 1
+        release_first_ack.set()
+
+        first_ack, second_ack = await asyncio.wait_for(
+            asyncio.gather(first_task, second_task), timeout=2
+        )
+        assert first_ack.outcome == "moved" and first_ack.status == 409
+        assert second_ack.outcome == "applied" and second_ack.status == 202
+        assert applied_source_ids == []
+        assert not dispatcher.is_session_halted("session-a")
+
+        third_ack = await asyncio.wait_for(dispatcher.submit("session-a", [item_c]), timeout=2)
+        assert third_ack.outcome == "applied" and third_ack.status == 202
+        assert applied_source_ids == ["C"]
+    finally:
+        release_first_ack.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def test_stale_in_flight_applied_and_queued_retry_after_rebind_do_not_notify_listeners() -> (
+    None
+):
+    applied_source_ids: list[str] = []
+    recorded_sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+
+    dispatcher = RunnerEventDispatcher(
+        sleep=fake_sleep,
+        rng=lambda _lo, _hi: 1.0,
+        on_ack_applied=lambda _sid, _bid, evs, _ack: applied_source_ids.extend(
+            event["data"]["source_id"] for event in evs
+        ),
+    )
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        source_id = frame.events[0]["data"]["source_id"]
+        if source_id == "A":
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=len(frame.events),
+                    error=None,
+                    retryable=False,
+                    status=202,
+                    outcome="applied",
+                )
+            )
+            return
+        if source_id == "B":
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=0,
+                    error="busy",
+                    retryable=True,
+                    status=503,
+                    outcome="retry",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    item_a = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A"}}
+    item_b = {**_ITEM, "data": {**_ITEM["data"], "source_id": "B"}}
+    item_c = {**_ITEM, "data": {**_ITEM["data"], "source_id": "C"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [item_a]))
+    tasks: list[asyncio.Task[EventAckFrame]] = [first_task]
+    try:
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2)
+        second_task = asyncio.create_task(dispatcher.submit("session-a", [item_b]))
+        tasks.append(second_task)
+        queued = asyncio.Event()
+        asyncio.get_running_loop().call_soon(queued.set)
+        await queued.wait()
+        assert dispatcher._outstanding == 2
+        assert dispatcher._locks["session-a"].locked()
+
+        assert dispatcher.rebind_session("session-a") == 1
+        release_first_ack.set()
+
+        first_ack, second_ack = await asyncio.wait_for(
+            asyncio.gather(first_task, second_task), timeout=2
+        )
+        assert first_ack.outcome == "applied" and first_ack.status == 202
+        assert second_ack.outcome == "retry" and second_ack.retryable
+        assert recorded_sleeps == []
+        assert applied_source_ids == []
+
+        third_ack = await asyncio.wait_for(dispatcher.submit("session-a", [item_c]), timeout=2)
+        assert third_ack.outcome == "applied" and third_ack.status == 202
+        assert applied_source_ids == ["C"]
+    finally:
+        release_first_ack.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def test_stale_partial_applied_ack_after_rebind_does_not_notify_listeners() -> None:
+    applied_source_ids: list[str] = []
+    dispatcher = RunnerEventDispatcher(
+        on_ack_applied=lambda _sid, _bid, evs, _ack: applied_source_ids.extend(
+            event["data"]["source_id"] for event in evs
+        )
+    )
+    first_in_flight = asyncio.Event()
+    release_first_ack = asyncio.Event()
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        source_id = frame.events[0]["data"]["source_id"]
+        if source_id == "A1":
+            first_in_flight.set()
+            await release_first_ack.wait()
+            dispatcher.acknowledge(
+                EventAckFrame(
+                    frame.id,
+                    applied=1,
+                    error=None,
+                    retryable=False,
+                    status=202,
+                    outcome="applied",
+                )
+            )
+            return
+        dispatcher.acknowledge(
+            EventAckFrame(
+                frame.id,
+                applied=len(frame.events),
+                error=None,
+                retryable=False,
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    item_a1 = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A1"}}
+    item_a2 = {**_ITEM, "data": {**_ITEM["data"], "source_id": "A2"}}
+    item_c = {**_ITEM, "data": {**_ITEM["data"], "source_id": "C"}}
+
+    first_task = asyncio.create_task(dispatcher.submit("session-a", [item_a1, item_a2]))
+    try:
+        await asyncio.wait_for(first_in_flight.wait(), timeout=2)
+        assert dispatcher.rebind_session("session-a") == 1
+        release_first_ack.set()
+
+        first_ack = await asyncio.wait_for(first_task, timeout=2)
+        assert first_ack.outcome == "applied" and first_ack.applied == 1
+        assert applied_source_ids == []
+
+        fresh_ack = await asyncio.wait_for(dispatcher.submit("session-a", [item_c]), timeout=2)
+        assert fresh_ack.outcome == "applied" and fresh_ack.status == 202
+        assert applied_source_ids == ["C"]
+    finally:
+        release_first_ack.set()
+        await asyncio.wait_for(asyncio.gather(first_task, return_exceptions=True), timeout=2)
+        for worker in dispatcher._workers:
+            worker.cancel()
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)

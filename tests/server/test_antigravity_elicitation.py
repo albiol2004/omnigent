@@ -573,6 +573,60 @@ class TestToTuiSelectionKeysUnknownKind:
             to_tui_selection_keys("unknown_kind", result, {})
 
 
+class TestFileAccessAndMultiQuestionActions:
+    """File-access permissions and multi-question/write-in TUI actions."""
+
+    def test_file_access_params_and_deny_key(self) -> None:
+        pending: dict[str, object] = {
+            "kind": "permission",
+            "trajectory_id": "tui",
+            "step_index": 0,
+            "spec": {
+                "resource": {"action": "file_access", "target": "/repo/.git"},
+                "actionDescription": "Allow access to this file?",
+            },
+        }
+        params = to_elicitation_params(pending)
+        assert params.message == "Antigravity wants to access file: /repo/.git"
+        assert params.model_dump()["permission_kind"] == "file_access"
+        assert to_tui_selection_keys(
+            "permission",
+            ElicitationResult(action="decline"),
+            pending["spec"],  # type: ignore[arg-type]
+        ) == ["2", "Enter"]
+
+    def test_multi_question_and_write_in_actions(self) -> None:
+        from omnigent.server.routes._antigravity_elicitation import to_tui_answer_actions
+
+        spec: dict[str, object] = {
+            "questions": [
+                {
+                    "question": "First?",
+                    "options": [
+                        {"id": "1", "text": "Alpha"},
+                        {"id": "2", "text": "Beta"},
+                    ],
+                },
+                {
+                    "question": "Second?",
+                    "options": [
+                        {"id": "1", "text": "One"},
+                        {"id": "2", "text": "Write-in…", "write_in": True},
+                    ],
+                },
+            ]
+        }
+        result = ElicitationResult(action="accept", content={"0": "Beta", "1": "Custom value"})
+        assert to_tui_answer_actions("ask_question", result, spec) == [
+            ("key", "2"),
+            ("key", "Enter"),
+            ("key", "2"),
+            ("key", "Enter"),
+            ("text", "Custom value"),
+            ("key", "Enter"),
+        ]
+
+
 # ── unknown kind guard ───────────────────────────────────────────────
 
 

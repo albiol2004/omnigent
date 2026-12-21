@@ -105,6 +105,23 @@ DEVIN_NATIVE_TERMINAL_ROLE = "devin-native"
 #: edges (devin-native, from its hook stream) is excluded instead, because pane
 #: quiescence would clobber them; ``tests/runner/test_native_terminal_lock_coverage.py``
 #: guards both sides.
+_NATIVE_TERMINAL_ROLES: frozenset[str] = frozenset(
+    {
+        CODEX_NATIVE_TERMINAL_ROLE,
+        CLAUDE_NATIVE_TERMINAL_ROLE,
+        PI_NATIVE_TERMINAL_ROLE,
+        OPENCODE_NATIVE_TERMINAL_ROLE,
+        CURSOR_NATIVE_TERMINAL_ROLE,
+        KIRO_NATIVE_TERMINAL_ROLE,
+        GOOSE_NATIVE_TERMINAL_ROLE,
+        ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
+        QWEN_NATIVE_TERMINAL_ROLE,
+        KIMI_NATIVE_TERMINAL_ROLE,
+        HERMES_NATIVE_TERMINAL_ROLE,
+        DEVIN_NATIVE_TERMINAL_ROLE,
+    }
+)
+
 _STATUS_EMITTING_TERMINAL_ROLES: frozenset[str] = frozenset(
     {
         CLAUDE_NATIVE_TERMINAL_ROLE,
@@ -670,6 +687,10 @@ class SessionResourceRegistry:
         # or stop outliving its turn. Set via
         # :meth:`set_session_background_publisher`.
         self._session_background_publisher: Callable[[str, bool], None] | None = None
+        # Optional fallback handler for stalled unclassified interactive prompts
+        # across all native terminal roles.
+        self._terminal_prompt_fallback_surface: Callable[..., None] | None = None
+        self._terminal_prompt_fallback_withdraw: Callable[[str, str], None] | None = None
         # Latest PTY-derived status (running/idle) per session. Lets
         # :meth:`_handle_terminal_exit` tell a clean shutdown (idle) from a
         # mid-turn crash. Written from the watcher thread and the turn-start
@@ -798,6 +819,16 @@ class SessionResourceRegistry:
         :param publisher: Callable ``(session_id, running) -> None``.
         """
         self._session_background_publisher = publisher
+
+    def set_terminal_prompt_fallback(
+        self,
+        *,
+        on_surface: Callable[..., None],
+        on_withdraw: Callable[[str, str], None],
+    ) -> None:
+        """Install callbacks for stalled unclassified native terminal prompts."""
+        self._terminal_prompt_fallback_surface = on_surface
+        self._terminal_prompt_fallback_withdraw = on_withdraw
 
     def set_terminal_exit_publisher(
         self,
@@ -1987,12 +2018,24 @@ class SessionResourceRegistry:
         failure_publisher = self._session_failure_publisher
         background_publisher = self._session_background_publisher
         exit_publisher = self._terminal_exit_publisher
+        fallback_surface = self._terminal_prompt_fallback_surface
+        fallback_withdraw = self._terminal_prompt_fallback_withdraw
         # Status edges are derived only from native agent terminals — a
         # generic shell's output must not move the session's working status.
         emit_status = (
             status_publisher is not None and resource_role in _STATUS_EMITTING_TERMINAL_ROLES
         )
-        if activity_publisher is None and not emit_status and exit_publisher is None:
+        watch_prompt_fallback = (
+            fallback_surface is not None
+            and fallback_withdraw is not None
+            and resource_role in _NATIVE_TERMINAL_ROLES
+        )
+        if (
+            activity_publisher is None
+            and not emit_status
+            and exit_publisher is None
+            and not watch_prompt_fallback
+        ):
             return
         resource_id = terminal_resource_id(terminal_name, session_key)
         loop = asyncio.get_running_loop()
@@ -2204,6 +2247,12 @@ class SessionResourceRegistry:
             if status_poller is not None
             else None
         )
+        if watch_prompt_fallback:
+            from omnigent.native.terminal_prompt_fallback import UnclassifiedPromptWatch
+
+            unclassified_prompt_watch: UnclassifiedPromptWatch | None = UnclassifiedPromptWatch()
+        else:
+            unclassified_prompt_watch = None
         # A sent alert can reach chat after the next turn starts, so that turn clears it at once.
         inferred_alert_sent = False
 
@@ -2331,6 +2380,34 @@ class SessionResourceRegistry:
                         exc_info=True,
                         extra={"session_id": session_id},
                     )
+            if unclassified_prompt_watch is not None:
+                try:
+                    pane_text = instance.last_pane_text()
+                    to_surface, to_withdraw = unclassified_prompt_watch.observe(
+                        pane_text,
+                        now=_monotonic(),
+                    )
+                    if to_withdraw is not None and fallback_withdraw is not None:
+                        loop.call_soon_threadsafe(
+                            fallback_withdraw, session_id, to_withdraw.elicitation_id
+                        )
+                    if to_surface is not None and fallback_surface is not None:
+                        loop.call_soon_threadsafe(
+                            lambda p=to_surface: fallback_surface(
+                                session_id=session_id,
+                                agent=resource_role or "Agent",
+                                prompt=p,
+                                socket_path=str(instance.socket_path),
+                                tmux_target=instance.tmux_target,
+                                read_pane=instance.last_pane_text,
+                            )
+                        )
+                except Exception:
+                    _logger.debug(
+                        "Unclassified terminal prompt check failed",
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
 
         def _on_activity() -> None:
             if not _owns_terminal():
@@ -2371,6 +2448,13 @@ class SessionResourceRegistry:
             # that stale value can't keep owning the session's status.
             if status_poller is not None:
                 status_poller.retire()
+            if unclassified_prompt_watch is not None and fallback_withdraw is not None:
+                withdrawn = unclassified_prompt_watch.reset()
+                if withdrawn is not None:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(
+                            fallback_withdraw, session_id, withdrawn.elicitation_id
+                        )
 
             def _schedule() -> None:
                 task = asyncio.create_task(
@@ -2417,7 +2501,9 @@ class SessionResourceRegistry:
 
         if not emit_status:
             needs_tick = (
-                resource_role == CLAUDE_NATIVE_TERMINAL_ROLE or input_ready_probe is not None
+                resource_role == CLAUDE_NATIVE_TERMINAL_ROLE
+                or input_ready_probe is not None
+                or watch_prompt_fallback
             )
             instance.start_idle_watcher_thread(
                 on_activity=_on_activity if activity_publisher is not None else None,

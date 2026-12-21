@@ -334,6 +334,7 @@ class SessionBridgeState:
     halted: bool = False
     halted_reason: str | None = None
     ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
+    last_broker_committed_seq: int = 0
     ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     submitted_by_id: dict[int, int] = field(default_factory=dict)
     submitted_fifo: deque[_TrackedBrokerEvent] = field(default_factory=deque)
@@ -588,8 +589,6 @@ class HarnessdSessionBridge:
         """
         state = self._ensure_session(session_id)
         effective_floor = state.ack_tracker.acked_floor if ack_floor is None else ack_floor
-        if ack_floor is not None:
-            state.ack_tracker.seed_floor(effective_floor)
         baseline_snap: UsageSnapshot | None = None
         if native_usage_baseline is not None:
             baseline_snap = (
@@ -606,6 +605,11 @@ class HarnessdSessionBridge:
             native_usage_baseline=native_usage_baseline,
         )
         state.ack_tracker.seed_floor(result.ack_floor)
+        if (
+            state.ack_tracker.floor > state.ack_tracker.acked_floor
+            and state.last_broker_committed_seq > state.ack_tracker.acked_floor
+        ):
+            await self._send_ack_floor_if_advanced(state)
         state.latest_seq = max(state.latest_seq, result.latest_seq)
         if result.reconciled_usage is not None or baseline_snap is not None:
             state.last_usage = monotonic_merge_usage(
@@ -1266,6 +1270,10 @@ class HarnessdSessionBridge:
         previous_floor = state.ack_tracker.floor
         for seq in committed_seqs:
             state.ack_tracker.mark_committed(seq)
+        state.last_broker_committed_seq = max(
+            state.last_broker_committed_seq,
+            max(committed_seqs),
+        )
 
         if state.ack_tracker.floor > previous_floor:
             await self._send_ack_floor_if_advanced(state)

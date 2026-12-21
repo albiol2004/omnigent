@@ -1022,3 +1022,37 @@ async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider
     assert provider["name"] == "inactive_gateway"
     assert provider["base_url"] == "https://gateway.example.test/ai-gateway/codex/v1"
     assert provider["auth"] == {"command": "provider-secret-helper"}
+
+
+def test_allocate_loopback_port_uses_bridge_port_pool_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket as _socket
+
+    from omnigent.harnesses.codex_native import app_server
+
+    with (
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as first,
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as second,
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as occupied,
+    ):
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        occupied.bind(("127.0.0.1", 0))
+        p1 = first.getsockname()[1]
+        p2 = second.getsockname()[1]
+        p_busy = occupied.getsockname()[1]
+        occupied.listen(1)
+
+        monkeypatch.setenv("OMNIGENT_BRIDGE_PORT_POOL", f"{p1},{p2},{p_busy}")
+        # Release the free sockets so _allocate_loopback_port can bind them.
+        first.close()
+        second.close()
+
+        chosen_a = app_server._allocate_loopback_port()
+        chosen_b = app_server._allocate_loopback_port()
+        assert chosen_a in {p1, p2}
+        assert chosen_b in {p1, p2}
+        assert chosen_a != chosen_b
+        assert p_busy not in {chosen_a, chosen_b}
+

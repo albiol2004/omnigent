@@ -6617,7 +6617,6 @@ async def _auto_create_codex_terminal(
         terminal ensures omit it to read updated configuration from the server.
     :returns: The created terminal resource view.
     """
-    import socket as _socket
     from pathlib import Path
 
     # A relaunch after an in-place upgrade must not import new code into an
@@ -7101,9 +7100,9 @@ async def _auto_create_codex_terminal(
             exc_info=True,
         )
 
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        codex_ws_port = s.getsockname()[1]
+    from omnigent.harnesses.codex_native.app_server import _allocate_loopback_port
+
+    codex_ws_port = _allocate_loopback_port()
     codex_ws_url = f"ws://127.0.0.1:{codex_ws_port}"
 
     # Configure the shared MCP bridge before Codex can launch its MCP server.

@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -1900,8 +1901,41 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
             discovery.owner_lock.close()
 
 
+_LOOPBACK_PORT_POOL_LOCK = threading.Lock()
+_LOOPBACK_PORT_POOL_CURSOR = 0
+
+
 def _allocate_loopback_port() -> int:
-    """Return an ephemeral TCP port on loopback for model discovery."""
+    """Return a loopback TCP port for a local Codex app-server.
+
+    When ``OMNIGENT_BRIDGE_PORT_POOL`` is configured (e.g. under a uid-scoped
+    loopback firewall), bind from the high end of that pool in rotating order
+    so concurrent Codex launches stay inside the allowed range without colliding
+    with Claude bridge relays (which allocate from the low end). Falls back to
+    an OS-assigned ephemeral port when unset or exhausted.
+    """
+    global _LOOPBACK_PORT_POOL_CURSOR
+    from omnigent.harnesses.claude_native.bridge import (
+        BRIDGE_PORT_POOL_ENV_VAR,
+        _bridge_port_pool,
+    )
+
+    if os.environ.get(BRIDGE_PORT_POOL_ENV_VAR, "").strip():
+        pool = tuple(reversed(_bridge_port_pool()))
+        with _LOOPBACK_PORT_POOL_LOCK:
+            start = _LOOPBACK_PORT_POOL_CURSOR % len(pool)
+        for offset in range(len(pool)):
+            idx = (start + offset) % len(pool)
+            candidate = pool[idx]
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                    listener.bind(("127.0.0.1", candidate))
+                    port = int(listener.getsockname()[1])
+            except OSError:
+                continue
+            with _LOOPBACK_PORT_POOL_LOCK:
+                _LOOPBACK_PORT_POOL_CURSOR = (idx + 1) % len(pool)
+            return port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         return int(listener.getsockname()[1])

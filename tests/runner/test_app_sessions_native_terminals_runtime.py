@@ -3835,14 +3835,14 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) Existing trust is preserved without trusting this workspace. The relay
-    #    is allowed and the survey disabled in the same isolated settings.
+    # 4) Existing trust is preserved and this workspace is pre-trusted (agy 1.6.1
+    #    otherwise blocks on its folder-trust prompt). The relay is allowed and the
+    #    survey disabled in the same isolated settings.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
-    assert settings_data["trustedWorkspaces"] == ["/already-trusted"]
-    assert workspace_key not in settings_data["trustedWorkspaces"]
+    assert settings_data["trustedWorkspaces"] == ["/already-trusted", workspace_key]
     assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
 

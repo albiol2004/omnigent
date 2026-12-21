@@ -270,6 +270,9 @@ class AckFloorTracker:
             self.acked_floor = ack_floor
         for seq in [candidate for candidate in self._entries if candidate <= self.floor]:
             del self._entries[seq]
+        while self._entries.get(self.floor + 1) is True:
+            self.floor += 1
+            del self._entries[self.floor]
 
     def register(self, seq: int) -> bool:
         """Track *seq* as uncommitted if it is strictly above the current committed floor."""
@@ -283,12 +286,9 @@ class AckFloorTracker:
         if seq <= self.floor:
             return self.floor
         self._entries[seq] = True
-        while self._entries:
-            smallest = min(self._entries)
-            if not self._entries[smallest]:
-                break
-            self.floor = smallest
-            del self._entries[smallest]
+        while self._entries.get(self.floor + 1) is True:
+            self.floor += 1
+            del self._entries[self.floor]
         return self.floor
 
     def has_uncommitted(self) -> bool:
@@ -307,6 +307,15 @@ class _OpenApproval:
     elicitation_id: str
     request_digest: str
     task: asyncio.Task[None] | None = None
+    pending_seqs: set[int] = field(default_factory=set)
+
+
+@dataclass
+class _OpenPolicy:
+    evaluation_id: str
+    phase: str
+    task: asyncio.Task[None] | None = None
+    pending_seqs: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -339,34 +348,46 @@ async def _await_any(awaitable: Awaitable[Any]) -> Any:
     return await awaitable
 
 
-async def _wait_event_or_timeout(
-    event: asyncio.Event,
-    timeout_s: float,
+async def _await_rpc_and_unwind(
+    rpc_coro: Awaitable[Any],
+    unwind_event: asyncio.Event,
+    deadline: float,
     *,
+    clock: Callable[[], float],
     sleep: Callable[[float], Awaitable[None]],
-) -> bool:
-    """Await *event* up to *timeout_s* using an injectable *sleep* coroutine."""
-    if event.is_set():
-        return True
-    if timeout_s <= 0.0:
-        return event.is_set()
-    wait_task = asyncio.create_task(event.wait())
-    timer_task = asyncio.create_task(_await_any(sleep(timeout_s)))
+) -> Literal["unwound", "timed_out"]:
+    """Race *rpc_coro* and *unwind_event* against *deadline* using injected clock/sleep."""
+    rpc_task: asyncio.Task[Any] = asyncio.create_task(_await_any(rpc_coro))
+    unwind_task: asyncio.Task[bool] = asyncio.create_task(unwind_event.wait())
+    remaining = max(0.0, deadline - clock())
+    timer_task: asyncio.Task[Any] = asyncio.create_task(_await_any(sleep(remaining)))
+    rpc_completed = False
     try:
-        _done, pending = await asyncio.wait(
-            {wait_task, timer_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        return event.is_set()
-    except asyncio.CancelledError:
-        wait_task.cancel()
-        timer_task.cancel()
-        await asyncio.gather(wait_task, timer_task, return_exceptions=True)
-        raise
+        while True:
+            if unwind_event.is_set():
+                return "unwound"
+            active: set[asyncio.Task[Any]] = {unwind_task, timer_task}
+            if not rpc_completed:
+                active.add(rpc_task)
+            done, _pending = await asyncio.wait(
+                active,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if unwind_task in done:
+                return "unwound"
+            if not rpc_completed and rpc_task in done:
+                rpc_completed = True
+                rpc_task.result()
+                if timer_task in done:
+                    return "timed_out"
+                continue
+            if timer_task in done:
+                return "timed_out"
+    finally:
+        for task in (rpc_task, unwind_task, timer_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(rpc_task, unwind_task, timer_task, return_exceptions=True)
 
 
 def _normalize_policy_verdict(
@@ -450,7 +471,7 @@ class HarnessdSessionBridge:
         self._sessions: dict[str, SessionBridgeState] = {}
         self._open_approvals: dict[tuple[str, str], _OpenApproval] = {}
         self._resolved_approvals: set[tuple[str, str]] = set()
-        self._open_policies: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._open_policies: dict[tuple[str, str], _OpenPolicy] = {}
         self._resolved_policies: set[tuple[str, str]] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -567,6 +588,8 @@ class HarnessdSessionBridge:
         """
         state = self._ensure_session(session_id)
         effective_floor = state.ack_tracker.acked_floor if ack_floor is None else ack_floor
+        if ack_floor is not None:
+            state.ack_tracker.seed_floor(effective_floor)
         baseline_snap: UsageSnapshot | None = None
         if native_usage_baseline is not None:
             baseline_snap = (
@@ -641,9 +664,17 @@ class HarnessdSessionBridge:
         target_turn_id = turn_id if turn_id is not None else state.active_turn_id
         unwind_event = state.turn_unwind_events.setdefault(target_turn_id, asyncio.Event())
         start_time = self._clock()
+        interrupt_deadline = start_time + self._interrupt_window_s
+        hard_deadline = start_time + self._hard_cancel_deadline_s
 
         try:
-            await self._client.turn_interrupt(session_id, turn_id=target_turn_id)
+            interrupt_outcome = await _await_rpc_and_unwind(
+                self._client.turn_interrupt(session_id, turn_id=target_turn_id),
+                unwind_event,
+                interrupt_deadline,
+                clock=self._clock,
+                sleep=self._sleep,
+            )
         except HarnessdTurnStateError:
             state.active_turn_id = None
             state.status = "idle"
@@ -666,11 +697,7 @@ class HarnessdSessionBridge:
                 emitted_synthetic_status=True,
             )
 
-        if await _wait_event_or_timeout(
-            unwind_event,
-            self._interrupt_window_s,
-            sleep=self._sleep,
-        ):
+        if interrupt_outcome == "unwound":
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -679,10 +706,16 @@ class HarnessdSessionBridge:
             )
 
         try:
-            await self._client.turn_cancel(
-                session_id,
-                turn_id=target_turn_id,
-                reason=reason,
+            cancel_outcome = await _await_rpc_and_unwind(
+                self._client.turn_cancel(
+                    session_id,
+                    turn_id=target_turn_id,
+                    reason=reason,
+                ),
+                unwind_event,
+                hard_deadline,
+                clock=self._clock,
+                sleep=self._sleep,
             )
         except HarnessdTurnStateError:
             state.active_turn_id = None
@@ -706,13 +739,7 @@ class HarnessdSessionBridge:
                 emitted_synthetic_status=True,
             )
 
-        elapsed = self._clock() - start_time
-        remaining_hard_s = max(0.0, self._hard_cancel_deadline_s - elapsed)
-        if await _wait_event_or_timeout(
-            unwind_event,
-            remaining_hard_s,
-            sleep=self._sleep,
-        ):
+        if cancel_outcome == "unwound":
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -791,8 +818,10 @@ class HarnessdSessionBridge:
             for sid, elicit_id in list(self._open_approvals):
                 if sid == orphan.session_id:
                     open_entry = self._open_approvals.pop((sid, elicit_id), None)
-                    if open_entry is not None and open_entry.task is not None:
-                        open_entry.task.cancel()
+                    if open_entry is not None:
+                        if open_entry.task is not None and not open_entry.task.done():
+                            open_entry.task.cancel()
+                        self._settle_local_seqs(state, open_entry.pending_seqs)
                     if elicit_id not in elicitations_to_cancel:
                         elicitations_to_cancel.append(elicit_id)
 
@@ -831,10 +860,13 @@ class HarnessdSessionBridge:
         await self._pty_proxy.handle_daemon_lost(reason)
 
         # Cancel in-flight policy evaluator tasks so they cannot deliver to a dead daemon.
-        for key, task in list(self._open_policies.items()):
+        for key, open_policy in list(self._open_policies.items()):
             self._open_policies.pop(key, None)
-            if not task.done():
-                task.cancel()
+            if open_policy.task is not None and not open_policy.task.done():
+                open_policy.task.cancel()
+            pol_state = self._sessions.get(key[0])
+            if pol_state is not None:
+                self._settle_local_seqs(pol_state, open_policy.pending_seqs)
 
         outcomes: list[DaemonLossOutcome] = []
         for session_id, state in list(self._sessions.items()):
@@ -843,8 +875,10 @@ class HarnessdSessionBridge:
                 if sid != session_id:
                     continue
                 open_entry = self._open_approvals.pop((sid, elicit_id), None)
-                if open_entry is not None and open_entry.task is not None:
-                    open_entry.task.cancel()
+                if open_entry is not None:
+                    if open_entry.task is not None and not open_entry.task.done():
+                        open_entry.task.cancel()
+                    self._settle_local_seqs(state, open_entry.pending_seqs)
                 cancelled_elicitations.append(elicit_id)
                 if self._approval_proxy is not None:
                     await self._approval_proxy.cancel_approval(
@@ -998,7 +1032,7 @@ class HarnessdSessionBridge:
         if event_type in ("pty.output", "pty.exit"):
             state.ack_tracker.register(envelope.seq)
             await self._pty_proxy.handle_event(envelope)
-            await self._commit_local_seq(state, envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
             return
 
         if event_type == "approval.request":
@@ -1014,9 +1048,11 @@ class HarnessdSessionBridge:
                 key = (session_id, elicit_id)
                 self._resolved_approvals.add(key)
                 open_entry = self._open_approvals.pop(key, None)
-                if open_entry is not None and open_entry.task is not None:
-                    open_entry.task.cancel()
-            await self._commit_local_seq(state, envelope.seq)
+                if open_entry is not None:
+                    if open_entry.task is not None and not open_entry.task.done():
+                        open_entry.task.cancel()
+                    self._settle_local_seqs(state, open_entry.pending_seqs)
+            self._commit_local_seq(state, envelope.seq)
             return
 
         if event_type == "policy.evaluate":
@@ -1031,10 +1067,12 @@ class HarnessdSessionBridge:
             if isinstance(eval_id, str):
                 key = (session_id, eval_id)
                 self._resolved_policies.add(key)
-                task = self._open_policies.pop(key, None)
-                if task is not None and not task.done():
-                    task.cancel()
-            await self._commit_local_seq(state, envelope.seq)
+                open_policy = self._open_policies.pop(key, None)
+                if open_policy is not None:
+                    if open_policy.task is not None and not open_policy.task.done():
+                        open_policy.task.cancel()
+                    self._settle_local_seqs(state, open_policy.pending_seqs)
+            self._commit_local_seq(state, envelope.seq)
             return
 
         if event_type == "session.settings_applied":
@@ -1049,12 +1087,12 @@ class HarnessdSessionBridge:
                 )
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
-            await self._commit_local_seq(state, envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
             return
 
         if event_type == "mcp.status":
             state.ack_tracker.register(envelope.seq)
-            await self._commit_local_seq(state, envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
             return
 
         broker_event = translate_session_event(envelope)
@@ -1225,10 +1263,12 @@ class HarnessdSessionBridge:
         if not committed_seqs:
             return
 
+        previous_floor = state.ack_tracker.floor
         for seq in committed_seqs:
             state.ack_tracker.mark_committed(seq)
 
-        await self._send_ack_floor_if_advanced(state)
+        if state.ack_tracker.floor > previous_floor:
+            await self._send_ack_floor_if_advanced(state)
 
     def _pop_fifo_entry(
         self,
@@ -1253,9 +1293,18 @@ class HarnessdSessionBridge:
                 return entry.seq
         return None
 
-    async def _commit_local_seq(self, state: SessionBridgeState, seq: int) -> None:
+    def _commit_local_seq(self, state: SessionBridgeState, seq: int) -> None:
+        # Local-only control events never advance daemon ackFloor on their own;
+        # they only clear their seq so a later broker-committed Ack(outcome="applied")
+        # can advance the contiguous floor cleanly.
         state.ack_tracker.mark_committed(seq)
-        await self._send_ack_floor_if_advanced(state)
+
+    def _settle_local_seqs(self, state: SessionBridgeState, seqs: set[int]) -> None:
+        if not seqs:
+            return
+        for seq in sorted(seqs):
+            self._commit_local_seq(state, seq)
+        seqs.clear()
 
     async def _send_ack_floor_if_advanced(self, state: SessionBridgeState) -> None:
         async with state.ack_lock:
@@ -1290,16 +1339,26 @@ class HarnessdSessionBridge:
     ) -> None:
         key = (session_id, payload.elicitation_id)
         if key in self._resolved_approvals:
+            if seq is not None:
+                self._commit_local_seq(self._ensure_session(session_id), seq)
             return
         existing = self._open_approvals.get(key)
         if existing is not None and existing.request_digest == payload.request_digest:
+            if seq is not None:
+                existing.pending_seqs.add(seq)
             return
-        if existing is not None and existing.task is not None and not existing.task.done():
-            existing.task.cancel()
+        carried_seqs: set[int] = set()
+        if existing is not None:
+            carried_seqs.update(existing.pending_seqs)
+            if existing.task is not None and not existing.task.done():
+                existing.task.cancel()
+        if seq is not None:
+            carried_seqs.add(seq)
 
         open_entry = _OpenApproval(
             elicitation_id=payload.elicitation_id,
             request_digest=payload.request_digest,
+            pending_seqs=carried_seqs,
         )
         self._open_approvals[key] = open_entry
 
@@ -1307,7 +1366,7 @@ class HarnessdSessionBridge:
             return
 
         task = asyncio.create_task(
-            self._run_approval_proxy(session_id, payload, seq=seq),
+            self._run_approval_proxy(session_id, payload, open_entry),
             name=f"harnessd-approval-{session_id}-{payload.elicitation_id}",
         )
         open_entry.task = task
@@ -1317,8 +1376,7 @@ class HarnessdSessionBridge:
         self,
         session_id: str,
         payload: ApprovalRequestPayload,
-        *,
-        seq: int | None,
+        open_entry: _OpenApproval,
     ) -> None:
         assert self._approval_proxy is not None
         key = (session_id, payload.elicitation_id)
@@ -1331,6 +1389,9 @@ class HarnessdSessionBridge:
                 turn_id=payload.turn_id,
             )
             if key in self._resolved_approvals:
+                state = self._sessions.get(session_id)
+                if state is not None:
+                    self._settle_local_seqs(state, open_entry.pending_seqs)
                 return
             await self._client.approval_verdict(
                 session_id,
@@ -1340,11 +1401,12 @@ class HarnessdSessionBridge:
                 content=verdict.content,
                 verdict_seq=verdict.verdict_seq,
             )
-            self._open_approvals.pop(key, None)
-            if seq is not None:
-                state = self._sessions.get(session_id)
-                if state is not None:
-                    await self._commit_local_seq(state, seq)
+            self._resolved_approvals.add(key)
+            if self._open_approvals.get(key) is open_entry:
+                self._open_approvals.pop(key, None)
+            state = self._sessions.get(session_id)
+            if state is not None:
+                self._settle_local_seqs(state, open_entry.pending_seqs)
         except asyncio.CancelledError:
             raise
         except HarnessdError:
@@ -1371,21 +1433,34 @@ class HarnessdSessionBridge:
         seq: int | None,
     ) -> None:
         key = (session_id, payload.evaluation_id)
-        if key in self._resolved_policies or key in self._open_policies:
+        if key in self._resolved_policies:
+            if seq is not None:
+                self._commit_local_seq(self._ensure_session(session_id), seq)
             return
+        existing = self._open_policies.get(key)
+        if existing is not None:
+            if seq is not None:
+                existing.pending_seqs.add(seq)
+            return
+        pending_seqs = {seq} if seq is not None else set()
+        open_policy = _OpenPolicy(
+            evaluation_id=payload.evaluation_id,
+            phase=payload.phase,
+            pending_seqs=pending_seqs,
+        )
+        self._open_policies[key] = open_policy
         task = asyncio.create_task(
-            self._run_policy_evaluation(session_id, payload, seq=seq),
+            self._run_policy_evaluation(session_id, payload, open_policy),
             name=f"harnessd-policy-{session_id}-{payload.evaluation_id}",
         )
-        self._open_policies[key] = task
+        open_policy.task = task
         self._track_task(task)
 
     async def _run_policy_evaluation(
         self,
         session_id: str,
         payload: PolicyEvaluatePayload,
-        *,
-        seq: int | None,
+        open_policy: _OpenPolicy,
     ) -> None:
         key = (session_id, payload.evaluation_id)
         try:
@@ -1409,6 +1484,9 @@ class HarnessdSessionBridge:
                     verdict = default_policy_verdict_for_phase(payload.phase)
 
             if key in self._resolved_policies:
+                state = self._sessions.get(session_id)
+                if state is not None:
+                    self._settle_local_seqs(state, open_policy.pending_seqs)
                 return
             await self._client.policy_verdict(
                 session_id,
@@ -1418,10 +1496,10 @@ class HarnessdSessionBridge:
                 reason=verdict.reason,
                 data=verdict.data,
             )
-            if seq is not None:
-                state = self._sessions.get(session_id)
-                if state is not None:
-                    await self._commit_local_seq(state, seq)
+            self._resolved_policies.add(key)
+            state = self._sessions.get(session_id)
+            if state is not None:
+                self._settle_local_seqs(state, open_policy.pending_seqs)
         except asyncio.CancelledError:
             raise
         except HarnessdError:
@@ -1432,7 +1510,8 @@ class HarnessdSessionBridge:
                 exc_info=True,
             )
         finally:
-            self._open_policies.pop(key, None)
+            if self._open_policies.get(key) is open_policy:
+                self._open_policies.pop(key, None)
 
     async def _invoke_policy_evaluator(
         self,

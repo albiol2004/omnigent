@@ -45,6 +45,24 @@ from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 _logger = logging.getLogger(__name__)
 
 _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "waiting", "failed"})
+_TURN_STATUS_IDLE_OUTCOMES: frozenset[str] = frozenset({"completed", "cancelled", "done"})
+_TURN_STATUS_FAILED_OUTCOMES: frozenset[str] = frozenset({"error", "policy_denied"})
+
+
+def _normalize_turn_status(raw_status: str, turn_id: Any) -> str:
+    """Normalize a daemon ``turn.status`` string onto a broker session status."""
+    if raw_status in _BROKER_SESSION_STATUS_VALUES:
+        return raw_status
+    if raw_status in _TURN_STATUS_IDLE_OUTCOMES:
+        return "idle"
+    if raw_status in _TURN_STATUS_FAILED_OUTCOMES:
+        return "failed"
+    # Informational mid-turn statuses keep an active turn running instead of flipping idle.
+    stripped_turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+    if stripped_turn_id and stripped_turn_id != "unassigned":
+        return "running"
+    return "idle"
+
 
 POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
 POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
@@ -390,7 +408,7 @@ def translate_session_event(
 
     if event_type == "turn.status":
         raw_status = str(event.get("status", "running"))
-        normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
+        normalized = _normalize_turn_status(raw_status, event.get("turn_id"))
         status_data: dict[str, Any] = {"status": normalized}
         if normalized != raw_status:
             status_data["turn_outcome"] = raw_status
@@ -1483,9 +1501,17 @@ class HarnessdSessionBridge:
                 state.process_loss_count = 0
                 if raw_status == "idle":
                     state.active_turn_id = None
-            elif raw_status == "failed":
+            elif raw_status in _TURN_STATUS_IDLE_OUTCOMES:
+                state.status = "idle"
+                state.process_loss_count = 0
+                state.active_turn_id = None
+            elif raw_status == "failed" or raw_status in _TURN_STATUS_FAILED_OUTCOMES:
                 state.status = "failed"
                 state.active_turn_id = None
+            elif raw_status and _normalize_turn_status(raw_status, turn_id) == "running":
+                state.status = "running"
+                if isinstance(turn_id, str):
+                    state.active_turn_id = turn_id
         elif event_type == "turn.done":
             turn_id = event.get("turn_id")
             raw_status = str(event.get("status", "completed"))

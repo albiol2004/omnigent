@@ -2682,3 +2682,164 @@ async def test_bridge_normalizes_agy_and_cursor_items_with_harness_attribution(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize(
+    "raw_status",
+    [
+        "session_info",
+        "mode_updated",
+        "in_progress",
+        "plan",
+        "steering",
+        "retrying",
+        "provider_retrying",
+        "compaction_in_progress",
+        "cursor_update_todos",
+        "models_discovered",
+    ],
+)
+def test_turn_status_mid_turn_informational_stays_running(raw_status: str) -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.status",
+                "turn_id": "t1",
+                "status": raw_status,
+            },
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == "running"
+    assert out["data"]["turn_outcome"] == raw_status
+    assert out["data"]["turn_id"] == "t1"
+
+
+@pytest.mark.parametrize("turn_id", ["unassigned", "", None])
+def test_turn_status_pre_turn_informational_normalizes_idle(turn_id: str | None) -> None:
+    event: dict[str, Any] = {"type": "turn.status", "status": "models_discovered"}
+    if turn_id is not None:
+        event["turn_id"] = turn_id
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event=event,
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == "idle"
+    assert out["data"]["turn_outcome"] == "models_discovered"
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected_status", "expect_outcome"),
+    [
+        ("idle", "idle", False),
+        ("running", "running", False),
+        ("waiting", "waiting", False),
+        ("failed", "failed", False),
+        ("completed", "idle", True),
+        ("cancelled", "idle", True),
+        ("done", "idle", True),
+        ("policy_denied", "failed", True),
+        ("error", "failed", True),
+    ],
+)
+def test_turn_status_explicit_and_terminal_outcomes(
+    raw_status: str,
+    expected_status: str,
+    expect_outcome: bool,
+) -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={"type": "turn.status", "turn_id": "t1", "status": raw_status},
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == expected_status
+    if expect_outcome:
+        assert out["data"]["turn_outcome"] == raw_status
+    else:
+        assert "turn_outcome" not in out["data"]
+
+
+async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-info", "agy", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-info",
+                    1,
+                    {"type": "turn.status", "turn_id": "t1", "status": "running"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    2,
+                    {"type": "turn.status", "turn_id": "t1", "status": "session_info"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    3,
+                    {"type": "turn.status", "turn_id": "t1", "status": "mode_updated"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    4,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "unassigned",
+                        "status": "models_discovered",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-info")
+                assert state is not None
+                assert state.status == "running"
+                assert state.active_turn_id == "t1"
+                assert [ev["data"]["status"] for ev in sent_events] == [
+                    "running",
+                    "running",
+                    "running",
+                    "idle",
+                ]
+                assert sent_events[1]["data"]["turn_outcome"] == "session_info"
+                assert sent_events[2]["data"]["turn_outcome"] == "mode_updated"
+                assert sent_events[3]["data"]["turn_outcome"] == "models_discovered"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

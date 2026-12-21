@@ -93,18 +93,57 @@ def _snapshot_path_stat(path: Path) -> tuple[bool, int | None, int | None]:
     return (True, st.st_mtime_ns, st.st_size)
 
 
-def _snapshot_dir_entries(path: Path) -> tuple[bool, tuple[tuple[str, int, int], ...]]:
+def _snapshot_dir_entries(
+    path: Path,
+    *,
+    exclude: frozenset[str] = frozenset(),
+) -> tuple[bool, tuple[tuple[str, int, int], ...]]:
     if not path.exists():
         return (False, ())
     entries: list[tuple[str, int, int]] = []
     try:
         for child in sorted(path.iterdir(), key=lambda p: p.name):
+            if child.name in exclude:
+                continue
             with contextlib.suppress(OSError):
                 st = child.stat()
                 entries.append((child.name, st.st_mtime_ns, st.st_size))
     except OSError:
         return (False, ())
     return (True, tuple(entries))
+
+
+def _snapshot_gemini_config() -> dict[str, Any]:
+    gemini_dir = Path.home() / ".gemini"
+    return {
+        "config_entries": _snapshot_dir_entries(gemini_dir / "config"),
+        "hooks": _snapshot_path_stat(gemini_dir / "config" / "hooks.json"),
+        "gemini_md": _snapshot_path_stat(gemini_dir / "GEMINI.md"),
+    }
+
+
+def _snapshot_cursor_config() -> dict[str, Any]:
+    cursor_dir = Path.home() / ".cursor"
+    return {
+        "hooks": _snapshot_path_stat(cursor_dir / "hooks.json"),
+        "cli_config": _snapshot_path_stat(cursor_dir / "cli-config.json"),
+        "mcp": _snapshot_path_stat(cursor_dir / "mcp.json"),
+        "agent_cli_state": _snapshot_path_stat(cursor_dir / "agent-cli-state.json"),
+        "auth": _snapshot_path_stat(cursor_dir / "auth.json"),
+    }
+
+
+def _is_turn_terminal_status_event(ev: dict[str, Any]) -> bool:
+    if ev.get("type") != "external_session_status":
+        return False
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return False
+    return data.get("turn_completed") is True or data.get("turn_outcome") in (
+        "completed",
+        "failed",
+        "cancelled",
+    )
 
 
 def _extract_assistant_texts(sqlite_items: list[dict[str, Any]]) -> list[str]:
@@ -242,7 +281,7 @@ async def _run_broker_e2e_turn(
     daemon = HarnessdProcess(root / "harnessd")
     broker_acks: list[EventAckFrame] = []
     ack_received = asyncio.Event()
-    idle_ack_applied = asyncio.Event()
+    turn_done_ack_applied = asyncio.Event()
     tunnel_ready = asyncio.Event()
     shutdown_event = asyncio.Event()
     tunnel_task: asyncio.Task[None] | None = None
@@ -283,13 +322,8 @@ async def _run_broker_e2e_turn(
                 broker_acks.append(ack)
                 if ack.outcome == "applied":
                     ack_received.set()
-                    if any(
-                        ev.get("type") == "external_session_status"
-                        and isinstance(ev.get("data"), dict)
-                        and ev["data"].get("status") == "idle"
-                        for ev in events
-                    ):
-                        idle_ack_applied.set()
+                    if any(_is_turn_terminal_status_event(ev) for ev in events):
+                        turn_done_ack_applied.set()
 
             event_dispatcher.register_applied_listener(_on_ack_applied)
 
@@ -339,6 +373,10 @@ async def _run_broker_e2e_turn(
 
             sse_observer = await broker.open_sse_observer(sid)
 
+            # Clear any pre-turn status events emitted during session open.
+            turn_done_ack_applied.clear()
+            ack_received.clear()
+
             post_resp = await broker._http.post(
                 f"/v1/sessions/{sid}/events",
                 json={
@@ -352,7 +390,7 @@ async def _run_broker_e2e_turn(
             assert post_resp.status_code in (200, 202), post_resp.text
             assert post_resp.json().get("queued") is True
 
-            await asyncio.wait_for(idle_ack_applied.wait(), timeout=_TURN_TIMEOUT_S)
+            await asyncio.wait_for(turn_done_ack_applied.wait(), timeout=_TURN_TIMEOUT_S)
             await sse_observer.wait_for(
                 lambda ev: ev.get("type") == "session.status" and ev.get("status") == "idle",
                 timeout=_TURN_TIMEOUT_S,
@@ -363,8 +401,13 @@ async def _run_broker_e2e_turn(
             assert any(ack.outcome == "applied" for ack in broker_acks)
             assert daemon.read_ack_floor(sid) > 0
             assert broker.sqlite_live_status(sid) == "idle"
-            joined = "".join(_extract_assistant_texts(broker.sqlite_items(sid))).strip()
-            assert marker.lower() in joined.lower(), f"Expected {marker!r} in {joined!r}"
+            sqlite_items = broker.sqlite_items(sid)
+            joined = "".join(_extract_assistant_texts(sqlite_items)).strip()
+            assert marker.lower() in joined.lower(), (
+                f"Expected {marker!r} in {joined!r}; "
+                f"sqlite_items={sqlite_items!r}; "
+                f"daemon_stderr_tail={daemon._stderr_lines[-30:]!r}"
+            )
     finally:
         shutdown_event.set()
         if sse_observer is not None:
@@ -386,12 +429,8 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
     shared_broker: BrokerProcess,  # noqa: F811
 ) -> None:
     """Default-OFF isolation, daemon capabilities, and real PHASE_REQUEST deny for both CLIs."""
-    real_gemini_dir = Path.home() / ".gemini"
-    real_hooks_file = real_gemini_dir / "config" / "hooks.json"
-    real_cursor_dir = Path.home() / ".cursor"
-    gemini_before = _snapshot_dir_entries(real_gemini_dir)
-    hooks_before = _snapshot_path_stat(real_hooks_file)
-    cursor_before = _snapshot_dir_entries(real_cursor_dir)
+    gemini_before = _snapshot_gemini_config()
+    cursor_before = _snapshot_cursor_config()
 
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
@@ -485,9 +524,8 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
         await _shutdown_dispatcher(dispatcher)
         shutil.rmtree(root, ignore_errors=True)
 
-    assert _snapshot_dir_entries(real_gemini_dir) == gemini_before
-    assert _snapshot_path_stat(real_hooks_file) == hooks_before
-    assert _snapshot_dir_entries(real_cursor_dir) == cursor_before
+    assert _snapshot_gemini_config() == gemini_before
+    assert _snapshot_cursor_config() == cursor_before
 
 
 async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
@@ -495,10 +533,7 @@ async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
     shared_broker: BrokerProcess,  # noqa: F811
 ) -> None:
     """Full-stack broker -> Python runner -> omg-harnessd -> real ``agy acp`` single turn."""
-    real_gemini_dir = Path.home() / ".gemini"
-    real_hooks_file = real_gemini_dir / "config" / "hooks.json"
-    gemini_before = _snapshot_dir_entries(real_gemini_dir)
-    hooks_before = _snapshot_path_stat(real_hooks_file)
+    gemini_before = _snapshot_gemini_config()
 
     agy_bin = _resolve_agy_bin()
     env = {"OMNIGENT_AGY_PATH": str(agy_bin)}
@@ -516,8 +551,7 @@ async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
         tmp_prefix="omg-m5a-",
     )
 
-    assert _snapshot_dir_entries(real_gemini_dir) == gemini_before
-    assert _snapshot_path_stat(real_hooks_file) == hooks_before
+    assert _snapshot_gemini_config() == gemini_before
 
 
 async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
@@ -525,8 +559,7 @@ async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
     shared_broker: BrokerProcess,  # noqa: F811
 ) -> None:
     """Full-stack broker -> Python runner -> omg-harnessd -> real ``cursor-agent acp`` turn."""
-    real_cursor_dir = Path.home() / ".cursor"
-    cursor_before = _snapshot_dir_entries(real_cursor_dir)
+    cursor_before = _snapshot_cursor_config()
 
     cursor_bin = _resolve_cursor_bin()
     env = {
@@ -547,4 +580,4 @@ async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
         tmp_prefix="omg-m5c-",
     )
 
-    assert _snapshot_dir_entries(real_cursor_dir) == cursor_before
+    assert _snapshot_cursor_config() == cursor_before

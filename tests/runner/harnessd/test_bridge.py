@@ -1963,3 +1963,251 @@ async def test_reopen_with_uncommitted_tail_triggers_attach_replay_and_blocks_li
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_failed_open_session_preserves_buffered_live_events_without_gap_skip() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+    pending_frames: list[EventBatchFrame] = []
+    seq1_forwarded = asyncio.Event()
+    auto_ack = False
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        if any(ev.get("data", {}).get("source_id") == "src-fail-1" for ev in frame.events):
+            seq1_forwarded.set()
+        if auto_ack:
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+        else:
+            pending_frames.append(frame)
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            open_started = asyncio.Event()
+            fail_open = asyncio.Event()
+
+            async def failing_session_open(*_args: Any, **_kwargs: Any) -> Any:
+                open_started.set()
+                await fail_open.wait()
+                raise RuntimeError("simulated session.open failure")
+
+            client.session_open = failing_session_open  # type: ignore[method-assign]
+            try:
+                open_task = asyncio.create_task(
+                    bridge.open_session("sess-fail-open", "fake", "/tmp/work")
+                )
+                await open_started.wait()
+
+                await server.emit_session_event(
+                    "sess-fail-open",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-fail",
+                        "source_id": "src-fail-1",
+                        "item": {"item_type": "message"},
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+
+                state = bridge.get_session("sess-fail-open")
+                assert state is not None
+                assert state.open_in_flight == 1
+                assert len(state.buffered_open_events) == 1
+
+                fail_open.set()
+                with pytest.raises(RuntimeError, match=r"simulated session\.open failure"):
+                    await open_task
+
+                assert state.open_in_flight == 0
+                assert state.buffered_open_events == []
+                await seq1_forwarded.wait()
+                assert state.ack_tracker.floor == 0
+                assert state.ack_tracker.is_committed(1) is False
+
+                await server.emit_session_event(
+                    "sess-fail-open",
+                    2,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t-fail",
+                        "status": "completed",
+                        "turn_edge_id": "edge-fail-done",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+
+                # Seq 1 must NOT be skipped as an internal gap before broker ACK.
+                assert state.latest_seq == 2
+                assert state.ack_tracker.floor == 0
+                assert state.ack_tracker.is_committed(1) is False
+                assert state.ack_tracker.is_committed(2) is False
+                assert server.ack_floors.get("sess-fail-open", 0) == 0
+
+                auto_ack = True
+                for frame in pending_frames:
+                    dispatcher.acknowledge(
+                        EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+                    )
+                pending_frames.clear()
+                await bridge.flush()
+
+                assert [ev["type"] for ev in sent_events] == [
+                    "external_conversation_item",
+                    "external_session_status",
+                ]
+                assert sent_events[0]["data"]["source_id"] == "src-fail-1"
+                assert sent_events[1]["data"]["turn_edge_id"] == "edge-fail-done"
+                assert state.ack_tracker.floor == 2
+                assert state.ack_tracker.has_uncommitted() is False
+                assert server.ack_floors["sess-fail-open"] == 2
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_cancelled_open_session_releases_in_flight_and_drains_buffered_events() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            open_started = asyncio.Event()
+            never = asyncio.Event()
+
+            async def hanging_session_open(*_args: Any, **_kwargs: Any) -> Any:
+                open_started.set()
+                await never.wait()
+
+            client.session_open = hanging_session_open  # type: ignore[method-assign]
+            try:
+                open_task = asyncio.create_task(
+                    bridge.open_session("sess-cancel-open", "fake", "/tmp/work")
+                )
+                await open_started.wait()
+
+                await server.emit_session_event(
+                    "sess-cancel-open",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-cancel",
+                        "source_id": "src-cancel-1",
+                        "item": {"item_type": "message"},
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+
+                state = bridge.get_session("sess-cancel-open")
+                assert state is not None
+                assert state.open_in_flight == 1
+                assert len(state.buffered_open_events) == 1
+                assert state.latest_seq == 0
+
+                open_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await open_task
+
+                assert state.open_in_flight == 0
+                assert len(state.buffered_open_events) == 1
+
+                await server.emit_session_event(
+                    "sess-cancel-open",
+                    2,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t-cancel",
+                        "status": "completed",
+                        "turn_edge_id": "edge-cancel-done",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert state.open_in_flight == 0
+                assert state.latest_seq == 2
+                assert state.buffered_open_events == []
+                assert [ev["type"] for ev in sent_events] == [
+                    "external_conversation_item",
+                    "external_session_status",
+                ]
+                assert sent_events[0]["data"]["source_id"] == "src-cancel-1"
+                assert sent_events[1]["data"]["turn_edge_id"] == "edge-cancel-done"
+                assert state.ack_tracker.floor == 2
+                assert server.ack_floors["sess-cancel-open"] == 2
+
+                # Also verify flush() alone drains buffered events after cancellation.
+                open_started.clear()
+                open_task_flush = asyncio.create_task(
+                    bridge.open_session("sess-cancel-flush", "fake", "/tmp/work")
+                )
+                await open_started.wait()
+                await server.emit_session_event(
+                    "sess-cancel-flush",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-cancel-flush",
+                        "source_id": "src-cancel-flush-1",
+                        "item": {"item_type": "message"},
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+
+                flush_state = bridge.get_session("sess-cancel-flush")
+                assert flush_state is not None
+                assert flush_state.open_in_flight == 1
+                assert len(flush_state.buffered_open_events) == 1
+
+                open_task_flush.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await open_task_flush
+
+                assert flush_state.open_in_flight == 0
+                assert len(flush_state.buffered_open_events) == 1
+
+                await bridge.flush()
+                assert flush_state.latest_seq == 1
+                assert flush_state.buffered_open_events == []
+                assert flush_state.ack_tracker.floor == 1
+                assert server.ack_floors["sess-cancel-flush"] == 1
+                assert sent_events[-1]["data"]["source_id"] == "src-cancel-flush-1"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

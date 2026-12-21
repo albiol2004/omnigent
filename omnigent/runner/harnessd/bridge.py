@@ -586,6 +586,7 @@ class HarnessdSessionBridge:
             state.last_usage = monotonic_merge_usage(state.last_usage, baseline)
 
         state.open_in_flight += 1
+        open_released = False
         try:
             result = await self._client.session_open(
                 session_id,
@@ -601,33 +602,31 @@ class HarnessdSessionBridge:
                 cost_control_mode=cost_control_mode,
                 external_session_id=external_session_id,
             )
+
+            if result.external_session_id is not None:
+                state.external_session_id = result.external_session_id
+            state.ack_tracker.seed_floor(result.ack_floor)
+            state.latest_seq = max(state.latest_seq, result.latest_seq)
+            state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
+
+            needs_tail_replay = result.reattached and result.latest_seq > result.ack_floor
+            if needs_tail_replay:
+                # Pin the unreplayed tail barrier BEFORE awaiting so concurrent live
+                # events (> latest_seq) cannot bridge (ack_floor, latest_seq] as gaps.
+                state.unreplayed_tail_until = max(state.unreplayed_tail_until, result.latest_seq)
+                state.last_stream_seq = result.ack_floor
+            else:
+                state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
         except Exception:
-            state.open_in_flight -= 1
-            if state.open_in_flight == 0:
-                state.buffered_open_events.clear()
+            state.open_in_flight = max(0, state.open_in_flight - 1)
+            open_released = True
+            await self._drain_buffered_open_events(state)
             raise
+        finally:
+            if not open_released:
+                state.open_in_flight = max(0, state.open_in_flight - 1)
 
-        if result.external_session_id is not None:
-            state.external_session_id = result.external_session_id
-        state.ack_tracker.seed_floor(result.ack_floor)
-        state.latest_seq = max(state.latest_seq, result.latest_seq)
-        state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
-
-        needs_tail_replay = result.reattached and result.latest_seq > result.ack_floor
-        if needs_tail_replay:
-            # Pin the unreplayed tail barrier BEFORE awaiting anything so concurrent live
-            # events with seq > latest_seq cannot bridge (ack_floor, latest_seq] as internal gaps.
-            state.unreplayed_tail_until = max(state.unreplayed_tail_until, result.latest_seq)
-            state.last_stream_seq = result.ack_floor
-        else:
-            state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
-
-        state.open_in_flight -= 1
-        if state.open_in_flight == 0 and state.buffered_open_events:
-            buffered = list(state.buffered_open_events)
-            state.buffered_open_events.clear()
-            for buffered_env in buffered:
-                await self._process_session_event(state, buffered_env)
+        await self._drain_buffered_open_events(state)
 
         if needs_tail_replay:
             await self.attach_session(
@@ -1075,6 +1074,8 @@ class HarnessdSessionBridge:
         """Await all pending event-client dispatches, forwarding queues, and background tasks."""
         await self._client.flush_events()
         for state in list(self._sessions.values()):
+            if state.open_in_flight == 0:
+                await self._drain_buffered_open_events(state)
             await state.forward_queue.join()
         while self._background_tasks:
             pending = [task for task in self._background_tasks if not task.done()]
@@ -1109,8 +1110,17 @@ class HarnessdSessionBridge:
         reason = str(error) if error is not None else "daemon_disconnected"
         await self.handle_daemon_lost(reason=reason)
 
+    async def _drain_buffered_open_events(self, state: SessionBridgeState) -> None:
+        while state.open_in_flight == 0 and state.buffered_open_events:
+            buffered_env = state.buffered_open_events.pop(0)
+            await self._process_session_event(state, buffered_env)
+
     async def _on_session_event(self, envelope: SessionEventEnvelope) -> None:
         state = self._ensure_session(envelope.session_id)
+        if state.open_in_flight > 0:
+            state.buffered_open_events.append(envelope)
+            return
+        await self._drain_buffered_open_events(state)
         if state.open_in_flight > 0:
             state.buffered_open_events.append(envelope)
             return

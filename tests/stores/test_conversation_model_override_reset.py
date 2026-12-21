@@ -394,11 +394,10 @@ def test_refused_repeat_pick_restores_the_pending_expectation_it_replaced(
     assert not fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY)
 
 
-def test_refused_pick_restores_a_prior_expectation_but_not_over_a_newer_pick(
+def test_refused_distinct_pick_does_not_restore_spent_expectation(
     store: SqlAlchemyConversationStore,
 ) -> None:
-    """Bug: a refused pick dropped the pending expectation it replaced, or clobbered
-    the expectation of a newer pick made before the rollback."""
+    """Bug: restoring an already ignored report's expectation blocked future reports."""
     conversation = store.create_conversation(title="Refused distinct pick")
     store.update_conversation(conversation.id, model_override="model-a")
     store.update_conversation_with_changes(
@@ -413,6 +412,7 @@ def test_refused_pick_restores_a_prior_expectation_but_not_over_a_newer_pick(
         label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-c"},
     )
     assert refused.previous_expected_model == "model-b"
+    assert store.apply_reported_model(conversation.id, "model-b").applied is False
     store.restore_session_settings_if_matches(
         conversation.id,
         previous=previous,
@@ -423,9 +423,51 @@ def test_refused_pick_restores_a_prior_expectation_but_not_over_a_newer_pick(
     )
     fetched = store.get_conversation(conversation.id)
     assert fetched.model_override == "model-b"
-    assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-b"
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
+    assert store.apply_reported_model(conversation.id, "model-d").applied is True
+    assert store.get_conversation(conversation.id).model_override == "model-d"
 
-    # A newer distinct pick owns the expectation; a late rollback leaves it alone.
+
+def test_refused_repeat_does_not_resurrect_consumed_expectation(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Bug: rollback resurrected a pending expectation already consumed by its report."""
+    conversation = store.create_conversation(title="Consumed repeat pick")
+    store.update_conversation(conversation.id, model_override="model-a")
+    store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-b",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    )
+    previous = store.get_conversation(conversation.id)
+    repeat = store.update_conversation_with_changes(
+        conversation.id,
+        model_override="model-b",
+        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    )
+    assert store.apply_reported_model(conversation.id, "model-b").applied is True
+    store.restore_session_settings_if_matches(
+        conversation.id,
+        previous=previous,
+        attempted=repeat.conversation,
+        restore_effort=False,
+        restore_model=True,
+        previous_expected_model=repeat.previous_expected_model,
+    )
+    fetched = store.get_conversation(conversation.id)
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
+    assert store.apply_reported_model(conversation.id, "model-d").applied is True
+    assert store.get_conversation(conversation.id).model_override == "model-d"
+
+
+def test_refused_pick_does_not_clobber_newer_pick(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    """Bug: rollback of a refused pick clobbered a newer pick's expectation."""
+    conversation = store.create_conversation(title="Newer pick")
+    store.update_conversation(conversation.id, model_override="model-b")
+    previous = store.get_conversation(conversation.id)
+
     refused = store.update_conversation_with_changes(
         conversation.id,
         model_override="model-c",

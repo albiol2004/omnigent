@@ -6845,10 +6845,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             if "model_override" in settings:
                 refused, original = settings["model_override"]
                 if refused is not None and overrides.get("model_override") == original:
-                    # Put back the expectation the refused pick replaced, unless a newer
-                    # pick already replaced the refused pick's own expectation.
+                    # Only a repeat pick can retain the expectation it replaced.
                     current = _read_expected_model_label(session, conversation_id)
-                    prior = (previous_expected_model or "")[:LABEL_VALUE_MAX_LEN] or None
+                    prior = (
+                        (previous_expected_model or "")[:LABEL_VALUE_MAX_LEN] or None
+                        if refused == original
+                        else None
+                    )
                     if current == refused[:LABEL_VALUE_MAX_LEN] and current != prior:
                         if prior is None:
                             _delete_expected_model_label(session, conversation_id)

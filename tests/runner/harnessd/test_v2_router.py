@@ -50,11 +50,59 @@ async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
         "codex-native",
         "native-codex",
         "agy",
+        "agy-native",
+        "native-agy",
+        "antigravity",
+        "antigravity-native",
+        "native-antigravity",
         "cursor",
+        "cursor-native",
+        "native-cursor",
+        "cursor-agent",
     ],
 )
 def test_should_route_harness_v2_defaults_off_for_every_harness(harness_id: str) -> None:
     assert should_route_harness_v2(harness_id, env={}) is False
+
+
+def test_should_route_harness_v2_agy_flag_routes_only_antigravity_aliases() -> None:
+    assert "agy" in ROUTABLE_V2_HARNESSES
+    for flag_value in ("antigravity", "agy", "antigravity-native"):
+        env = {HARNESS_V2_ENV_VAR: flag_value}
+        for alias in (
+            "agy",
+            "agy-native",
+            "native-agy",
+            "antigravity",
+            "antigravity-native",
+            "native-antigravity",
+        ):
+            assert should_route_harness_v2(alias, env=env) is True
+        assert should_route_harness_v2("cursor", env=env) is False
+        assert should_route_harness_v2("codex", env=env) is False
+        assert should_route_harness_v2("opencode", env=env) is False
+        assert should_route_harness_v2("deepseek", env=env) is False
+        assert should_route_harness_v2("claude", env=env) is False
+
+
+def test_should_route_harness_v2_cursor_flag_routes_only_cursor_aliases() -> None:
+    assert "cursor" in ROUTABLE_V2_HARNESSES
+    for flag_value in ("cursor", "cursor-agent", "cursor-native"):
+        env = {HARNESS_V2_ENV_VAR: flag_value}
+        for alias in ("cursor", "cursor-native", "native-cursor", "cursor-agent"):
+            assert should_route_harness_v2(alias, env=env) is True
+        assert should_route_harness_v2("agy", env=env) is False
+        assert should_route_harness_v2("codex", env=env) is False
+        assert should_route_harness_v2("opencode", env=env) is False
+        assert should_route_harness_v2("deepseek", env=env) is False
+        assert should_route_harness_v2("claude", env=env) is False
+
+
+def test_has_routable_v2_harnesses_true_for_agy_and_cursor_flags() -> None:
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "agy"}) is True
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "antigravity"}) is True
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "cursor"}) is True
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "cursor-agent"}) is True
 
 
 def test_should_route_harness_v2_codex_flag_routes_only_codex_aliases() -> None:
@@ -112,17 +160,17 @@ def test_should_route_harness_v2_all_only_routes_shipped_harnesses() -> None:
     env = {HARNESS_V2_ENV_VAR: "all"}
     assert should_route_harness_v2("opencode", env=env) is True
     assert should_route_harness_v2("codex", env=env) is True
+    assert should_route_harness_v2("agy", env=env) is True
+    assert should_route_harness_v2("cursor", env=env) is True
     assert should_route_harness_v2("deepseek", env=env) is False
     assert should_route_harness_v2("claude", env=env) is False
-    assert should_route_harness_v2("agy", env=env) is False
-    assert should_route_harness_v2("cursor", env=env) is False
 
     env_with_dsh = {HARNESS_V2_ENV_VAR: "all", DSH_ACP_FLAG_ENV_VAR: "1"}
     assert should_route_harness_v2("deepseek", env=env_with_dsh) is True
     assert should_route_harness_v2("codex", env=env_with_dsh) is True
+    assert should_route_harness_v2("agy", env=env_with_dsh) is True
+    assert should_route_harness_v2("cursor", env=env_with_dsh) is True
     assert should_route_harness_v2("claude", env=env_with_dsh) is False
-    assert should_route_harness_v2("agy", env=env_with_dsh) is False
-    assert should_route_harness_v2("cursor", env=env_with_dsh) is False
 
 
 async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_verdict() -> None:
@@ -1638,6 +1686,212 @@ async def test_create_runner_app_leaves_codex_on_v1_path_when_flag_off(
                 assert not any(
                     m in ("session.open", "turn.start") for m, _ in server.received_calls
                 )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_agy_tui_attach_uses_conversation_and_isolated_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    iso_gemini = tmp_path / "iso-gemini"
+    iso_app_data = tmp_path / "iso-app-data"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("OMNIGENT_AGY_PATH", raising=False)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-agy-default",
+                    "antigravity-native",
+                    "/tmp/agy-work",
+                    env={"SECRET_ENV": "drop-me"},
+                    external_session_id="conv-123",
+                )
+                await runner.open_tui_attach("sess-agy-default", cols=90, rows=28)
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert pty_calls[-1]["command"] == "agy"
+                assert pty_calls[-1]["args"] == ["--conversation", "conv-123"]
+                assert pty_calls[-1]["cwd"] == "/tmp/agy-work"
+                assert pty_calls[-1].get("env") is None
+
+                # OMNIGENT_AGY_PATH from os.environ is used when session env omits it.
+                monkeypatch.setenv("OMNIGENT_AGY_PATH", "/opt/env-agy")
+                await runner.open_tui_attach("sess-agy-default")
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert pty_calls[-1]["command"] == "/opt/env-agy"
+
+                # Session env overrides os.environ and preserves isolated dirs + CLI flags.
+                await runner.open_session(
+                    "sess-agy-iso",
+                    "agy",
+                    "/tmp/agy-iso",
+                    env={
+                        "AGY_GEMINI_DIR": str(iso_gemini),
+                        "AGY_APP_DATA_DIR": str(iso_app_data),
+                        "OMNIGENT_AGY_PATH": "/opt/session-agy",
+                        "UNRELATED": "drop-me",
+                    },
+                    external_session_id="conv-456",
+                )
+                await runner.open_tui_attach("sess-agy-iso")
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert pty_calls[-1]["command"] == "/opt/session-agy"
+                assert pty_calls[-1]["args"] == [
+                    "--conversation",
+                    "conv-456",
+                    "--gemini-dir",
+                    str(iso_gemini),
+                    "--app-data-dir",
+                    str(iso_app_data),
+                ]
+                assert pty_calls[-1]["env"] == {
+                    "AGY_GEMINI_DIR": str(iso_gemini),
+                    "AGY_APP_DATA_DIR": str(iso_app_data),
+                    "OMNIGENT_AGY_PATH": "/opt/session-agy",
+                }
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize("env_key", ["AGY_GEMINI_DIR", "AGY_APP_DATA_DIR"])
+async def test_runner_agy_tui_attach_requires_external_id_and_rejects_real_gemini_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_key: str,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_gemini = fake_home / ".gemini"
+    nested = real_gemini / "antigravity-cli"
+    nested.mkdir(parents=True)
+    symlink_gemini = tmp_path / "gemini-link"
+    symlink_gemini.symlink_to(real_gemini)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                for bad_dir in (str(real_gemini), "~/.gemini", str(nested), str(symlink_gemini)):
+                    with pytest.raises(ValueError, match=env_key):
+                        await runner.open_session(
+                            "sess-agy-bad",
+                            "agy",
+                            "/tmp/agy-work",
+                            env={env_key: bad_dir},
+                        )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+
+                await runner.open_session("sess-agy-no-ext", "agy", "/tmp/agy-work")
+                state = bridge.get_session("sess-agy-no-ext")
+                assert state is not None
+                state.external_session_id = None
+                with pytest.raises(
+                    ValueError,
+                    match=r"Antigravity TUI attach.*external_session_id",
+                ):
+                    await runner.open_tui_attach("sess-agy-no-ext")
+
+                with pytest.raises(ValueError, match=env_key):
+                    await runner.open_tui_attach(
+                        "sess-agy-no-ext",
+                        external_session_id="conv-ok",
+                        env={env_key: str(nested)},
+                    )
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_cursor_tui_attach_refuses_and_rejects_real_cursor_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_cursor = fake_home / ".cursor"
+    nested = real_cursor / "projects"
+    nested.mkdir(parents=True)
+    symlink_cursor = tmp_path / "cursor-link"
+    symlink_cursor.symlink_to(real_cursor)
+    iso_cursor = tmp_path / "iso-cursor"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                for bad_dir in (str(real_cursor), "~/.cursor", str(nested), str(symlink_cursor)):
+                    with pytest.raises(ValueError, match="CURSOR_CONFIG_DIR"):
+                        await runner.open_session(
+                            "sess-cursor-bad",
+                            "cursor-native",
+                            "/tmp/cursor-work",
+                            env={"CURSOR_CONFIG_DIR": bad_dir},
+                        )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+
+                await runner.open_session(
+                    "sess-cursor",
+                    "cursor-agent",
+                    "/tmp/cursor-work",
+                    env={
+                        "CURSOR_CONFIG_DIR": str(iso_cursor),
+                        "OMNIGENT_CURSOR_PATH": "/opt/cursor-agent",
+                        "SECRET_ENV": "drop-me",
+                    },
+                    external_session_id="acp-cursor-1",
+                )
+                assert runner._session_envs["sess-cursor"] == {
+                    "CURSOR_CONFIG_DIR": str(iso_cursor),
+                    "OMNIGENT_CURSOR_PATH": "/opt/cursor-agent",
+                }
+                with pytest.raises(ValueError, match="CURSOR_CONFIG_DIR"):
+                    await runner.open_tui_attach(
+                        "sess-cursor",
+                        env={"CURSOR_CONFIG_DIR": str(nested)},
+                    )
+                with pytest.raises(RuntimeError, match="Cursor ACP sessions do not support TUI"):
+                    await runner.open_tui_attach("sess-cursor")
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
             finally:
                 runner.close()
                 await bridge.close()

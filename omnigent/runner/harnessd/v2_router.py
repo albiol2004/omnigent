@@ -1,11 +1,11 @@
 """V2 routing gate, broker policy evaluator, and session runner for ``omg-harnessd``.
 
-Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, and ``codex``)
-through ``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2`` explicitly enables
-them (with ``deepseek`` additionally gated on ``OMNIGENT_DSH_ACP_ENABLED`` until
-ACP compatibility fixtures pass). When ``OMNIGENT_HARNESS_V2`` is unset/OFF,
-:func:`should_route_harness_v2` always returns ``False`` and v1 adapters stay
-untouched.
+Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, ``codex``, ``agy``,
+and ``cursor``) through ``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2``
+explicitly enables them (with ``deepseek`` additionally gated on
+``OMNIGENT_DSH_ACP_ENABLED`` until ACP compatibility fixtures pass). When
+``OMNIGENT_HARNESS_V2`` is unset/OFF, :func:`should_route_harness_v2` always
+returns ``False`` and v1 adapters stay untouched.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,9 +47,11 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispa
 
 _logger = logging.getLogger(__name__)
 
-# Harnesses eligible for v2 delegation. Claude, Antigravity, and Cursor stay
-# on v1 adapters until M4-M5 regardless of OMNIGENT_HARNESS_V2=all.
-ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset({"opencode", "deepseek", "codex"})
+# Harnesses eligible for v2 delegation. Claude stays on v1 adapters until M4
+# regardless of OMNIGENT_HARNESS_V2=all.
+ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset(
+    {"opencode", "deepseek", "codex", "agy", "cursor"}
+)
 # Backwards-compatible alias kept for existing imports.
 M2_V2_HARNESSES: frozenset[str] = ROUTABLE_V2_HARNESSES
 
@@ -193,17 +196,42 @@ class BrokerPolicyEvaluator:
         )
 
 
-def _validate_isolated_codex_home(codex_home: str) -> None:
-    """Reject empty ``CODEX_HOME`` or paths resolving at/inside ``~/.codex``."""
-    if not codex_home.strip():
-        raise ValueError("Refusing empty or whitespace-only CODEX_HOME")
-    candidate = Path(codex_home).expanduser().resolve(strict=False)
-    real_codex = (Path.home() / ".codex").expanduser().resolve(strict=False)
-    if candidate.is_relative_to(real_codex):
+_ISOLATED_TUI_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "OPENCODE_DB",
+        "DSH_HOME",
+        "CODEX_HOME",
+        "AGY_APP_DATA_DIR",
+        "AGY_GEMINI_DIR",
+        "OMNIGENT_AGY_PATH",
+        "CURSOR_CONFIG_DIR",
+        "OMNIGENT_CURSOR_PATH",
+    }
+)
+
+
+def _validate_isolated_config_dir(env_var: str, value: str, real_subdir: str) -> None:
+    """Reject empty *env_var* or paths resolving at/inside ``~/{real_subdir}``."""
+    if not value.strip():
+        raise ValueError(f"Refusing empty or whitespace-only {env_var}")
+    candidate = Path(value).expanduser().resolve(strict=False)
+    real_dir = (Path.home() / real_subdir).expanduser().resolve(strict=False)
+    if candidate.is_relative_to(real_dir):
         raise ValueError(
-            f"Refusing to use real ~/.codex ({real_codex}) or its descendant "
-            f"({candidate}) as isolated CODEX_HOME"
+            f"Refusing to use real ~/{real_subdir} ({real_dir}) or its descendant "
+            f"({candidate}) as isolated {env_var}"
         )
+
+
+def _validate_isolated_tui_env(env: Mapping[str, str]) -> None:
+    """Validate isolated config dir env vars before opening sessions or TUIs."""
+    if "CODEX_HOME" in env:
+        _validate_isolated_config_dir("CODEX_HOME", env["CODEX_HOME"], ".codex")
+    for agy_var in ("AGY_APP_DATA_DIR", "AGY_GEMINI_DIR"):
+        if agy_var in env:
+            _validate_isolated_config_dir(agy_var, env[agy_var], ".gemini")
+    if "CURSOR_CONFIG_DIR" in env:
+        _validate_isolated_config_dir("CURSOR_CONFIG_DIR", env["CURSOR_CONFIG_DIR"], ".cursor")
 
 
 def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -213,15 +241,14 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
     isolated = {
         key: value
         for key, value in env.items()
-        if key == "OPENCODE_DB" or key.startswith("XDG_") or key in ("DSH_HOME", "CODEX_HOME")
+        if key.startswith("XDG_") or key in _ISOLATED_TUI_ENV_KEYS
     }
-    if "CODEX_HOME" in isolated:
-        _validate_isolated_codex_home(isolated["CODEX_HOME"])
+    _validate_isolated_tui_env(isolated)
     return isolated
 
 
 class HarnessdV2SessionRunner:
-    """Runs v2-routed ``opencode``, ``deepseek``, and ``codex`` sessions over ``omg-harnessd``."""
+    """Runs v2-routed harness sessions over ``omg-harnessd``."""
 
     def __init__(
         self,
@@ -408,6 +435,13 @@ class HarnessdV2SessionRunner:
         session_harness = self._session_harnesses.get(session_id)
         if session_harness is None and state is not None and state.harness:
             session_harness = normalize_v2_harness_id(state.harness)
+
+        if env is not None:
+            _validate_isolated_tui_env(env)
+        merged_env = dict(self._session_envs.get(session_id, {}))
+        if env is not None:
+            merged_env.update(env)
+
         if session_harness == "codex":
             effective_command = command or "codex"
             if args is not None:
@@ -421,6 +455,33 @@ class HarnessdV2SessionRunner:
                 )
             else:
                 effective_args = []
+        elif session_harness == "agy":
+            effective_command = (
+                command
+                or merged_env.get("OMNIGENT_AGY_PATH")
+                or os.environ.get("OMNIGENT_AGY_PATH")
+                or "agy"
+            )
+            if args is not None:
+                effective_args = list(args)
+            elif ext_id and ext_id.strip():
+                effective_args = ["--conversation", ext_id]
+                if merged_env.get("AGY_GEMINI_DIR"):
+                    effective_args.extend(["--gemini-dir", merged_env["AGY_GEMINI_DIR"]])
+                if merged_env.get("AGY_APP_DATA_DIR"):
+                    effective_args.extend(["--app-data-dir", merged_env["AGY_APP_DATA_DIR"]])
+            elif command is None:
+                raise ValueError(
+                    f"Cannot open Antigravity TUI attach for session {session_id!r} "
+                    "without external_session_id"
+                )
+            else:
+                effective_args = []
+        elif session_harness == "cursor":
+            raise RuntimeError(
+                "Cursor ACP sessions do not support TUI attach "
+                "(cursor-agent --resume reads the terminal store, not ACP sessions)"
+            )
         else:
             effective_command = command or "opencode"
             if args is not None:
@@ -434,12 +495,6 @@ class HarnessdV2SessionRunner:
                 )
             else:
                 effective_args = []
-
-        merged_env = dict(self._session_envs.get(session_id, {}))
-        if env is not None:
-            if "CODEX_HOME" in env:
-                _validate_isolated_codex_home(env["CODEX_HOME"])
-            merged_env.update(env)
 
         return await self._bridge.pty_proxy.open(
             session_id,

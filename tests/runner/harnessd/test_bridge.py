@@ -2537,3 +2537,148 @@ async def test_non_empty_started_user_message_emits_with_stable_source_id() -> N
     assert started_suffix is not None and completed_suffix is not None
     assert started_suffix["data"]["source_id"] == "codex:msg-99"
     assert completed_suffix["data"]["source_id"] == "codex:msg-99"
+
+
+@pytest.mark.parametrize("harness", ["agy", "cursor"])
+async def test_bridge_normalizes_agy_and_cursor_items_with_harness_attribution(
+    harness: str,
+) -> None:
+    msg_no_model = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:msg-1",
+                "item": {"kind": "assistant_message", "text": "hello"},
+            },
+        ),
+        harness=harness,
+    )
+    assert msg_no_model == {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "agent": harness,
+                "content": [{"type": "output_text", "text": "hello"}],
+            },
+            "response_id": "resp_t-1",
+            "source_id": f"{harness}:t-1:msg-1",
+            "turn_id": "t-1",
+        },
+    }
+
+    msg_with_model = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=2,
+            ts_ms=1_700_000_000_002,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:msg-2",
+                "harness": harness,
+                "item": {
+                    "kind": "assistant_message",
+                    "model": f"{harness}-pro",
+                    "text": "hi",
+                },
+            },
+        )
+    )
+    assert msg_with_model is not None
+    assert msg_with_model["data"]["item_data"]["agent"] == f"{harness}-pro"
+    assert msg_with_model["data"]["source_id"] == f"{harness}:t-1:msg-2"
+
+    tool_out = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=3,
+            ts_ms=1_700_000_000_003,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:tool-1",
+                "item": {
+                    "kind": "tool_call",
+                    "name": "read_file",
+                    "input": {"path": "README.md"},
+                },
+            },
+        ),
+        harness=harness,
+    )
+    assert tool_out is not None
+    assert tool_out["data"]["item_type"] == "native_tool"
+    assert tool_out["data"]["item_data"]["item"]["name"] == "read_file"
+    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1"
+
+    usage_out = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=4,
+            ts_ms=1_700_000_000_004,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": f"{harness}-pro",
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cost_usd": 0.01,
+                "cumulative": True,
+            },
+        ),
+        harness=harness,
+    )
+    assert usage_out is not None
+    assert usage_out["type"] == "external_session_usage"
+    assert usage_out["data"]["model"] == f"{harness}-pro"
+
+    # End-to-end via bridge so state.harness propagates automatically on live events.
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session(f"sess-live-{harness}", harness, "/tmp/work")
+                await server.emit_session_event(
+                    f"sess-live-{harness}",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-live",
+                        "source_id": f"{harness}:live:1",
+                        "item": {"kind": "assistant_message", "text": "live reply"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert len(sent_events) == 1
+                assert sent_events[0]["data"]["item_data"]["agent"] == harness
+                assert sent_events[0]["data"]["source_id"] == f"{harness}:live:1"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

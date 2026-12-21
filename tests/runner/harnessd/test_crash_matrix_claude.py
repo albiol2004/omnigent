@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import signal
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,70 @@ def _jsonl_files_under(claude_config_dir: Path) -> list[Path]:
     if not projects_dir.exists():
         return []
     return sorted(projects_dir.rglob("*.jsonl"))
+
+
+def _sum_claude_jsonl_usage(jsonl_path: Path) -> tuple[int, int]:
+    """Sum Claude assistant JSONL token totals, deduplicated by ``message.id``."""
+    by_msg: dict[str, tuple[int, int]] = {}
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("type") != "assistant":
+            continue
+        msg = entry.get("message")
+        if not isinstance(msg, dict):
+            continue
+        msg_id = msg.get("id")
+        usage = msg.get("usage")
+        if not isinstance(msg_id, str) or not isinstance(usage, dict):
+            continue
+        by_msg[msg_id] = (
+            int(usage.get("input_tokens") or 0),
+            int(usage.get("output_tokens") or 0),
+        )
+    return (
+        sum(inp for inp, _ in by_msg.values()),
+        sum(out for _, out in by_msg.values()),
+    )
+
+
+def _append_claude_jsonl_assistant_turn(
+    jsonl_path: Path,
+    *,
+    message_id: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    """Append a valid Claude assistant JSONL entry with a distinct ``message.id``."""
+    template: dict[str, Any] | None = None
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("type") == "assistant" and isinstance(entry.get("message"), dict):
+            template = entry
+    assert template is not None, f"No assistant JSONL entry found in {jsonl_path}"
+    new_entry = dict(template)
+    new_entry["uuid"] = str(uuid.uuid4())
+    if isinstance(template.get("uuid"), str):
+        new_entry["parentUuid"] = template["uuid"]
+    new_msg = dict(template["message"])
+    new_msg["id"] = message_id
+    new_msg["model"] = model
+    new_msg["role"] = "assistant"
+    new_msg["content"] = [{"type": "text", "text": "claude-k2-vendor-only-reconciled"}]
+    new_msg["stop_reason"] = "end_turn"
+    new_msg["usage"] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    new_entry["message"] = new_msg
+    with jsonl_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(new_entry, separators=(",", ":")) + "\n")
 
 
 def _extract_streamed_text(events: list[dict[str, Any]], turn_id: str | None = None) -> str:
@@ -354,12 +419,37 @@ async def test_claude_k2_daemon_sigkill_c2_jsonl_usage_budget(
         min_ack_floor=1,
         timeout=_CLAUDE_TIMEOUT_S,
     )
-    assert len(_jsonl_files_under(claude_stack.claude_config_dir)) >= 1
+    jsonl_files = _jsonl_files_under(claude_stack.claude_config_dir)
+    assert len(jsonl_files) >= 1
+    session_jsonl = next(
+        (path for path in jsonl_files if path.name == f"{ext_id}.jsonl"),
+        jsonl_files[0],
+    )
+    usage_after_t1 = claude_stack.broker.sqlite_session_usage(sid)
+    journal_in = usage_after_t1["input_tokens"]
+    journal_out = usage_after_t1["output_tokens"]
 
     await w1.send_cmd("start_turn", session_id=sid, turn_id="t2", prompt="mid-turn kill")
     await asyncio.wait_for(req_2_seen.wait(), timeout=_CLAUDE_TIMEOUT_S)
     await claude_stack.k2_kill_daemon_and_verify_reap(child_pid)
     req_2_release.set()
+
+    # Append a vendor-only Claude assistant JSONL turn after SIGKILL so vendor total
+    # strictly exceeds both the journaled turn-1 total and the reopened baseline.
+    vendor_in_before, vendor_out_before = _sum_claude_jsonl_usage(session_jsonl)
+    extra_in = 400
+    extra_out = 160
+    _append_claude_jsonl_assistant_turn(
+        session_jsonl,
+        message_id="msg_k2_vendor_only_extra",
+        model=claude_stack.fake_anthropic.model_id,
+        input_tokens=extra_in,
+        output_tokens=extra_out,
+    )
+    expected_vendor_in = vendor_in_before + extra_in
+    expected_vendor_out = vendor_out_before + extra_out
+    assert expected_vendor_in > journal_in > 50
+    assert expected_vendor_out > journal_out > 20
 
     # Fresh worker reconnects to restarted daemon with updated cost_budget policy.
     w2 = await claude_stack.spawn_worker(connect_daemon=True)
@@ -397,8 +487,8 @@ async def test_claude_k2_daemon_sigkill_c2_jsonl_usage_budget(
         timeout=_CLAUDE_TIMEOUT_S,
     )
     usage = claude_stack.broker.sqlite_session_usage(sid)
-    assert usage["input_tokens"] >= 210
-    assert usage["output_tokens"] >= 85
+    assert usage["input_tokens"] == expected_vendor_in
+    assert usage["output_tokens"] == expected_vendor_out
     assert usage["total_cost_usd"] == pytest.approx(1.50)
     assert claude_stack.broker.sqlite_daily_cost() - daily_before == pytest.approx(1.50)
 

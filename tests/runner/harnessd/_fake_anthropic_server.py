@@ -492,7 +492,7 @@ class FakeAnthropicServer:
         message_id = f"msg_fake_{self._message_counter}"
         req_model = recorded.body.get("model")
         model = req_model if isinstance(req_model, str) and req_model else self._model_id
-        streaming = recorded.body.get("stream") is not False
+        streaming = recorded.body.get("stream") is True
 
         if not streaming:
             content: list[dict[str, Any]] = []

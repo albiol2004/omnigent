@@ -153,6 +153,8 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
     streamed_deltas: list[str] = []
     ack_received = asyncio.Event()
     idle_ack_applied = asyncio.Event()
+    usage_ack_count = 0
+    usage_ack_condition = asyncio.Condition()
     tunnel_ready = asyncio.Event()
     shutdown_event = asyncio.Event()
     tunnel_task: asyncio.Task[None] | None = None
@@ -169,6 +171,12 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
                 text="E2E reply from real claude!",
                 input_tokens=48,
                 output_tokens=14,
+            )
+        if call_idx == 2:
+            return FakeAnthropicTextStep(
+                text="Second E2E reply for monotonic usage!",
+                input_tokens=64,
+                output_tokens=22,
             )
         return FakeAnthropicTextStep(text="fallback-ok")
 
@@ -216,15 +224,23 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
             events: list[dict[str, Any]],
             ack: EventAckFrame,
         ) -> None:
+            nonlocal usage_ack_count
             broker_acks.append(ack)
             if ack.outcome == "applied":
                 ack_received.set()
                 applied_events.extend(events)
+                new_usage_events = 0
                 for ev in events:
                     if ev.get("type") == "external_output_text_delta":
                         data = ev.get("data", {})
                         if data.get("channel") == "text" and isinstance(data.get("delta"), str):
                             streamed_deltas.append(data["delta"])
+                    elif ev.get("type") == "external_session_usage":
+                        new_usage_events += 1
+                if new_usage_events:
+                    async with usage_ack_condition:
+                        usage_ack_count += new_usage_events
+                        usage_ack_condition.notify_all()
                 if any(
                     ev.get("type") == "external_session_status"
                     and isinstance(ev.get("data"), dict)
@@ -232,6 +248,11 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
                     for ev in events
                 ):
                     idle_ack_applied.set()
+
+        async def _wait_for_usage_acks(min_count: int) -> None:
+            async with usage_ack_condition:
+                while usage_ack_count < min_count:
+                    await usage_ack_condition.wait()
 
         event_dispatcher.register_applied_listener(_on_ack_applied)
 
@@ -323,13 +344,33 @@ async def test_real_local_claude_turn_e2e_policy_tui_and_default_off(
             f"items={broker.sqlite_items(sid)!r}"
         )
         assert "E2E reply from real claude!" in "".join(streamed_deltas)
-        usage = broker.sqlite_session_usage(sid)
-        assert usage.get("input_tokens", 0) > 0
-        assert usage.get("output_tokens", 0) > 0
+        await asyncio.wait_for(_wait_for_usage_acks(1), timeout=_CLAUDE_TIMEOUT_S)
+        usage_t1 = broker.sqlite_session_usage(sid)
+        assert usage_t1.get("input_tokens", 0) > 0
+        assert usage_t1.get("output_tokens", 0) > 0
         assert any(
             "E2E reply from real claude!" in txt
             for txt in _extract_assistant_texts(broker.sqlite_items(sid))
         )
+
+        # Second non-zero turn verifies cumulative usage counters stay monotonic.
+        usage_acks_before_t2 = usage_ack_count
+        t2_done = await asyncio.wait_for(
+            v2_runner.run_turn(sid, "t2-usage-e2e", "Second turn for usage monotonicity"),
+            timeout=_CLAUDE_TIMEOUT_S,
+        )
+        assert t2_done.event_type == "turn.done"
+        await lifecycle.bridge.flush()
+        await asyncio.wait_for(
+            _wait_for_usage_acks(usage_acks_before_t2 + 1),
+            timeout=_CLAUDE_TIMEOUT_S,
+        )
+        usage_t2 = broker.sqlite_session_usage(sid)
+        assert usage_t2.get("input_tokens", 0) >= usage_t1.get("input_tokens", 0)
+        assert usage_t2.get("output_tokens", 0) >= usage_t1.get("output_tokens", 0)
+        assert usage_t2.get("total_cost_usd", 0.0) >= usage_t1.get("total_cost_usd", 0.0)
+        assert usage_t2.get("input_tokens", 0) > usage_t1.get("input_tokens", 0)
+        assert usage_t2.get("output_tokens", 0) > usage_t1.get("output_tokens", 0)
 
         # 3. Cancel active turn against live Claude session -> canonical turn:<id>:cancelled.
         cancel_seen = asyncio.Event()

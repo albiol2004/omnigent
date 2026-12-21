@@ -20,6 +20,7 @@ _logger = logging.getLogger(__name__)
 
 HARNESS_V2_ENV_VAR = "OMNIGENT_HARNESS_V2"
 DSH_ACP_FLAG_ENV_VAR = "OMNIGENT_DSH_ACP_ENABLED"
+CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR = "OMNIGENT_CLAUDE_ACCOUNT_SWITCH_V2"
 
 SUPPORTED_V2_HARNESSES: tuple[str, ...] = (
     "agy",
@@ -139,6 +140,19 @@ def is_dsh_acp_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
     """
     source = os.environ if env is None else env
     raw = source.get(DSH_ACP_FLAG_ENV_VAR)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _ENABLED_BOOL_VALUES
+
+
+def is_claude_account_switch_v2_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return whether user-initiated Claude account switching over v2 is opted in.
+
+    Reads ``OMNIGENT_CLAUDE_ACCOUNT_SWITCH_V2`` live at call time (default OFF).
+    Only ``"1"``, ``"true"``, ``"yes"``, and ``"on"`` (case-insensitive) enable it.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR)
     if raw is None:
         return False
     return raw.strip().lower() in _ENABLED_BOOL_VALUES

@@ -308,6 +308,40 @@ class SessionAckResult:
 
 
 @dataclass(frozen=True)
+class SessionSwitchAccountResult:
+    """Result payload of ``session.switch_account``."""
+
+    session_id: str
+    switched: bool
+    rolled_back: bool
+    external_session_id: str | None
+    previous_external_session_id: str | None
+    target_account_uuid: str | None = None
+    reason: str | None = None
+    validator_summary: dict[str, Any] | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SessionSwitchAccountResult:
+        ext_id = raw.get("external_session_id")
+        prev_ext_id = raw.get("previous_external_session_id")
+        target_uuid = raw.get("target_account_uuid")
+        reason = raw.get("reason")
+        summary = raw.get("validator_summary")
+        return cls(
+            session_id=str(raw["session_id"]),
+            switched=bool(raw.get("switched", False)),
+            rolled_back=bool(raw.get("rolled_back", False)),
+            external_session_id=str(ext_id) if isinstance(ext_id, str) else None,
+            previous_external_session_id=(
+                str(prev_ext_id) if isinstance(prev_ext_id, str) else None
+            ),
+            target_account_uuid=str(target_uuid) if isinstance(target_uuid, str) else None,
+            reason=str(reason) if isinstance(reason, str) else None,
+            validator_summary=dict(summary) if isinstance(summary, dict) else None,
+        )
+
+
+@dataclass(frozen=True)
 class PtyOpenResult:
     """Result payload of ``pty.open``."""
 
@@ -343,6 +377,7 @@ __all__ = [
     "SessionAttachResult",
     "SessionEventEnvelope",
     "SessionOpenResult",
+    "SessionSwitchAccountResult",
     "UsageSnapshot",
     "monotonic_merge_usage",
 ]

@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from omnigent.runner.harness_v2_config import (
+    CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR,
     DSH_ACP_FLAG_ENV_VAR,
     HARNESS_V2_ENV_VAR,
     is_dsh_acp_flag_enabled,
@@ -20,6 +21,8 @@ from omnigent.runner.harnessd import (
     POLICY_ACTION_DENY,
     ROUTABLE_V2_HARNESSES,
     BrokerPolicyEvaluator,
+    ClaudeAccountSwitchDisabledError,
+    ClaudeAccountSwitchForbiddenError,
     HarnessdClient,
     HarnessdSessionBridge,
     HarnessdV2SessionRunner,
@@ -112,17 +115,36 @@ def test_should_route_harness_v2_all_only_routes_shipped_harnesses() -> None:
     env = {HARNESS_V2_ENV_VAR: "all"}
     assert should_route_harness_v2("opencode", env=env) is True
     assert should_route_harness_v2("codex", env=env) is True
+    assert should_route_harness_v2("claude", env=env) is True
     assert should_route_harness_v2("deepseek", env=env) is False
-    assert should_route_harness_v2("claude", env=env) is False
     assert should_route_harness_v2("agy", env=env) is False
     assert should_route_harness_v2("cursor", env=env) is False
 
     env_with_dsh = {HARNESS_V2_ENV_VAR: "all", DSH_ACP_FLAG_ENV_VAR: "1"}
     assert should_route_harness_v2("deepseek", env=env_with_dsh) is True
     assert should_route_harness_v2("codex", env=env_with_dsh) is True
-    assert should_route_harness_v2("claude", env=env_with_dsh) is False
+    assert should_route_harness_v2("claude", env=env_with_dsh) is True
     assert should_route_harness_v2("agy", env=env_with_dsh) is False
     assert should_route_harness_v2("cursor", env=env_with_dsh) is False
+
+
+def test_should_route_harness_v2_claude_flag_routes_only_claude_aliases() -> None:
+    assert "claude" in ROUTABLE_V2_HARNESSES
+    for alias in ("claude", "claude-native", "native-claude", "claude-sdk"):
+        assert should_route_harness_v2(alias, env={}) is False
+
+    for flag_value in ("claude", "claude-native", "claude-sdk"):
+        env = {HARNESS_V2_ENV_VAR: flag_value}
+        assert has_routable_v2_harnesses(env=env) is True
+        assert should_route_harness_v2("claude", env=env) is True
+        assert should_route_harness_v2("claude-native", env=env) is True
+        assert should_route_harness_v2("native-claude", env=env) is True
+        assert should_route_harness_v2("claude-sdk", env=env) is True
+        assert should_route_harness_v2("opencode", env=env) is False
+        assert should_route_harness_v2("codex", env=env) is False
+        assert should_route_harness_v2("deepseek", env=env) is False
+        assert should_route_harness_v2("agy", env=env) is False
+        assert should_route_harness_v2("cursor", env=env) is False
 
 
 async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_verdict() -> None:
@@ -294,7 +316,7 @@ async def test_runner_executes_turn_steer_cancel_and_resume_against_fake_daemon(
 
                 # Unsupported non-routable harness is rejected up front.
                 with pytest.raises(ValueError, match="Unsupported v2 harness"):
-                    await runner.open_session("sess-bad", "claude", "/tmp/project")
+                    await runner.open_session("sess-bad", "agy", "/tmp/project")
             finally:
                 runner.close()
                 await bridge.close()
@@ -1751,6 +1773,662 @@ async def test_create_runner_app_forwards_codex_and_opencode_env_with_spawn_env_
                 assert captured_env["EXPLICIT_ONLY"] == "yes"
                 assert "OMNIGENT_CODEX_EMPTY" not in captured_env
                 assert "UNRELATED_ENV_VAR" not in captured_env
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_claude_turn_steer_cancel_resume_and_isolated_config_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    isolated_claude = tmp_path / "isolated-claude-config"
+    isolated_account_home = tmp_path / "isolated-claude-account"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                open_res = await runner.open_session(
+                    "sess-cl-1",
+                    "claude-native",
+                    "/tmp/project",
+                    env={
+                        "CLAUDE_CONFIG_DIR": str(isolated_claude),
+                        "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(isolated_account_home),
+                        "UNRELATED": "drop-me",
+                    },
+                    model="claude-sonnet-4",
+                    external_session_id="cl-ext-42",
+                )
+                assert open_res.external_session_id == "cl-ext-42"
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert open_call["harness"] == "claude"
+                assert open_call["external_session_id"] == "cl-ext-42"
+
+                turn_task = asyncio.create_task(
+                    runner.run_turn("sess-cl-1", "turn-cl-1", "review code")
+                )
+                for _ in range(10):
+                    state = bridge.get_session("sess-cl-1")
+                    if state is not None and state.active_turn_id == "turn-cl-1":
+                        break
+                    await client.ping()
+                await runner.steer_turn("sess-cl-1", "be brief")
+                await server.emit_session_event(
+                    "sess-cl-1",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-cl-1",
+                        "status": "completed",
+                        "turn_edge_id": "edge-cl-1",
+                    },
+                )
+                done_env = await turn_task
+                assert done_env.event_type == "turn.done"
+                assert done_env.event["turn_id"] == "turn-cl-1"
+
+                steer_call = next(p for m, p in server.received_calls if m == "turn.steer")
+                assert steer_call == {
+                    "session_id": "sess-cl-1",
+                    "turn_id": "turn-cl-1",
+                    "prompt": "be brief",
+                }
+
+                await bridge.start_turn("sess-cl-1", "turn-cl-2", "long task")
+                cancel_task = asyncio.create_task(
+                    runner.cancel_turn("sess-cl-1", "turn-cl-2", reason="user")
+                )
+                await clock.wait_until_sleeping()
+                await server.emit_session_event(
+                    "sess-cl-1",
+                    2,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "turn-cl-2",
+                        "turn_edge_id": "edge-cl-2",
+                        "reason": "user",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+                cancel_res = await cancel_task
+                assert cancel_res.stage == "interrupted"
+
+                # TUI attach uses `claude --resume <ext_id>` and preserves isolated env.
+                handle = await runner.open_tui_attach("sess-cl-1", cols=110, rows=35)
+                assert handle.cols == 110
+                assert handle.rows == 35
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["command"] == "claude"
+                assert pty_call["args"] == ["--resume", "cl-ext-42"]
+                assert pty_call["cwd"] == "/tmp/project"
+                assert pty_call["env"] == {
+                    "CLAUDE_CONFIG_DIR": str(isolated_claude),
+                    "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(isolated_account_home),
+                }
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "real_root",
+        "tilde_root",
+        "direct_descendant",
+        "tilde_descendant",
+        "dotdot_normalized",
+        "symlink_to_root",
+        "empty",
+        "whitespace",
+    ],
+)
+async def test_runner_rejects_non_isolated_or_blank_claude_config_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_claude = fake_home / ".claude"
+    descendant = real_claude / "projects" / "work"
+    descendant.mkdir(parents=True)
+    symlink_root = tmp_path / "claude-root-link"
+    symlink_root.symlink_to(real_claude)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    cases: dict[str, str] = {
+        "real_root": str(real_claude),
+        "tilde_root": "~/.claude",
+        "direct_descendant": str(descendant),
+        "tilde_descendant": "~/.claude/projects/work",
+        "dotdot_normalized": str(real_claude / "a" / ".." / "work"),
+        "symlink_to_root": str(symlink_root),
+        "empty": "",
+        "whitespace": "   \t\n",
+    }
+    bad_dir = cases[case]
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match="CLAUDE_CONFIG_DIR"):
+                    await runner.open_session(
+                        f"sess-cl-bad-{case}",
+                        "claude",
+                        "/tmp/project",
+                        env={"CLAUDE_CONFIG_DIR": bad_dir},
+                    )
+                with pytest.raises(ValueError, match="OMNIGENT_CLAUDE_ACCOUNT_HOME"):
+                    await runner.open_session(
+                        f"sess-cl-bad-acct-{case}",
+                        "claude",
+                        "/tmp/project",
+                        env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": bad_dir},
+                    )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_claude_tui_attach_and_fallback_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    isolated_claude = tmp_path / "isolated-claude"
+    real_claude = fake_home / ".claude"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-cl-fb",
+                    "claude",
+                    "/tmp/cl-work",
+                    env={"CLAUDE_CONFIG_DIR": str(isolated_claude)},
+                )
+                state = bridge.get_session("sess-cl-fb")
+                assert state is not None
+                state.external_session_id = None
+
+                # Regular attach refuses without external_session_id.
+                with pytest.raises(ValueError, match=r"Claude TUI attach.*external_session_id"):
+                    await runner.open_tui_attach("sess-cl-fb")
+
+                # Attach with fallback=True launches fresh interactive `claude`.
+                await runner.open_tui_attach("sess-cl-fb", fallback=True)
+                # open_tui_fallback without external_session_id launches fresh `claude`.
+                await runner.open_tui_fallback("sess-cl-fb", cwd="/tmp/cl-work")
+                # open_tui_fallback with known external_session_id uses --resume.
+                state.external_session_id = "cl-res-99"
+                await runner.open_tui_fallback("sess-cl-fb", cwd="/tmp/cl-work")
+                # Cold fallback before open_session still launches `claude` with isolated env.
+                await runner.open_tui_fallback(
+                    "sess-cl-cold",
+                    cwd="/tmp/cold",
+                    env={"CLAUDE_CONFIG_DIR": str(isolated_claude)},
+                )
+
+                # Reject real ~/.claude override in fallback without losing cached env.
+                with pytest.raises(ValueError, match="CLAUDE_CONFIG_DIR"):
+                    await runner.open_tui_fallback(
+                        "sess-cl-fb",
+                        cwd="/tmp/cl-work",
+                        env={"CLAUDE_CONFIG_DIR": str(real_claude)},
+                    )
+
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert len(pty_calls) == 4
+                assert pty_calls[0]["command"] == "claude"
+                assert pty_calls[0]["args"] == []
+                assert pty_calls[0]["env"] == {"CLAUDE_CONFIG_DIR": str(isolated_claude)}
+                assert pty_calls[1]["command"] == "claude"
+                assert pty_calls[1]["args"] == []
+                assert pty_calls[1]["env"] == {"CLAUDE_CONFIG_DIR": str(isolated_claude)}
+                assert pty_calls[2]["command"] == "claude"
+                assert pty_calls[2]["args"] == ["--resume", "cl-res-99"]
+                assert pty_calls[2]["env"] == {"CLAUDE_CONFIG_DIR": str(isolated_claude)}
+                assert pty_calls[3]["command"] == "claude"
+                assert pty_calls[3]["args"] == []
+                assert pty_calls[3]["env"] == {"CLAUDE_CONFIG_DIR": str(isolated_claude)}
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_switch_claude_account_enforces_flag_origin_isolation_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_claude = fake_home / ".claude"
+    old_dir = tmp_path / "claude-acct-a"
+    new_dir = tmp_path / "claude-acct-b"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    switch_response: dict[str, Any] = {}
+
+    async def handle_switch(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            **switch_response,
+        }
+
+    server.custom_handlers["session.switch_account"] = handle_switch
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-sw-cl",
+                    "claude",
+                    "/tmp/sw",
+                    env={"CLAUDE_CONFIG_DIR": str(old_dir)},
+                    external_session_id="ext-old",
+                )
+                await runner.open_session(
+                    "sess-sw-cx",
+                    "codex",
+                    "/tmp/sw",
+                    env={"CODEX_HOME": str(tmp_path / "codex-iso")},
+                )
+
+                # 1. Flag OFF fails closed with zero RPC calls.
+                with pytest.raises(ClaudeAccountSwitchDisabledError):
+                    await runner.switch_claude_account(
+                        "sess-sw-cl",
+                        target_claude_config_dir=str(new_dir),
+                        initiated_by="user",
+                        env={},
+                    )
+
+                # 2. Flag ON rejects every non-"user" origin with zero RPC calls.
+                flag_on = {CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR: "1"}
+                for bad_origin in ("auto", "quota", "scheduler", "429", "runner", ""):
+                    with pytest.raises(ClaudeAccountSwitchForbiddenError):
+                        await runner.switch_claude_account(
+                            "sess-sw-cl",
+                            target_claude_config_dir=str(new_dir),
+                            initiated_by=bad_origin,
+                            env=flag_on,
+                        )
+
+                # 3. Non-claude session rejected.
+                with pytest.raises(ValueError, match="claude"):
+                    await runner.switch_claude_account(
+                        "sess-sw-cx",
+                        target_claude_config_dir=str(new_dir),
+                        initiated_by="user",
+                        env=flag_on,
+                    )
+
+                # 4. Real ~/.claude and descendant rejected with zero RPC calls.
+                for bad_target in (str(real_claude), str(real_claude / "sub")):
+                    with pytest.raises(ValueError, match="CLAUDE_CONFIG_DIR"):
+                        await runner.switch_claude_account(
+                            "sess-sw-cl",
+                            target_claude_config_dir=bad_target,
+                            initiated_by="user",
+                            env=flag_on,
+                        )
+                assert not any(m == "session.switch_account" for m, _ in server.received_calls)
+
+                # 5. Rolled-back switch preserves old CLAUDE_CONFIG_DIR and external_session_id.
+                switch_response.update(
+                    {
+                        "switched": False,
+                        "rolled_back": True,
+                        "external_session_id": "ext-old",
+                        "previous_external_session_id": "ext-old",
+                        "reason": "probe_failed",
+                    }
+                )
+                rb_res = await runner.switch_claude_account(
+                    "sess-sw-cl",
+                    target_claude_config_dir=str(new_dir),
+                    initiated_by="user",
+                    env=flag_on,
+                )
+                assert rb_res.switched is False
+                assert rb_res.rolled_back is True
+                assert rb_res.reason == "probe_failed"
+                assert runner._session_envs["sess-sw-cl"]["CLAUDE_CONFIG_DIR"] == str(old_dir)
+                state = bridge.get_session("sess-sw-cl")
+                assert state is not None and state.external_session_id == "ext-old"
+
+                # 6. Successful switch with rolled_back=True still preserves old dir.
+                switch_response.update(
+                    {
+                        "switched": True,
+                        "rolled_back": True,
+                        "external_session_id": "ext-partial",
+                        "previous_external_session_id": "ext-old",
+                    }
+                )
+                partial_res = await runner.switch_claude_account(
+                    "sess-sw-cl",
+                    target_claude_config_dir=str(new_dir),
+                    initiated_by="user",
+                    env=flag_on,
+                )
+                assert partial_res.switched is True and partial_res.rolled_back is True
+                assert runner._session_envs["sess-sw-cl"]["CLAUDE_CONFIG_DIR"] == str(old_dir)
+                assert state.external_session_id == "ext-old"
+
+                # 7. Committed switch updates cached CLAUDE_CONFIG_DIR and external_session_id.
+                switch_response.update(
+                    {
+                        "switched": True,
+                        "rolled_back": False,
+                        "external_session_id": "ext-new",
+                        "previous_external_session_id": "ext-old",
+                        "target_account_uuid": "acct-uuid-b",
+                        "validator_summary": {"passed": True},
+                    }
+                )
+                ok_res = await runner.switch_claude_account(
+                    "sess-sw-cl",
+                    target_claude_config_dir=str(new_dir),
+                    initiated_by="user",
+                    target_account_id="acct-b",
+                    probe_prompt="ping",
+                    target_model="claude-sonnet-4",
+                    env=flag_on,
+                )
+                assert ok_res.switched is True
+                assert ok_res.rolled_back is False
+                assert ok_res.external_session_id == "ext-new"
+                assert ok_res.target_account_uuid == "acct-uuid-b"
+                assert ok_res.validator_summary == {"passed": True}
+                assert runner._session_envs["sess-sw-cl"]["CLAUDE_CONFIG_DIR"] == str(new_dir)
+                assert state.external_session_id == "ext-new"
+                last_call = [p for m, p in server.received_calls if m == "session.switch_account"][
+                    -1
+                ]
+                assert last_call == {
+                    "session_id": "sess-sw-cl",
+                    "target_claude_config_dir": str(new_dir),
+                    "initiated_by": "user",
+                    "target_account_id": "acct-b",
+                    "probe_prompt": "ping",
+                    "target_model": "claude-sonnet-4",
+                }
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_claude_delegation_env_503_and_v1_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import app as runner_app
+
+    # 1. Flag ON + missing runner -> 503.
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app_503 = runner_app.create_runner_app(
+            process_manager=process_manager,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app_503),
+        ) as http_client:
+            resp_503 = await http_client.post(
+                "/v1/sessions/sess-cl-503/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+    assert resp_503.status_code == 503
+    assert resp_503.json()["error"] == "harness_v2_unavailable"
+    assert process_manager.get_client_calls == 0
+
+    # 2. Flag OFF -> v1 path untouched.
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = _ConcurrentFakeHarnessdServer()
+    turn_start_seen = asyncio.Event()
+    release_turn_start = asyncio.Event()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        if sid == "sess-cl-int-v2":
+            turn_start_seen.set()
+            await release_turn_start.wait()
+            return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.delta", "turn_id": tid, "delta": "claude v2 reply"},
+            writer=writer,
+        )
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": "edge-cl-app",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": "edge-cl-int",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_turn_start.set()
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    captured_envs: list[dict[str, str] | None] = []
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            original_open = runner.open_session
+
+            async def _spy_open(*args: Any, **kwargs: Any) -> Any:
+                env = kwargs.get("env")
+                captured_envs.append(dict(env) if env is not None else None)
+                return await original_open(*args, **kwargs)
+
+            monkeypatch.setattr(runner, "open_session", _spy_open)
+            pm_off = _NoV1ProcessManager()
+            app_off = runner_app.create_runner_app(
+                process_manager=pm_off,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app_off),
+                ) as http_client:
+                    with pytest.raises(
+                        AssertionError,
+                        match=r"v1 process_manager\.get_client must not be called",
+                    ):
+                        await http_client.post(
+                            "/v1/sessions/sess-cl-v1-off/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "claude-native",
+                                "content": [{"type": "text", "text": "stay on v1"}],
+                            },
+                        )
+                assert pm_off.get_client_calls == 1
+                assert not any(
+                    m in ("session.open", "turn.start") for m, _ in server.received_calls
+                )
+
+                # 3. Flag ON -> delegates claude-native turn, forwards OMNIGENT_CLAUDE_*,
+                #    and routes interrupt to v2 runner.
+                monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+                monkeypatch.setenv("OMNIGENT_CLAUDE_ACCOUNT_ID", "acct-env")
+                monkeypatch.setenv("OMNIGENT_CLAUDE_OVERRIDE", "from-env")
+                monkeypatch.setenv("OMNIGENT_CLAUDE_EMPTY", "")
+
+                async def _fake_spawn_env(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+                    return {"OMNIGENT_CLAUDE_OVERRIDE": "from-spawn-env"}
+
+                monkeypatch.setattr(runner_app, "_resolve_native_spawn_env", _fake_spawn_env)
+                pm_on = _NoV1ProcessManager()
+                app_on = runner_app.create_runner_app(
+                    process_manager=pm_on,  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app_on),
+                ) as http_client:
+                    turn_resp = await http_client.post(
+                        "/v1/sessions/sess-cl-app-v2/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "run claude"}],
+                        },
+                    )
+                    assert turn_resp.status_code == 200
+                    assert pm_on.get_client_calls == 0
+                    open_call = next(p for m, p in server.received_calls if m == "session.open")
+                    assert open_call["harness"] == "claude"
+                    assert captured_envs[0] is not None
+                    assert captured_envs[0]["OMNIGENT_CLAUDE_ACCOUNT_ID"] == "acct-env"
+                    assert captured_envs[0]["OMNIGENT_CLAUDE_OVERRIDE"] == "from-spawn-env"
+                    assert "OMNIGENT_CLAUDE_EMPTY" not in captured_envs[0]
+
+                    async def _stream_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            "/v1/sessions/sess-cl-int-v2/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "claude-native",
+                                "content": [{"type": "text", "text": "slow claude"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    stream_task = asyncio.create_task(_stream_turn())
+                    await turn_start_seen.wait()
+                    int_resp = await http_client.post(
+                        "/v1/sessions/sess-cl-int-v2/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert int_resp.status_code == 204
+                    raw_sse = await stream_task
+                    assert any(m == "turn.interrupt" for m, _ in server.received_calls)
+                    sse_events = [
+                        json.loads(line.removeprefix("data: "))
+                        for line in raw_sse.splitlines()
+                        if line.startswith("data: ")
+                    ]
+                    assert sse_events[-1]["type"] == "response.cancelled"
             finally:
                 runner.close()
                 await bridge.close()

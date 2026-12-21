@@ -8151,7 +8151,8 @@ def create_runner_app(
             _v2_env_passthrough = {
                 key: value
                 for key, value in os.environ.items()
-                if key.startswith(("OMNIGENT_OPENCODE_", "OMNIGENT_CODEX_")) and value
+                if key.startswith(("OMNIGENT_OPENCODE_", "OMNIGENT_CODEX_", "OMNIGENT_CLAUDE_"))
+                and value
             }
             if _v2_env_passthrough:
                 merged_env = dict(_v2_env_passthrough)

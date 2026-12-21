@@ -2537,3 +2537,124 @@ async def test_non_empty_started_user_message_emits_with_stable_source_id() -> N
     assert started_suffix is not None and completed_suffix is not None
     assert started_suffix["data"]["source_id"] == "codex:msg-99"
     assert completed_suffix["data"]["source_id"] == "codex:msg-99"
+
+
+@pytest.mark.parametrize(
+    ("raw_item", "harness", "expected_item_type", "expected_item_data"),
+    [
+        pytest.param(
+            {"kind": "assistant_message", "text": "hello from claude"},
+            "claude-native",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude",
+                "content": [{"type": "output_text", "text": "hello from claude"}],
+            },
+            id="claude-assistant-default-agent",
+        ),
+        pytest.param(
+            {"kind": "assistant_message", "text": "hi", "agent": "claude-custom"},
+            "claude",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude-custom",
+                "content": [{"type": "output_text", "text": "hi"}],
+            },
+            id="claude-assistant-explicit-agent",
+        ),
+        pytest.param(
+            {"kind": "assistant_message", "text": "hi", "model": "claude-sonnet-4"},
+            "claude",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude-sonnet-4",
+                "content": [{"type": "output_text", "text": "hi"}],
+            },
+            id="claude-assistant-model-agent",
+        ),
+        pytest.param(
+            {"kind": "thinking", "thinking": "weighing options"},
+            "claude",
+            "reasoning",
+            {
+                "agent": "claude",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "weighing options"}],
+            },
+            id="claude-thinking-kind",
+        ),
+        pytest.param(
+            {"type": "thinking", "text": "checking edge case", "model": "claude-opus-4"},
+            "claude-native",
+            "reasoning",
+            {
+                "agent": "claude-opus-4",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "checking edge case"}],
+            },
+            id="claude-thinking-type",
+        ),
+        pytest.param(
+            {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"path": "a.py"}},
+            "claude",
+            "native_tool",
+            {
+                "item": {
+                    "type": "tool_use",
+                    "id": "tu-1",
+                    "name": "Read",
+                    "input": {"path": "a.py"},
+                }
+            },
+            id="claude-tool-use",
+        ),
+        pytest.param(
+            {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"},
+            "claude",
+            "native_tool",
+            {"item": {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}},
+            id="claude-tool-result-type",
+        ),
+        pytest.param(
+            {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"},
+            "claude",
+            "native_tool",
+            {"item": {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"}},
+            id="claude-tool-result-kind",
+        ),
+    ],
+)
+def test_translate_claude_turn_items_preserves_source_response_and_turn_ids(
+    raw_item: dict[str, Any],
+    harness: str,
+    expected_item_type: str,
+    expected_item_data: dict[str, Any],
+) -> None:
+    envelope = SessionEventEnvelope(
+        session_id="sess-cl-norm",
+        seq=1,
+        ts_ms=1_700_000_000_001,
+        event={
+            "type": "turn.item",
+            "turn_id": "turn-cl-9",
+            "source_id": "claude:turn-cl-9:item-1",
+            "item": {**raw_item, "response_id": "resp-explicit-9"},
+        },
+    )
+    out = translate_session_event(envelope, harness=harness)
+    assert out is not None
+    assert out["type"] == "external_conversation_item"
+    data = out["data"]
+    assert data["item_type"] == expected_item_type
+    if expected_item_type == "native_tool":
+        assert data["item_data"] == {
+            "item": {**raw_item, "response_id": "resp-explicit-9"},
+        }
+    else:
+        assert data["item_data"] == expected_item_data
+    assert data["source_id"] == "claude:turn-cl-9:item-1"
+    assert data["response_id"] == "resp-explicit-9"
+    assert data["turn_id"] == "turn-cl-9"

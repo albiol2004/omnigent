@@ -1,9 +1,9 @@
 """V2 routing gate, broker policy evaluator, and session runner for ``omg-harnessd``.
 
-Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, and ``codex``)
-through ``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2`` explicitly enables
-them (with ``deepseek`` additionally gated on ``OMNIGENT_DSH_ACP_ENABLED`` until
-ACP compatibility fixtures pass). When ``OMNIGENT_HARNESS_V2`` is unset/OFF,
+Routes migrated harnesses (``opencode``, DeepSeek ``dsh``, ``codex``, and
+``claude``) through ``omg-harnessd`` ONLY when ``OMNIGENT_HARNESS_V2`` explicitly
+enables them (with ``deepseek`` additionally gated on ``OMNIGENT_DSH_ACP_ENABLED``
+until ACP compatibility fixtures pass). When ``OMNIGENT_HARNESS_V2`` is unset/OFF,
 :func:`should_route_harness_v2` always returns ``False`` and v1 adapters stay
 untouched.
 """
@@ -22,6 +22,7 @@ from typing import Any
 import httpx
 
 from omnigent.runner.harness_v2_config import (
+    is_claude_account_switch_v2_enabled,
     is_dsh_acp_flag_enabled,
     is_harness_v2_enabled,
     normalize_v2_harness_id,
@@ -34,11 +35,17 @@ from omnigent.runner.harnessd.bridge import (
     default_policy_verdict_for_phase,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
-from omnigent.runner.harnessd.errors import HarnessdDisconnectedError, HarnessdError
+from omnigent.runner.harnessd.errors import (
+    ClaudeAccountSwitchDisabledError,
+    ClaudeAccountSwitchForbiddenError,
+    HarnessdDisconnectedError,
+    HarnessdError,
+)
 from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
     SessionEventEnvelope,
     SessionOpenResult,
+    SessionSwitchAccountResult,
     UsageSnapshot,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyHandle
@@ -46,9 +53,9 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispa
 
 _logger = logging.getLogger(__name__)
 
-# Harnesses eligible for v2 delegation. Claude, Antigravity, and Cursor stay
-# on v1 adapters until M4-M5 regardless of OMNIGENT_HARNESS_V2=all.
-ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset({"opencode", "deepseek", "codex"})
+# Harnesses eligible for v2 delegation. Antigravity and Cursor stay on v1
+# adapters until M5 regardless of OMNIGENT_HARNESS_V2=all.
+ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset({"opencode", "deepseek", "codex", "claude"})
 # Backwards-compatible alias kept for existing imports.
 M2_V2_HARNESSES: frozenset[str] = ROUTABLE_V2_HARNESSES
 
@@ -206,6 +213,39 @@ def _validate_isolated_codex_home(codex_home: str) -> None:
         )
 
 
+def _validate_isolated_claude_config_dir(
+    claude_config_dir: str,
+    *,
+    env_var_name: str = "CLAUDE_CONFIG_DIR",
+) -> None:
+    """Reject empty ``CLAUDE_CONFIG_DIR`` or paths resolving at/inside ``~/.claude``."""
+    if not claude_config_dir.strip():
+        raise ValueError(f"Refusing empty or whitespace-only {env_var_name}")
+    candidate = Path(claude_config_dir).expanduser().resolve(strict=False)
+    real_claude = (Path.home() / ".claude").expanduser().resolve(strict=False)
+    if candidate.is_relative_to(real_claude):
+        raise ValueError(
+            f"Refusing to use real ~/.claude ({real_claude}) or its descendant "
+            f"({candidate}) as isolated {env_var_name}"
+        )
+
+
+def _validate_isolated_env(env: Mapping[str, str]) -> None:
+    """Validate any isolated harness config dirs present in *env*."""
+    if "CODEX_HOME" in env:
+        _validate_isolated_codex_home(env["CODEX_HOME"])
+    if "CLAUDE_CONFIG_DIR" in env:
+        _validate_isolated_claude_config_dir(
+            env["CLAUDE_CONFIG_DIR"],
+            env_var_name="CLAUDE_CONFIG_DIR",
+        )
+    if "OMNIGENT_CLAUDE_ACCOUNT_HOME" in env:
+        _validate_isolated_claude_config_dir(
+            env["OMNIGENT_CLAUDE_ACCOUNT_HOME"],
+            env_var_name="OMNIGENT_CLAUDE_ACCOUNT_HOME",
+        )
+
+
 def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """Preserve isolated harness/XDG environment variables for detached TUI attach."""
     if not env:
@@ -213,15 +253,16 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
     isolated = {
         key: value
         for key, value in env.items()
-        if key == "OPENCODE_DB" or key.startswith("XDG_") or key in ("DSH_HOME", "CODEX_HOME")
+        if key == "OPENCODE_DB"
+        or key.startswith("XDG_")
+        or key in ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "OMNIGENT_CLAUDE_ACCOUNT_HOME")
     }
-    if "CODEX_HOME" in isolated:
-        _validate_isolated_codex_home(isolated["CODEX_HOME"])
+    _validate_isolated_env(isolated)
     return isolated
 
 
 class HarnessdV2SessionRunner:
-    """Runs v2-routed ``opencode``, ``deepseek``, and ``codex`` sessions over ``omg-harnessd``."""
+    """Runs v2-routed ``opencode``, ``deepseek``, ``codex``, and ``claude`` sessions."""
 
     def __init__(
         self,
@@ -279,7 +320,7 @@ class HarnessdV2SessionRunner:
                 f"{sorted(ROUTABLE_V2_HARNESSES)}"
             )
         # Validate and extract isolated env before contacting the daemon so a
-        # real ~/.codex path is rejected before session.open is sent.
+        # real ~/.codex or ~/.claude path is rejected before session.open is sent.
         isolated = _extract_isolated_tui_env(env)
 
         async def open_bridge_session() -> SessionOpenResult:
@@ -390,6 +431,7 @@ class HarnessdV2SessionRunner:
         pty_id: str | None = None,
         external_session_id: str | None = None,
         legacy_server_url_required: bool = False,
+        fallback: bool = False,
     ) -> HarnessdPtyHandle:
         """Open a detached TUI attach PTY via ``omg-harnessd`` ``HarnessdPtyProxy``.
 
@@ -408,10 +450,26 @@ class HarnessdV2SessionRunner:
         session_harness = self._session_harnesses.get(session_id)
         if session_harness is None and state is not None and state.harness:
             session_harness = normalize_v2_harness_id(state.harness)
-        if session_harness == "codex":
-            effective_command = command or "codex"
+        if session_harness == "claude":
+            effective_command = command or "claude"
             if args is not None:
                 effective_args: list[str] = list(args)
+            elif ext_id:
+                effective_args = ["--resume", ext_id]
+            elif command is None:
+                if fallback:
+                    effective_args = []
+                else:
+                    raise ValueError(
+                        f"Cannot open Claude TUI attach for session {session_id!r} "
+                        "without external_session_id"
+                    )
+            else:
+                effective_args = []
+        elif session_harness == "codex":
+            effective_command = command or "codex"
+            if args is not None:
+                effective_args = list(args)
             elif ext_id:
                 effective_args = ["resume", ext_id]
             elif command is None:
@@ -437,8 +495,7 @@ class HarnessdV2SessionRunner:
 
         merged_env = dict(self._session_envs.get(session_id, {}))
         if env is not None:
-            if "CODEX_HOME" in env:
-                _validate_isolated_codex_home(env["CODEX_HOME"])
+            _validate_isolated_env(env)
             merged_env.update(env)
 
         return await self._bridge.pty_proxy.open(
@@ -451,6 +508,113 @@ class HarnessdV2SessionRunner:
             args=effective_args,
             env=merged_env or None,
         )
+
+    async def open_tui_fallback(
+        self,
+        session_id: str,
+        *,
+        cwd: str,
+        env: Mapping[str, str] | None = None,
+        cols: int = 80,
+        rows: int = 24,
+        command: str | None = None,
+        args: Sequence[str] | None = None,
+    ) -> HarnessdPtyHandle:
+        """Open a detached PTY for interactive Claude TUI fallback via ``pty.open``.
+
+        Uses ``--resume <external_session_id>`` when known, otherwise launches a
+        fresh interactive ``claude`` CLI in *cwd* with isolated ``CLAUDE_CONFIG_DIR``.
+        """
+        state = self._bridge.get_session(session_id)
+        session_harness = self._session_harnesses.get(session_id)
+        if session_harness is None and state is not None and state.harness:
+            session_harness = normalize_v2_harness_id(state.harness)
+        ext_id = state.external_session_id if state is not None else None
+        if session_harness in (None, "claude"):
+            effective_command = command or "claude"
+            if args is not None:
+                effective_args: Sequence[str] | None = args
+            elif ext_id:
+                effective_args = ["--resume", ext_id]
+            else:
+                effective_args = []
+            return await self.open_tui_attach(
+                session_id,
+                command=effective_command,
+                args=effective_args,
+                cwd=cwd,
+                env=env,
+                cols=cols,
+                rows=rows,
+                external_session_id=ext_id,
+                fallback=True,
+            )
+        return await self.open_tui_attach(
+            session_id,
+            command=command,
+            args=args,
+            cwd=cwd,
+            env=env,
+            cols=cols,
+            rows=rows,
+            external_session_id=ext_id,
+            fallback=True,
+        )
+
+    async def switch_claude_account(
+        self,
+        session_id: str,
+        *,
+        target_claude_config_dir: str,
+        initiated_by: str,
+        target_account_id: str | None = None,
+        probe_prompt: str | None = None,
+        target_model: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> SessionSwitchAccountResult:
+        """Execute a user-initiated Claude account switch when the flag is enabled.
+
+        Checks ``OMNIGENT_CLAUDE_ACCOUNT_SWITCH_V2`` first, then enforces
+        ``initiated_by == "user"``, Claude harness ownership, and an isolated
+        ``target_claude_config_dir`` before contacting ``omg-harnessd``.
+        """
+        if not is_claude_account_switch_v2_enabled(env=env):
+            raise ClaudeAccountSwitchDisabledError(
+                "Claude account switching is disabled; enable "
+                "OMNIGENT_CLAUDE_ACCOUNT_SWITCH_V2 to opt in."
+            )
+        if initiated_by != "user":
+            raise ClaudeAccountSwitchForbiddenError(
+                "Automatic Claude account switching is forbidden "
+                f"(initiated_by={initiated_by!r}); only user-initiated switches are permitted."
+            )
+        state = self._bridge.get_session(session_id)
+        session_harness = self._session_harnesses.get(session_id)
+        if session_harness is None and state is not None and state.harness:
+            session_harness = normalize_v2_harness_id(state.harness)
+        if session_harness != "claude":
+            raise ValueError(
+                f"Claude account switch requires a 'claude' session; "
+                f"session {session_id!r} has harness {session_harness!r}"
+            )
+        _validate_isolated_claude_config_dir(
+            target_claude_config_dir,
+            env_var_name="CLAUDE_CONFIG_DIR",
+        )
+        result = await self._client.session_switch_account(
+            session_id,
+            target_claude_config_dir=target_claude_config_dir,
+            initiated_by=initiated_by,
+            target_account_id=target_account_id,
+            probe_prompt=probe_prompt,
+            target_model=target_model,
+        )
+        if result.switched and not result.rolled_back:
+            session_env = self._session_envs.setdefault(session_id, {})
+            session_env["CLAUDE_CONFIG_DIR"] = target_claude_config_dir
+            if state is not None and result.external_session_id:
+                state.external_session_id = result.external_session_id
+        return result
 
     def _on_session_event(self, envelope: SessionEventEnvelope) -> None:
         if envelope.event_type not in _TERMINAL_TURN_EVENTS:

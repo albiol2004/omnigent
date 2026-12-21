@@ -37,6 +37,7 @@ from omnigent.runner.harnessd.protocol import (
     SessionAttachResult,
     SessionEventEnvelope,
     SessionOpenResult,
+    SessionSwitchAccountResult,
     UsageSnapshot,
 )
 
@@ -656,6 +657,31 @@ class HarnessdClient:
             "session.set_effort",
             {"session_id": session_id, "reasoning_effort": reasoning_effort},
         )
+
+    async def session_switch_account(
+        self,
+        session_id: str,
+        *,
+        target_claude_config_dir: str,
+        initiated_by: str,
+        target_account_id: str | None = None,
+        probe_prompt: str | None = None,
+        target_model: str | None = None,
+    ) -> SessionSwitchAccountResult:
+        """Send ``session.switch_account`` for a user-initiated Claude account switch."""
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "target_claude_config_dir": target_claude_config_dir,
+            "initiated_by": initiated_by,
+        }
+        if target_account_id is not None:
+            params["target_account_id"] = target_account_id
+        if probe_prompt is not None:
+            params["probe_prompt"] = probe_prompt
+        if target_model is not None:
+            params["target_model"] = target_model
+        result = await self._send_raw_request("session.switch_account", params)
+        return SessionSwitchAccountResult.from_dict(result)
 
     # ── Turn RPCs ──────────────────────────────────────────────────────
 

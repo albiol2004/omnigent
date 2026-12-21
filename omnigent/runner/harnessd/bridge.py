@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
@@ -251,14 +252,17 @@ def _normalize_turn_item_for_broker(
     source_id: str,
     turn_id: str | None,
     event_item_id: str | None = None,
+    harness: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize an ACP or Codex ``turn.item`` payload to ``omg-broker``'s schema.
+    """Normalize an ACP, Codex, or Claude ``turn.item`` payload to ``omg-broker``'s schema.
 
     Payloads that already specify ``item_type`` and ``item_data`` pass through
     unchanged so M1 ``fake-harness-child`` and existing callers stay verbatim.
     """
     data: dict[str, Any] = dict(raw_item)
     if "item_type" not in data or not isinstance(data.get("item_data"), dict):
+        canonical_harness = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
+        is_claude = canonical_harness == "claude"
         kind = data.get("kind")
         item_type_tag = data.get("type")
         response_id = data.get("response_id")
@@ -267,7 +271,17 @@ def _normalize_turn_item_for_broker(
         if kind == "assistant_message":
             text = str(data.get("text", ""))
             model = data.get("model")
-            agent = model if isinstance(model, str) and model else "opencode"
+            raw_agent = data.get("agent")
+            if is_claude:
+                agent = (
+                    raw_agent
+                    if isinstance(raw_agent, str) and raw_agent
+                    else model
+                    if isinstance(model, str) and model
+                    else "claude"
+                )
+            else:
+                agent = model if isinstance(model, str) and model else "opencode"
             normalized: dict[str, Any] = {
                 "item_type": "message",
                 "item_data": {
@@ -279,7 +293,33 @@ def _normalize_turn_item_for_broker(
             if response_id is not None:
                 normalized["response_id"] = response_id
             data = normalized
-        elif kind == "tool_call":
+        elif kind == "thinking" or item_type_tag == "thinking":
+            raw_thinking = data.get("thinking")
+            if not isinstance(raw_thinking, str):
+                raw_thinking = data.get("text")
+            thinking_text = raw_thinking if isinstance(raw_thinking, str) else ""
+            raw_agent = data.get("agent")
+            model = data.get("model")
+            default_agent = "claude" if is_claude else (canonical_harness or "opencode")
+            agent = (
+                raw_agent
+                if isinstance(raw_agent, str) and raw_agent
+                else model
+                if isinstance(model, str) and model
+                else default_agent
+            )
+            normalized = {
+                "item_type": "reasoning",
+                "item_data": {
+                    "agent": agent,
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": thinking_text}],
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif kind in ("tool_call", "tool_result") or item_type_tag in ("tool_use", "tool_result"):
             normalized = {
                 "item_type": "native_tool",
                 "item_data": {"item": dict(raw_item)},
@@ -341,7 +381,11 @@ def _normalize_turn_item_for_broker(
     return data
 
 
-def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
+def translate_session_event(
+    envelope: SessionEventEnvelope,
+    *,
+    harness: str | None = None,
+) -> dict[str, Any] | None:
     """Translate a daemon ``session.event`` into a broker ``event.batch`` payload.
 
     Returns ``None`` for control/sidecar/PTY events that do not ride ``event.batch``.
@@ -358,11 +402,15 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
             return None
         turn_id = event.get("turn_id")
         event_item_id = event.get("item_id")
+        effective_harness = harness
+        if effective_harness is None and isinstance(event.get("harness"), str):
+            effective_harness = event["harness"]
         data = _normalize_turn_item_for_broker(
             raw_item if isinstance(raw_item, Mapping) else {},
             source_id=source_id,
             turn_id=turn_id if isinstance(turn_id, str) else None,
             event_item_id=event_item_id if isinstance(event_item_id, str) else None,
+            harness=effective_harness,
         )
         return {"type": "external_conversation_item", "data": data}
 
@@ -1272,7 +1320,7 @@ class HarnessdSessionBridge:
         for envelope in envelopes:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
-            broker_event = translate_session_event(envelope)
+            broker_event = translate_session_event(envelope, harness=state.harness)
             if broker_event is None:
                 continue
             state.ack_tracker.register(envelope.seq)
@@ -1429,7 +1477,7 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
-        broker_event = translate_session_event(envelope)
+        broker_event = translate_session_event(envelope, harness=state.harness)
         if broker_event is None:
             if event_type == "turn.item" and _is_empty_started_codex_message(
                 envelope.event.get("item")

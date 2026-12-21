@@ -6,10 +6,12 @@ import pytest
 
 from omnigent.host.connect import _build_runner_env
 from omnigent.runner.harness_v2_config import (
+    CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR,
     HARNESS_V2_ENV_VAR,
     SUPPORTED_V2_HARNESSES,
     enabled_v2_harnesses,
     harness_v2_capabilities,
+    is_claude_account_switch_v2_enabled,
     is_harness_v2_enabled,
     normalize_v2_harness_id,
 )
@@ -136,3 +138,26 @@ def test_build_runner_env_forwards_omnigent_harness_v2_when_set() -> None:
         parent_pid=1234,
     )
     assert HARNESS_V2_ENV_VAR not in env_without_flag
+
+
+def test_claude_account_switch_v2_flag_defaults_off_and_only_enables_on_truthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert is_claude_account_switch_v2_enabled(env={}) is False
+    for falsy in ("", "   ", "0", "false", "FALSE", "no", "off", "maybe", "2"):
+        assert (
+            is_claude_account_switch_v2_enabled(env={CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR: falsy})
+            is False
+        )
+    for truthy in ("1", "true", "TRUE", " yes ", "On"):
+        assert (
+            is_claude_account_switch_v2_enabled(env={CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR: truthy})
+            is True
+        )
+
+    monkeypatch.delenv(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR, raising=False)
+    assert is_claude_account_switch_v2_enabled() is False
+    monkeypatch.setenv(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR, "true")
+    assert is_claude_account_switch_v2_enabled() is True
+    monkeypatch.setenv(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR, "0")
+    assert is_claude_account_switch_v2_enabled() is False

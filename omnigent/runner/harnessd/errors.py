@@ -78,6 +78,14 @@ class HarnessdTurnStateError(HarnessdRpcError):
     """Raised on JSON-RPC ``-32008`` (turn not active or already active)."""
 
 
+class ClaudeAccountSwitchDisabledError(HarnessdError):
+    """Raised when Claude account switching is invoked while its default-off flag is off."""
+
+
+class ClaudeAccountSwitchForbiddenError(HarnessdError):
+    """Raised when Claude account switching is requested by a non-user caller."""
+
+
 _RPC_ERROR_CLASSES: dict[int, type[HarnessdRpcError]] = {
     RPC_ERR_UNAUTHORIZED: HarnessdUnauthorizedError,
     RPC_ERR_ENDPOINT_LOST: HarnessdEndpointLostError,
@@ -108,6 +116,8 @@ __all__ = [
     "RPC_ERR_TURN_STATE",
     "RPC_ERR_UNAUTHORIZED",
     "RPC_ERR_UNSUPPORTED_PLATFORM",
+    "ClaudeAccountSwitchDisabledError",
+    "ClaudeAccountSwitchForbiddenError",
     "HarnessdDisconnectedError",
     "HarnessdElicitationError",
     "HarnessdEndpointLostError",

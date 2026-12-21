@@ -1937,6 +1937,122 @@ async def test_mcp_gateway_stale_results_and_non_probe_success_ignored() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["schemas_for", "call_tool"])
+async def test_mcp_gateway_config_change_fences_in_flight_first_request_404(path: str) -> None:
+    """Bug: first admission returned gen 0 unregistered, so config switch missed it."""
+    now = 100.0
+    factory_requests = 0
+    started_a = asyncio.Event()
+    release_a = asyncio.Event()
+    ok_payload = (
+        {"tools": [{"name": "search", "description": "Search", "inputSchema": None}]}
+        if path == "schemas_for"
+        else {"content": [{"type": "text", "text": "ok"}]}
+    )
+    a_req_seen = False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal factory_requests, a_req_seen
+        del request
+        factory_requests += 1
+        if not a_req_seen:
+            a_req_seen = True
+            started_a.set()
+            await release_a.wait()
+            return httpx.Response(404)
+        return _json_resp({"jsonrpc": "2.0", "id": 1, "result": ok_payload})
+
+    def _versioned_spec(version: str) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="registry-agent",
+            mcp_registry=True,
+            mcp_servers=[
+                MCPServerConfig(
+                    name="factory",
+                    transport="registry",
+                    url=f"http://mcp/factory?v={version}",
+                )
+            ],
+        )
+
+    spec_a = _versioned_spec("a")
+    spec_b = _versioned_spec("b")
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(37))
+
+    async def invoke(mgr: ProxyMcpManager, spec: AgentSpec) -> Any:
+        if path == "schemas_for":
+            return await mgr.schemas_for(spec)
+        return await mgr.call_tool(spec, "factory__search", {})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        # 1. Admit a request on a fresh route under config A (held).
+        task_a = asyncio.create_task(invoke(mgr, spec_a))
+        await asyncio.wait_for(started_a.wait(), timeout=2.0)
+        assert factory_requests == 1
+        gen_a = breaker._current_generation(("conv_test", "factory"))
+        assert gen_a > 0
+        assert ("conv_test", "factory") in breaker._route_generations
+
+        # 2. Switch to config B (same service); B succeeds.
+        res_b = await asyncio.wait_for(invoke(mgr, spec_b), timeout=2.0)
+        assert factory_requests == 2
+        if path == "schemas_for":
+            assert "factory__search" in res_b.tool_names
+        else:
+            assert res_b == "ok"
+
+        # 3. Release config A's delayed 404 -> stale, must be ignored.
+        release_a.set()
+        if path == "schemas_for":
+            res_a = await asyncio.wait_for(task_a, timeout=2.0)
+            assert "factory" in res_a.failures
+        else:
+            with pytest.raises(RuntimeError, match="404"):
+                await asyncio.wait_for(task_a, timeout=2.0)
+        assert not breaker.is_circuit_open("conv_test", "factory")
+        assert ("conv_test", "factory") not in breaker._routes
+
+        # 4. Advance clock and issue 10 calls under config B -> all 10 served normally.
+        now += 60.0
+        results = await asyncio.gather(*(invoke(mgr, spec_b) for _ in range(10)))
+        assert factory_requests == 12
+        if path == "schemas_for":
+            assert all("factory__search" in r.tool_names and not r.failures for r in results)
+        else:
+            assert all(r == "ok" for r in results)
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_reset_session_fences_in_flight_first_request_404() -> None:
+    """Resetting a session fences in-flight requests admitted on a fresh route."""
+    breaker = McpGatewayCircuitBreaker(clock=lambda: 100.0)
+    reason_a, gen_a = breaker.admit("conv_test", "factory")
+    assert reason_a is None
+    assert gen_a > 0
+    assert ("conv_test", "factory") in breaker._route_generations
+
+    breaker.reset_session("conv_test")
+
+    reason_b, gen_b = breaker.admit("conv_test", "factory")
+    assert reason_b is None
+    assert gen_b > gen_a
+    breaker.record_success("conv_test", "factory", generation=gen_b)
+
+    req = httpx.Request("POST", "http://broker/v1/mcp/factory")
+    exc_404 = httpx.HTTPStatusError("404", request=req, response=httpx.Response(404))
+    open_now, changed = breaker.record_failure("conv_test", "factory", exc_404, generation=gen_a)
+    assert not open_now
+    assert not changed
+    assert not breaker.is_circuit_open("conv_test", "factory")
+    assert ("conv_test", "factory") not in breaker._routes
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("seed", range(25))
 async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not_closed(
     seed: int,
@@ -1961,8 +2077,37 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
         "error": {"code": -32603, "message": "Internal error"},
     }
 
+    def _versioned_spec(version: int) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="registry-agent",
+            mcp_registry=True,
+            mcp_servers=[
+                MCPServerConfig(
+                    name="factory",
+                    transport="registry",
+                    url=f"http://mcp/factory?v={version}",
+                )
+            ],
+        )
+
+    def _state_snapshot(
+        state: Any,
+    ) -> tuple[int | None, int, float, bool, bool] | None:
+        if state is None:
+            return None
+        return (
+            state.open_status,
+            state.failures,
+            state.next_attempt_at,
+            state.in_retry_state,
+            state.half_open_in_flight,
+        )
+
     rng = random.Random(seed)
     now = 100.0
+    config_epoch = 0
+    spec = _versioned_spec(config_epoch)
     next_entered: asyncio.Event | None = None
     last_req: dict[str, Any] | None = None
     held: list[dict[str, Any]] = []
@@ -1977,6 +2122,7 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
             "release": asyncio.Event(),
             "outcome": 200,
             "is_call": is_call,
+            "config_epoch": config_epoch,
         }
         held.append(entry)
         last_req = entry
@@ -1995,7 +2141,6 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
             held.remove(entry)
 
     breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(seed + 1000))
-    spec = _registry_spec("factory")
 
     async def invoke(mgr: ProxyMcpManager, use_call: bool) -> Any:
         if use_call:
@@ -2021,7 +2166,10 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
     async with httpx.AsyncClient(
         base_url="http://broker", transport=httpx.MockTransport(handle)
     ) as client:
+        from omnigent.runner.proxy_mcp_manager import _mcp_config_fingerprint
+
         mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+        breaker.sync_config("conv_test", _mcp_config_fingerprint(spec))
 
         try:
             for _ in range(40):
@@ -2037,10 +2185,20 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
                     "admit_burst",
                     "advance_partial",
                     "advance_past",
+                    "change_config",
                 ]
                 if held:
                     choices.extend(("complete_random", "complete_random"))
                 action = rng.choice(choices)
+
+                if action == "change_config":
+                    config_epoch += 1
+                    spec = _versioned_spec(config_epoch)
+                    changed = breaker.sync_config("conv_test", _mcp_config_fingerprint(spec))
+                    assert changed, f"seed={seed}: config change did not trigger reset"
+                    saw_permanent_404 = False
+                    assert ("conv_test", "factory") not in breaker._routes
+                    continue
 
                 if action == "advance_partial":
                     if state_before is not None and state_before.next_attempt_at > now:
@@ -2059,9 +2217,16 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
                     entry = rng.choice(held)
                     outcome = rng.choice(outcomes)
                     entry["outcome"] = outcome
+                    snap_before = _state_snapshot(breaker._routes.get(("conv_test", "factory")))
+                    entry_from_old_config = entry["config_epoch"] < config_epoch
                     entry["release"].set()
                     await settle_task(entry["task"])
                     state_after = breaker._routes.get(("conv_test", "factory"))
+                    if entry_from_old_config:
+                        assert _state_snapshot(state_after) == snap_before, (
+                            f"seed={seed}: stale config outcome={outcome} mutated circuit state"
+                        )
+                        continue
                     if state_after is not None and state_after.open_status == 404:
                         saw_permanent_404 = True
                     if saw_permanent_404:
@@ -2096,7 +2261,10 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
                     assert not was_probe_in_flight, f"seed={seed}: admitted during probe"
                     if was_not_closed:
                         non_closed_in_flight = sum(
-                            1 for e in held if e.get("admitted_while_not_closed")
+                            1
+                            for e in held
+                            if e.get("admitted_while_not_closed")
+                            and e.get("config_epoch") == config_epoch
                         )
                         assert non_closed_in_flight == 0, (
                             f"seed={seed}: >1 in-flight ({non_closed_in_flight + 1}) "
@@ -2134,7 +2302,10 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
                         f"seed={seed}: half-open burst admitted {newly_admitted}"
                     )
                     non_closed_in_flight = sum(
-                        1 for e in held if e.get("admitted_while_not_closed")
+                        1
+                        for e in held
+                        if e.get("admitted_while_not_closed")
+                        and e.get("config_epoch") == config_epoch
                     )
                     assert non_closed_in_flight == 1, (
                         f"seed={seed}: >1 in-flight ({non_closed_in_flight}) "

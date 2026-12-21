@@ -125,7 +125,10 @@ class McpGatewayCircuitBreaker:
         self._route_generations: dict[tuple[str, str], int] = {}
 
     def _current_generation(self, key: tuple[str, str]) -> int:
-        return self._route_generations.get(key, 0)
+        gen = self._route_generations.get(key)
+        if gen is None:
+            return self._bump_generation(key)
+        return gen
 
     def _bump_generation(self, key: tuple[str, str]) -> int:
         self._generation += 1
@@ -152,8 +155,11 @@ class McpGatewayCircuitBreaker:
         )
         for key in keys:
             del self._routes[key]
-        for key in gen_keys:
-            self._bump_generation(key)
+        if gen_keys:
+            for key in gen_keys:
+                self._bump_generation(key)
+        else:
+            self._generation += 1
         if had_blocked:
             with suppress(Exception):
                 _logger.info(
@@ -166,10 +172,13 @@ class McpGatewayCircuitBreaker:
     def reset_session(self, session_id: str) -> None:
         """Clear all circuit and backoff state for *session_id*."""
         self._session_config.pop(session_id, None)
-        for key in [k for k in self._routes if k[0] == session_id]:
+        keys = [k for k in self._routes if k[0] == session_id]
+        gen_keys = {k for k in self._route_generations if k[0] == session_id} | set(keys)
+        for key in keys:
             del self._routes[key]
-        for key in [k for k in self._route_generations if k[0] == session_id]:
-            del self._route_generations[key]
+        for key in gen_keys:
+            self._route_generations.pop(key, None)
+        self._generation += 1
 
     def is_circuit_open(self, session_id: str, route_key: str) -> bool:
         """Return whether *route_key* currently has an open 404/403 circuit for *session_id*."""

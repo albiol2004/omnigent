@@ -1385,3 +1385,154 @@ async def test_mcp_gateway_retryable_errors_use_capped_jittered_backoff_with_fak
     ]
     assert len(warnings) == 1
     assert len(recoveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_403_timeboxed_open_recovers_via_half_open_probe_without_config_change(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """403 time-boxed circuit probes half-open after backoff even without config change."""
+    from omnigent.runner import proxy_mcp_manager
+
+    now = 100.0
+    ok_tools = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{"name": "search", "description": "Search", "inputSchema": None}]
+            },
+        }
+    )
+    transport = _StubTransport([*(httpx.Response(403) for _ in range(7)), ok_tools])
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(13))
+    spec = _registry_spec("factory")
+
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+        observed_delays: list[float] = []
+        with caplog.at_level(logging.INFO, logger=proxy_mcp_manager._logger.name):
+            for _ in range(7):
+                before = len(transport.calls)
+                result = await mgr.schemas_for(spec)
+                assert "factory" in result.failures
+                assert len(transport.calls) == before + 1
+                assert breaker.is_circuit_open("conv_test", "factory")
+                state = breaker._routes[("conv_test", "factory")]
+                delay = state.next_attempt_at - now
+                observed_delays.append(delay)
+
+                # While the time-boxed 403 circuit is open, calls are suppressed with zero HTTP.
+                now += delay - 0.05
+                suppressed = await mgr.schemas_for(spec)
+                assert "factory" in suppressed.failures
+                with pytest.raises(RuntimeError, match="circuit open"):
+                    await mgr.call_tool(spec, "factory__search", {})
+                assert len(transport.calls) == before + 1
+
+                # Advancing past the backoff window opens a half-open probe (no config change).
+                now += 0.06
+                assert not breaker.is_circuit_open("conv_test", "factory")
+
+            # Half-open probe succeeds once authorization is restored.
+            recovered = await mgr.schemas_for(spec)
+
+    assert "factory__search" in recovered.tool_names
+    assert not breaker.is_circuit_open("conv_test", "factory")
+    assert len(transport.calls) == 8
+    assert observed_delays[0] == 1.0
+    assert all(1.0 <= d <= 30.0 for d in observed_delays)
+    assert observed_delays[-1] >= 24.0
+    open_warnings = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "circuit opened" in r.getMessage()
+    ]
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(open_warnings) == 1
+    assert len(recoveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_jsonrpc_32603_counts_as_failure_not_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug: breaker called record_success before checking JSON-RPC errors like -32603."""
+    from omnigent.runner import proxy_mcp_manager
+
+    now = 200.0
+    rpc_internal_error = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32603, "message": "Internal error"},
+        }
+    )
+    ok_tools = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "query", "description": "Query", "inputSchema": None}]},
+        }
+    )
+    ok_call = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": "ok"}]},
+        }
+    )
+    transport = _StubTransport(
+        [rpc_internal_error, rpc_internal_error, ok_tools, rpc_internal_error, ok_call]
+    )
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(17))
+    spec = _registry_spec("brainy")
+
+    async with httpx.AsyncClient(base_url="http://broker", transport=transport) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+        with caplog.at_level(logging.INFO, logger=proxy_mcp_manager._logger.name):
+            # tools/list -32603 must count as failure and activate backoff, never recovery.
+            first = await mgr.schemas_for(spec)
+            assert "-32603" in first.failures["brainy"]
+            state = breaker._routes[("conv_test", "brainy")]
+            assert state.failures == 1
+            delay1 = state.next_attempt_at - now
+            assert 1.0 <= delay1 <= 30.0
+
+            # Suppressed during backoff with zero HTTP requests.
+            suppressed = await mgr.schemas_for(spec)
+            assert "backoff" in suppressed.failures["brainy"]
+            assert len(transport.calls) == 1
+
+            # Second -32603 increments failures instead of resetting them.
+            now += delay1 + 0.01
+            second = await mgr.schemas_for(spec)
+            assert "-32603" in second.failures["brainy"]
+            assert breaker._routes[("conv_test", "brainy")].failures == 2
+            delay2 = breaker._routes[("conv_test", "brainy")].next_attempt_at - now
+            assert 1.0 <= delay2 <= 30.0
+
+            # Valid tools/list result recovers and clears failure state.
+            now += delay2 + 0.01
+            recovered = await mgr.schemas_for(spec)
+            assert "brainy__query" in recovered.tool_names
+            assert ("conv_test", "brainy") not in breaker._routes
+
+            # tools/call -32603 also counts as a breaker failure and activates backoff.
+            with pytest.raises(RuntimeError, match="-32603"):
+                await mgr.call_tool(spec, "brainy__query", {})
+            assert breaker._routes[("conv_test", "brainy")].failures == 1
+            with pytest.raises(RuntimeError, match="backoff"):
+                await mgr.call_tool(spec, "brainy__query", {})
+            assert len(transport.calls) == 4
+
+            now += (breaker._routes[("conv_test", "brainy")].next_attempt_at - now) + 0.01
+            assert await mgr.call_tool(spec, "brainy__query", {}) == "ok"
+
+    assert len(transport.calls) == 5
+    recoveries = [
+        r for r in caplog.records if r.levelno == logging.INFO and "recovered" in r.getMessage()
+    ]
+    assert len(recoveries) == 2

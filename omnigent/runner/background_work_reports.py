@@ -22,7 +22,9 @@ import httpx
 
 from omnigent.native._native_post_delivery import (
     capped_jittered_backoff,
-    is_terminal_session_status,
+    confirm_session_terminal,
+    is_session_gone_candidate_status,
+    response_indicates_session_moved,
 )
 
 _logger = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ _RETRY_MAX_S = 30.0
 _REQUEST_TIMEOUT_S = 10.0
 
 Post = Callable[..., Awaitable[httpx.Response]]
+Get = Callable[..., Awaitable[httpx.Response]]
 
 
 class BackgroundWorkReporter:
@@ -44,20 +47,27 @@ class BackgroundWorkReporter:
         self,
         post: Post,
         *,
+        get: Get | None = None,
+        get_session: Callable[[str], Awaitable[httpx.Response]] | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: random.Random | None = None,
-        on_session_terminal: Callable[[str, int], None] | None = None,
+        on_session_terminal: Callable[[str, int], object] | None = None,
     ) -> None:
         """
         :param post: The runner's authenticated server client's ``post``.
+        :param get: Optional server client's ``get`` used to confirm 404/409
+            against ``GET /v1/sessions/{id}`` before evicting.
+        :param get_session: Optional session snapshot fetcher ``(session_id) -> Response``.
         :param clock: Optional monotonic clock for retry scheduling.
         :param sleep: Optional async sleep callable for retry waits.
         :param rng: Optional random generator for deterministic backoff jitter.
         :param on_session_terminal: Optional callback ``(session_id, status_code)``
-            invoked once when the broker rejects a session with 404 or 409.
+            invoked once after authoritative confirmation that a session is gone/moved.
         """
         self._post = post
+        self._get = get
+        self._get_session = get_session
         self._clock = clock
         self._sleep = sleep
         self._rng = rng
@@ -175,18 +185,30 @@ class BackgroundWorkReporter:
             return "retry"
         if response.is_success:
             return "acknowledged"
-        if is_terminal_session_status(response.status_code):
+        if is_session_gone_candidate_status(
+            response.status_code
+        ) or response_indicates_session_moved(response):
+            evidence = await confirm_session_terminal(
+                session_id,
+                response=response,
+                get=self._get,
+                get_session=self._get_session,
+            )
+            if not evidence.confirmed:
+                return "retry"
+            evict_status = evidence.status_code or response.status_code
             if session_id not in self._evicted_sessions:
                 self._evicted_sessions.add(session_id)
                 self._retrying_sessions.discard(session_id)
                 _logger.warning(
-                    "The server rejected a background-work report (HTTP %s); "
+                    "The server rejected a background-work report (%s, HTTP %s); "
                     "evicting session poller",
-                    response.status_code,
+                    evidence.reason,
+                    evict_status,
                     extra={"session_id": session_id},
                 )
                 if self._on_session_terminal is not None:
-                    self._on_session_terminal(session_id, response.status_code)
+                    self._on_session_terminal(session_id, evict_status)
             return "rejected"
         if response.status_code in (408, 429) or response.status_code >= 500:
             return "retry"

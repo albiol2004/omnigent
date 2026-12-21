@@ -2516,6 +2516,7 @@ def create_runner_app(
     # "Unknown event type" instead of relaying it into its public stream.
     background_reports = BackgroundWorkReporter(
         lambda *args, **kwargs: server_client.post(*args, **kwargs),
+        get=lambda *args, **kwargs: server_client.get(*args, **kwargs),
         on_session_terminal=lambda session_id, status_code: resource_registry.evict_session_poller(
             session_id, reason=f"http_{status_code}"
         ),

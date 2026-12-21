@@ -274,18 +274,54 @@ async def test_old_server_disable_is_retried_after_server_reconnect() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [404, 409])
-async def test_background_work_404_and_409_evict_session_poller_and_log_once(
+async def test_background_work_confirms_404_and_409_before_evicting_and_retries_if_live(
     status_code: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Bug: broker 404/409 kept re-posting on later reports instead of evicting the session."""
+    """Live 404/409 backs off and recovers; confirmed deletion evicts once."""
+    now = 50.0
+    delays: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        delays.append(seconds)
+        now += seconds
+
+    async def get_live(_url: str, **_kwargs: Any) -> httpx.Response:
+        return httpx.Response(200, json={"id": "conv_1", "status": "running", "archived": False})
+
+    live_server = _Server(_response(status_code), _response(202))
+    live_evicted: list[tuple[str, int]] = []
+    live_reporter = BackgroundWorkReporter(
+        live_server.post,
+        get=get_live,
+        clock=fake_clock,
+        sleep=fake_sleep,
+        rng=random.Random(3),
+        on_session_terminal=lambda sid, code: live_evicted.append((sid, code)),
+    )
+    live_reporter.report("conv_1", True)
+    await _settle()
+    assert len(live_server.posts) == 2
+    assert len(delays) == 1 and 1.0 <= delays[0] <= 30.0
+    assert not live_reporter.is_session_evicted("conv_1")
+    assert live_evicted == []
+
+    async def get_deleted(_url: str, **_kwargs: Any) -> httpx.Response:
+        return _response(404)
+
     server = _Server(_response(status_code))
     evicted: list[tuple[str, int]] = []
     reporter = BackgroundWorkReporter(
         server.post,
+        get=get_deleted,
         on_session_terminal=lambda sid, code: evicted.append((sid, code)),
     )
 
+    caplog.clear()
     with caplog.at_level(logging.WARNING, logger=background_work_reports._logger.name):
         reporter.report("conv_1", True)
         await _settle()
@@ -295,7 +331,7 @@ async def test_background_work_404_and_409_evict_session_poller_and_log_once(
 
     assert server.posts == [(_URL, _event(True))]
     assert reporter.is_session_evicted("conv_1")
-    assert evicted == [("conv_1", status_code)]
+    assert evicted == [("conv_1", 404)]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
 

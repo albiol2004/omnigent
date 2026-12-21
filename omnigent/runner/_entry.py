@@ -2249,6 +2249,7 @@ def create_app(
         resource_registry = getattr(_app.state, "session_resource_registry", None)
         reporter = pr_reports.PullRequestReporter(
             lambda *args, **kwargs: server_client.post(*args, **kwargs),
+            get=lambda *args, **kwargs: server_client.get(*args, **kwargs),
             on_session_terminal=(
                 (
                     lambda sid, status: resource_registry.evict_session_poller(

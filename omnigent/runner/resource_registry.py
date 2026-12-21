@@ -44,6 +44,10 @@ from omnigent.entities.session_resources import (
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.sandbox import contained_realpath, containment_prefix, resolve_sandbox
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
+from omnigent.native._native_post_delivery import (
+    SessionTerminalEvidence,
+    confirm_session_terminal,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, EXECUTION_SOURCES
@@ -51,6 +55,8 @@ from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
 if TYPE_CHECKING:
+    import httpx
+
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
     from omnigent.harnesses.claude_native.program_status import ClaudeProgramStatusPoller
     from omnigent.harnesses.claude_native.status_file import SessionStatusPoller
@@ -972,12 +978,15 @@ class SessionResourceRegistry:
         *,
         reason: str | None = None,
     ) -> bool:
-        """Evict and retire the session's status/background pollers after a terminal 404/409.
+        """Evict and retire session status/background pollers after confirmed terminal evidence.
 
-        Logs once on the state transition into evicted; repeat calls are no-ops.
+        Callers must confirm deletion/archive/close/move via
+        :func:`confirm_session_terminal` (or call :meth:`evict_session_poller_if_terminal`)
+        before evicting. Logs once on the state transition into evicted; repeat
+        calls are no-ops.
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
-        :param reason: Optional diagnostic reason, e.g. ``"http_404"``.
+        :param reason: Optional diagnostic reason, e.g. ``"deleted"`` or ``"http_404"``.
         :returns: ``True`` on the first eviction for *session_id*, ``False`` if
             already evicted.
         """
@@ -1000,6 +1009,34 @@ class SessionResourceRegistry:
             )
             return True
         return False
+
+    async def evict_session_poller_if_terminal(
+        self,
+        session_id: str,
+        *,
+        response: httpx.Response | None = None,
+        exc: BaseException | None = None,
+        client: httpx.AsyncClient | None = None,
+        get: Callable[..., Awaitable[httpx.Response]] | None = None,
+        get_session: Callable[[str], Awaitable[httpx.Response]] | None = None,
+        expected_runner_id: str | None = None,
+    ) -> SessionTerminalEvidence:
+        """Confirm terminal session evidence before evicting status/background pollers."""
+        evidence = await confirm_session_terminal(
+            session_id,
+            response=response,
+            exc=exc,
+            client=client,
+            get=get,
+            get_session=get_session,
+            expected_runner_id=expected_runner_id,
+        )
+        if evidence.confirmed:
+            reason = evidence.reason or (
+                f"http_{evidence.status_code}" if evidence.status_code else None
+            )
+            self.evict_session_poller(session_id, reason=reason)
+        return evidence
 
     def resync_session_statuses(self) -> None:
         """Re-arm every status source so it republishes what it already sent.

@@ -3715,9 +3715,9 @@ async def _watch_tui_prompts(
     active_eid: str | None = None
     active_session_id: str | None = None
     active_task: asyncio.Task[None] | None = None
-    # Remember prompts already resolved (answered or declined) while they briefly
-    # remain visible during agy's redraw so they are not immediately re-surfaced.
-    completed_eids: set[str] = set()
+    # Remember only the most recently completed prompt for its current
+    # uninterrupted appearance so A -> B -> A re-surfaces A.
+    last_completed_eid: str | None = None
 
     async def _cancel_active(*, withdraw: bool) -> None:
         nonlocal active_eid, active_session_id, active_task
@@ -3739,7 +3739,7 @@ async def _watch_tui_prompts(
         eid: str,
         pending: PendingInteraction,
     ) -> None:
-        nonlocal active_eid, active_session_id, active_task
+        nonlocal active_eid, active_session_id, active_task, last_completed_eid
         params = to_elicitation_params(dict(pending))
         try:
             result = await request_elicitation(sid, eid, params)
@@ -3755,7 +3755,7 @@ async def _watch_tui_prompts(
                     eid,
                 )
                 return
-            actions = to_tui_answer_actions(pending["kind"], result, pending["spec"])
+            actions = to_tui_answer_actions(fresh_pending["kind"], result, fresh_pending["spec"])
             try:
                 await inject_actions(actions)
             except Exception as exc:
@@ -3765,7 +3765,8 @@ async def _watch_tui_prompts(
                     exc,
                 )
             else:
-                completed_eids.add(eid)
+                if active_eid == eid:
+                    last_completed_eid = eid
         finally:
             if active_eid == eid:
                 active_eid = None
@@ -3785,15 +3786,16 @@ async def _watch_tui_prompts(
                 continue
             pending = parse_agy_tui_prompt(pane)
             if pending is None:
-                completed_eids.clear()
+                last_completed_eid = None
                 if active_eid is not None:
                     await _cancel_active(withdraw=True)
                 await _sleep(poll_interval_s)
                 continue
             eid = tui_prompt_elicitation_id(pending)
-            if eid in completed_eids:
+            if eid == last_completed_eid:
                 await _sleep(poll_interval_s)
                 continue
+            last_completed_eid = None
             if eid == active_eid:
                 await _sleep(poll_interval_s)
                 continue

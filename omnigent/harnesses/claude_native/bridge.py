@@ -2182,12 +2182,26 @@ def ensure_claude_workspace_trusted(
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
     resolved_workspace = workspace.resolve()
+    extra_roots: list[Path] = []
+    # Include the real worktree / repo root when launching inside a subdirectory.
+    current = resolved_workspace
+    while True:
+        dot_git = current / ".git"
+        try:
+            if dot_git.is_file() or dot_git.is_dir():
+                extra_roots.append(current)
+                break
+        except OSError:
+            break
+        if current.parent == current:
+            break
+        current = current.parent
     worktree_roots = [
         root
         for root in _resolve_git_worktree_common_roots(resolved_workspace)
         if root.name != ".git"
     ]
-    for directory in (resolved_workspace, *worktree_roots, *added_dirs):
+    for directory in (resolved_workspace, *extra_roots, *worktree_roots, *added_dirs):
         project_key = str(directory.resolve())
         project = projects.setdefault(project_key, {})
         if not isinstance(project, dict):

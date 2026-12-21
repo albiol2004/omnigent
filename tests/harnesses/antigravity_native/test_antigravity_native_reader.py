@@ -6132,3 +6132,85 @@ async def test_watch_tui_prompts_surfaces_file_access_and_withdraws_on_dismiss(
     assert "/workspace/example-repo/.git" in surfaced[0].message
     assert injected == [[("key", "2"), ("key", "Enter")]]
     assert withdrawn == []
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_resurfaces_aba_and_uses_fresh_cursor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A -> B -> A re-surfaces A without a None frame, and uses the live cursor position."""
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    trust_opt0 = (
+        "Accessing workspace: /workspace/example-repo\n"
+        "Do you trust the contents of this project?\n"
+        "> Yes, I trust this folder\n"
+        "  No, exit\n"
+    )
+    trust_opt1 = (
+        "Accessing workspace: /workspace/example-repo\n"
+        "Do you trust the contents of this project?\n"
+        "  Yes, I trust this folder\n"
+        "> No, exit\n"
+    )
+    prompt_b = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.env\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    state = {"pane": trust_opt0, "done": False}
+    surfaced: list[str] = []
+    injected: list[list[tuple[str, str]]] = []
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+    async def _request(
+        _sid: str, eid: str, _params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        surfaced.append(eid)
+        if len(surfaced) == 3:
+            # Cursor moved onto option 1 before verdict delivery; decline is now just Enter.
+            state["pane"] = trust_opt1
+            return ElicitationResult(action="decline")
+        return ElicitationResult(action="accept")
+
+    async def _inject(actions: list[tuple[str, str]]) -> None:
+        injected.append(actions)
+        if len(injected) == 1:
+            state["pane"] = prompt_b
+        elif len(injected) == 2:
+            state["pane"] = trust_opt0
+        else:
+            state["done"] = True
+
+    async def _withdraw(_sid: str, _eid: str) -> None:
+        pass
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=tmp_path,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 0},
+            capture_pane=lambda: asyncio.sleep(0, result=state["pane"]),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=lambda: state["done"],
+        ),
+        timeout=5.0,
+    )
+
+    assert len(surfaced) == 3
+    assert surfaced[0] == surfaced[2]
+    assert surfaced[1] != surfaced[0]
+    assert injected == [
+        [("key", "Enter")],
+        [("key", "1"), ("key", "Enter")],
+        [("key", "Enter")],
+    ]

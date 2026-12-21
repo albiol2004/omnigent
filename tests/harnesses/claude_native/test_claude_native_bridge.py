@@ -11123,12 +11123,14 @@ def test_ensure_trusted_accepts_linked_worktree_and_common_repo_root(
     (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
 
     worktree = tmp_path / "worktrees" / "wt-1"
-    worktree.mkdir(parents=True)
+    subdir = worktree / "packages" / "app"
+    subdir.mkdir(parents=True)
     (worktree / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
 
-    ensure_claude_workspace_trusted(worktree)
+    ensure_claude_workspace_trusted(subdir)
 
     data = json.loads(config_path.read_text())
+    assert data["projects"][str(subdir.resolve())]["hasTrustDialogAccepted"] is True
     assert data["projects"][str(worktree.resolve())]["hasTrustDialogAccepted"] is True
     assert data["projects"][str(repo_root.resolve())]["hasTrustDialogAccepted"] is True
     assert str((repo_root / ".git").resolve()) not in data["projects"]

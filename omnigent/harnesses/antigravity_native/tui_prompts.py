@@ -21,7 +21,21 @@ _FOOTER_CHROME_RE = re.compile(
     r"(?:↑/↓\s*Navigate|enter\s+Select|esc\s+Skip|→\s*Next|⚑\s*\d+\s*needs you)",
     re.IGNORECASE,
 )
+_NEEDS_YOU_BADGE_RE = re.compile(r"⚑\s*\d+\s*needs you\b", re.IGNORECASE)
+_QUESTION_LINE_RE = re.compile(
+    r"^\s*(?:[⚑•·]\s*)?Question\s+\d+\s*/\s*\d+\b", re.IGNORECASE | re.MULTILINE
+)
 _FILE_ACCESS_HEADLINE_RE = re.compile(r"^Allow access to this (?:file|directory)\?", re.IGNORECASE)
+_WORKSPACE_TRUST_HEADLINE_RE = re.compile(
+    r"^Do you trust the contents of this project\?", re.IGNORECASE
+)
+_ACCESSING_WORKSPACE_RE = re.compile(r"^Accessing workspace:(.*)$", re.IGNORECASE)
+_CURSOR_OPTION_RE = re.compile(r"^\s*([>❯●•*])?\s*(.+?)\s*$")
+_NUMBERED_CURSOR_RE = re.compile(r"^\s*[>❯●•*]\s*\d+\.")
+_TRUST_FOOTER_HINT_RE = re.compile(
+    r"^(?:enter\s+to\s+confirm|press\s+enter\b|esc\s+to\b|use\s+arrow\b)",
+    re.IGNORECASE,
+)
 _FILE_ACCESS_ACTION_NAMES = frozenset(
     {"file", "file_access", "read_file", "view_file", "write_file", "edit_file", "access_file"}
 )
@@ -183,6 +197,77 @@ def _detect_persist_pattern(options: list[dict[str, object]]) -> str | None:
     return None
 
 
+def _parse_workspace_trust_prompt(tail: list[str]) -> PendingInteraction | None:
+    """Parse agy's workspace trust gate (numbered or unnumbered cursor menu)."""
+    headline_idx = -1
+    for idx in range(len(tail) - 1, -1, -1):
+        if _WORKSPACE_TRUST_HEADLINE_RE.match(tail[idx].strip()):
+            headline_idx = idx
+            break
+    if headline_idx < 0:
+        return None
+
+    target = ""
+    for idx in range(headline_idx - 1, -1, -1):
+        match = _ACCESSING_WORKSPACE_RE.match(tail[idx].strip())
+        if match is None:
+            continue
+        inline = match.group(1).strip()
+        if inline:
+            target = inline
+        else:
+            for follow in tail[idx + 1 : headline_idx]:
+                stripped = follow.strip()
+                if stripped and not _is_chrome_line(stripped):
+                    target = stripped
+                    break
+        break
+
+    options: list[dict[str, object]] = []
+    numbered = True
+    selected_index: int | None = None
+    for line in tail[headline_idx + 1 :]:
+        stripped = line.strip()
+        if not stripped or _is_chrome_line(stripped):
+            continue
+        if _TRUST_FOOTER_HINT_RE.match(stripped):
+            break
+        num_match = _NUMBERED_OPTION_RE.match(line)
+        if num_match is not None:
+            if _NUMBERED_CURSOR_RE.match(line) and selected_index is None:
+                selected_index = len(options)
+            options.append({"id": num_match.group(1), "text": num_match.group(2).strip()})
+            continue
+        numbered = False
+        cursor_match = _CURSOR_OPTION_RE.match(line)
+        if cursor_match is None:
+            continue
+        if cursor_match.group(1) and selected_index is None:
+            selected_index = len(options)
+        options.append({"id": str(len(options) + 1), "text": cursor_match.group(2).strip()})
+
+    if len(options) < 2:
+        return None
+    headline = tail[headline_idx].strip().split("?", 1)[0].strip() + "?"
+    fp = _prompt_fingerprint("workspace_trust", f"{headline}|{target}|{options}")
+    spec: dict[str, object] = {
+        "resource": {"action": "workspace_trust", "target": target},
+        "actionDescription": headline,
+        "options": options,
+        "_tui_fingerprint": fp,
+    }
+    if not numbered:
+        spec["_tui_unnumbered"] = True
+        if selected_index is not None:
+            spec["_tui_selected_index"] = selected_index
+    return PendingInteraction(
+        kind="permission",
+        trajectory_id="tui",
+        step_index=0,
+        spec=spec,
+    )
+
+
 def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
     """Parse an interactive agy prompt from a captured tmux pane.
 
@@ -192,6 +277,7 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
 
     Handles:
 
+    * **Workspace trust gates** (``Do you trust the contents of this project?``)
     * **File-access approvals** (``Allow access to this file? ...``)
     * **Command permissions** (``Run this command?`` / ``Requesting permission for:``)
     * **Question choosers** (single or multi-question ``Question i/N`` with
@@ -214,6 +300,10 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
     if not tail:
         return None
     tail_text = "\n".join(tail)
+
+    trust_pending = _parse_workspace_trust_prompt(tail)
+    if trust_pending is not None:
+        return trust_pending
 
     parsed_opts = _parse_numbered_options(tail)
     if parsed_opts is None:
@@ -249,7 +339,20 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
                 extra = _extract_command_target(tail, idx, opt_start)
                 target = f"{inline}\n{extra}".strip() if extra else inline
             else:
-                target = _extract_command_target(tail, idx, opt_start)
+                req_idx = -1
+                for prev in range(idx - 1, -1, -1):
+                    if tail[prev].strip().startswith("Requesting permission for:"):
+                        req_idx = prev
+                        break
+                if req_idx >= 0:
+                    req_line = tail[req_idx].strip()
+                    inline = req_line.removeprefix("Requesting permission for:").strip()
+                    between = _extract_command_target(tail, req_idx, idx)
+                    after = _extract_command_target(tail, idx, opt_start)
+                    parts = [part for part in (inline, between, after) if part]
+                    target = "\n".join(parts).strip()
+                else:
+                    target = _extract_command_target(tail, idx, opt_start)
             fp = _prompt_fingerprint("permission", f"{stripped}|{target}|{options}")
             spec = {
                 "resource": {"action": "command", "target": target},
@@ -270,9 +373,9 @@ def parse_agy_tui_prompt(pane: str) -> PendingInteraction | None:
 
     # 3. Question chooser (single or multi-question, optional Write-in).
     has_question_marker = bool(
-        _QUESTION_COUNTER_RE.search(tail_text)
+        _QUESTION_LINE_RE.search(tail_text)
         or "↑/↓ Navigate" in tail_text
-        or "needs you" in tail_text.lower()
+        or _NEEDS_YOU_BADGE_RE.search(tail_text)
         or "enter Select" in tail_text
     )
     if has_question_marker:

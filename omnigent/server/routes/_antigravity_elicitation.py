@@ -161,6 +161,17 @@ _FILE_ACCESS_ACTION_NAMES = frozenset(
 )
 
 
+def _is_workspace_trust_permission(spec: object) -> bool:
+    """Return whether a permission *spec* represents a workspace-trust gate."""
+    if not isinstance(spec, dict):
+        return False
+    resource = spec.get("resource")
+    if isinstance(resource, dict) and resource.get("action") == "workspace_trust":
+        return True
+    desc = spec.get("actionDescription")
+    return isinstance(desc, str) and "do you trust the contents of this project" in desc.lower()
+
+
 def _is_file_access_permission(spec: object) -> bool:
     """Return whether a permission *spec* represents a file-access approval."""
     if not isinstance(spec, dict):
@@ -245,8 +256,15 @@ def _agy_permission_params(
         if isinstance(described, str) and described:
             action_description = described
 
+    workspace_trust = _is_workspace_trust_permission(spec)
     file_access = _is_file_access_permission(spec)
-    if file_access:
+    if workspace_trust:
+        message = (
+            f"Antigravity asks to trust workspace: {command}"
+            if command
+            else "Antigravity asks to trust this workspace"
+        )
+    elif file_access:
         message = (
             f"Antigravity wants to access file: {command}"
             if command
@@ -260,7 +278,9 @@ def _agy_permission_params(
     extras: dict[str, Any] = {
         "permission_spec": spec,
     }
-    if file_access:
+    if workspace_trust:
+        extras["permission_kind"] = "workspace_trust"
+    elif file_access:
         extras["permission_kind"] = "file_access"
     if command:
         extras["command"] = command
@@ -467,6 +487,20 @@ def to_tui_selection_keys(
     :raises ValueError: When ``kind`` is not ``"ask_question"`` or ``"permission"``.
     """
     if kind == "permission":
+        if _is_workspace_trust_permission(spec):
+            if spec.get("_tui_unnumbered") is True:
+                selected = spec.get("_tui_selected_index")
+                cur = selected if isinstance(selected, int) else 0
+                target_idx = 0 if result.action == "accept" else 1
+                moves = (
+                    ["Down"] * (target_idx - cur)
+                    if target_idx > cur
+                    else ["Up"] * (cur - target_idx)
+                )
+                return [*moves, _AGY_TUI_CONFIRM_KEY]
+            if result.action != "accept":
+                return [_AGY_TUI_PERMISSION_DENY_FILE_OPTION, _AGY_TUI_CONFIRM_KEY]
+            return [_AGY_TUI_PERMISSION_APPROVE_OPTION, _AGY_TUI_CONFIRM_KEY]
         if result.action != "accept":
             if _is_file_access_permission(spec) and _suggested_persist_pattern(spec) is None:
                 return [_AGY_TUI_PERMISSION_DENY_FILE_OPTION, _AGY_TUI_CONFIRM_KEY]

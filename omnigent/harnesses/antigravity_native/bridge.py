@@ -1197,8 +1197,28 @@ def ensure_agy_feedback_survey_disabled(
         )
 
 
+def _resolve_git_toplevel(workspace: Path) -> str | None:
+    """Return the resolved git work-tree root for *workspace*, or ``None``."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.strip()
+    if not top:
+        return None
+    return os.path.realpath(top)
+
+
 def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> None:
-    """Add *workspace* to isolated agy ``trustedWorkspaces`` settings."""
+    """Add *workspace* (and its git toplevel, if different) to isolated ``trustedWorkspaces``."""
     settings_path = iso_gemini / "antigravity-cli" / "settings.json"
     data: dict[str, object] = {}
     if settings_path.is_file():
@@ -1209,16 +1229,37 @@ def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> Non
         if not isinstance(loaded, dict):
             return
         data = loaded
-    workspace_key = str(workspace.resolve())
+    workspace_real = os.path.realpath(workspace)
+    candidates = [workspace_real]
+    git_toplevel = _resolve_git_toplevel(workspace)
+    if git_toplevel is not None and git_toplevel != workspace_real:
+        candidates.append(git_toplevel)
+
     existing = data.get("trustedWorkspaces")
-    trusted = list(existing) if isinstance(existing, list) else []
-    if workspace_key in trusted:
+    trusted: list[object] = []
+    seen: set[str] = set()
+    if isinstance(existing, list):
+        for entry in existing:
+            if isinstance(entry, str):
+                if entry in seen:
+                    continue
+                seen.add(entry)
+            trusted.append(entry)
+
+    changed = isinstance(existing, list) and len(trusted) != len(existing)
+    for candidate in candidates:
+        if candidate not in seen:
+            trusted.append(candidate)
+            seen.add(candidate)
+            changed = True
+    if not changed:
         return
-    trusted.append(workspace_key)
+
     data["trustedWorkspaces"] = trusted
     settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = settings_path.with_suffix(settings_path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
     os.replace(tmp, settings_path)
 
 
@@ -1891,16 +1932,6 @@ def _pane_has_pending_user_prompt(pane: str) -> bool:
         return False
     if _is_first_run_setup_pane(pane):
         return False
-    tail_lines = [line.strip() for line in pane.splitlines() if line.strip()][-25:]
-    tail = "\n".join(tail_lines)
-    if (
-        "Requesting permission for:" in tail
-        or "Run this command?" in tail
-        or "Allow access to this file?" in tail
-        or "Allow access to this directory?" in tail
-        or "↑/↓ Navigate" in tail
-    ):
-        return True
     from omnigent.harnesses.antigravity_native.tui_prompts import parse_agy_tui_prompt
 
     return parse_agy_tui_prompt(pane) is not None
@@ -2387,7 +2418,7 @@ def send_interaction_actions_via_tui(
                 _run_tmux(socket_path, "send-keys", "-t", tmux_target, *key_batch)
                 key_batch.clear()
             if value:
-                _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, value)
+                _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, "--", value)
         else:
             raise ValueError(f"Unsupported TUI action kind: {action_kind!r}")
     if key_batch:

@@ -1795,10 +1795,21 @@ async def test_runner_agy_tui_attach_uses_conversation_and_isolated_env(
                 for override_args in (
                     ["--conversation", "other"],
                     ["--conversation=other"],
+                    ["--resume", "second"],
+                    ["--resume=second"],
+                    ["-r", "second"],
+                    ["-r=second"],
+                    ["-rsecond"],
+                    ["--continue"],
+                    ["-c"],
+                    ["-c=true"],
                     ["--gemini-dir", str(fake_home / ".gemini")],
                     [f"--gemini-dir={fake_home / '.gemini'}"],
+                    ["--gemini_dir", "/tmp/x"],
                     ["--app-data-dir", str(fake_home / ".gemini")],
                     [f"--app-data-dir={fake_home / '.gemini'}"],
+                    ["--app_data_dir=/tmp/x"],
+                    ["--dangerously-skip-permissions"],
                 ):
                     with pytest.raises(
                         ValueError,

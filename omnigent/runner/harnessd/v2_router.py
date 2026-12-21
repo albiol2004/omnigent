@@ -198,8 +198,15 @@ class BrokerPolicyEvaluator:
 
 _RESERVED_AGY_TUI_FLAGS: tuple[str, ...] = (
     "--conversation",
+    "--resume",
+    "-r",
+    "--continue",
+    "-c",
     "--gemini-dir",
+    "--gemini_dir",
     "--app-data-dir",
+    "--app_data_dir",
+    "--dangerously-skip-permissions",
 )
 _ISOLATED_TUI_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -479,8 +486,10 @@ class HarnessdV2SessionRunner:
                 effective_args.extend(["--app-data-dir", merged_env["AGY_APP_DATA_DIR"]])
             if args is not None:
                 for arg in args:
-                    if arg in _RESERVED_AGY_TUI_FLAGS or any(
-                        arg.startswith(f"{flag}=") for flag in _RESERVED_AGY_TUI_FLAGS
+                    if (
+                        arg in _RESERVED_AGY_TUI_FLAGS
+                        or arg.startswith("-r")
+                        or any(arg.startswith(f"{flag}=") for flag in _RESERVED_AGY_TUI_FLAGS)
                     ):
                         raise ValueError(
                             f"Cannot override Antigravity pinned flag {arg!r} "

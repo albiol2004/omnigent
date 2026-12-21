@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import math
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -315,6 +316,14 @@ STUCK_LABEL_KEY = "omnigent.stuck"
 # Written with a user ``model_override`` change: the model the harness has yet to
 # report. Reports naming another model are ignored until it reports this one.
 MODEL_OVERRIDE_EXPECTED_LABEL_KEY = "omnigent.model_override.expected"
+# The ticket (see ``next_pick_ticket``) of the pick that installed the expectation above, so an
+# older request's refusal cannot end the wait of a newer pick. Absent reads as the oldest.
+MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY = "omnigent.model_override.expected_ticket"
+# The newest model pick or reset the runner confirmed. The expectation is deleted by the harness
+# report, so only this can tell an older confirmation that it lost. Absent reads as the oldest.
+MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY = "omnigent.model_override.settled_ticket"
+# ``MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY`` for ``reasoning_effort``.
+REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY = "omnigent.reasoning_effort.settled_ticket"
 # A receipt or pending destination for one item, never for a later call.
 STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
 
@@ -416,6 +425,9 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
+    REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -470,6 +482,42 @@ class ReportedModelOutcome:
 
     applied: bool
     report_changed: bool
+
+
+_pick_ticket_lock = threading.Lock()
+_last_pick_ticket = 0
+
+
+def next_pick_ticket() -> int:
+    """
+    Return a number that orders live setting changes, taken before the runner is asked.
+
+    Later calls return larger numbers, across restarts and replicas too (it never falls below
+    the wall clock), so a request can tell a wait installed by a newer pick from its own
+    predecessor's. Compared against the ticket labels in :func:`settle_live_settings`.
+
+    :returns: Nanoseconds since the epoch, bumped past the previous ticket of this process.
+    """
+    global _last_pick_ticket
+    with _pick_ticket_lock:
+        _last_pick_ticket = max(time.time_ns(), _last_pick_ticket + 1)
+        return _last_pick_ticket
+
+
+@dataclass(frozen=True)
+class ModelSettle:
+    """What a live model change came to once the runner answered.
+
+    :param value: The staged model; ``None`` resets the pick.
+    :param outcome: ``"confirmed"`` (the runner took it), ``"refused"`` (it did not; the stored
+        pick stays and a distinct older pick's wait ends) or ``"untouched"`` (a pinned-account
+        refusal refuses the request as a whole: nothing about the model changes).
+    :param await_report: Whether the saved pick waits for the harness to report it.
+    """
+
+    value: str | None
+    outcome: Literal["confirmed", "refused", "untouched"]
+    await_report: bool = True
 
 
 @dataclass(frozen=True)
@@ -1741,11 +1789,14 @@ class ConversationStore(ABC):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        staged_overrides: dict[str, str | None] | None = None,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
         ``label_updates`` merges labels atomically with model and effort
-        settings; omitted labels remain unchanged.
+        settings; omitted labels remain unchanged. ``staged_overrides`` are override values a
+        later write will save: they are checked against the size limit on a copy, so an
+        oversized blob fails this write before anything of it is committed.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that
@@ -1755,31 +1806,33 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def restore_session_settings_if_matches(
+    def settle_live_settings(
         self,
         conversation_id: str,
         *,
-        previous: Conversation,
-        attempted: Conversation,
-        restore_effort: bool = True,
-        restore_model: bool = False,
-        previous_expected_model: str | None = None,
-    ) -> None:
-        """Restore a refused effort update without overwriting a newer selection.
+        ticket: int,
+        model: ModelSettle | None = None,
+        effort: tuple[str | None, bool] | None = None,
+    ) -> Conversation | None:
+        """Save what the runner confirmed of a live model/effort change, in one write.
 
-        Each setting is compared and restored atomically. When ``restore_model``
-        is true, also undo the model selection from a combined PATCH that was
-        aborted before forwarding its model change. Preserve other overrides.
+        ``ticket`` is the request's place in the order of picks, taken when its PATCH started
+        (``next_pick_ticket``). Under one row lock, against the row as it is now:
 
-        :param conversation_id: Conversation whose settings were refused.
-        :param previous: Snapshot before persisting the requested settings.
-        :param attempted: Snapshot returned by that persistence operation.
-        :param restore_effort: Whether the refused effort needs rollback; false when
-            a newer write already replaced it.
-        :param restore_model: Whether the unforwarded model change also needs rollback.
-        :param previous_expected_model: The expectation the refused pick replaced
-            (``ConversationUpdateResult.previous_expected_model``); it is restored while
-            the refused pick's own expectation is still the current one.
+        * a confirmed model is saved with its wait for the harness report (none when
+          ``await_report`` is false) and stamped as the newest settled pick, unless the stored
+          wait or the newest settled pick carries a newer ticket: a newer pick owns the model,
+          and this older confirmation changes nothing of it;
+        * a refused distinct model ends an older pick's wait; a repeat or newer ticket leaves it;
+        * a confirmed effort is saved unless a newer effort already settled;
+        * an untouched model (pinned refusal) writes nothing.
+
+        :param conversation_id: Conversation the change was for.
+        :param ticket: The request's pick ticket.
+        :param model: The model half, or ``None`` when the request changed no model.
+        :param effort: ``(value, confirmed)`` for the effort half, or ``None``; ``value`` of
+            ``None`` resets the effort. Only a confirmed effort is written.
+        :returns: The conversation after the write, or ``None`` when it is missing.
         """
         ...
 

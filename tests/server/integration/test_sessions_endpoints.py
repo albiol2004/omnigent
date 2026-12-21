@@ -11616,7 +11616,9 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
         f"/v1/sessions/{session['id']}",
         json={"model_override": "opus"},
     )
-    assert patch.status_code == 200, patch.text
+    # Changed from base: only a 2xx confirms a live change, so a hostless pane's 503 is an
+    # error that stores nothing (it was a 200 that kept the unconfirmed pick).
+    assert patch.status_code == 503, patch.text
     errors = [
         event
         for _sid, event in published
@@ -11627,6 +11629,7 @@ async def test_patch_model_override_surfaces_a_refused_native_forward(
     assert "opus" in errors[0]["error"]["message"]
     # The runner's own detail (the concrete cause) rides into the notice.
     assert "did not confirm the switch" in errors[0]["error"]["message"]
+    assert (await client.get(f"/v1/sessions/{session['id']}")).json()["model_override"] != "opus"
 
 
 async def test_patch_model_override_stays_quiet_when_no_runner_answers(
@@ -14613,7 +14616,8 @@ async def test_patch_session_effort_forwards_after_concurrent_silent_write(
     def paused_update(
         self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: Any
     ) -> Any:
-        if conversation_id == session_id and kwargs.get("reasoning_effort") == "high":
+        if conversation_id == session_id and not entered_update.is_set():
+            # The PATCH's first write, before it decides whether the effort changed.
             entered_update.set()
             assert resume_update.wait(timeout=5), "Timed out waiting for concurrent write"
         return original_update(self, conversation_id, **kwargs)
@@ -14855,21 +14859,15 @@ async def test_silent_patch_skips_effort_change_forward(
     )
 
 
-async def test_patch_reasoning_effort_swallows_runner_failure(
+async def test_patch_reasoning_effort_runner_failure_is_an_error_that_stores_nothing(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    Runner 5xx on the effort_change forward does not break PATCH.
+    Runner 503 ``claude_native_effort_failed`` on the effort_change forward fails the PATCH.
 
-    The forward is best-effort: a missing/unresponsive tmux pane
-    leaves the persisted value as the authoritative record, and
-    the next spawn picks it up via ``--effort``. PATCH must still
-    return 200 with the new persisted value.
-
-    Updated for the unified-events refactor: the URL the runner
-    rejects is now ``/events`` (not the deleted
-    ``/claude-native-effort``), but the swallow-and-return-200
-    contract on the Omnigent side is unchanged.
+    Changed from base (``..._swallows_runner_failure``): R2 persists a live change only after
+    the runner confirms it with a 2xx, so a detached pane's 503 answers 503 and the previous
+    effort stays.
     """
 
     captured: list[_ForwardedEffort] = []
@@ -14908,15 +14906,12 @@ async def test_patch_reasoning_effort_swallows_runner_failure(
             f"/v1/sessions/{session['id']}",
             json={"reasoning_effort": "high"},
         )
-        # 200 even though the runner 503'd — clicking the dropdown
-        # should never appear to fail because the pane is detached.
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["reasoning_effort"] == "high"
+        assert resp.status_code == 503, resp.text
+        stored = (await client.get(f"/v1/sessions/{session['id']}")).json()
+        assert stored["reasoning_effort"] != "high"
 
-    # One effort_change forward was attempted (proves we got far
-    # enough to talk to the runner — i.e. the failure was swallowed,
-    # not skipped). 0 = Omnigent server bailed before forwarding (regression
-    # in the always-forward contract).
+    # One effort_change forward was attempted (proves the runner was asked and refused,
+    # not skipped).
     events_forwards = [
         f
         for f in captured
@@ -14925,7 +14920,7 @@ async def test_patch_reasoning_effort_swallows_runner_failure(
         and f.body.get("type") == "effort_change"
     ]
     assert len(events_forwards) == 1, (
-        f"Expected one effort_change POST attempt before swallow, got "
+        f"Expected one effort_change POST attempt, got "
         f"{len(events_forwards)} within all runner requests: {captured!r}"
     )
 

@@ -26,6 +26,7 @@ from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import _require_access_sync
 from omnigent.server.routes._auth_helpers import get_user_id as _get_user_id
 from omnigent.server.routes._auth_helpers import require_access as _require_access
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 from omnigent.server.routes.sessions import (
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
     _HOST_BOUND_RUNNER_CONNECT_GRACE_S,
@@ -174,6 +175,7 @@ async def _post_codex_goal_event_to_runner(
             exc_info=True,
         )
         return None
+    raise_if_pinned(resp)
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 

@@ -21,7 +21,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.stores.conversation_store import MODEL_OVERRIDE_EXPECTED_LABEL_KEY, sqlalchemy_store
+from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    ModelSettle,
+    sqlalchemy_store,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -314,178 +318,136 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
         assert original in compiled.params.values()
 
 
+@pytest.fixture
+def session_id(store: SqlAlchemyConversationStore) -> str:
+    """A session whose settle writes are ordered by ticket."""
+    return store.create_conversation(title="settle").id
+
+
+def _confirmed_pick(
+    store: SqlAlchemyConversationStore, session_id: str, ticket: int, model: str
+) -> None:
+    """Settle a confirmed non-silent pick (the wait for the harness's report starts)."""
+    assert store.settle_live_settings(
+        session_id, ticket=ticket, model=ModelSettle(value=model, outcome="confirmed")
+    )
+
+
+def test_an_older_refusal_cannot_end_a_newer_picks_wait(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches overlapping identical picks: the older refusal deleting the newer pick's wait."""
+    _confirmed_pick(store, session_id, 20, "opus")
+    store.settle_live_settings(
+        session_id, ticket=10, model=ModelSettle(value="opus", outcome="refused")
+    )
+
+    replayed = store.apply_reported_model(session_id, "sonnet")
+
+    assert replayed.applied is False
+    assert store.get_conversation(session_id).model_override == "opus"
+
+
+def test_a_refusal_ends_the_wait_of_an_older_pick_only(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches a refused pick leaving its predecessor's wait to hide the CLI's own model."""
+    _confirmed_pick(store, session_id, 10, "opus")
+    store.settle_live_settings(
+        session_id, ticket=20, model=ModelSettle(value="haiku", outcome="refused")
+    )
+
+    assert store.apply_reported_model(session_id, "sonnet").applied is True
+    assert store.get_conversation(session_id).model_override == "sonnet"
+
+
+def test_an_older_confirmation_cannot_replace_a_newer_settled_pick(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches the order of replies, not of picks, deciding the model (wait already reported)."""
+    _confirmed_pick(store, session_id, 20, "opus")
+    assert store.apply_reported_model(session_id, "opus").applied is True
+
+    _confirmed_pick(store, session_id, 10, "haiku")
+
+    assert store.get_conversation(session_id).model_override == "opus"
+    assert store.apply_reported_model(session_id, "sonnet").applied is True
+
+
+def test_an_older_confirmed_effort_cannot_replace_a_newer_one(
+    store: SqlAlchemyConversationStore, session_id: str
+) -> None:
+    """Catches a slower, older effort PATCH overwriting the newer one a replica confirmed."""
+    store.settle_live_settings(session_id, ticket=20, effort=("high", True))
+    store.settle_live_settings(session_id, ticket=10, effort=("low", True))
+    store.settle_live_settings(session_id, ticket=30, effort=("max", False))
+
+    assert store.get_conversation(session_id).reasoning_effort == "high"
+
+
 @pytest.mark.parametrize(
     "stored_before", ["model-a", "model-b"], ids=["repeat-pick", "changed-pick"]
 )
 def test_refused_pick_rollback_leaves_no_expectation_blocking_later_reports(
-    store: SqlAlchemyConversationStore, stored_before: str
+    store: SqlAlchemyConversationStore, session_id: str, stored_before: str
 ) -> None:
-    """Bug: re-picking the stored model, then a refusal, left the pick's expectation
-    behind (rollback skipped it because nothing changed), so later reports were ignored."""
-    conversation = store.create_conversation(title="Refused pick")
-    store.update_conversation(conversation.id, model_override=stored_before)
-    previous = store.get_conversation(conversation.id)
-    assert previous is not None
-    # A user pick of model-a records model-a as the expected report.
-    attempted = store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-a",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-a"},
-    ).conversation
-    assert attempted is not None
-    assert attempted.labels[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] == "model-a"
-
-    store.restore_session_settings_if_matches(
-        conversation.id,
-        previous=previous,
-        attempted=attempted,
-        restore_effort=False,
-        restore_model=True,
+    store.update_conversation(session_id, model_override=stored_before)
+    store.settle_live_settings(
+        session_id, ticket=10, model=ModelSettle(value="model-a", outcome="refused")
     )
-
-    fetched = store.get_conversation(conversation.id)
-    assert fetched is not None
-    assert fetched.model_override == stored_before
-    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
-    outcome = store.apply_reported_model(conversation.id, "model-c")
-    assert outcome.applied is True
-    assert store.get_conversation(conversation.id).model_override == "model-c"
+    assert store.get_conversation(session_id).model_override == stored_before
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in store.get_conversation(session_id).labels
+    assert store.apply_reported_model(session_id, "model-c").applied is True
 
 
 def test_refused_repeat_pick_restores_the_pending_expectation_it_replaced(
-    store: SqlAlchemyConversationStore,
+    store: SqlAlchemyConversationStore, session_id: str
 ) -> None:
-    """Bug: re-picking a pending accepted model, then a refusal, deleted the earlier
-    pick's expectation, so a delayed report of the old model reverted the pick."""
-    conversation = store.create_conversation(title="Refused repeat pick")
-    store.update_conversation(conversation.id, model_override="model-a")
-    # The runner accepted a pick of model-b; its report is still pending.
-    store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-b",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    _confirmed_pick(store, session_id, 10, "model-b")
+    store.settle_live_settings(
+        session_id, ticket=20, model=ModelSettle(value="model-b", outcome="refused")
     )
-    previous = store.get_conversation(conversation.id)
-    assert previous is not None
-    repeat = store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-b",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    assert (
+        store.get_conversation(session_id).labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY)
+        == "model-b"
     )
-    assert repeat is not None
-    assert repeat.previous_expected_model == "model-b"
-
-    store.restore_session_settings_if_matches(
-        conversation.id,
-        previous=previous,
-        attempted=repeat.conversation,
-        restore_effort=False,
-        restore_model=True,
-        previous_expected_model=repeat.previous_expected_model,
-    )
-
-    fetched = store.get_conversation(conversation.id)
-    assert fetched is not None
-    assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-b"
-    assert store.apply_reported_model(conversation.id, "model-a").applied is False
-    assert store.apply_reported_model(conversation.id, "model-b").applied is True
-    fetched = store.get_conversation(conversation.id)
-    assert fetched.model_override == "model-b"
-    assert not fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY)
+    assert store.apply_reported_model(session_id, "model-a").applied is False
+    assert store.apply_reported_model(session_id, "model-b").applied is True
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in store.get_conversation(session_id).labels
 
 
 def test_refused_distinct_pick_does_not_restore_spent_expectation(
-    store: SqlAlchemyConversationStore,
+    store: SqlAlchemyConversationStore, session_id: str
 ) -> None:
-    """Bug: restoring an already ignored report's expectation blocked future reports."""
-    conversation = store.create_conversation(title="Refused distinct pick")
-    store.update_conversation(conversation.id, model_override="model-a")
-    store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-b",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    _confirmed_pick(store, session_id, 10, "model-b")
+    assert store.apply_reported_model(session_id, "model-a").applied is False
+    store.settle_live_settings(
+        session_id, ticket=20, model=ModelSettle(value="model-c", outcome="refused")
     )
-    previous = store.get_conversation(conversation.id)
-    refused = store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-c",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-c"},
-    )
-    assert refused.previous_expected_model == "model-b"
-    assert store.apply_reported_model(conversation.id, "model-b").applied is False
-    store.restore_session_settings_if_matches(
-        conversation.id,
-        previous=previous,
-        attempted=refused.conversation,
-        restore_effort=False,
-        restore_model=True,
-        previous_expected_model=refused.previous_expected_model,
-    )
-    fetched = store.get_conversation(conversation.id)
-    assert fetched.model_override == "model-b"
-    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
-    assert store.apply_reported_model(conversation.id, "model-d").applied is True
-    assert store.get_conversation(conversation.id).model_override == "model-d"
+    assert store.get_conversation(session_id).model_override == "model-b"
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in store.get_conversation(session_id).labels
+    assert store.apply_reported_model(session_id, "model-d").applied is True
 
 
 def test_refused_repeat_does_not_resurrect_consumed_expectation(
-    store: SqlAlchemyConversationStore,
+    store: SqlAlchemyConversationStore, session_id: str
 ) -> None:
-    """Bug: rollback resurrected a pending expectation already consumed by its report."""
-    conversation = store.create_conversation(title="Consumed repeat pick")
-    store.update_conversation(conversation.id, model_override="model-a")
-    store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-b",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
+    _confirmed_pick(store, session_id, 10, "model-b")
+    assert store.apply_reported_model(session_id, "model-b").applied is True
+    store.settle_live_settings(
+        session_id, ticket=20, model=ModelSettle(value="model-b", outcome="refused")
     )
-    previous = store.get_conversation(conversation.id)
-    repeat = store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-b",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-b"},
-    )
-    assert store.apply_reported_model(conversation.id, "model-b").applied is True
-    store.restore_session_settings_if_matches(
-        conversation.id,
-        previous=previous,
-        attempted=repeat.conversation,
-        restore_effort=False,
-        restore_model=True,
-        previous_expected_model=repeat.previous_expected_model,
-    )
-    fetched = store.get_conversation(conversation.id)
-    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in fetched.labels
-    assert store.apply_reported_model(conversation.id, "model-d").applied is True
-    assert store.get_conversation(conversation.id).model_override == "model-d"
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in store.get_conversation(session_id).labels
+    assert store.apply_reported_model(session_id, "model-d").applied is True
 
 
 def test_refused_pick_does_not_clobber_newer_pick(
-    store: SqlAlchemyConversationStore,
+    store: SqlAlchemyConversationStore, session_id: str
 ) -> None:
-    """Bug: rollback of a refused pick clobbered a newer pick's expectation."""
-    conversation = store.create_conversation(title="Newer pick")
-    store.update_conversation(conversation.id, model_override="model-b")
-    previous = store.get_conversation(conversation.id)
-
-    refused = store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-c",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-c"},
+    _confirmed_pick(store, session_id, 20, "model-d")
+    store.settle_live_settings(
+        session_id, ticket=10, model=ModelSettle(value="model-c", outcome="refused")
     )
-    store.update_conversation_with_changes(
-        conversation.id,
-        model_override="model-d",
-        label_updates={MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "model-d"},
-    )
-    store.restore_session_settings_if_matches(
-        conversation.id,
-        previous=previous,
-        attempted=refused.conversation,
-        restore_effort=False,
-        restore_model=True,
-        previous_expected_model=refused.previous_expected_model,
-    )
-    fetched = store.get_conversation(conversation.id)
+    fetched = store.get_conversation(session_id)
     assert fetched.model_override == "model-d"
     assert fetched.labels.get(MODEL_OVERRIDE_EXPECTED_LABEL_KEY) == "model-d"

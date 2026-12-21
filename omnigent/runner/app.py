@@ -9919,7 +9919,10 @@ def create_runner_app(
         if body_type == "rotate_claude_account":
             if _session_harness_name(conversation_id) != "claude-native":
                 return Response(status_code=204)
-            from omnigent.runner.native.orchestration import request_claude_cswap_rotation
+            from omnigent.runner.native.orchestration import (
+                _auto_create_claude_terminal,
+                request_claude_cswap_rotation,
+            )
 
             raw_slot = body.get("slot") if isinstance(body, dict) else None
             target_slot = (
@@ -9932,11 +9935,61 @@ def create_runner_app(
                 raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
             )
             force = bool(body.get("force", False)) if isinstance(body, dict) else False
+
+            async def _relaunch_unstarted_claude(
+                override_slot: int, override_email: str | None
+            ) -> None:
+                lock = _claude_terminal_ensure_locks.setdefault(conversation_id, asyncio.Lock())
+                async with lock:
+                    bundle_dir: Path | None = None
+                    agent_name: str | None = None
+                    skills_filter: str | list[str] = "all"
+                    spec: AgentSpec | ResolvedSpec | None = None
+                    try:
+                        spec = await _resolve_session_agent_spec(conversation_id)
+                    except OmnigentError:
+                        spec = None
+                    if spec is not None:
+                        entry = _session_spec_cache.get(conversation_id)
+                        bundle_dir = _resolved_spec_workdir(entry) if entry is not None else None
+                        agent_name = getattr(spec, "name", None)
+                        skills_filter = getattr(spec, "skills_filter", "all")
+                    if bundle_dir is not None:
+                        _ensure_orchestrator_skills_in_bundle(
+                            bundle_dir,
+                            spec,
+                            workflows_enabled=await server_workflows_enabled(server_client),
+                        )
+                    await _auto_create_claude_terminal(
+                        conversation_id,
+                        resource_registry,
+                        _publish_event,
+                        server_client=server_client,
+                        event_dispatcher=event_dispatcher,
+                        bundle_dir=bundle_dir,
+                        agent_name=agent_name,
+                        agent_spec=spec,
+                        skills_filter=skills_filter,
+                        auth_token_factory=auth_token_factory,
+                        resolve_launch_config=lambda: _resolve_session_claude_launch_config(
+                            conversation_id
+                        ),
+                        record_launch_config=_record_session_claude_launch_config,
+                        rebind_bridge=_rebind_claude_bridge,
+                        cswap_override_slot=override_slot,
+                        cswap_override_email=override_email,
+                        cswap_force_new_external_session_id=True,
+                    )
+                    with contextlib.suppress(Exception):
+                        await _ensure_comment_relay_started(conversation_id, harness="claude-native")
+
             status_code, payload = await request_claude_cswap_rotation(
                 conversation_id,
                 target_slot=target_slot,
                 target_email=target_email,
                 force=force,
+                server_client=server_client,
+                relaunch_unstarted=_relaunch_unstarted_claude,
             )
             return JSONResponse(status_code=status_code, content=payload)
 

@@ -23,6 +23,7 @@ from urllib.parse import quote
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 
@@ -139,12 +140,14 @@ async def _push_text(
     text = init.get("session_instructions") if isinstance(init, dict) else None
     if not isinstance(text, str):
         return None
-    return await runner_client.post(
+    response = await runner_client.post(
         f"/v1/sessions/{quote(conversation.id, safe='')}/instructions",
         json={"session_instructions": text},
         timeout=timeout,
         extensions={"runner_tunnel_generation": generation},
     )
+    raise_if_pinned(response)
+    return response
 
 
 # The labels a refresh reads: the native harness wrapper, and the inputs of the session

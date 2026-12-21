@@ -469,7 +469,13 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
     monkeypatch: pytest.MonkeyPatch,
     reported_setting: str,
 ) -> None:
-    """Restoring a refused selection retains the terminal's newer model or effort report."""
+    """
+    A refusal keeps the terminal's model or effort report made while the pick was pending.
+
+    Changed from base for the model report: no expectation is installed until the runner
+    confirms the pick (R1c; Astra review fu3), so a report during the PATCH is the terminal's
+    own model change, admitted against the previous state, and the later refusal leaves it.
+    """
     session = native_session
     assert session.claude is not None
     session.claude.confirm = False
@@ -490,10 +496,13 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
 
     assert refused.status_code == 503, refused.text
     saved = session.store.get_conversation(session.session_id)
-    # A model report that is not the pending pick is ignored (its order against the
-    # pick is unknown), so the refusal restores the previous override.
-    assert saved.model_override == session.previous_model
-    assert saved.reported_model is None
+    # No pick is stored while the runner is still answering, so the report is the
+    # terminal's own model change and the later refusal leaves it alone.
+    reported_model = reported_setting == "model"
+    assert saved.model_override == (
+        "claude-sonnet-4-6" if reported_model else session.previous_model
+    )
+    assert saved.reported_model == ("claude-sonnet-4-6" if reported_model else None)
     assert saved.reasoning_effort == ("low" if reported_setting == "effort" else "high")
 
 

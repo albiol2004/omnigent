@@ -96,7 +96,8 @@ async def test_model_switch_wakes_and_initializes_before_forwarding(
             "rollback_on_refusal": True,
             "cold_start_settings": True,
         }
-        assert store.get_conversation(session_id).model_override == "gpt-5.6-sol"
+        # Changed from base (fu3 item 1): the pick is staged, so GET shows only confirmed values.
+        assert store.get_conversation(session_id).model_override == "gpt-5.6-luna"
         order.append("forward")
         return _RunnerForwardResult(status_code=204, body="")
 

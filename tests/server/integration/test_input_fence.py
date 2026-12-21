@@ -48,6 +48,7 @@ class _Runner:
         self.store_path = store_path
         self.calls: list[dict[str, Any]] = []
         self.fail_open = False
+        self.pinned = False
         self.gate: asyncio.Event | None = None
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
@@ -58,6 +59,10 @@ class _Runner:
         self.calls.append(body["data"])
         if self.gate is not None:
             await self.gate.wait()
+        if self.pinned:
+            return httpx.Response(
+                409, json={"error": {"code": "session_account_pinned", "message": "moved"}}
+            )
         if body["data"]["action"] == "open" and self.fail_open:
             return httpx.Response(503, json={"error": "down"})
         code, payload = handle_runner_fence_request(self.bridge_dir, body["data"])
@@ -425,6 +430,31 @@ async def test_open_is_runner_first_and_fails_closed(
     assert resp.status_code == 202, resp.text
     assert input_fence.INPUT_FENCE_LABEL not in await _labels(auth_client, sid)
     status.record_injection(runner.bridge_dir, "reopened", kind="message")
+
+
+@pytest.mark.parametrize("action", ["close", "open"])
+async def test_pinned_account_refusal_is_a_409_not_an_unverified_close_or_a_conflict(
+    auth_client: httpx.AsyncClient, runner: _Runner, action: str
+) -> None:
+    """Catches a pinned-account 409 turning into a successful close or a generic conflict."""
+    sid = await _session(auth_client, _OPT_IN)
+    _one_finished_turn(runner)
+    if action == "open":
+        await _event(auth_client, sid, _close())
+    runner.pinned = True
+    body = (
+        _close()
+        if action == "close"
+        else {
+            "type": "input_fence",
+            "data": {"action": "open", "fence_id": "f1"},
+        }
+    )
+
+    resp = await _event(auth_client, sid, body)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "session_account_pinned"
 
 
 async def test_different_fence_id_cannot_replace_a_closed_fence(

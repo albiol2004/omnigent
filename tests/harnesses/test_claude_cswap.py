@@ -129,43 +129,32 @@ def test_select_launch_slot_affinity_rotation_and_hysteresis() -> None:
     assert forced is not None and forced.number == 2
 
 
-def test_prepare_slot_config_dir_uses_isolated_session_dir_even_for_active_slot(
+def test_active_slot_uses_default_profile_without_duplicating_live_token(
     tmp_path: Path,
 ) -> None:
-    """Catches live-session account drift when the active slot reuses the shared default dir."""
+    """Catches active-slot launch failing on live-login refusal or duplicating the live token."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     default_dir = tmp_path / "default-claude"
     default_dir.mkdir()
 
     slot1 = inv.slot_by_number(1)
     assert slot1 is not None and inv.active_account_number == 1
-    session_dir = tmp_path / "sessions" / "1-alice-org-a-com"
-    session_dir.mkdir(parents=True)
     fake_cswap = tmp_path / "cswap"
     fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
-    stdout = (
-        cswap._SETUP_RESULT_PREFIX
-        + json.dumps({"session_dir": str(session_dir), "account_num": "1", "email": slot1.email})
-        + "\n"
-    )
-    with patch(
-        "subprocess.run",
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=""),
-    ) as run_mock:
+    with patch("subprocess.run") as run_mock:
         profile1 = cswap.prepare_slot_config_dir(
             slot1, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
         )
-    assert profile1.is_default_profile is False
-    assert profile1.config_dir == session_dir
-    assert profile1.config_dir != default_dir
-    run_mock.assert_called_once()
+    assert profile1.is_default_profile is True
+    assert profile1.config_dir == default_dir
+    run_mock.assert_not_called()
 
 
 def test_prepare_slot_config_dir_uses_setup_session_for_non_active_slot(
     tmp_path: Path,
 ) -> None:
-    """Catches broken setup_session sentinel parsing for non-active cswap slots."""
+    """Catches broken setup_session sentinel parsing or missing isolation for non-active slots."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     default_dir = tmp_path / "default-claude"
     default_dir.mkdir()
@@ -192,42 +181,72 @@ def test_prepare_slot_config_dir_uses_setup_session_for_non_active_slot(
         )
     assert profile2.is_default_profile is False
     assert profile2.config_dir == session_dir
+    assert profile2.config_dir != default_dir
     run_mock.assert_called_once()
 
 
-def test_prepare_slot_config_dir_raises_on_live_login_refusal(
+def test_slot_that_became_non_live_seeds_isolated_profile(tmp_path: Path) -> None:
+    """Catches a slot that just became non-live failing to seed an isolated profile normally."""
+    inv = cswap.CswapInventory(
+        active_account_number=2,
+        accounts=(
+            cswap.CswapAccountSlot(
+                number=1, email="alice@example.com", organization_uuid="org-a", active=False
+            ),
+            cswap.CswapAccountSlot(
+                number=2, email="bob@example.com", organization_uuid="org-b", active=True
+            ),
+        ),
+    )
+    default_dir = tmp_path / "default-claude"
+    default_dir.mkdir()
+    session_dir = tmp_path / "sessions" / "1-alice-example-com"
+    session_dir.mkdir(parents=True)
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    slot1 = inv.slot_by_number(1)
+    assert slot1 is not None
+    stdout = (
+        cswap._SETUP_RESULT_PREFIX
+        + json.dumps({"session_dir": str(session_dir), "account_num": "1", "email": slot1.email})
+        + "\n"
+    )
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout, stderr=""),
+    ) as run_mock:
+        profile1 = cswap.prepare_slot_config_dir(
+            slot1, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
+        )
+    assert profile1.is_default_profile is False
+    assert profile1.config_dir == session_dir
+    run_mock.assert_called_once()
+
+
+def test_prepare_slot_config_dir_raises_when_non_active_setup_session_fails(
     tmp_path: Path,
 ) -> None:
-    """Catches unsafe fallback to shared default dir when setup_session refuses live login."""
+    """Catches silent fallback to shared default dir when non-active setup_session fails."""
     inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
     default_dir = tmp_path / "default-claude"
     default_dir.mkdir()
 
-    slot1 = inv.slot_by_number(1)
-    assert slot1 is not None and inv.active_account_number == 1
+    slot2 = inv.slot_by_number(2)
+    assert slot2 is not None and inv.active_account_number == 1
     fake_cswap = tmp_path / "cswap"
     fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
-    stderr = (
-        "claude_swap.session.SessionError: Account-1's stored login is the live login right now, "
-        "so a session would be a second copy of the same login.\n"
-    )
     with patch(
         "subprocess.run",
-        return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=stderr),
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="SessionError: setup failed\n"
+        ),
     ) as run_mock:
-        with pytest.raises(
-            cswap.CswapError,
-            match=(
-                r"slot 1 \(alice@org-a\.com\) has no isolated profile"
-                r".*switch claude-swap to another slot, then back"
-                r".*claude-swap switch <other-slot>.*claude-swap switch 1"
-            ),
-        ) as exc_info:
+        with pytest.raises(cswap.CswapError, match=r"cswap setup_session failed for slot 2"):
             cswap.prepare_slot_config_dir(
-                slot1, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
+                slot2, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
             )
-        assert "session setup" not in str(exc_info.value)
     run_mock.assert_called_once()
 
 
@@ -541,6 +560,10 @@ async def test_request_claude_cswap_rotation_queues_when_busy_and_rotates_when_i
                     new=AsyncMock(return_value=prepared),
                 ),
                 patch(
+                    "omnigent.harnesses.claude_native.cswap.verify_config_dir_account_email",
+                    return_value=slot2.email,
+                ),
+                patch(
                     "omnigent.runner.native.orchestration._auto_create_claude_terminal",
                     new=AsyncMock(),
                 ) as relaunch_mock,
@@ -655,8 +678,10 @@ async def test_explicit_rotation_request_on_pinned_session_rotates_instead_of_40
         wake_event=asyncio.Event(),
     )
     orchestration._CLAUDE_CSWAP_SESSIONS["conv_pinned"] = handle
+    slot2_dir = tmp_path / "slot2"
+    _write_claude_identity(slot2_dir, "bob@org-b.com", "org-bbb")
     prepared = cswap.PreparedCswapProfile(
-        slot=slot2, config_dir=tmp_path / "slot2", is_default_profile=False
+        slot=slot2, config_dir=slot2_dir, is_default_profile=False
     )
     try:
         with (
@@ -1726,6 +1751,10 @@ async def test_rotation_request_is_a_409_when_the_slot_moves_before_the_relaunch
                 ),
             ),
             patch(
+                "omnigent.harnesses.claude_native.cswap.verify_config_dir_account_email",
+                return_value=slot2.email,
+            ),
+            patch(
                 "omnigent.runner.native.orchestration._auto_create_claude_terminal",
                 new=AsyncMock(side_effect=cswap.CswapPinnedAccountError("slot #2 moved")),
             ) as relaunch,
@@ -1848,3 +1877,755 @@ def test_prepared_config_holding_another_account_is_a_pinned_account_error(
         cswap.verify_config_dir_account_email(
             tmp_path, expected_email, expected_org=expected_org, session_id="conv"
         )
+
+
+def _write_claude_identity(config_dir: Path, email: str, org: str) -> None:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / ".claude.json").write_text(
+        json.dumps({"oauthAccount": {"emailAddress": email, "organizationUuid": org}}),
+        encoding="utf-8",
+    )
+
+
+def _healthy_active_slot_inventory(*, active_slot: int = 1) -> cswap.CswapInventory:
+    return cswap.CswapInventory(
+        active_account_number=active_slot,
+        accounts=(
+            cswap.CswapAccountSlot(
+                number=1,
+                email="alice@example.com",
+                organization_uuid="org-a",
+                active=(active_slot == 1),
+                usage_status="ok",
+                five_hour_pct=10.0,
+                seven_day_pct=20.0,
+            ),
+            cswap.CswapAccountSlot(
+                number=2,
+                email="bob@example.com",
+                organization_uuid="org-b",
+                active=(active_slot == 2),
+                usage_status="ok",
+                five_hour_pct=50.0,
+                seven_day_pct=50.0,
+            ),
+        ),
+    )
+
+
+def _launch_session_init(
+    workspace: Path,
+    *,
+    labels: dict[str, str] | None = None,
+    external_session_id: str | None = None,
+) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        snapshot=SimpleNamespace(
+            workspace=str(workspace),
+            external_session_id=external_session_id,
+            labels=dict(labels or {}),
+            reasoning_effort=None,
+            model_override=None,
+            cost_control_mode_override=None,
+            harness_override=None,
+            own_cost_usd=None,
+            parent_session_id=None,
+            model_dump=dict,
+        ),
+        fork_source_external_id=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_slot_launch_starts_on_default_profile_with_pin_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches fresh launches on the active cswap slot failing instead of using default profile."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("stop-at-launch"))
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_active_launch")
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_active_launch", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+            return_value=True,
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch("subprocess.run") as setup_subprocess,
+        pytest.raises(RuntimeError, match="stop-at-launch"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_active_launch",
+            registry,
+            MagicMock(),
+            auth_token_factory=lambda: None,
+            server_client=server_client,
+            session_init=_launch_session_init(workspace),
+        )
+
+    # Never invokes setup_session for the active live slot (no refresh-token duplication).
+    setup_subprocess.assert_not_called()
+    assert server_client.patch.await_args is not None
+    labels = server_client.patch.await_args.kwargs["json"]["labels"]
+    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "1"
+    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "alice@example.com"
+    assert labels[cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY] == "org-a"
+    assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_DEFAULT_VALUE
+    launched_spec = registry.launch_required_terminal.await_args.kwargs["spec"]
+    assert launched_spec.env["CLAUDE_CONFIG_DIR"] == str(default_dir)
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_when_default_profile_identity_changed_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches silent account drift when default profile's login changed in place."""
+    from types import SimpleNamespace
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    # Default profile now holds Bob's login instead of the session's pinned Alice login.
+    _write_claude_identity(default_dir, "bob@example.com", "org-b")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock()
+    server_client = MagicMock()
+    server_client.patch = AsyncMock()
+
+    pinned_labels = {
+        cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+        cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+        cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+        cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+    }
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_default_drift", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch("subprocess.run") as setup_subprocess,
+        pytest.raises(cswap.CswapPinnedAccountError, match="email mismatch at startup"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_default_drift",
+            registry,
+            MagicMock(),
+            auth_token_factory=lambda: None,
+            server_client=server_client,
+            session_init=_launch_session_init(
+                workspace, labels=pinned_labels, external_session_id="ext-1"
+            ),
+        )
+
+    setup_subprocess.assert_not_called()
+    registry.launch_required_terminal.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stopped_default_profile_session_resumes_on_isolated_profile_after_clean_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches stopped default-profile sessions bricking after a clean global cswap switch."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "bob@example.com", "org-b")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    isolated_dir = tmp_path / "sessions" / "1-alice-example-com"
+    _write_claude_identity(isolated_dir, "alice@example.com", "org-a")
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    stdout = (
+        cswap._SETUP_RESULT_PREFIX
+        + json.dumps(
+            {"session_dir": str(isolated_dir), "account_num": "1", "email": "alice@example.com"}
+        )
+        + "\n"
+    )
+
+    # Clean switch moved global active login to slot 2 (Bob); slot 1 (Alice) is now inactive.
+    inv = _healthy_active_slot_inventory(active_slot=2)
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("stop-at-launch"))
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_default_to_isolated")
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+
+    pinned_labels = {
+        cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+        cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+        cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+        cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+    }
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_default_to_isolated", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+            return_value=str(fake_cswap),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=stdout, stderr=""
+            ),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+            new=AsyncMock(return_value=None),
+        ),
+        pytest.raises(RuntimeError, match="stop-at-launch"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_default_to_isolated",
+            registry,
+            MagicMock(),
+            server_client=server_client,
+            session_init=_launch_session_init(
+                workspace, labels=pinned_labels, external_session_id="ext-1"
+            ),
+        )
+
+    labels = server_client.patch.await_args.kwargs["json"]["labels"]
+    assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_ISOLATED_VALUE
+    launched_spec = registry.launch_required_terminal.await_args.kwargs["spec"]
+    assert launched_spec.env["CLAUDE_CONFIG_DIR"] == str(isolated_dir)
+
+
+@pytest.mark.asyncio
+async def test_global_switch_refused_while_live_session_runs_on_default_profile(
+    tmp_path: Path,
+) -> None:
+    """Catches global cswap switch mutating the default profile beneath a live session."""
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    slot1 = inv.slot_by_number(1)
+    slot2 = inv.slot_by_number(2)
+    assert slot1 is not None and slot2 is not None
+
+    default_handle = _rotation_handle(tmp_path, "conv_live_default", slot1)
+    default_handle.is_default_profile = True
+    default_handle.server_client.patch = AsyncMock()
+
+    isolated_handle = _rotation_handle(tmp_path, "conv_live_isolated", slot2)
+    isolated_handle.is_default_profile = False
+
+    run_switch = AsyncMock()
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_live_default"] = default_handle
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_live_isolated"] = isolated_handle
+    try:
+        # Unforced switch away is refused and lists the live default-profile session.
+        code, payload = await orchestration.switch_global_claude_cswap_slot(
+            2, force=False, inventory=inv, run_switch=run_switch
+        )
+        assert code == 409, payload
+        assert payload["error"] == "claude_default_profile_in_use"
+        assert payload["blocking_sessions"] == ["conv_live_default"]
+        assert "conv_live_default" in str(payload["detail"])
+        assert "conv_live_isolated" not in str(payload["detail"])
+        run_switch.assert_not_awaited()
+        default_handle.server_client.patch.assert_not_awaited()
+        assert default_handle.profile_invalidated is False
+
+        # Removing the default-profile session leaves only the isolated session -> switch succeeds.
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_live_default", None)
+        code2, payload2 = await orchestration.switch_global_claude_cswap_slot(
+            2, force=False, inventory=inv, run_switch=run_switch
+        )
+        assert code2 == 200, payload2
+        assert payload2["status"] == "switched"
+        assert payload2["slot"] == 2
+        assert payload2["flagged_sessions"] == []
+        run_switch.assert_awaited_once_with(slot2)
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_live_default", None)
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_live_isolated", None)
+
+
+@pytest.mark.asyncio
+async def test_forced_global_switch_flags_default_session_and_next_resume_refuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches forced global switch failing to flag live sessions or allowing them to resume."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    slot1 = inv.slot_by_number(1)
+    slot2 = inv.slot_by_number(2)
+    assert slot1 is not None and slot2 is not None
+
+    call_order: list[str] = []
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_forced_default")
+
+    async def _record_flag_patch(*args: object, **kwargs: object) -> httpx.Response:
+        call_order.append("flag_patch")
+        return httpx.Response(200, request=req)
+
+    async def _record_switch(target: cswap.CswapAccountSlot) -> None:
+        call_order.append(f"switch:{target.number}")
+
+    handle = _rotation_handle(tmp_path, "conv_forced_default", slot1)
+    handle.is_default_profile = True
+    handle.server_client.patch = AsyncMock(side_effect=_record_flag_patch)
+
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_forced_default"] = handle
+    try:
+        code, payload = await orchestration.switch_global_claude_cswap_slot(
+            2, force=True, inventory=inv, run_switch=_record_switch
+        )
+        assert code == 200, payload
+        assert payload["status"] == "switched"
+        assert payload["flagged_sessions"] == ["conv_forced_default"]
+        assert handle.profile_invalidated is True
+        # Flagging must persist BEFORE the global login is switched.
+        assert call_order == ["flag_patch", "switch:2"]
+        patch_labels = handle.server_client.patch.await_args.kwargs["json"]["labels"]
+        assert patch_labels == {cswap.CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: "true"}
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_forced_default", None)
+
+    # Next resume of the flagged session refuses fail-closed even if default dir matches Alice.
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock()
+    flagged_labels = {
+        cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+        cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+        cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+        cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+        cswap.CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: "true",
+    }
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        pytest.raises(cswap.CswapPinnedAccountError, match="invalidated by a forced global"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_forced_default",
+            registry,
+            MagicMock(),
+            server_client=MagicMock(),
+            session_init=_launch_session_init(
+                workspace, labels=flagged_labels, external_session_id="ext-1"
+            ),
+        )
+    registry.launch_required_terminal.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forced_global_switch_aborts_when_flag_patch_fails(tmp_path: Path) -> None:
+    """Catches forced switch mutating global login when flagging the live session fails."""
+    import httpx
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    slot1 = inv.slot_by_number(1)
+    assert slot1 is not None
+
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_flag_fail")
+    handle = _rotation_handle(tmp_path, "conv_flag_fail", slot1)
+    handle.is_default_profile = True
+    handle.server_client.patch = AsyncMock(return_value=httpx.Response(500, request=req))
+    run_switch = AsyncMock()
+
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_flag_fail"] = handle
+    try:
+        code, payload = await orchestration.switch_global_claude_cswap_slot(
+            2, force=True, inventory=inv, run_switch=run_switch
+        )
+        assert code == 503, payload
+        assert payload["error"] == "claude_cswap_switch_failed"
+        run_switch.assert_not_awaited()
+        assert handle.profile_invalidated is False
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_flag_fail", None)
+
+
+@pytest.mark.asyncio
+async def test_non_active_slot_launch_keeps_isolated_profile(tmp_path: Path) -> None:
+    """Catches non-active slot launch losing isolated CLAUDE_CONFIG_DIR or profile label."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    isolated_dir = tmp_path / "sessions" / "2-bob-example-com"
+    _write_claude_identity(isolated_dir, "bob@example.com", "org-b")
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    # Slot 1 is active and hot; fresh launch selects non-active slot 2.
+    inv = cswap.parse_cswap_list_json(SAMPLE_LIST_JSON)
+    _write_claude_identity(isolated_dir, "bob@org-b.com", "org-bbb")
+    stdout = (
+        cswap._SETUP_RESULT_PREFIX
+        + json.dumps(
+            {"session_dir": str(isolated_dir), "account_num": "2", "email": "bob@org-b.com"}
+        )
+        + "\n"
+    )
+
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("stop-at-launch"))
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_non_active_launch")
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_non_active_launch", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+            return_value=True,
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+            return_value=str(fake_cswap),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=stdout, stderr=""
+            ),
+        ) as setup_subprocess,
+        pytest.raises(RuntimeError, match="stop-at-launch"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_non_active_launch",
+            registry,
+            MagicMock(),
+            auth_token_factory=lambda: None,
+            server_client=server_client,
+            session_init=_launch_session_init(workspace),
+        )
+
+    setup_subprocess.assert_called_once()
+    assert server_client.patch.await_args is not None
+    labels = server_client.patch.await_args.kwargs["json"]["labels"]
+    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "2"
+    assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_ISOLATED_VALUE
+    launched_spec = registry.launch_required_terminal.await_args.kwargs["spec"]
+    assert launched_spec.env["CLAUDE_CONFIG_DIR"] == str(isolated_dir)
+
+
+def test_parse_cswap_list_json_extracts_plan_from_object_payload() -> None:
+    """Catches cswap 1.5+ object-shaped plan metadata collapsing to None."""
+    raw = json.dumps(
+        {
+            "activeAccountNumber": 2,
+            "accounts": [
+                {
+                    "number": 2,
+                    "email": "bob@ekona.ai",
+                    "active": True,
+                    "usageStatus": "ok",
+                    "plan": {"label": "Ultra", "tier": "default_claude_max_20x"},
+                    "usage": {"sevenDay": {"pct": 3.0}},
+                }
+            ],
+        }
+    )
+    inv = cswap.parse_cswap_list_json(raw)
+    slot = inv.slot_by_number(2)
+    assert slot is not None
+    assert slot.plan == "Ultra"
+
+
+def test_prepare_slot_config_dir_falls_back_to_default_on_live_login_race(
+    tmp_path: Path,
+) -> None:
+    """Catches a slot becoming live between inventory read and setup_session crashing launch."""
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    slot2 = inv.slot_by_number(2)
+    assert slot2 is not None
+    default_dir = tmp_path / "default-claude"
+    default_dir.mkdir()
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    stderr = "SessionError: Account-2's stored login is the live login right now.\n"
+
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=stderr),
+    ):
+        profile = cswap.prepare_slot_config_dir(
+            slot2, inv, default_config_dir=default_dir, cswap_bin=str(fake_cswap)
+        )
+
+    assert profile.is_default_profile is True
+    assert profile.config_dir == default_dir
+
+
+@pytest.mark.asyncio
+async def test_rotation_preflight_verifies_identity_before_closing_live_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches rotation killing the live pane when the target default profile holds another user."""
+    inv = _healthy_active_slot_inventory(active_slot=2)
+    slot1 = inv.slot_by_number(1)
+    slot2 = inv.slot_by_number(2)
+    assert slot1 is not None and slot2 is not None
+
+    default_dir = tmp_path / "default-claude"
+    # Default profile actually holds Alice even though cswap inventory says slot 2 (Bob) is active.
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    handle = _rotation_handle(tmp_path, "conv_preflight", slot1)
+    handle.resource_registry.session_turn_is_active.return_value = False
+    handle.resource_registry.close_terminal = AsyncMock()
+    orchestration._CLAUDE_CSWAP_SESSIONS["conv_preflight"] = handle
+    try:
+        with patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ):
+            code, payload = await orchestration.request_claude_cswap_rotation(
+                "conv_preflight", target_slot=2, target_email="bob@example.com"
+            )
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_preflight", None)
+
+    assert code == 409, payload
+    assert payload["error"] == "session_account_pinned"
+    # The live terminal must NOT be closed when pre-flight identity check fails.
+    handle.resource_registry.close_terminal.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotation_of_existing_session_does_not_overwrite_write_once_external_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches rotation PATCHing external_session_id onto an existing session (HTTP 400 -> 500)."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "bob@example.com", "org-b")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv = _healthy_active_slot_inventory(active_slot=2)
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("stop-at-launch"))
+    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_rot_ext")
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(return_value=httpx.Response(200, request=req))
+
+    synthesized = tmp_path / "synth.jsonl"
+    synthesized.write_text('{"type":"user"}\n', encoding="utf-8")
+
+    pinned_labels = {
+        cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+        cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+        cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+    }
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_rot_ext", None)
+    with (
+        patch("omnigent.inference_config.binding_for_harness", return_value=None),
+        patch(
+            "omnigent.inference_config.load_runtime_inference_config",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+            new=AsyncMock(return_value=synthesized),
+        ),
+        pytest.raises(RuntimeError, match="stop-at-launch"),
+    ):
+        await orchestration._auto_create_claude_terminal(
+            "conv_rot_ext",
+            registry,
+            MagicMock(),
+            server_client=server_client,
+            session_init=_launch_session_init(
+                workspace, labels=pinned_labels, external_session_id="existing-ext-uuid"
+            ),
+            cswap_override_slot=2,
+            cswap_override_email="bob@example.com",
+            cswap_force_new_external_session_id=True,
+        )
+
+    patch_json = server_client.patch.await_args.kwargs["json"]
+    # Must NOT attempt to overwrite the write-once external_session_id column.
+    assert "external_session_id" not in patch_json
+    labels = patch_json["labels"]
+    assert labels[cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY] == "2"
+    assert labels[cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY] == "bob@example.com"
+    assert labels[cswap.CLAUDE_PROFILE_LABEL_KEY] == cswap.CLAUDE_PROFILE_DEFAULT_VALUE
+    rotated_ext = labels[cswap.CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY]
+    assert rotated_ext and rotated_ext != "existing-ext-uuid"
+
+
+@pytest.mark.asyncio
+async def test_rotation_recovers_unstarted_session_when_no_live_handle_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches rotation deadlocking with 409 when initial launch failed (expired/invalidated pin)."""
+    import httpx
+
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "bob@example.com", "org-b")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    inv = _healthy_active_slot_inventory(active_slot=2)
+    req = httpx.Request("GET", "http://test/v1/sessions/conv_unstarted/labels")
+    server_client = MagicMock()
+    server_client.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "labels": {
+                    cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                    cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                }
+            },
+            request=req,
+        )
+    )
+    relaunch = AsyncMock()
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop("conv_unstarted", None)
+    with (
+        patch(
+            "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+            return_value=str(fake_cswap),
+        ),
+        patch(
+            "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+            new=AsyncMock(return_value=inv),
+        ),
+    ):
+        code, payload = await orchestration.request_claude_cswap_rotation(
+            "conv_unstarted",
+            target_slot=2,
+            target_email="bob@example.com",
+            server_client=server_client,
+            relaunch_unstarted=relaunch,
+        )
+
+    assert code == 200, payload
+    assert payload["status"] == "rotated"
+    assert payload["slot"] == 2
+    assert payload["email"] == "bob@example.com"
+    relaunch.assert_awaited_once_with(2, "bob@example.com")
+
+
+def test_runner_503_rotation_failure_maps_to_runner_unavailable_not_500() -> None:
+    """Catches runner 503 rotation errors turning into opaque HTTP 500 internal_error."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes.sessions.routes_events import _rotate_claude_account_runner_ack
+
+    runner_result = SimpleNamespace(
+        status_code=503,
+        body=json.dumps(
+            {"error": "claude_cswap_rotation_failed", "detail": "cswap inventory unavailable"}
+        ),
+    )
+
+    with pytest.raises(OmnigentError) as raised:
+        _rotate_claude_account_runner_ack(runner_result)
+
+    assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert "cswap inventory unavailable" in str(raised.value)

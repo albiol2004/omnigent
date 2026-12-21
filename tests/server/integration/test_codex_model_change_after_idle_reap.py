@@ -996,17 +996,21 @@ def _assert_codex_refusal(
     assert session.codex.applied_updates == []
 
 
-def _assert_codex_unconfirmed(
-    session: _NativeSession, response: httpx.Response, *, effort: str = "high"
-) -> None:
-    """The selection stays persisted for the next turn; nothing reached Codex yet."""
-    assert response.status_code == 200, response.text
+def _assert_codex_unconfirmed(session: _NativeSession, response: httpx.Response) -> None:
+    """
+    A timed-out update is refused: nothing is stored and nothing reached Codex yet.
+
+    Changed from base ("the selection stays persisted for the next turn"): only a 2xx confirms
+    a live change (Codex timeout 504 included, matching the Rust broker), so the request
+    answers 503 and the previous selection stands.
+    """
+    assert response.status_code == 503, response.text
     assert session.runner_replies[0].status_code == 504
     assert session.runner_replies[0].json()["error"] == "codex_native_settings_update_timeout"
     assert not any(event.get("type") == "response.error" for event in session.events)
     saved = session.store.get_conversation(session.session_id)
-    assert saved.model_override == _REQUESTED_MODEL
-    assert saved.reasoning_effort == effort
+    assert saved.model_override == _PREVIOUS_MODEL
+    assert saved.reasoning_effort == "high"
     assert session.codex.applied_updates == []
 
 
@@ -1249,7 +1253,7 @@ async def test_codex_startup_timeout_keeps_settings_for_the_next_turn(
     response = await asyncio.wait_for(
         client.patch(f"/v1/sessions/{session.session_id}", json=selection), timeout=budget(2)
     )
-    _assert_codex_unconfirmed(session, response, effort="low" if combined else "high")
+    _assert_codex_unconfirmed(session, response)
     assert session.codex.requests == []
     assert session.codex.launches == 1
 

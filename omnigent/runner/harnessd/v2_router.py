@@ -217,33 +217,54 @@ def _validate_isolated_claude_config_dir(
     claude_config_dir: str,
     *,
     env_var_name: str = "CLAUDE_CONFIG_DIR",
-) -> None:
-    """Reject empty ``CLAUDE_CONFIG_DIR`` or paths resolving at/inside ``~/.claude``."""
+) -> str:
+    """Validate and canonicalize an isolated ``CLAUDE_CONFIG_DIR`` path.
+
+    Rejects empty/whitespace values, relative paths (after tilde expansion),
+    and paths resolving at or inside ``~/.claude``.
+    """
     if not claude_config_dir.strip():
         raise ValueError(f"Refusing empty or whitespace-only {env_var_name}")
-    candidate = Path(claude_config_dir).expanduser().resolve(strict=False)
+    expanded = Path(claude_config_dir).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError(
+            f"Refusing relative path {claude_config_dir!r} as isolated {env_var_name}; "
+            "an absolute path is required"
+        )
+    candidate = expanded.resolve(strict=False)
     real_claude = (Path.home() / ".claude").expanduser().resolve(strict=False)
     if candidate.is_relative_to(real_claude):
         raise ValueError(
             f"Refusing to use real ~/.claude ({real_claude}) or its descendant "
             f"({candidate}) as isolated {env_var_name}"
         )
+    return str(candidate)
 
 
-def _validate_isolated_env(env: Mapping[str, str]) -> None:
-    """Validate any isolated harness config dirs present in *env*."""
-    if "CODEX_HOME" in env:
-        _validate_isolated_codex_home(env["CODEX_HOME"])
-    if "CLAUDE_CONFIG_DIR" in env:
-        _validate_isolated_claude_config_dir(
-            env["CLAUDE_CONFIG_DIR"],
+def _validate_isolated_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Validate isolated harness config dirs in *env* and return a canonicalized copy.
+
+    When ``OMNIGENT_CLAUDE_ACCOUNT_HOME`` is present and ``CLAUDE_CONFIG_DIR``
+    is missing, populates ``CLAUDE_CONFIG_DIR`` from the canonical account home.
+    """
+    normalized = dict(env)
+    if "CODEX_HOME" in normalized:
+        _validate_isolated_codex_home(normalized["CODEX_HOME"])
+    canonical_account_home: str | None = None
+    if "CLAUDE_CONFIG_DIR" in normalized:
+        normalized["CLAUDE_CONFIG_DIR"] = _validate_isolated_claude_config_dir(
+            normalized["CLAUDE_CONFIG_DIR"],
             env_var_name="CLAUDE_CONFIG_DIR",
         )
-    if "OMNIGENT_CLAUDE_ACCOUNT_HOME" in env:
-        _validate_isolated_claude_config_dir(
-            env["OMNIGENT_CLAUDE_ACCOUNT_HOME"],
+    if "OMNIGENT_CLAUDE_ACCOUNT_HOME" in normalized:
+        canonical_account_home = _validate_isolated_claude_config_dir(
+            normalized["OMNIGENT_CLAUDE_ACCOUNT_HOME"],
             env_var_name="OMNIGENT_CLAUDE_ACCOUNT_HOME",
         )
+        normalized["OMNIGENT_CLAUDE_ACCOUNT_HOME"] = canonical_account_home
+    if "CLAUDE_CONFIG_DIR" not in normalized and canonical_account_home is not None:
+        normalized["CLAUDE_CONFIG_DIR"] = canonical_account_home
+    return normalized
 
 
 def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -257,8 +278,7 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
         or key.startswith("XDG_")
         or key in ("DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "OMNIGENT_CLAUDE_ACCOUNT_HOME")
     }
-    _validate_isolated_env(isolated)
-    return isolated
+    return _validate_isolated_env(isolated)
 
 
 class HarnessdV2SessionRunner:
@@ -319,16 +339,17 @@ class HarnessdV2SessionRunner:
                 f"Unsupported v2 harness {harness!r}; expected one of "
                 f"{sorted(ROUTABLE_V2_HARNESSES)}"
             )
-        # Validate and extract isolated env before contacting the daemon so a
-        # real ~/.codex or ~/.claude path is rejected before session.open is sent.
-        isolated = _extract_isolated_tui_env(env)
+        # Validate and canonicalize env before contacting the daemon so a real
+        # ~/.codex or ~/.claude (or relative) path is rejected before session.open.
+        forward_env = _validate_isolated_env(env) if env is not None else None
+        isolated = _extract_isolated_tui_env(forward_env)
 
         async def open_bridge_session() -> SessionOpenResult:
             return await self._bridge.open_session(
                 session_id,
                 canonical,
                 cwd,
-                env=env,
+                env=forward_env,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 account_key=account_key,
@@ -418,6 +439,20 @@ class HarnessdV2SessionRunner:
         """Cancel an active turn through :meth:`HarnessdSessionBridge.cancel_turn`."""
         return await self._bridge.cancel_turn(session_id, turn_id=turn_id, reason=reason)
 
+    def _build_tui_env(
+        self,
+        session_id: str,
+        env: Mapping[str, str] | None,
+        *,
+        require_claude_config_dir: bool,
+    ) -> dict[str, str]:
+        merged_env = _validate_isolated_env(self._session_envs.get(session_id, {}))
+        if env is not None:
+            merged_env.update(_validate_isolated_env(env))
+        if require_claude_config_dir and not merged_env.get("CLAUDE_CONFIG_DIR"):
+            raise ValueError("Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR")
+        return merged_env
+
     async def open_tui_attach(
         self,
         session_id: str,
@@ -493,10 +528,14 @@ class HarnessdV2SessionRunner:
             else:
                 effective_args = []
 
-        merged_env = dict(self._session_envs.get(session_id, {}))
-        if env is not None:
-            _validate_isolated_env(env)
-            merged_env.update(env)
+        require_claude_config_dir = (
+            session_harness == "claude" or Path(effective_command).name == "claude"
+        )
+        merged_env = self._build_tui_env(
+            session_id,
+            env,
+            require_claude_config_dir=require_claude_config_dir,
+        )
 
         return await self._bridge.pty_proxy.open(
             session_id,
@@ -538,12 +577,13 @@ class HarnessdV2SessionRunner:
                 effective_args = ["--resume", ext_id]
             else:
                 effective_args = []
+            merged_env = self._build_tui_env(session_id, env, require_claude_config_dir=True)
             return await self.open_tui_attach(
                 session_id,
                 command=effective_command,
                 args=effective_args,
                 cwd=cwd,
-                env=env,
+                env=merged_env,
                 cols=cols,
                 rows=rows,
                 external_session_id=ext_id,
@@ -597,13 +637,13 @@ class HarnessdV2SessionRunner:
                 f"Claude account switch requires a 'claude' session; "
                 f"session {session_id!r} has harness {session_harness!r}"
             )
-        _validate_isolated_claude_config_dir(
+        canonical_target_dir = _validate_isolated_claude_config_dir(
             target_claude_config_dir,
             env_var_name="CLAUDE_CONFIG_DIR",
         )
         result = await self._client.session_switch_account(
             session_id,
-            target_claude_config_dir=target_claude_config_dir,
+            target_claude_config_dir=canonical_target_dir,
             initiated_by=initiated_by,
             target_account_id=target_account_id,
             probe_prompt=probe_prompt,
@@ -611,7 +651,7 @@ class HarnessdV2SessionRunner:
         )
         if result.switched and not result.rolled_back:
             session_env = self._session_envs.setdefault(session_id, {})
-            session_env["CLAUDE_CONFIG_DIR"] = target_claude_config_dir
+            session_env["CLAUDE_CONFIG_DIR"] = canonical_target_dir
             if state is not None and result.external_session_id:
                 state.external_session_id = result.external_session_id
         return result

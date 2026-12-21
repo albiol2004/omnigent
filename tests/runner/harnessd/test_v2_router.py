@@ -2435,3 +2435,251 @@ async def test_create_runner_app_claude_delegation_env_503_and_v1_off(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize("relative_dir", [".claude", "../.claude", "isolated/claude"])
+async def test_runner_rejects_relative_claude_config_dir_everywhere(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    relative_dir: str,
+) -> None:
+    fake_home = tmp_path / "home"
+    isolated_claude = tmp_path / "isolated-claude"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match=r"relative path.*CLAUDE_CONFIG_DIR"):
+                    await runner.open_session(
+                        "sess-rel-open",
+                        "claude",
+                        str(fake_home),
+                        env={"CLAUDE_CONFIG_DIR": relative_dir},
+                    )
+                with pytest.raises(
+                    ValueError,
+                    match=r"relative path.*OMNIGENT_CLAUDE_ACCOUNT_HOME",
+                ):
+                    await runner.open_session(
+                        "sess-rel-acct",
+                        "claude",
+                        str(fake_home),
+                        env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": relative_dir},
+                    )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+
+                await runner.open_session(
+                    "sess-rel-ok",
+                    "claude",
+                    str(fake_home),
+                    env={"CLAUDE_CONFIG_DIR": str(isolated_claude)},
+                    external_session_id="cl-ext-rel",
+                )
+
+                with pytest.raises(ValueError, match=r"relative path.*CLAUDE_CONFIG_DIR"):
+                    await runner.open_tui_attach(
+                        "sess-rel-ok",
+                        env={"CLAUDE_CONFIG_DIR": relative_dir},
+                    )
+                with pytest.raises(ValueError, match=r"relative path.*CLAUDE_CONFIG_DIR"):
+                    await runner.open_tui_fallback(
+                        "sess-rel-ok",
+                        cwd=str(fake_home),
+                        env={"CLAUDE_CONFIG_DIR": relative_dir},
+                    )
+                with pytest.raises(
+                    ValueError,
+                    match=r"relative path.*OMNIGENT_CLAUDE_ACCOUNT_HOME",
+                ):
+                    await runner.open_tui_fallback(
+                        "sess-rel-cold",
+                        cwd=str(fake_home),
+                        env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": relative_dir},
+                    )
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+
+                with pytest.raises(ValueError, match=r"relative path.*CLAUDE_CONFIG_DIR"):
+                    await runner.switch_claude_account(
+                        "sess-rel-ok",
+                        target_claude_config_dir=relative_dir,
+                        initiated_by="user",
+                        env={CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR: "1"},
+                    )
+                assert not any(m == "session.switch_account" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_claude_tui_requires_isolated_claude_config_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(
+                    ValueError,
+                    match="Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR",
+                ):
+                    await runner.open_tui_fallback("cold", cwd="/project")
+
+                with pytest.raises(
+                    ValueError,
+                    match="Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR",
+                ):
+                    await runner.open_tui_fallback(
+                        "cold",
+                        cwd="/project",
+                        command="custom-claude-wrapper",
+                    )
+
+                await runner.open_session(
+                    "sess-cl-no-env",
+                    "claude",
+                    "/project",
+                    external_session_id="cl-ext-no-env",
+                )
+                with pytest.raises(
+                    ValueError,
+                    match="Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR",
+                ):
+                    await runner.open_tui_attach("sess-cl-no-env")
+                with pytest.raises(
+                    ValueError,
+                    match="Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR",
+                ):
+                    await runner.open_tui_fallback("sess-cl-no-env", cwd="/project")
+
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_account_home_only_and_canonical_claude_config_dir_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_home = tmp_path / "home"
+    account_home = tmp_path / "isolated-claude"
+    account_home_unnorm = account_home / "nested" / ".."
+    new_dir = tmp_path / "isolated-claude-b"
+    new_dir_unnorm = new_dir / "nested" / ".."
+    override_dir = tmp_path / "isolated-claude-override"
+    override_dir_unnorm = override_dir / "nested" / ".."
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    server = FakeHarnessdServer()
+
+    async def handle_switch(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "switched": True,
+            "rolled_back": False,
+            "external_session_id": "ext-switched",
+            "previous_external_session_id": "cl-ext-acct",
+        }
+
+    server.custom_handlers["session.switch_account"] = handle_switch
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-cl-acct-only",
+                    "claude",
+                    "/project",
+                    env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": str(account_home_unnorm)},
+                    external_session_id="cl-ext-acct",
+                )
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert open_call["env"] == {
+                    "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(account_home),
+                    "CLAUDE_CONFIG_DIR": str(account_home),
+                }
+
+                await runner.open_tui_attach("sess-cl-acct-only")
+                await runner.open_tui_fallback("sess-cl-acct-only", cwd="/project")
+                await runner.open_tui_fallback(
+                    "sess-cl-cold-acct",
+                    cwd="/project",
+                    env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": str(account_home_unnorm)},
+                )
+                await runner.open_tui_attach(
+                    "sess-cl-acct-only",
+                    env={"CLAUDE_CONFIG_DIR": str(override_dir_unnorm)},
+                )
+
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert len(pty_calls) == 4
+                expected_acct_env = {
+                    "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(account_home),
+                    "CLAUDE_CONFIG_DIR": str(account_home),
+                }
+                assert pty_calls[0]["env"] == expected_acct_env
+                assert pty_calls[1]["env"] == expected_acct_env
+                assert pty_calls[2]["env"] == expected_acct_env
+                assert pty_calls[3]["env"] == {
+                    "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(account_home),
+                    "CLAUDE_CONFIG_DIR": str(override_dir),
+                }
+
+                await runner.switch_claude_account(
+                    "sess-cl-acct-only",
+                    target_claude_config_dir=str(new_dir_unnorm),
+                    initiated_by="user",
+                    env={CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR: "1"},
+                )
+                switch_call = next(
+                    p for m, p in server.received_calls if m == "session.switch_account"
+                )
+                assert switch_call["target_claude_config_dir"] == str(new_dir)
+                assert runner._session_envs["sess-cl-acct-only"]["CLAUDE_CONFIG_DIR"] == str(
+                    new_dir
+                )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

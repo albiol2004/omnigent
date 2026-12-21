@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.app import _extract_v2_prompt, create_runner_app
 from omnigent.runner.harness_v2_config import HARNESS_V2_ENV_VAR
 from omnigent.runner.harnessd import (
@@ -20,13 +21,25 @@ from omnigent.runner.harnessd import (
 )
 from omnigent.runner.harnessd.config_resolver import (
     extract_v2_prompt_and_input_items,
+    resolve_v2_configs,
     resolve_v2_mcp_config,
     resolve_v2_permission_settings,
     resolve_v2_usage_baseline,
 )
+from omnigent.runner.harnessd.errors import (
+    RPC_ERR_TURN_STATE,
+    HarnessdRpcError,
+    HarnessdTurnStateError,
+)
 from omnigent.runner.native.orchestration import ResolvedSpec
+from omnigent.runner.resource_routes import WS_CLOSE_TERMINAL_NOT_FOUND
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, SkillSpec
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer
 from tests.runner.harnessd.test_v2_router import _ConcurrentFakeHarnessdServer
 
@@ -790,3 +803,707 @@ def test_config_resolver_unit_helpers() -> None:
     assert "omnigent" in (resolve_v2_mcp_config("claude", "s1") or {})["mcpServers"]
     assert "omnigent" in (resolve_v2_mcp_config("codex", "s1") or {})["mcp_servers"]
     assert "omnigent" in (resolve_v2_mcp_config("opencode", "s1") or {})
+
+
+def test_role_required_snapshot_rejects_codex_bypass_and_unsafe_args() -> None:
+    """Finding 1: role-policy validation runs fail-closed before bypass label or launch args."""
+    for role_label_key in (PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY):
+        with pytest.raises(OmnigentError, match="skips approval"):
+            resolve_v2_permission_settings(
+                "codex",
+                {},
+                {
+                    "labels": {
+                        role_label_key: "1",
+                        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+                    }
+                },
+                None,
+            )
+
+    with pytest.raises(OmnigentError, match="skips approval"):
+        resolve_v2_permission_settings(
+            "codex",
+            {},
+            {"labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}},
+            None,
+            labels={CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+        )
+
+    with pytest.raises(OmnigentError, match="launch args"):
+        resolve_v2_permission_settings(
+            "codex",
+            {},
+            {
+                "labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+                "terminal_launch_args": [
+                    "--sandbox",
+                    "danger-full-access",
+                    "--ask-for-approval",
+                    "never",
+                ],
+            },
+            None,
+        )
+
+
+def test_codex_persisted_read_only_and_auto_review_presets_preserved() -> None:
+    """Finding 2: preserve default_permissions=:read-only and approvals_reviewer=auto_review."""
+    perm_ro, sandbox_ro, approval_ro = resolve_v2_permission_settings(
+        "codex",
+        {},
+        {"terminal_launch_args": ["-c", 'default_permissions=":read-only"']},
+        None,
+    )
+    assert (perm_ro, sandbox_ro, approval_ro) == ("read-only", "read-only", "on-request")
+
+    perm_ro2, sandbox_ro2, approval_ro2 = resolve_v2_permission_settings(
+        "codex",
+        {},
+        {
+            "terminal_launch_args": [
+                "-c",
+                'default_permissions=":read-only"',
+                "-c",
+                'approval_policy="on-request"',
+            ]
+        },
+        None,
+    )
+    assert (perm_ro2, sandbox_ro2, approval_ro2) == ("read-only", "read-only", "on-request")
+
+    perm_ar, sandbox_ar, approval_ar = resolve_v2_permission_settings(
+        "codex",
+        {},
+        {
+            "terminal_launch_args": [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ]
+        },
+        None,
+    )
+    assert (perm_ar, sandbox_ar, approval_ar) == (
+        "approve-for-me",
+        "workspace-write",
+        "on-request",
+    )
+
+    perm_ar_bare, sandbox_ar_bare, approval_ar_bare = resolve_v2_permission_settings(
+        "codex",
+        {},
+        {"terminal_launch_args": ["-c", 'approvals_reviewer="auto_review"']},
+        None,
+    )
+    assert (perm_ar_bare, sandbox_ar_bare, approval_ar_bare) == (
+        "approve-for-me",
+        None,
+        "on-request",
+    )
+
+
+async def test_snapshot_fetch_failure_fails_closed_while_404_allows_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Finding 3: broker 5xx/network errors fail closed; 404 yields an empty snapshot."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._LAUNCH_CONFIG_FETCH_ATTEMPTS",
+        1,
+    )
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="boom")),
+    ) as broker_500:
+        with pytest.raises(OmnigentError, match="returned 500"):
+            await resolve_v2_configs(
+                session_id="sess-snap-500",
+                turn_id="turn-1",
+                harness_name="codex-native",
+                cwd=str(tmp_path),
+                body={"content": [{"type": "text", "text": "hi"}]},
+                server_client=broker_500,
+            )
+
+    def _raise_connect(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("broker unreachable")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_raise_connect),
+    ) as broker_down:
+        with pytest.raises(OmnigentError, match="Could not fetch"):
+            await resolve_v2_configs(
+                session_id="sess-snap-down",
+                turn_id="turn-1",
+                harness_name="codex-native",
+                cwd=str(tmp_path),
+                body={"content": [{"type": "text", "text": "hi"}]},
+                server_client=broker_down,
+            )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(404, json={"detail": "missing"})
+        ),
+    ) as broker_404:
+        launch_cfg, turn_cfg = await resolve_v2_configs(
+            session_id="sess-snap-404",
+            turn_id="turn-1",
+            harness_name="codex-native",
+            cwd=str(tmp_path),
+            body={"content": [{"type": "text", "text": "hi"}]},
+            server_client=broker_404,
+        )
+        assert launch_cfg.external_session_id is None
+        assert turn_cfg.prompt == "hi"
+
+    # Request-boundary check: HTTP 500 snapshot error aborts turn before session.open.
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="boom")),
+            ) as broker_500,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker_500,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-snap-route/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                assert resp.status_code >= 500
+                assert not [m for m, _ in server.received_calls if m == "session.open"]
+                assert not [m for m, _ in server.received_calls if m == "turn.start"]
+                assert process_manager.get_client_calls == 0
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_role_policy_bypass_rejected_at_request_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 1 (request boundary): role-required bypass snapshot returns 400 without launch."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    snapshot = {
+        "id": "sess-role-bypass",
+        "labels": {
+            ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1",
+            CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1",
+        },
+    }
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=snapshot)),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-role-bypass/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                assert resp.status_code == 400
+                assert "skips approval" in resp.text
+                assert not [m for m, _ in server.received_calls if m == "session.open"]
+                assert not [m for m, _ in server.received_calls if m == "turn.start"]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_steer_race_during_session_open_and_rejected_steer_during_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4: no steer during session.open; rejected steer returns 409 instead of 500."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer()
+    open_entered = asyncio.Event()
+    release_open = asyncio.Event()
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def handle_session_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        open_entered.set()
+        await release_open.wait()
+        return {
+            "session_id": params["session_id"],
+            "reattached": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_started.set()
+        await release_turn.wait()
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": "edge-race-1",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_session_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-steer-race"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+
+                    async def _first_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "initial"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    first_task = asyncio.create_task(_first_turn())
+                    await open_entered.wait()
+
+                    # Message arriving during session.open must NOT call turn.steer.
+                    during_open = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "too early"}],
+                        },
+                    )
+                    assert during_open.status_code == 202
+                    assert during_open.json()["status"] == "buffered"
+                    assert not [m for m, _ in server.received_calls if m == "turn.steer"]
+                    assert process_manager.get_client_calls == 0
+
+                    release_open.set()
+                    await turn_started.wait()
+
+                    # Force the client RPC rejection for turn.steer (simulating teardown race).
+                    async def _reject_steer(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                        raise HarnessdTurnStateError(RPC_ERR_TURN_STATE, "turn already finished")
+
+                    runner.steer_turn = _reject_steer  # type: ignore[method-assign]
+                    rejected = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "late steer"}],
+                        },
+                    )
+                    assert rejected.status_code == 409
+                    assert rejected.json()["error"] == "turn_not_steerable"
+                    assert rejected.json()["turn_id"]
+
+                    release_turn.set()
+                    raw_sse = await first_task
+                    assert '"type": "response.completed"' in raw_sse
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_atomic_model_and_effort_updates_and_effort_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5: validate before RPC, mutate state only on success, forward effort clear."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer()
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-atomic-settings"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_open = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "model_override": "claude-model-1",
+                            "reasoning": {"effort": "low"},
+                            "content": [{"type": "text", "text": "turn 1"}],
+                        },
+                    )
+                    assert r_open.status_code == 200
+
+                    # 1. Valid model + invalid effort -> 400 and set_model NOT called.
+                    r_bad = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "model_change",
+                            "model": "claude-model-should-not-apply",
+                            "effort": 123,
+                        },
+                    )
+                    assert r_bad.status_code == 400
+                    assert not [p for m, p in server.received_calls if m == "session.set_model"]
+
+                    # Establish remembered effort via successful effort_change.
+                    r_set = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": "medium"},
+                    )
+                    assert r_set.status_code == 204
+
+                    # 2. Failed effort RPC -> 502 and remembered effort stays "medium".
+                    orig_set_effort = runner.set_effort
+
+                    async def _fail_effort(_sid: str, _eff: str | None) -> dict[str, Any]:
+                        raise HarnessdRpcError(-32000, "daemon rejected effort")
+
+                    runner.set_effort = _fail_effort  # type: ignore[method-assign]
+                    r_fail = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": "max"},
+                    )
+                    assert r_fail.status_code == 502
+                    runner.set_effort = orig_set_effort  # type: ignore[method-assign]
+
+                    r_after_fail = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "turn 2"}],
+                        },
+                    )
+                    assert r_after_fail.status_code == 200
+                    turn_starts = [p for m, p in server.received_calls if m == "turn.start"]
+                    assert turn_starts[-1]["reasoning_effort"] == "medium"
+
+                    # 3. Failed effort clear -> 502 and remembered effort stays "medium".
+                    runner.set_effort = _fail_effort  # type: ignore[method-assign]
+                    r_clear_fail = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": None},
+                    )
+                    assert r_clear_fail.status_code == 502
+                    runner.set_effort = orig_set_effort  # type: ignore[method-assign]
+
+                    r_still_medium = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "turn 2b"}],
+                        },
+                    )
+                    assert r_still_medium.status_code == 200
+                    turn_starts = [p for m, p in server.received_calls if m == "turn.start"]
+                    assert turn_starts[-1]["reasoning_effort"] == "medium"
+
+                    # 4. Clearing effort forwards reset to daemon and clears remembered state.
+                    r_clear = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": None},
+                    )
+                    assert r_clear.status_code == 204
+                    set_efforts = [
+                        p for m, p in server.received_calls if m == "session.set_effort"
+                    ]
+                    assert set_efforts[-1] == {
+                        "session_id": session_id,
+                        "reasoning_effort": "",
+                    }
+
+                    r_after_clear = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "turn 3"}],
+                        },
+                    )
+                    assert r_after_clear.status_code == 200
+                    turn_starts = [p for m, p in server.received_calls if m == "turn.start"]
+                    assert turn_starts[-1].get("reasoning_effort") is None
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_tui_attach_rejects_unrelated_or_stale_terminal_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Finding 6: only the session's main harness TUI terminal falls back to v2 open_tui_attach."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "all")
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-tui-guard",
+                    "opencode",
+                    str(tmp_path),
+                    external_session_id="ext-oc-guard",
+                )
+                app = create_runner_app(
+                    process_manager=process_manager,  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                attach_handler = app.state.terminal_attach_handler
+
+                for bad_id in (
+                    "terminal_shell_main",
+                    "terminal_claude_main",
+                    "terminal_opencode_stale",
+                    "arbitrary-missing-id",
+                ):
+                    ws_bad = _FakeAsgiWebSocket([])
+                    await attach_handler(
+                        ws_bad,
+                        "sess-tui-guard",
+                        bad_id,
+                        read_only=False,
+                        await_launch=False,
+                    )
+                    assert ws_bad.closed_code == WS_CLOSE_TERMINAL_NOT_FOUND
+
+                assert not [p for m, p in server.received_calls if m == "pty.open"]
+
+                ws_ok = _FakeAsgiWebSocket([{"type": "websocket.disconnect", "code": 1000}])
+                await attach_handler(
+                    ws_ok,
+                    "sess-tui-guard",
+                    "terminal_opencode_main",
+                    read_only=False,
+                    await_launch=False,
+                )
+                assert ws_ok.accepted is True
+                assert ws_ok.closed_code is None
+                assert len([p for m, p in server.received_calls if m == "pty.open"]) == 1
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_local_path_image_input_items_at_request_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Finding 6: local-path image blocks survive the app.py HTTP request boundary."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    img_path = tmp_path / "diagram.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    server = FakeHarnessdServer()
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-local-img"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [
+                                {"type": "text", "text": "Analyze this local diagram"},
+                                {
+                                    "type": "localImage",
+                                    "path": str(img_path),
+                                    "mime_type": "image/png",
+                                },
+                            ],
+                        },
+                    )
+                assert resp.status_code == 200
+                turn_start = next(p for m, p in server.received_calls if m == "turn.start")
+                assert turn_start["prompt"] == "Analyze this local diagram"
+                assert turn_start["input_items"] == [
+                    {"type": "text", "text": "Analyze this local diagram"},
+                    {"type": "image", "path": str(img_path), "mime_type": "image/png"},
+                ]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

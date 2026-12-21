@@ -182,14 +182,26 @@ class _GitHubReadBudget:
             await self.app(scope, receive, send)
 
 
-def _terminal_name_from_resource_id(terminal_id: str) -> str | None:
-    """Extract the terminal name prefix from ``terminal_<name>_<key>``."""
+def _is_v2_harness_tui_terminal(
+    terminal_id: str,
+    *,
+    session_harness: str | None,
+) -> bool:
+    """Return whether *terminal_id* matches the session's main v2 harness TUI terminal."""
+    from omnigent.runner.harness_v2_config import normalize_v2_harness_id
+    from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
     if not terminal_id.startswith("terminal_"):
-        return None
+        return False
     remainder = terminal_id.removeprefix("terminal_")
-    if not remainder:
-        return None
-    return remainder.split("_", 1)[0] or None
+    terminal_name, sep, session_key = remainder.partition("_")
+    if not sep or not terminal_name or session_key != "main":
+        return False
+    if not should_route_harness_v2(terminal_name):
+        return False
+    if session_harness is not None:
+        return normalize_v2_harness_id(terminal_name) == normalize_v2_harness_id(session_harness)
+    return True
 
 
 async def _bridge_v2_tui_attach(
@@ -1573,12 +1585,12 @@ def register_resource_routes(
             if entry is None:
                 v2_runner = getattr(app.state, "harnessd_v2_runner", None)
                 if v2_runner is not None:
-                    from omnigent.runner.harnessd.v2_router import should_route_harness_v2
-
-                    terminal_name = _terminal_name_from_resource_id(terminal_id)
-                    if (
-                        terminal_name is not None and should_route_harness_v2(terminal_name)
-                    ) or v2_runner.bridge.get_session(session_id) is not None:
+                    bridge_state = v2_runner.bridge.get_session(session_id)
+                    session_harness = bridge_state.harness if bridge_state is not None else None
+                    if _is_v2_harness_tui_terminal(
+                        terminal_id,
+                        session_harness=session_harness,
+                    ):
                         await _bridge_v2_tui_attach(
                             websocket,
                             v2_runner,

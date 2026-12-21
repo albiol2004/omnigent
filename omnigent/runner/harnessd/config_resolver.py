@@ -20,7 +20,8 @@ from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
     codex_permission_preset_from_thread_settings,
 )
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.role_launch import role_requires_approval
 from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_bridge_id as claude_bridge_dir_for_bridge_id,
 )
@@ -32,6 +33,10 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.harnesses.claude_native.bridge import (
     claude_launch_permission_mode,
+)
+from omnigent.harnesses.codex_native.app_server import (
+    _codex_config_assignments,
+    _codex_config_string,
 )
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_BRIDGE_DIR_ENV_VAR,
@@ -56,7 +61,10 @@ from omnigent.harnesses.opencode_native.provider import (
     build_opencode_omnigent_mcp_server,
 )
 from omnigent.inner.claude_sdk_executor import _parse_data_uri, _resolve_skills_option
-from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
+)
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.protocol import (
     PluginSpec,
@@ -68,6 +76,7 @@ from omnigent.runner.harnessd.protocol import (
 )
 from omnigent.runner.native.orchestration import (
     _claude_native_model_from_spec,
+    _factory_launch_args,
     _fetch_native_launch_snapshot,
     _native_startup_instructions,
     _opencode_native_mcp_servers_from_spec,
@@ -96,6 +105,13 @@ _PI_BASELINE_FIELDS: tuple[str, ...] = (
 )
 _CLAUDE_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
 _OPENCODE_BRIDGE_ID_LABEL_KEY = "omnigent.opencode_native.bridge_id"
+_V1_NATIVE_HARNESS_NAMES: dict[str, str] = {
+    "claude": "claude-native",
+    "codex": "codex-native",
+    "opencode": "opencode-native",
+    "cursor": "cursor-native",
+    "agy": "antigravity-native",
+}
 
 
 def _non_empty_str(value: object) -> str | None:
@@ -440,12 +456,25 @@ def resolve_v2_permission_settings(
     Never selects a mode looser than the persisted v1 session launch args or
     default policy.
     """
-    raw_launch_args = snapshot.get("terminal_launch_args")
+    raw_snapshot_labels = snapshot.get("labels")
+    label_map: dict[str, Any] = (
+        dict(raw_snapshot_labels) if isinstance(raw_snapshot_labels, Mapping) else {}
+    )
+    if labels:
+        label_map.update(labels)
+    role_snapshot = dict(snapshot)
+    if label_map:
+        role_snapshot["labels"] = label_map
+    v1_harness = _V1_NATIVE_HARNESS_NAMES.get(canonical_harness, canonical_harness)
+    # Reuse v1 role-policy validation fail-closed before reading any bypass label
+    # or persisted launch arguments.
+    validated_launch_args = _factory_launch_args(role_snapshot, v1_harness)
     launch_args: list[str] | None = (
-        [arg for arg in raw_launch_args if isinstance(arg, str)]
-        if isinstance(raw_launch_args, list)
+        [arg for arg in validated_launch_args if isinstance(arg, str)]
+        if isinstance(validated_launch_args, list)
         else None
     )
+    role_enforced = role_requires_approval(label_map)
     spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
     executor_config = (
         getattr(getattr(spec, "executor", None), "config", None) if spec is not None else None
@@ -465,10 +494,14 @@ def resolve_v2_permission_settings(
         mode = claude_launch_permission_mode(launch_args)
         if mode is None and explicit_mode in PERMISSION_LAUNCH_ARGS.get("claude-native", {}):
             mode = explicit_mode
+        if role_enforced and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise OmnigentError(
+                "A Factory role's session can't use a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return mode, None, None
 
     if canonical_harness == "codex":
-        label_map = labels or {}
         if label_map.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
             return "bypass", "danger-full-access", "never"
 
@@ -491,21 +524,43 @@ def resolve_v2_permission_settings(
             if isinstance(sandbox_policy, Mapping) and isinstance(sandbox_policy.get("type"), str)
             else None
         )
+        default_perm_profile: str | None = None
+        approvals_reviewer: str | None = None
+        for key, raw_value in _codex_config_assignments(effective_args):
+            if key == "default_permissions":
+                default_perm_profile = _codex_config_string(raw_value) or None
+            elif key == "approvals_reviewer":
+                approvals_reviewer = _codex_config_string(raw_value) or None
+        if sandbox_mode is None and default_perm_profile in {":read-only", "read-only"}:
+            sandbox_mode = "read-only"
+            sandbox_policy = {"type": "read-only"}
+        if approvals_reviewer is None:
+            approvals_reviewer = _non_empty_str(snapshot.get("approvals_reviewer"))
+        if approvals_reviewer is None and explicit_mode == "approve-for-me":
+            approvals_reviewer = "auto_review"
         preset = codex_permission_preset_from_thread_settings(
             {
                 "approvalPolicy": approval_policy,
                 "sandboxPolicy": sandbox_policy,
-                "approvalsReviewer": (
-                    "auto_review" if explicit_mode == "approve-for-me" else None
-                ),
+                "approvalsReviewer": approvals_reviewer,
             }
         )
         permission_mode = preset or (
             explicit_mode if explicit_mode in CODEX_NATIVE_PERMISSION_VALUES else None
         )
+        if role_enforced and permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise OmnigentError(
+                "A Factory role's session can't use a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return permission_mode, sandbox_mode, approval_policy
 
     if explicit_mode is not None:
+        if role_enforced and explicit_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise OmnigentError(
+                "A Factory role's session can't use a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return explicit_mode, None, None
     return None, None, None
 
@@ -619,14 +674,29 @@ async def _load_session_snapshot(
             session_id=session_id,
             runtime_label=canonical_harness.capitalize(),
         )
-    except (OmnigentError, httpx.HTTPError, RuntimeError):
-        _logger.debug(
-            "Could not fetch v2 launch snapshot for session %s; proceeding with empty snapshot",
+    except RuntimeError as exc:
+        if "GET /v1/sessions returned 404." in str(exc):
+            _logger.debug(
+                "No persisted v2 launch snapshot for session %s (404); using empty snapshot",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return {}
+        _logger.warning(
+            "Failed to fetch v2 launch snapshot for session %s; failing closed",
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
         )
-        return {}
+        raise
+    except (OmnigentError, httpx.HTTPError):
+        _logger.warning(
+            "Failed to fetch v2 launch snapshot for session %s; failing closed",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        raise
 
 
 async def _resolve_instructions(

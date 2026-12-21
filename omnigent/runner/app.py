@@ -177,7 +177,7 @@ from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
-from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import McpGatewayCircuitBreaker, ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
     TerminalExitEvent,
@@ -2515,8 +2515,13 @@ def create_runner_app(
     # A session event over HTTP, so a server that predates the flag answers
     # "Unknown event type" instead of relaying it into its public stream.
     background_reports = BackgroundWorkReporter(
-        lambda *args, **kwargs: server_client.post(*args, **kwargs)
+        lambda *args, **kwargs: server_client.post(*args, **kwargs),
+        get=lambda *args, **kwargs: server_client.get(*args, **kwargs),
+        on_session_terminal=lambda session_id, status_code: resource_registry.evict_session_poller(
+            session_id, reason=f"http_{status_code}"
+        ),
     )
+    mcp_circuit_breaker = McpGatewayCircuitBreaker()
 
     def _publish_session_background(session_id: str, running: bool) -> None:
         if running:
@@ -4643,6 +4648,7 @@ def create_runner_app(
             await process_manager.release(session_id)
 
         await resource_registry.cleanup_session(session_id)
+        mcp_circuit_breaker.reset_session(session_id)
 
         _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
@@ -6809,10 +6815,16 @@ def create_runner_app(
         managed_memory_tools = MEMORY_TOOL_NAMES.intersection(s["name"] for s in relay_schemas)
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
-            mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+            mcp = await ProxyMcpManager(
+                session_id,
+                server_client,
+                circuit_breaker=mcp_circuit_breaker,
+            ).schemas_for(relay_spec)
             managed_memory_tools = managed_memory_tools.difference(mcp.tool_names)
             relay_schemas.extend(mcp.schemas)
             for service, error in mcp.failures.items():
+                if mcp_circuit_breaker.is_circuit_open(session_id, service):
+                    continue
                 _logger.warning(
                     "Native relay MCP %r unavailable: %s",
                     service,
@@ -6845,6 +6857,7 @@ def create_runner_app(
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
+                circuit_breaker=mcp_circuit_breaker,
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -7467,6 +7480,7 @@ def create_runner_app(
                     server_client,
                     execution_registry=mcp_execution_registry,
                     reattach_client_factory=mcp_reattach_client_factory,
+                    circuit_breaker=mcp_circuit_breaker,
                 )
                 try:
                     mcp_result = await _session_mcp_proxy.schemas_for(
@@ -7984,6 +7998,7 @@ def create_runner_app(
                 server_client,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
+                circuit_breaker=mcp_circuit_breaker,
             )
             if _eager_spec_error is None and _turn_spec is not None:
                 try:
@@ -7991,6 +8006,8 @@ def create_runner_app(
                     _mcp_schemas = _mcp.schemas
                     _mcp_tool_names = _mcp.tool_names
                     for _srv, _err in _mcp.failures.items():
+                        if mcp_circuit_breaker.is_circuit_open(conv_id, _srv):
+                            continue
                         _logger.warning(
                             "runner MCP %r unavailable for this turn: %s",
                             _srv,
@@ -8630,6 +8647,7 @@ def create_runner_app(
                                             compaction_admission_guard=_compaction_origin_guard(
                                                 conv_id, _owns_live_turn
                                             ),
+                                            circuit_breaker=mcp_circuit_breaker,
                                         )
                                         _dispatch_tasks.append(
                                             _asyncio.create_task(
@@ -10813,6 +10831,7 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        mcp_circuit_breaker.reset_session(session_id)
         _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
@@ -10846,6 +10865,7 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        mcp_circuit_breaker.reset_session(session_id)
         _clear_session_agent_caches(session_id)
         return JSONResponse(
             status_code=200,

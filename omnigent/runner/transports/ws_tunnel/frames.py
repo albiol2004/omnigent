@@ -23,7 +23,7 @@ import base64
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import cast
+from typing import Literal, cast
 
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -223,6 +223,15 @@ class WSCloseFrame:
 # Additive extension of the runner tunnel, negotiated after hello. These are
 # not tunneled HTTP responses or terminal WebSocket channel frames.
 EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
+EVENT_ACK_V2_CAPABILITY = "event-ack-v2"
+STRUCTURED_HARNESS_V1_CAPABILITY = "structured-harness-v1"
+HARNESS_V2_CAPABILITY_PREFIX = "harness-v2:"
+
+AckOutcome = Literal["applied", "moved", "not_found", "rejected", "retry"]
+
+VALID_EVENT_ACK_OUTCOMES: frozenset[str] = frozenset(
+    {"applied", "moved", "not_found", "rejected", "retry"}
+)
 
 # Close reason (with code 1000) a runner sends when its idle watchdog found no
 # active work, so the server settles the runner's sessions instead of failing them.
@@ -251,6 +260,12 @@ class EventAckFrame:
     applied: int
     error: str | None = None
     retryable: bool = False
+    status: int | None = None
+    outcome: AckOutcome | None = None
+
+    def __post_init__(self) -> None:
+        _validate_ack_status(self.status)
+        _validate_ack_outcome(self.outcome)
 
 
 Frame = (
@@ -394,15 +409,20 @@ def encode_frame(frame: Frame) -> str:
             }
         )
     if isinstance(frame, EventAckFrame):
-        return json.dumps(
-            {
-                "kind": FrameKind.EVENT_ACK.value,
-                "id": frame.id,
-                "applied": frame.applied,
-                "error": frame.error,
-                "retryable": frame.retryable,
-            }
-        )
+        status = _validate_ack_status(frame.status)
+        outcome = _validate_ack_outcome(frame.outcome)
+        ack_payload: dict[str, object] = {
+            "kind": FrameKind.EVENT_ACK.value,
+            "id": frame.id,
+            "applied": frame.applied,
+            "error": frame.error,
+            "retryable": frame.retryable,
+        }
+        if status is not None:
+            ack_payload["status"] = status
+        if outcome is not None:
+            ack_payload["outcome"] = outcome
+        return json.dumps(ack_payload)
     raise TypeError(f"unknown frame type: {type(frame).__name__}")
 
 
@@ -506,6 +526,8 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
                 applied=applied,
                 error=_optional_nullable_str(msg, "error"),
                 retryable=_optional_bool(msg, "retryable", False),
+                status=_optional_ack_status(msg),
+                outcome=_optional_ack_outcome(msg),
             )
     # Unreachable — all enum members handled above.
     raise ValueError(f"unhandled frame kind: {kind.value!r}")  # pragma: no cover
@@ -678,6 +700,30 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     if val is not None and not isinstance(val, str):
         raise ValueError(f"frame field must be a string or null: {key!r}")
     return val
+
+
+def _validate_ack_status(val: object) -> int | None:
+    if val is None:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0 or val > 65535:
+        raise ValueError("event.ack status must be an integer in 0..=65535 or null")
+    return val
+
+
+def _validate_ack_outcome(val: object) -> AckOutcome | None:
+    if val is None:
+        return None
+    if not isinstance(val, str) or val not in VALID_EVENT_ACK_OUTCOMES:
+        raise ValueError(f"invalid event.ack outcome: {val!r}")
+    return cast("AckOutcome", val)
+
+
+def _optional_ack_status(msg: _JsonObject) -> int | None:
+    return _validate_ack_status(msg.get("status"))
+
+
+def _optional_ack_outcome(msg: _JsonObject) -> AckOutcome | None:
+    return _validate_ack_outcome(msg.get("outcome"))
 
 
 def _required_int(msg: _JsonObject, key: str) -> int:

@@ -10,6 +10,7 @@ import heapq
 import json
 import logging
 import os
+import random
 import tempfile
 import threading
 import time
@@ -80,7 +81,11 @@ from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
+    SessionDeliveryTerminalError,
     append_dead_letter,
+    capped_jittered_backoff,
+    confirm_session_terminal,
+    is_session_gone_candidate_error,
     post_external_session_status,
     post_may_have_been_delivered,
 )
@@ -253,7 +258,18 @@ _HTTP_POST_RETRY_BUDGET_ENV = "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S"
 # overflows float past ~1025 attempts before the delay cap applies. The cap is reached at
 # attempt 6 with the defaults, so 32 leaves the schedule unchanged.
 _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT = 32
-_HTTP_TRANSIENT_STATUS_CODES = {408, 409, 425, 429}
+_HTTP_TRANSIENT_STATUS_CODES = {408, 425, 429}
+
+
+class _TerminalSessionPollerExit(Exception):
+    """Signals ``supervise_forwarder`` to stop permanently after confirmed session eviction."""
+
+    def __init__(self, session_id: str, status_code: int) -> None:
+        super().__init__(f"Session {session_id!r} confirmed terminal (HTTP {status_code})")
+        self.session_id = session_id
+        self.status_code = status_code
+
+
 _FORWARDER_REJECTION_REASONS = frozenset(
     {
         ErrorCode.FORBIDDEN,
@@ -1207,6 +1223,18 @@ class _ForwardDedupeState:
     # prevents the limiter from recovering.
     cost_retry_not_before: float = 0.0
     cost_retry_failures: int = 0
+    cost_retry_logged: bool = False
+    usage_retry_not_before: float = 0.0
+    usage_retry_failures: int = 0
+    usage_retry_logged: bool = False
+    model_retry_not_before: float = 0.0
+    model_retry_failures: int = 0
+    model_retry_logged: bool = False
+    title_retry_not_before: float = 0.0
+    title_retry_failures: int = 0
+    title_retry_logged: bool = False
+    # Authoritative broker evidence confirmed this session is gone/archived/closed/moved.
+    session_terminal_status: int | None = None
     # The ``PreCompact`` ``seq`` to dismiss when the transcript phase sees a
     # ``/compact`` refusal (``is_compact_noop``), else ``None``. The dismissal
     # is DEFERRED until after the hook phase, because the ``PreCompact`` hook
@@ -1333,6 +1361,8 @@ class _PostRetryTracker:
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
         rate_limit_gate: RateLimitGate | None = None,
         transient_budget_s: float | None = None,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1348,6 +1378,8 @@ class _PostRetryTracker:
         :param transient_budget_s: Seconds one event may keep failing transiently while
             other posts get through, e.g. ``1800.0``. Defaults to
             :data:`_HTTP_POST_RETRY_BUDGET_S`, or ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S``.
+        :param clock: Optional monotonic clock for retry scheduling.
+        :param rng: Optional random generator for deterministic backoff jitter.
         :returns: None.
         """
         self._rate_limit_gate = rate_limit_gate
@@ -1358,6 +1390,8 @@ class _PostRetryTracker:
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
+        self._clock = clock
+        self._rng = rng
         self._entries: dict[str, _PostRetryEntry] = {}
         # Set by a failed post: the backlog behind it drains gradually instead of in one burst.
         self.draining = False
@@ -1366,6 +1400,9 @@ class _PostRetryTracker:
     def rate_limit_gate(self) -> RateLimitGate | None:
         """The rate-limit gate this tracker shares with the session's other posts, if any."""
         return self._rate_limit_gate
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def retry_delay_s(self, key: str) -> float | None:
         """
@@ -1378,7 +1415,7 @@ class _PostRetryTracker:
         remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
         if entry is not None:
-            remaining = max(remaining, entry.next_attempt_at - time.monotonic())
+            remaining = max(remaining, entry.next_attempt_at - self._now())
         if remaining <= 0:
             return None
         return remaining
@@ -1389,7 +1426,7 @@ class _PostRetryTracker:
 
     def has_pending_retry_prefix(self, prefix: str) -> bool:
         """Return whether a retry under ``prefix`` is waiting for backoff."""
-        now = time.monotonic()
+        now = self._now()
         return any(
             key.startswith(prefix) and entry.next_attempt_at > now
             for key, entry in self._entries.items()
@@ -1439,6 +1476,7 @@ class _PostRetryTracker:
         session_id: str,
         max_transient_attempts: int | None = None,
         give_up_after_budget: bool = True,
+        treat_as_transient: bool = False,
     ) -> _PostRetryDecision:
         """
         Record one failed post and compute the next retry action.
@@ -1451,6 +1489,8 @@ class _PostRetryTracker:
             once it has failed for the retry budget while other posts got through.
         :param give_up_after_budget: ``False`` for a caller that retries until the post
             lands: it keeps its capped backoff past the budget instead of starting over.
+        :param treat_as_transient: Force transient capped jittered backoff
+            (used for unconfirmed 404/409 responses on live sessions).
         :returns: Retry decision for this failure.
         """
         # Count every failed post (transient or permanent) so a sustained
@@ -1462,7 +1502,7 @@ class _PostRetryTracker:
             entry = _PostRetryEntry()
             self._entries[key] = entry
         entry.attempts += 1
-        permanent = _is_permanent_http_error(exc)
+        permanent = False if treat_as_transient else _is_permanent_http_error(exc)
         not_confirmed = _is_subagent_delivery_not_confirmed(exc)
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         if status == 429:
@@ -1506,15 +1546,24 @@ class _PostRetryTracker:
                 permanent=permanent,
                 budget_exhausted=stuck,
             )
-        exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
-        backoff_s = min(
-            self._base_delay_s * (2**exponent),
-            self._max_delay_s,
-        )
-        # Honor a rate limit's Retry-After and jitter every wait, so sessions
-        # limited together don't retry together.
-        delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
-        entry.next_attempt_at = time.monotonic() + delay_s
+        if treat_as_transient and self._base_delay_s > 0.0 and self._max_delay_s > 0.0:
+            delay_s = capped_jittered_backoff(
+                entry.attempts,
+                base_seconds=self._base_delay_s,
+                max_seconds=self._max_delay_s,
+                rng=self._rng,
+            )
+            delay_s = max(delay_s, rate_limit_wait)
+        else:
+            exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
+            backoff_s = min(
+                self._base_delay_s * (2**exponent),
+                self._max_delay_s,
+            )
+            # Honor a rate limit's Retry-After and jitter every wait, so sessions
+            # limited together don't retry together.
+            delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
+        entry.next_attempt_at = self._now() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
             delay_s=delay_s,
@@ -1535,7 +1584,7 @@ class _PostRetryTracker:
             self._entries[key] = entry
         entry.attempts += 1
         if entry.attempts >= max(1, max_attempts):
-            entry.next_attempt_at = time.monotonic()
+            entry.next_attempt_at = self._now()
             return _PostRetryDecision(
                 attempts=entry.attempts,
                 delay_s=0.0,
@@ -1547,7 +1596,7 @@ class _PostRetryTracker:
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
-        entry.next_attempt_at = time.monotonic() + delay_s
+        entry.next_attempt_at = self._now() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
             delay_s=delay_s,
@@ -1736,6 +1785,10 @@ async def forward_claude_transcript_to_session(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    on_session_terminal: Callable[[str, int], object] | None = None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """
     Tail Claude's JSONL transcript and mirror semantic items into AP.
@@ -1784,9 +1837,9 @@ async def forward_claude_transcript_to_session(
     seen_delta_keys: dict[tuple[str, int], None] = {}
     # One rate limit applies to every post this forwarder makes, whichever tracker sends it.
     rate_limit_gate = RateLimitGate()
-    item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
-    status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
-    compaction_retries = _PostRetryTracker()
+    item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate, clock=clock, rng=rng)
+    status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate, clock=clock, rng=rng)
+    compaction_retries = _PostRetryTracker(clock=clock, rng=rng)
     subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     subagent_status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
@@ -1840,6 +1893,7 @@ async def forward_claude_transcript_to_session(
             headers=headers,
             auth=auth,
             timeout=timeout,
+            transport=transport,
             event_dispatcher=event_dispatcher,
         ) as client,
         open_server_client(
@@ -1847,6 +1901,7 @@ async def forward_claude_transcript_to_session(
             headers=headers,
             auth=auth,
             timeout=subagent_timeout,
+            transport=transport,
             event_dispatcher=event_dispatcher,
         ) as subagent_client,
     ):
@@ -2132,7 +2187,15 @@ async def forward_claude_transcript_to_session(
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
                             batch_capability=session_event_batch_capability,
+                            clock=clock,
+                            rng=rng,
                         )
+                        if dedupe.session_terminal_status is not None:
+                            terminal_status = dedupe.session_terminal_status
+                            if on_session_terminal is not None:
+                                on_session_terminal(current_session_id, terminal_status)
+                            await _cancel_subagent_forward_task(subagent_task)
+                            raise _TerminalSessionPollerExit(current_session_id, terminal_status)
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -2206,6 +2269,8 @@ async def forward_claude_transcript_to_session(
                             subagent_state=subagent_state,
                             dedupe=dedupe,
                             cost_cache=cost_cache,
+                            clock=clock,
+                            rng=rng,
                         )
                         # Mirror the live statusLine model EVERY poll (not just
                         # when a turn produced new transcript items, which
@@ -2219,7 +2284,15 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             rate_limit_gate=rate_limit_gate,
+                            clock=clock,
+                            rng=rng,
                         )
+                        if dedupe.session_terminal_status is not None:
+                            terminal_status = dedupe.session_terminal_status
+                            if on_session_terminal is not None:
+                                on_session_terminal(current_session_id, terminal_status)
+                            await _cancel_subagent_forward_task(subagent_task)
+                            raise _TerminalSessionPollerExit(current_session_id, terminal_status)
                         # Pane-only signals share one throttled capture.
                         pane_polled = True
                         pane_changed = await _forward_pane_signals(
@@ -2229,6 +2302,13 @@ async def forward_claude_transcript_to_session(
                             dedupe=dedupe,
                             response_id=state.current_response_id,
                         )
+            except _TerminalSessionPollerExit:
+                raise
+            except SessionDeliveryTerminalError as exc:
+                if on_session_terminal is not None:
+                    on_session_terminal(exc.session_id, exc.status_code)
+                await _cancel_subagent_forward_task(subagent_task)
+                raise _TerminalSessionPollerExit(exc.session_id, exc.status_code) from exc
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
@@ -3290,18 +3370,43 @@ async def _post_subagent_model_if_new(
             client, session_id=entry.child_conversation_id, model=model
         )
     except httpx.HTTPError as exc:
+        unconfirmed_session_gone = False
+        if is_session_gone_candidate_error(exc):
+            evidence = await confirm_session_terminal(
+                entry.child_conversation_id,
+                exc=exc,
+                client=client,
+            )
+            if evidence.confirmed:
+                retry_tracker.discard(retry_key)
+                _logger.warning(
+                    "Stopping claude-native sub-agent model reports after confirmed "
+                    "terminal state (%s, HTTP %s); child=%s model=%s",
+                    evidence.reason,
+                    evidence.status_code or _http_status_for_log(exc) or 404,
+                    entry.child_conversation_id,
+                    model,
+                    extra={"session_id": parent_session_id},
+                )
+                return replace(entry, posted_model=model)
+            unconfirmed_session_gone = True
         # A transient failure is retried until the report lands: giving up would mark the
         # model posted without delivering it.
         decision = retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
+            retry_key,
+            exc,
+            session_id=entry.child_conversation_id,
+            give_up_after_budget=False,
+            treat_as_transient=unconfirmed_session_gone,
         )
         _logger.warning(
             "Failed to report claude-native sub-agent model; child=%s model=%s "
-            "attempt=%s permanent=%s http_status=%s",
+            "attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
             entry.child_conversation_id,
             model,
             decision.attempts,
             decision.permanent,
+            decision.delay_s,
             _http_status_for_log(exc),
             exc_info=True,
             extra={"session_id": parent_session_id},
@@ -4047,6 +4152,8 @@ async def _forward_session_cost(
     subagent_state: SubagentForwardState,
     dedupe: _ForwardDedupeState,
     cost_cache: dict[Path, _TranscriptCostCacheEntry],
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
 ) -> None:
     """
     POST the parent session's cost as TWO values: display and policy.
@@ -4102,7 +4209,8 @@ async def _forward_session_cost(
         mutated in place.
     :returns: None.
     """
-    if time.monotonic() < dedupe.cost_retry_not_before:
+    now_fn = clock if clock is not None else time.monotonic
+    if dedupe.session_terminal_status is not None or now_fn() < dedupe.cost_retry_not_before:
         return
 
     def read_status_cost() -> tuple[dict[str, object] | None, float | None]:
@@ -4181,22 +4289,53 @@ async def _forward_session_cost(
         )
     except httpx.HTTPError as exc:
         _note_forwarding_interrupted()
+        evidence = await confirm_session_terminal(
+            session_id,
+            exc=exc,
+            client=client,
+        )
+        if evidence.confirmed:
+            status_code = evidence.status_code or _http_status_for_log(exc) or 404
+            if dedupe.session_terminal_status is None:
+                dedupe.session_terminal_status = status_code
+                _logger.warning(
+                    "Claude session cost forwarder evicted after confirmed terminal "
+                    "state (%s, HTTP %s); session=%s",
+                    evidence.reason,
+                    status_code,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+            return
         dedupe.cost_retry_failures += 1
-        delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
+        retry_after_s: float | None = None
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
             raw_retry_after = exc.response.headers.get("retry-after")
             with contextlib.suppress(ValueError):
-                delay = max(delay, float(raw_retry_after)) if raw_retry_after else delay
-        dedupe.cost_retry_not_before = time.monotonic() + delay
-        _logger.warning(
-            "Failed to forward Claude session cost; session=%s http_status=%s retry_in=%.1fs",
+                retry_after_s = float(raw_retry_after) if raw_retry_after else None
+        delay = capped_jittered_backoff(
+            dedupe.cost_retry_failures,
+            retry_after_s=retry_after_s,
+            rng=rng,
+        )
+        dedupe.cost_retry_not_before = now_fn() + delay
+        if not dedupe.cost_retry_logged:
+            dedupe.cost_retry_logged = True
+            _logger.warning(
+                "Failed to forward Claude session cost; session=%s http_status=%s retry_in=%.1fs",
+                session_id,
+                _http_status_for_log(exc),
+                delay,
+                extra={"session_id": session_id},
+            )
+        return
+    if dedupe.cost_retry_logged:
+        dedupe.cost_retry_logged = False
+        _logger.info(
+            "Claude session cost forwarding recovered; session=%s",
             session_id,
-            _http_status_for_log(exc),
-            delay,
-            exc_info=True,
             extra={"session_id": session_id},
         )
-        return
     _note_confirmed_delivery()
     dedupe.cost_retry_failures = 0
     dedupe.cost_retry_not_before = 0.0
@@ -4253,6 +4392,10 @@ async def supervise_forwarder(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    on_session_terminal: Callable[[str, int], object] | None = None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """
     Run :func:`forward_claude_transcript_to_session` under a restart supervisor.
@@ -4316,6 +4459,10 @@ async def supervise_forwarder(
                 skip_user_messages=skip_user_messages,
                 start_at_offset=start_at_offset,
                 event_dispatcher=event_dispatcher,
+                on_session_terminal=on_session_terminal,
+                clock=clock,
+                rng=rng,
+                transport=transport,
             )
             # The forwarder loop is ``while True`` and is not expected
             # to return normally. Treat any normal return as a crash
@@ -4325,6 +4472,14 @@ async def supervise_forwarder(
                 session_id,
                 extra={"session_id": session_id},
             )
+        except _TerminalSessionPollerExit as exc:
+            _logger.info(
+                "Claude transcript forwarder stopped after terminal HTTP %s; session=%s",
+                exc.status_code,
+                exc.session_id,
+                extra={"session_id": exc.session_id},
+            )
+            return
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — supervisor restarts on any Exception
@@ -5762,10 +5917,16 @@ async def _forward_available_status_events(
                 # The Stop hook may arrive before its final transcript item is mirrored.
                 output=record.completion_output if status == "idle" else None,
             )
+        except SessionDeliveryTerminalError:
+            raise
         except httpx.HTTPError as exc:
             # A hook status is retried until it lands: it has no dead letter to keep it in.
             decision = retry_tracker.record_failure(
-                retry_key, exc, session_id=session_id, give_up_after_budget=False
+                retry_key,
+                exc,
+                session_id=session_id,
+                give_up_after_budget=False,
+                treat_as_transient=is_session_gone_candidate_error(exc),
             )
             if decision.exhausted:
                 _logger.error(
@@ -6278,6 +6439,8 @@ async def _forward_available_items(
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
     batch_capability: _SessionEventBatchCapability | None = None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -6582,7 +6745,33 @@ async def _forward_available_items(
                 input_boundaries=dedupe.input_boundaries,
             )
         except httpx.HTTPError as exc:
-            decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            unconfirmed_session_gone = False
+            if is_session_gone_candidate_error(exc):
+                evidence = await confirm_session_terminal(
+                    session_id,
+                    exc=exc,
+                    client=client,
+                )
+                if evidence.confirmed:
+                    status_code = evidence.status_code or _http_status_for_log(exc) or 404
+                    if dedupe.session_terminal_status is None:
+                        dedupe.session_terminal_status = status_code
+                        _logger.warning(
+                            "Claude transcript forwarder evicted after confirmed terminal "
+                            "state (%s, HTTP %s); session=%s",
+                            evidence.reason,
+                            status_code,
+                            session_id,
+                            extra={"session_id": session_id},
+                        )
+                    return updated
+                unconfirmed_session_gone = True
+            decision = retry_tracker.record_failure(
+                retry_key,
+                exc,
+                session_id=session_id,
+                treat_as_transient=unconfirmed_session_gone,
+            )
             retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
@@ -6814,7 +7003,12 @@ async def _forward_available_items(
     # provider actually charged for.
     token_usage = _gen_ai_usage_tokens(result.latest_usage)
     record_token_usage = token_usage if token_usage != dedupe.recorded_token_usage else None
-    if usage_changed or window_changed:
+    now_fn = clock if clock is not None else time.monotonic
+    if (
+        (usage_changed or window_changed)
+        and dedupe.session_terminal_status is None
+        and now_fn() >= dedupe.usage_retry_not_before
+    ):
         try:
             await _post_external_session_usage(
                 client,
@@ -6829,14 +7023,56 @@ async def _forward_available_items(
                 dedupe.context_window = resolved_context_window
             if record_token_usage is not None:
                 dedupe.recorded_token_usage = record_token_usage
+            dedupe.usage_retry_failures = 0
+            dedupe.usage_retry_not_before = 0.0
+            if dedupe.usage_retry_logged:
+                dedupe.usage_retry_logged = False
+                _logger.info(
+                    "Claude transcript usage forwarding recovered; session=%s",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
         except httpx.HTTPError as exc:
-            _logger.warning(
-                "Failed to forward Claude transcript usage; session=%s http_status=%s",
+            evidence = await confirm_session_terminal(
                 session_id,
-                _http_status_for_log(exc),
-                exc_info=True,
-                extra={"session_id": session_id},
+                exc=exc,
+                client=client,
             )
+            if evidence.confirmed:
+                status_code = evidence.status_code or _http_status_for_log(exc) or 404
+                if dedupe.session_terminal_status is None:
+                    dedupe.session_terminal_status = status_code
+                    _logger.warning(
+                        "Claude transcript usage forwarder evicted after confirmed terminal "
+                        "state (%s, HTTP %s); session=%s",
+                        evidence.reason,
+                        status_code,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                return updated
+            dedupe.usage_retry_failures += 1
+            retry_after_s: float | None = None
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                raw_retry_after = exc.response.headers.get("retry-after")
+                with contextlib.suppress(ValueError):
+                    retry_after_s = float(raw_retry_after) if raw_retry_after else None
+            delay = capped_jittered_backoff(
+                dedupe.usage_retry_failures,
+                retry_after_s=retry_after_s,
+                rng=rng,
+            )
+            dedupe.usage_retry_not_before = now_fn() + delay
+            if not dedupe.usage_retry_logged:
+                dedupe.usage_retry_logged = True
+                _logger.warning(
+                    "Failed to forward Claude transcript usage; session=%s http_status=%s "
+                    "retry_in=%.1fs",
+                    session_id,
+                    _http_status_for_log(exc),
+                    delay,
+                    extra={"session_id": session_id},
+                )
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
     status_model = concrete_reported_model(status_state.get("model")) if status_state else None
     await _post_model_change_if_new(
@@ -6845,6 +7081,8 @@ async def _forward_available_items(
         dedupe=dedupe,
         model=status_model or result.latest_model,
         rate_limit_gate=retry_tracker.rate_limit_gate,
+        clock=clock,
+        rng=rng,
     )
     # Mirror a TUI-side `/rename` to the web session list. Claude writes the
     # operator's title as a `custom-title` metadata record, which renders no
@@ -6854,6 +7092,8 @@ async def _forward_available_items(
         session_id=session_id,
         dedupe=dedupe,
         title=result.latest_custom_title,
+        clock=clock,
+        rng=rng,
     )
     return updated
 
@@ -8316,6 +8556,8 @@ async def _stop_rejected_api_retry(
                     "runner_version": VERSION,
                 },
             )
+        except SessionDeliveryTerminalError:
+            raise
         except httpx.HTTPError:
             _logger.warning(
                 "Failed to report Claude Code's rejected API retry; session=%s status=%s",
@@ -8619,6 +8861,8 @@ async def _post_title_change_if_new(
     session_id: str,
     dedupe: _ForwardDedupeState,
     title: str | None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
 ) -> None:
     """
     Mirror an observed ``/rename`` title to the session, deduped.
@@ -8634,9 +8878,8 @@ async def _post_title_change_if_new(
     makes the retry below safe to attempt on every poll.
 
     Best-effort: a failed POST leaves ``posted_title`` behind
-    ``observed_title`` so the next poll retries. ``observed_title`` is
-    sticky for exactly this reason — the retry must survive polls whose
-    own window carries no rename.
+    ``observed_title`` so the next poll retries after capped jittered
+    backoff. Terminal 404/409 evicts the session poller.
 
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
@@ -8645,10 +8888,17 @@ async def _post_title_change_if_new(
         window carried no ``custom-title`` record. ``observed_title`` is
         sticky, so ``None`` does not clear it — a previously-observed but
         unposted title is still retried here.
+    :param clock: Optional monotonic clock for retry scheduling.
+    :param rng: Optional random generator for deterministic backoff jitter.
     """
     if title is not None:
         dedupe.observed_title = title
+    if dedupe.session_terminal_status is not None:
+        return
     if dedupe.observed_title is None or dedupe.observed_title == dedupe.posted_title:
+        return
+    now_fn = clock if clock is not None else time.monotonic
+    if now_fn() < dedupe.title_retry_not_before:
         return
     try:
         await _post_external_session_title(
@@ -8657,15 +8907,55 @@ async def _post_title_change_if_new(
             title=dedupe.observed_title,
         )
         dedupe.posted_title = dedupe.observed_title
-    except httpx.HTTPError:
-        # Leave posted_title behind observed_title so the next poll retries.
-        _logger.warning(
-            "Failed to mirror /rename to Omnigent session=%s; the web session "
-            "list may show a stale title until the next poll",
+        dedupe.title_retry_failures = 0
+        dedupe.title_retry_not_before = 0.0
+        if dedupe.title_retry_logged:
+            dedupe.title_retry_logged = False
+            _logger.info(
+                "Claude /rename mirroring recovered; session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+    except httpx.HTTPError as exc:
+        evidence = await confirm_session_terminal(
             session_id,
-            exc_info=True,
-            extra={"session_id": session_id},
+            exc=exc,
+            client=client,
         )
+        if evidence.confirmed:
+            status_code = evidence.status_code or _http_status_for_log(exc) or 404
+            if dedupe.session_terminal_status is None:
+                dedupe.session_terminal_status = status_code
+                _logger.warning(
+                    "Claude /rename mirror evicted after confirmed terminal state (%s, HTTP %s); "
+                    "session=%s",
+                    evidence.reason,
+                    status_code,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+            return
+        dedupe.title_retry_failures += 1
+        retry_after_s: float | None = None
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            raw_retry_after = exc.response.headers.get("retry-after")
+            with contextlib.suppress(ValueError):
+                retry_after_s = float(raw_retry_after) if raw_retry_after else None
+        delay = capped_jittered_backoff(
+            dedupe.title_retry_failures,
+            retry_after_s=retry_after_s,
+            rng=rng,
+        )
+        dedupe.title_retry_not_before = now_fn() + delay
+        if not dedupe.title_retry_logged:
+            dedupe.title_retry_logged = True
+            _logger.warning(
+                "Failed to mirror /rename to Omnigent session=%s; http_status=%s retry_in=%.1fs",
+                session_id,
+                _http_status_for_log(exc),
+                delay,
+                extra={"session_id": session_id},
+            )
 
 
 def _record_rate_limit(gate: RateLimitGate | None, exc: httpx.HTTPError) -> None:
@@ -8685,6 +8975,8 @@ async def _post_model_change_if_new(
     dedupe: _ForwardDedupeState,
     model: str | None,
     rate_limit_gate: RateLimitGate | None = None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
 ) -> None:
     """
     Report the observed model to ``reported_model``, verbatim and deduped.
@@ -8698,7 +8990,8 @@ async def _post_model_change_if_new(
     POST total. Both callers pass the same ``dedupe`` so whichever
     observes a change first posts it and the other no-ops. Best-effort: a
     failed POST leaves ``posted_model`` behind ``observed_model`` so the
-    next poll retries.
+    next poll retries after capped jittered backoff. Terminal 404/409
+    evicts the session poller.
 
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
@@ -8711,13 +9004,20 @@ async def _post_model_change_if_new(
         is still reconciled (retried) here.
     :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
         the change waits for a later poll.
+    :param clock: Optional monotonic clock for retry scheduling.
+    :param rng: Optional random generator for deterministic backoff jitter.
     """
     model = concrete_reported_model(model)
     if model is not None:
         dedupe.observed_model = model
+    if dedupe.session_terminal_status is not None:
+        return
     if dedupe.observed_model is None or dedupe.observed_model == dedupe.posted_model:
         return
-    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
+    now_fn = clock if clock is not None else time.monotonic
+    if (
+        rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0
+    ) or now_fn() < dedupe.model_retry_not_before:
         return
     try:
         await _post_external_model_change(
@@ -8729,17 +9029,65 @@ async def _post_model_change_if_new(
         _note_confirmed_delivery()
         if rate_limit_gate is not None:
             rate_limit_gate.reset()
+        dedupe.model_retry_failures = 0
+        dedupe.model_retry_not_before = 0.0
+        if dedupe.model_retry_logged:
+            dedupe.model_retry_logged = False
+            _logger.info(
+                "Claude model mirroring recovered; session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
     except httpx.HTTPError as exc:
         _note_forwarding_interrupted()
-        _record_rate_limit(rate_limit_gate, exc)
-        # Leave posted_model behind observed_model so the next poll retries.
-        _logger.warning(
-            "Failed to mirror model change to Omnigent session=%s; model pill / "
-            "cost-budget gate may lag until the next poll",
+        evidence = await confirm_session_terminal(
             session_id,
-            exc_info=True,
-            extra={"session_id": session_id},
+            exc=exc,
+            client=client,
         )
+        if evidence.confirmed:
+            status_code = evidence.status_code or _http_status_for_log(exc) or 404
+            if dedupe.session_terminal_status is None:
+                dedupe.session_terminal_status = status_code
+                _logger.warning(
+                    "Claude model mirror evicted after confirmed terminal state (%s, HTTP %s); "
+                    "session=%s",
+                    evidence.reason,
+                    status_code,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+            return
+        _record_rate_limit(rate_limit_gate, exc)
+        dedupe.model_retry_failures += 1
+        if (
+            rate_limit_gate is not None
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code == 429
+        ):
+            delay = rate_limit_gate.remaining_s()
+        else:
+            retry_after_s: float | None = None
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                raw_retry_after = exc.response.headers.get("retry-after")
+                with contextlib.suppress(ValueError):
+                    retry_after_s = float(raw_retry_after) if raw_retry_after else None
+            delay = capped_jittered_backoff(
+                dedupe.model_retry_failures,
+                retry_after_s=retry_after_s,
+                rng=rng,
+            )
+            dedupe.model_retry_not_before = now_fn() + delay
+        if not dedupe.model_retry_logged:
+            dedupe.model_retry_logged = True
+            _logger.warning(
+                "Failed to mirror model change to Omnigent session=%s; "
+                "http_status=%s retry_in=%.1fs",
+                session_id,
+                _http_status_for_log(exc),
+                delay,
+                extra={"session_id": session_id},
+            )
 
 
 async def _forward_model_from_status(
@@ -8749,6 +9097,8 @@ async def _forward_model_from_status(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     rate_limit_gate: RateLimitGate | None = None,
+    clock: Callable[[], float] | None = None,
+    rng: random.Random | None = None,
 ) -> None:
     """
     Report the statusLine's active model to ``reported_model`` each poll.
@@ -8771,6 +9121,8 @@ async def _forward_model_from_status(
     :param session_id: Omnigent session/conversation id.
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session model dedupe state.
+    :param clock: Optional monotonic clock for retry scheduling.
+    :param rng: Optional random generator for deterministic backoff jitter.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
     if status_state is None:
@@ -8782,6 +9134,8 @@ async def _forward_model_from_status(
         dedupe=dedupe,
         model=model.strip() if isinstance(model, str) and model.strip() else None,
         rate_limit_gate=rate_limit_gate,
+        clock=clock,
+        rng=rng,
     )
 
 
@@ -9301,6 +9655,8 @@ async def _post_forwarder_failed_status(
                 **_forwarder_rejection_context(http_error),
             },
         )
+    except SessionDeliveryTerminalError:
+        raise
     except httpx.HTTPError:
         _logger.warning(
             "Failed to publish Claude forwarder failure status; session=%s reason=%s",

@@ -1632,3 +1632,204 @@ async def test_mcp_gateway_half_open_probe_allows_exactly_one_concurrent_request
         after = await mgr.schemas_for(spec)
         assert "factory__search" in after.tool_names
         assert total_requests == 4
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_403_probe_500_keeps_half_open_single_flight() -> None:
+    """Bug: HTTP 500 during a 403 half-open probe cleared open_status and restored the storm."""
+    now = 100.0
+    total_requests = 0
+    in_flight = 0
+    max_in_flight = 0
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    next_status = 403
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal total_requests, in_flight, max_in_flight
+        del request
+        total_requests += 1
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            if total_requests >= 2:
+                probe_started.set()
+                await release_probe.wait()
+            if next_status == 200:
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {"name": "search", "description": "Search", "inputSchema": None}
+                            ]
+                        },
+                    }
+                )
+            return httpx.Response(next_status)
+        finally:
+            in_flight -= 1
+
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(23))
+    spec = _registry_spec("factory")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        # Initial 403 opens the time-boxed circuit.
+        first = await mgr.schemas_for(spec)
+        assert "factory" in first.failures
+        assert total_requests == 1
+        assert breaker.is_circuit_open("conv_test", "factory")
+
+        # Advance past backoff; probe receives HTTP 500 while 10 concurrent calls arrive.
+        now = breaker._routes[("conv_test", "factory")].next_attempt_at + 0.01
+        next_status = 500
+        max_in_flight = 0
+        batch_500 = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+        release_probe.set()
+        results_500 = await asyncio.wait_for(batch_500, timeout=2.0)
+
+        assert total_requests == 2
+        assert max_in_flight == 1
+        assert sum("probe in flight" in r.failures.get("factory", "") for r in results_500) == 9
+        state = breaker._routes[("conv_test", "factory")]
+        assert breaker.is_circuit_open("conv_test", "factory")
+        assert not state.half_open_in_flight
+
+        # Suppressed while re-blocked in backoff.
+        suppressed = await mgr.schemas_for(spec)
+        assert "factory" in suppressed.failures
+        assert total_requests == 2
+
+        # Advance past backoff again; 10 concurrent calls must still send exactly 1 HTTP request.
+        now = state.next_attempt_at + 0.01
+        probe_started.clear()
+        release_probe.clear()
+        next_status = 200
+        max_in_flight = 0
+        batch_next = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+        release_probe.set()
+        results_next = await asyncio.wait_for(batch_next, timeout=2.0)
+
+        assert total_requests == 3
+        assert max_in_flight == 1
+        assert sum("factory__search" in r.tool_names for r in results_next) == 1
+        assert sum("probe in flight" in r.failures.get("factory", "") for r in results_next) == 9
+        assert not breaker.is_circuit_open("conv_test", "factory")
+
+        # After success closes the breaker, normal calls pass through.
+        after = await mgr.schemas_for(spec)
+        assert "factory__search" in after.tool_names
+        assert total_requests == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(25))
+async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not_closed(
+    seed: int,
+) -> None:
+    """Property check: random {403,404,500,-32603,200} sequences keep probing single-flight."""
+    outcomes = (403, 404, 500, -32603, 200)
+    ok_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"tools": [{"name": "search", "description": "Search", "inputSchema": None}]},
+    }
+    rpc_err_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {"code": -32603, "message": "Internal error"},
+    }
+
+    rng = random.Random(seed)
+    now = 100.0
+    current_outcome = 200
+    burst_requests = 0
+    in_flight = 0
+    max_in_flight = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal burst_requests, in_flight, max_in_flight
+        del request
+        burst_requests += 1
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            started.set()
+            await release.wait()
+            if current_outcome == 200:
+                return _json_resp(ok_body)
+            if current_outcome == -32603:
+                return _json_resp(rpc_err_body)
+            return httpx.Response(current_outcome)
+        finally:
+            in_flight -= 1
+
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(seed + 1000))
+    spec = _registry_spec("factory")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        for _ in range(30):
+            state_before = breaker._routes.get(("conv_test", "factory"))
+            action = rng.choice(("burst", "burst", "advance_partial", "advance_past"))
+            if action == "advance_partial":
+                if state_before is not None and state_before.next_attempt_at > now:
+                    now += (state_before.next_attempt_at - now) * 0.5
+                else:
+                    now += 0.5
+                continue
+            if action == "advance_past":
+                if state_before is not None and state_before.next_attempt_at >= now:
+                    now = state_before.next_attempt_at + 0.01
+                else:
+                    now += 31.0
+                continue
+
+            not_closed = state_before is not None
+            was_permanent = state_before is not None and state_before.open_status == 404
+            was_in_backoff = (
+                state_before is not None
+                and not was_permanent
+                and now < state_before.next_attempt_at
+            )
+            current_outcome = rng.choice(outcomes)
+            burst_requests = 0
+            in_flight = 0
+            max_in_flight = 0
+            started.clear()
+            release.clear()
+
+            batch = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+            if not_closed and (was_permanent or was_in_backoff):
+                await asyncio.wait_for(batch, timeout=2.0)
+                assert burst_requests == 0
+                continue
+
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            release.set()
+            await asyncio.wait_for(batch, timeout=2.0)
+
+            if not_closed:
+                assert burst_requests == 1, f"seed={seed} outcome={current_outcome}"
+                assert max_in_flight == 1, f"seed={seed} outcome={current_outcome}"
+
+            state_after = breaker._routes.get(("conv_test", "factory"))
+            if not_closed:
+                if current_outcome == 200:
+                    assert state_after is None
+                else:
+                    assert state_after is not None
+                    assert not state_after.half_open_in_flight
+                    assert state_after.open_status == 404 or state_after.next_attempt_at > now

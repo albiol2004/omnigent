@@ -169,16 +169,23 @@ class McpGatewayCircuitBreaker:
             return None
         if state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
             return f"MCP gateway circuit open (HTTP {state.open_status})"
-        if state.open_status in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES:
-            if self._now() < state.next_attempt_at:
-                return f"MCP gateway circuit open (HTTP {state.open_status})"
-            if state.half_open_in_flight:
-                return f"MCP gateway circuit open (HTTP {state.open_status}; probe in flight)"
-            # Backoff elapsed: allow exactly one in-flight half-open probe.
-            state.half_open_in_flight = True
-            return None
-        if state.next_attempt_at > 0.0 and self._now() < state.next_attempt_at:
-            return "MCP gateway retry backoff active"
+        timeboxed_open = state.open_status in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES
+        if (timeboxed_open or state.in_retry_state or state.next_attempt_at > 0.0) and (
+            self._now() < state.next_attempt_at
+        ):
+            return (
+                f"MCP gateway circuit open (HTTP {state.open_status})"
+                if timeboxed_open
+                else "MCP gateway retry backoff active"
+            )
+        if state.half_open_in_flight:
+            return (
+                f"MCP gateway circuit open (HTTP {state.open_status}; probe in flight)"
+                if timeboxed_open
+                else "MCP gateway retry backoff active (probe in flight)"
+            )
+        # Backoff elapsed: allow exactly one in-flight probe regardless of block reason.
+        state.half_open_in_flight = True
         return None
 
     def release_probe(self, session_id: str, route_key: str) -> None:
@@ -211,7 +218,9 @@ class McpGatewayCircuitBreaker:
         if state is None:
             state = _RouteCircuitState()
             self._routes[key] = state
-        state.open_status = None
+        elif state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
+            state.half_open_in_flight = False
+            return True, False
         state.half_open_in_flight = False
         state.failures += 1
         delay_s = capped_jittered_backoff(
@@ -224,7 +233,7 @@ class McpGatewayCircuitBreaker:
         state.next_attempt_at = self._now() + delay_s
         state_changed = not state.in_retry_state
         state.in_retry_state = True
-        return False, state_changed
+        return state.open_status is not None, state_changed
 
     def record_rpc_error(self, session_id: str, route_key: str) -> tuple[bool, bool]:
         """Record a JSON-RPC error response (e.g. ``-32603``) as a gateway failure."""
@@ -267,6 +276,9 @@ class McpGatewayCircuitBreaker:
         if isinstance(exc, httpx.HTTPStatusError) and (
             exc.response.status_code in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES
         ):
+            if state is not None and state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
+                state.half_open_in_flight = False
+                return True, False
             status_code = exc.response.status_code
             was_open = state is not None and state.open_status == status_code
             if state is None:

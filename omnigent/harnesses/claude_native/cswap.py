@@ -47,6 +47,7 @@ CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: str = "omnigent.claude_account_email"
 CLAUDE_ACCOUNT_ORG_LABEL_KEY: str = "omnigent.claude_account_org"
 CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY: str = "omnigent.claude_account_rotated_at"
 CLAUDE_ACCOUNT_OVER_THRESHOLD_LABEL_KEY: str = "omnigent.claude_account_over_threshold"
+CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY: str = "omnigent.claude_account_external_session_id"
 CLAUDE_PROFILE_LABEL_KEY: str = "omnigent.claude_profile"
 CLAUDE_PROFILE_DEFAULT_VALUE: str = "default"
 CLAUDE_PROFILE_ISOLATED_VALUE: str = "isolated"
@@ -446,8 +447,19 @@ def parse_cswap_list_json(raw_json: str) -> CswapInventory:
         org_uuid = entry.get("organizationUuid")
         if not isinstance(org_uuid, str) or not org_uuid.strip():
             org_uuid = None
-        plan = entry.get("plan")
-        if not isinstance(plan, str) or not plan.strip():
+        raw_plan = entry.get("plan")
+        if isinstance(raw_plan, str) and raw_plan.strip():
+            plan: str | None = raw_plan
+        elif isinstance(raw_plan, dict):
+            plan = next(
+                (
+                    val.strip()
+                    for key in ("label", "planDisplayName", "tier")
+                    if isinstance((val := raw_plan.get(key)), str) and val.strip()
+                ),
+                None,
+            )
+        else:
             plan = None
         usage_status = entry.get("usageStatus")
         if not isinstance(usage_status, str) or not usage_status.strip():
@@ -902,6 +914,14 @@ def prepare_slot_config_dir(
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        if "stored login is the live login right now" in detail.lower():
+            # Slot became cswap's live login between inventory read and setup_session;
+            # use the default profile directly and let startup verification check identity.
+            return PreparedCswapProfile(
+                slot=slot,
+                config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
+                is_default_profile=True,
+            )
         raise CswapError(
             f"cswap setup_session failed for slot {slot.number} (rc={proc.returncode}): {detail}"
         )
@@ -986,6 +1006,21 @@ def is_profile_invalidated_label(labels: Mapping[str, str] | None) -> bool:
         return False
     raw = labels.get(CLAUDE_PROFILE_INVALIDATED_LABEL_KEY)
     return isinstance(raw, str) and raw.strip().lower() in _TRUTHY_VALUES
+
+
+def parse_rotated_external_session_id(labels: Mapping[str, str] | None) -> str | None:
+    """Parse ``omnigent.claude_account_external_session_id`` from session labels.
+
+    When a session rotates accounts, the server's write-once ``external_session_id``
+    column cannot be overwritten, so the freshly minted Claude UUID is stored on
+    this label and preferred on subsequent resumes.
+    """
+    if not labels:
+        return None
+    raw = labels.get(CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip()
 
 
 def parse_slot_label(labels: Mapping[str, str] | None) -> int | None:
@@ -1270,6 +1305,7 @@ def build_account_labels(
     actual_email: str | None = None,
     actual_org: str | None = None,
     is_default_profile: bool | None = None,
+    rotated_external_session_id: str | None = None,
 ) -> dict[str, str]:
     """Build session labels identifying the pinned Claude account.
 
@@ -1281,6 +1317,9 @@ def build_account_labels(
         ``slot.organization_uuid`` when provided.
     :param is_default_profile: When provided, stamps ``omnigent.claude_profile``
         to ``"default"`` or ``"isolated"``.
+    :param rotated_external_session_id: Fresh Claude session UUID minted for an
+        account rotation, stored as a mutable label because ``external_session_id``
+        on the conversation row is write-once.
     :returns: Dict of label keys and string values safe to PATCH onto a session.
     """
     effective_email = (actual_email or "").strip() or slot.email
@@ -1298,6 +1337,8 @@ def build_account_labels(
         labels[CLAUDE_ACCOUNT_ROTATED_AT_LABEL_KEY] = datetime.now(UTC).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
+    if rotated_external_session_id and rotated_external_session_id.strip():
+        labels[CLAUDE_ACCOUNT_EXTERNAL_SESSION_ID_LABEL_KEY] = rotated_external_session_id.strip()
     return labels
 
 

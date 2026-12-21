@@ -44,9 +44,14 @@ from omnigent.runner.harnessd.errors import (
 )
 from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
+    PluginSpec,
     SessionEventEnvelope,
+    SessionLaunchConfig,
     SessionOpenResult,
     SessionSwitchAccountResult,
+    SettingSource,
+    SkillSpec,
+    TurnRequestConfig,
     UsageSnapshot,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyHandle
@@ -351,6 +356,33 @@ class HarnessdV2SessionRunner:
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
 
+    async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
+        """Open or resume a routable v2 session from a typed :class:`SessionLaunchConfig`."""
+        return await self.open_session(
+            config.session_id,
+            config.harness,
+            config.cwd,
+            env=config.env,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            mcp_config=config.mcp_config,
+            external_session_id=config.external_session_id,
+            account_key=config.account_key,
+            tools_key=config.tools_key,
+            native_usage_baseline=config.native_usage_baseline,
+            cost_control_mode=config.cost_control_mode,
+            system_prompt=config.system_prompt,
+            append_system_prompt=config.append_system_prompt,
+            instructions=config.instructions,
+            skills=config.skills,
+            plugins=config.plugins,
+            setting_sources=config.setting_sources,
+            permission_mode=config.permission_mode,
+            sandbox_mode=config.sandbox_mode,
+            approval_policy=config.approval_policy,
+            additional_dirs=config.additional_dirs,
+        )
+
     async def open_session(
         self,
         session_id: str,
@@ -366,6 +398,16 @@ class HarnessdV2SessionRunner:
         tools_key: str | None = None,
         native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
         cost_control_mode: str | None = None,
+        system_prompt: str | None = None,
+        append_system_prompt: str | None = None,
+        instructions: Sequence[str] | None = None,
+        skills: Sequence[SkillSpec] | None = None,
+        plugins: Sequence[PluginSpec] | None = None,
+        setting_sources: Sequence[SettingSource] | None = None,
+        permission_mode: str | None = None,
+        sandbox_mode: str | None = None,
+        approval_policy: str | None = None,
+        additional_dirs: Sequence[str] | None = None,
     ) -> SessionOpenResult:
         """Open or resume a routable v2 harness session on ``omg-harnessd``."""
         canonical = normalize_v2_harness_id(harness)
@@ -393,6 +435,16 @@ class HarnessdV2SessionRunner:
                 native_usage_baseline=native_usage_baseline,
                 cost_control_mode=cost_control_mode,
                 external_session_id=external_session_id,
+                system_prompt=system_prompt,
+                append_system_prompt=append_system_prompt,
+                instructions=instructions,
+                skills=skills,
+                plugins=plugins,
+                setting_sources=setting_sources,
+                permission_mode=permission_mode,
+                sandbox_mode=sandbox_mode,
+                approval_policy=approval_policy,
+                additional_dirs=additional_dirs,
             )
 
         if not self._client.connected:
@@ -411,6 +463,20 @@ class HarnessdV2SessionRunner:
             self._session_envs.pop(session_id, None)
         return result
 
+    async def run_turn_config(self, config: TurnRequestConfig) -> SessionEventEnvelope:
+        """Start a turn from a typed :class:`TurnRequestConfig` and await completion."""
+        return await self.run_turn(
+            config.session_id,
+            config.turn_id,
+            config.prompt,
+            input_items=config.input_items,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            permission_mode=config.permission_mode,
+            idempotency_key=config.idempotency_key,
+            resend=config.resend,
+        )
+
     async def run_turn(
         self,
         session_id: str,
@@ -418,6 +484,9 @@ class HarnessdV2SessionRunner:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
         idempotency_key: str | None = None,
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
@@ -434,6 +503,9 @@ class HarnessdV2SessionRunner:
                 turn_id,
                 prompt,
                 input_items=input_items,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                permission_mode=permission_mode,
                 idempotency_key=idempotency_key,
                 resend=resend,
             )
@@ -451,6 +523,9 @@ class HarnessdV2SessionRunner:
         *,
         turn_id: str | None = None,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
     ) -> dict[str, Any]:
         """Deliver in-band steering to an active turn on ``omg-harnessd``."""
         target_turn_id = turn_id
@@ -462,7 +537,30 @@ class HarnessdV2SessionRunner:
             prompt,
             turn_id=target_turn_id,
             input_items=input_items,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
         )
+
+    async def set_model(self, session_id: str, model: str) -> dict[str, Any]:
+        """Update the active model for *session_id* on ``omg-harnessd``."""
+        if not self._client.connected:
+            await self._client.connect()
+        try:
+            return await self._client.session_set_model(session_id, model)
+        except HarnessdDisconnectedError:
+            await self._client.connect()
+            return await self._client.session_set_model(session_id, model)
+
+    async def set_effort(self, session_id: str, reasoning_effort: str) -> dict[str, Any]:
+        """Update the reasoning effort for *session_id* on ``omg-harnessd``."""
+        if not self._client.connected:
+            await self._client.connect()
+        try:
+            return await self._client.session_set_effort(session_id, reasoning_effort)
+        except HarnessdDisconnectedError:
+            await self._client.connect()
+            return await self._client.session_set_effort(session_id, reasoning_effort)
 
     async def cancel_turn(
         self,

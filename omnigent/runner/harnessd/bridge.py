@@ -31,11 +31,16 @@ from omnigent.runner.harnessd.protocol import (
     MAX_PROCESS_LOSS,
     ApprovalAction,
     ApprovalRequestPayload,
+    PluginSpec,
     PolicyEvaluatePayload,
     ReconcileResult,
     SessionAttachResult,
     SessionEventEnvelope,
+    SessionLaunchConfig,
     SessionOpenResult,
+    SettingSource,
+    SkillSpec,
+    TurnRequestConfig,
     UsageSnapshot,
     monotonic_merge_usage,
 )
@@ -830,6 +835,33 @@ class HarnessdSessionBridge:
         state.halted_reason = None
         return self._dispatcher.rebind_session(session_id)
 
+    async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
+        """Open or reattach a session from a typed :class:`SessionLaunchConfig`."""
+        return await self.open_session(
+            config.session_id,
+            config.harness,
+            config.cwd,
+            env=config.env,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            account_key=config.account_key,
+            tools_key=config.tools_key,
+            mcp_config=config.mcp_config,
+            native_usage_baseline=config.native_usage_baseline,
+            cost_control_mode=config.cost_control_mode,
+            external_session_id=config.external_session_id,
+            system_prompt=config.system_prompt,
+            append_system_prompt=config.append_system_prompt,
+            instructions=config.instructions,
+            skills=config.skills,
+            plugins=config.plugins,
+            setting_sources=config.setting_sources,
+            permission_mode=config.permission_mode,
+            sandbox_mode=config.sandbox_mode,
+            approval_policy=config.approval_policy,
+            additional_dirs=config.additional_dirs,
+        )
+
     async def open_session(
         self,
         session_id: str,
@@ -845,6 +877,16 @@ class HarnessdSessionBridge:
         native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
         cost_control_mode: str | None = None,
         external_session_id: str | None = None,
+        system_prompt: str | None = None,
+        append_system_prompt: str | None = None,
+        instructions: Sequence[str] | None = None,
+        skills: Sequence[SkillSpec] | None = None,
+        plugins: Sequence[PluginSpec] | None = None,
+        setting_sources: Sequence[SettingSource] | None = None,
+        permission_mode: str | None = None,
+        sandbox_mode: str | None = None,
+        approval_policy: str | None = None,
+        additional_dirs: Sequence[str] | None = None,
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
         state = self._ensure_session(session_id)
@@ -874,6 +916,16 @@ class HarnessdSessionBridge:
                 native_usage_baseline=native_usage_baseline,
                 cost_control_mode=cost_control_mode,
                 external_session_id=external_session_id,
+                system_prompt=system_prompt,
+                append_system_prompt=append_system_prompt,
+                instructions=instructions,
+                skills=skills,
+                plugins=plugins,
+                setting_sources=setting_sources,
+                permission_mode=permission_mode,
+                sandbox_mode=sandbox_mode,
+                approval_policy=approval_policy,
+                additional_dirs=additional_dirs,
             )
 
             if not result.reattached or result.external_session_id is not None:
@@ -981,6 +1033,20 @@ class HarnessdSessionBridge:
 
         return result
 
+    async def start_turn_config(self, config: TurnRequestConfig) -> dict[str, Any]:
+        """Start a turn from a typed :class:`TurnRequestConfig`."""
+        return await self.start_turn(
+            config.session_id,
+            config.turn_id,
+            config.prompt,
+            input_items=config.input_items,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            permission_mode=config.permission_mode,
+            idempotency_key=config.idempotency_key,
+            resend=config.resend,
+        )
+
     async def start_turn(
         self,
         session_id: str,
@@ -988,6 +1054,9 @@ class HarnessdSessionBridge:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
         idempotency_key: str | None = None,
         resend: bool | None = None,
     ) -> dict[str, Any]:
@@ -1007,6 +1076,9 @@ class HarnessdSessionBridge:
                 turn_id,
                 prompt,
                 input_items=input_items,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                permission_mode=permission_mode,
                 idempotency_key=idempotency_key,
                 resend=resend,
             )

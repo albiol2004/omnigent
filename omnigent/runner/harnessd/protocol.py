@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -13,6 +14,43 @@ CANCEL_INTERRUPT_WINDOW_S = 3.0
 CANCEL_HARD_DEADLINE_S = 5.0
 
 ApprovalAction = Literal["accept", "decline", "cancel"]
+SettingSource = Literal["user", "project", "local"]
+
+
+@dataclass(frozen=True)
+class SkillSpec:
+    """Typed skill entry forwarded on ``session.open``."""
+
+    name: str
+    description: str | None = None
+    path: str | None = None
+    content: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the wire JSON object shape, omitting ``None`` fields."""
+        payload: dict[str, Any] = {"name": self.name}
+        if self.description is not None:
+            payload["description"] = self.description
+        if self.path is not None:
+            payload["path"] = self.path
+        if self.content is not None:
+            payload["content"] = self.content
+        return payload
+
+
+@dataclass(frozen=True)
+class PluginSpec:
+    """Typed plugin entry forwarded on ``session.open``."""
+
+    path: str
+    type: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to the wire JSON object shape, omitting ``None`` fields."""
+        payload: dict[str, Any] = {"path": self.path}
+        if self.type is not None:
+            payload["type"] = self.type
+        return payload
 
 
 @dataclass(frozen=True)
@@ -358,6 +396,121 @@ class PtyOpenResult:
         )
 
 
+@dataclass(frozen=True)
+class SessionLaunchConfig:
+    """Typed ``session.open`` configuration matching ``omg-harnessd``."""
+
+    session_id: str
+    harness: str
+    cwd: str
+    env: Mapping[str, str] | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    account_key: str | None = None
+    tools_key: str | None = None
+    mcp_config: Mapping[str, Any] | None = None
+    native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None
+    cost_control_mode: str | None = None
+    external_session_id: str | None = None
+    system_prompt: str | None = None
+    append_system_prompt: str | None = None
+    instructions: tuple[str, ...] | None = None
+    skills: tuple[SkillSpec, ...] | None = None
+    plugins: tuple[PluginSpec, ...] | None = None
+    setting_sources: tuple[SettingSource, ...] | None = None
+    permission_mode: str | None = None
+    sandbox_mode: str | None = None
+    approval_policy: str | None = None
+    additional_dirs: tuple[str, ...] | None = None
+
+    def to_wire_params(self) -> dict[str, Any]:
+        """Serialize to snake_case ``session.open`` params, omitting ``None`` fields."""
+        params: dict[str, Any] = {
+            "session_id": self.session_id,
+            "harness": self.harness,
+            "cwd": self.cwd,
+        }
+        if self.env is not None:
+            params["env"] = dict(self.env)
+        if self.model is not None:
+            params["model"] = self.model
+        if self.reasoning_effort is not None:
+            params["reasoning_effort"] = self.reasoning_effort
+        if self.account_key is not None:
+            params["account_key"] = self.account_key
+        if self.tools_key is not None:
+            params["tools_key"] = self.tools_key
+        if self.mcp_config is not None:
+            params["mcp_config"] = dict(self.mcp_config)
+        if self.native_usage_baseline is not None:
+            params["native_usage_baseline"] = (
+                self.native_usage_baseline.to_dict()
+                if isinstance(self.native_usage_baseline, UsageSnapshot)
+                else dict(self.native_usage_baseline)
+            )
+        if self.cost_control_mode is not None:
+            params["cost_control_mode"] = self.cost_control_mode
+        if self.external_session_id is not None:
+            params["external_session_id"] = self.external_session_id
+        if self.system_prompt is not None:
+            params["system_prompt"] = self.system_prompt
+        if self.append_system_prompt is not None:
+            params["append_system_prompt"] = self.append_system_prompt
+        if self.instructions is not None:
+            params["instructions"] = list(self.instructions)
+        if self.skills is not None:
+            params["skills"] = [skill.to_dict() for skill in self.skills]
+        if self.plugins is not None:
+            params["plugins"] = [plugin.to_dict() for plugin in self.plugins]
+        if self.setting_sources is not None:
+            params["setting_sources"] = list(self.setting_sources)
+        if self.permission_mode is not None:
+            params["permission_mode"] = self.permission_mode
+        if self.sandbox_mode is not None:
+            params["sandbox_mode"] = self.sandbox_mode
+        if self.approval_policy is not None:
+            params["approval_policy"] = self.approval_policy
+        if self.additional_dirs is not None:
+            params["additional_dirs"] = list(self.additional_dirs)
+        return params
+
+
+@dataclass(frozen=True)
+class TurnRequestConfig:
+    """Typed ``turn.start`` configuration matching ``omg-harnessd``."""
+
+    session_id: str
+    turn_id: str
+    prompt: str
+    input_items: tuple[Any, ...] | None = None
+    model: str | None = None
+    reasoning_effort: str | None = None
+    permission_mode: str | None = None
+    idempotency_key: str | None = None
+    resend: bool | None = None
+
+    def to_wire_params(self) -> dict[str, Any]:
+        """Serialize to snake_case ``turn.start`` params, omitting ``None`` fields."""
+        params: dict[str, Any] = {
+            "session_id": self.session_id,
+            "turn_id": self.turn_id,
+            "prompt": self.prompt,
+        }
+        if self.input_items is not None:
+            params["input_items"] = list(self.input_items)
+        if self.model is not None:
+            params["model"] = self.model
+        if self.reasoning_effort is not None:
+            params["reasoning_effort"] = self.reasoning_effort
+        if self.permission_mode is not None:
+            params["permission_mode"] = self.permission_mode
+        if self.idempotency_key is not None:
+            params["idempotency_key"] = self.idempotency_key
+        if self.resend is not None:
+            params["resend"] = self.resend
+        return params
+
+
 __all__ = [
     "CANCEL_HARD_DEADLINE_S",
     "CANCEL_INTERRUPT_WINDOW_S",
@@ -370,14 +523,19 @@ __all__ = [
     "HelloResult",
     "OrphanedSession",
     "PingResult",
+    "PluginSpec",
     "PolicyEvaluatePayload",
     "PtyOpenResult",
     "ReconcileResult",
     "SessionAckResult",
     "SessionAttachResult",
     "SessionEventEnvelope",
+    "SessionLaunchConfig",
     "SessionOpenResult",
     "SessionSwitchAccountResult",
+    "SettingSource",
+    "SkillSpec",
+    "TurnRequestConfig",
     "UsageSnapshot",
     "monotonic_merge_usage",
 ]

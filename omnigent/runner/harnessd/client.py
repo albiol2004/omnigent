@@ -31,13 +31,18 @@ from omnigent.runner.harnessd.protocol import (
     ApprovalAction,
     HelloResult,
     PingResult,
+    PluginSpec,
     PtyOpenResult,
     ReconcileResult,
     SessionAckResult,
     SessionAttachResult,
     SessionEventEnvelope,
+    SessionLaunchConfig,
     SessionOpenResult,
     SessionSwitchAccountResult,
+    SettingSource,
+    SkillSpec,
+    TurnRequestConfig,
     UsageSnapshot,
 )
 
@@ -579,32 +584,47 @@ class HarnessdClient:
         native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
         cost_control_mode: str | None = None,
         external_session_id: str | None = None,
+        system_prompt: str | None = None,
+        append_system_prompt: str | None = None,
+        instructions: Sequence[str] | None = None,
+        skills: Sequence[SkillSpec] | None = None,
+        plugins: Sequence[PluginSpec] | None = None,
+        setting_sources: Sequence[SettingSource] | None = None,
+        permission_mode: str | None = None,
+        sandbox_mode: str | None = None,
+        approval_policy: str | None = None,
+        additional_dirs: Sequence[str] | None = None,
     ) -> SessionOpenResult:
         """Send ``session.open`` to create or reattach a kept harness session."""
-        params: dict[str, Any] = {
-            "session_id": session_id,
-            "harness": harness,
-            "cwd": cwd,
-        }
-        if env is not None:
-            params["env"] = dict(env)
-        if model is not None:
-            params["model"] = model
-        if reasoning_effort is not None:
-            params["reasoning_effort"] = reasoning_effort
-        if account_key is not None:
-            params["account_key"] = account_key
-        if tools_key is not None:
-            params["tools_key"] = tools_key
-        if mcp_config is not None:
-            params["mcp_config"] = dict(mcp_config)
-        if native_usage_baseline is not None:
-            params["native_usage_baseline"] = _serialize_usage(native_usage_baseline)
-        if cost_control_mode is not None:
-            params["cost_control_mode"] = cost_control_mode
-        if external_session_id is not None:
-            params["external_session_id"] = external_session_id
-        result = await self._send_raw_request("session.open", params)
+        config = SessionLaunchConfig(
+            session_id=session_id,
+            harness=harness,
+            cwd=cwd,
+            env=env,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            account_key=account_key,
+            tools_key=tools_key,
+            mcp_config=mcp_config,
+            native_usage_baseline=native_usage_baseline,
+            cost_control_mode=cost_control_mode,
+            external_session_id=external_session_id,
+            system_prompt=system_prompt,
+            append_system_prompt=append_system_prompt,
+            instructions=tuple(instructions) if instructions is not None else None,
+            skills=tuple(skills) if skills is not None else None,
+            plugins=tuple(plugins) if plugins is not None else None,
+            setting_sources=tuple(setting_sources) if setting_sources is not None else None,
+            permission_mode=permission_mode,
+            sandbox_mode=sandbox_mode,
+            approval_policy=approval_policy,
+            additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
+        )
+        return await self.session_open_config(config)
+
+    async def session_open_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
+        """Send ``session.open`` from a typed :class:`SessionLaunchConfig`."""
+        result = await self._send_raw_request("session.open", config.to_wire_params())
         return SessionOpenResult.from_dict(result)
 
     async def session_attach(
@@ -692,22 +712,29 @@ class HarnessdClient:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
         idempotency_key: str | None = None,
         resend: bool | None = None,
     ) -> dict[str, Any]:
         """Send ``turn.start`` to begin a turn in *session_id*."""
-        params: dict[str, Any] = {
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "prompt": prompt,
-        }
-        if input_items is not None:
-            params["input_items"] = list(input_items)
-        if idempotency_key is not None:
-            params["idempotency_key"] = idempotency_key
-        if resend is not None:
-            params["resend"] = resend
-        return await self._send_raw_request("turn.start", params)
+        config = TurnRequestConfig(
+            session_id=session_id,
+            turn_id=turn_id,
+            prompt=prompt,
+            input_items=tuple(input_items) if input_items is not None else None,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode,
+            idempotency_key=idempotency_key,
+            resend=resend,
+        )
+        return await self.turn_start_config(config)
+
+    async def turn_start_config(self, config: TurnRequestConfig) -> dict[str, Any]:
+        """Send ``turn.start`` from a typed :class:`TurnRequestConfig`."""
+        return await self._send_raw_request("turn.start", config.to_wire_params())
 
     async def turn_steer(
         self,
@@ -716,6 +743,9 @@ class HarnessdClient:
         *,
         turn_id: str | None = None,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
     ) -> dict[str, Any]:
         """Send ``turn.steer`` to deliver in-band steering to an active turn."""
         params: dict[str, Any] = {
@@ -726,6 +756,12 @@ class HarnessdClient:
             params["turn_id"] = turn_id
         if input_items is not None:
             params["input_items"] = list(input_items)
+        if model is not None:
+            params["model"] = model
+        if reasoning_effort is not None:
+            params["reasoning_effort"] = reasoning_effort
+        if permission_mode is not None:
+            params["permission_mode"] = permission_mode
         return await self._send_raw_request("turn.steer", params)
 
     async def turn_interrupt(

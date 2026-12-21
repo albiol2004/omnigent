@@ -11019,6 +11019,7 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "repo"
     workspace.mkdir()
+    (workspace / ".git").mkdir()
     existing = {
         "oauthAccount": {"emailAddress": "user@example.com"},
         "hasCompletedOnboarding": True,
@@ -11091,6 +11092,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
+    (workspace / ".git").mkdir()
     added_dir = tmp_path / "bridge" / "agent-skills"
     added_dir.mkdir(parents=True)
     already = {
@@ -11109,6 +11111,31 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
 
     # Byte-identical → the helper detected no change and never wrote.
     assert config_path.read_bytes() == before
+
+
+def test_ensure_trusted_accepts_linked_worktree_and_common_repo_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner-created git worktree trusts both the worktree and its main repository root."""
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    repo_root = tmp_path / "main-repo"
+    git_dir = repo_root / ".git" / "worktrees" / "wt-1"
+    git_dir.mkdir(parents=True)
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    worktree = tmp_path / "worktrees" / "wt-1"
+    subdir = worktree / "packages" / "app"
+    subdir.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+
+    ensure_claude_workspace_trusted(subdir)
+
+    data = json.loads(config_path.read_text())
+    assert data["projects"][str(subdir.resolve())]["hasTrustDialogAccepted"] is True
+    assert data["projects"][str(worktree.resolve())]["hasTrustDialogAccepted"] is True
+    assert data["projects"][str(repo_root.resolve())]["hasTrustDialogAccepted"] is True
+    assert str((repo_root / ".git").resolve()) not in data["projects"]
 
 
 @pytest.mark.parametrize(

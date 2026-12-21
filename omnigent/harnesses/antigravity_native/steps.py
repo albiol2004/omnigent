@@ -334,6 +334,35 @@ def pending_interaction(step: dict[str, object]) -> PendingInteraction | None:
             spec=permission,
         )
 
+    for key in ("fileAccess", "filePermission", "accessFile"):
+        file_perm = requested.get(key)
+        if isinstance(file_perm, dict):
+            target = (
+                file_perm.get("path")
+                or file_perm.get("filePath")
+                or file_perm.get("target")
+                or file_perm.get("uri")
+                or file_perm.get("absoluteUri")
+                or ""
+            )
+            desc = (
+                file_perm.get("actionDescription")
+                or file_perm.get("reason")
+                or file_perm.get("message")
+                or "Allow access to this file?"
+            )
+            normalized: dict[str, object] = {
+                **file_perm,
+                "resource": {"action": "file_access", "target": str(target)},
+                "actionDescription": str(desc),
+            }
+            return PendingInteraction(
+                kind="permission",
+                trajectory_id=trajectory_id,
+                step_index=step_idx,
+                spec=normalized,
+            )
+
     _logger.warning(
         "agy RPC WAITING step has unrecognized requestedInteraction keys: %s",
         list(requested.keys()),

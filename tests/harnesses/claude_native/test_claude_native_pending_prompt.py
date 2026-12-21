@@ -461,3 +461,29 @@ def test_submit_retry_respects_a_hook_even_when_the_draft_is_still_visible(
             bridge_dir=native_bridge,
         )
     assert sent == []
+
+
+_REPO_TRUST_PROMPT = """\
+────────────────────────────────────────────────────────────────────────────────
+Do you trust this folder and its repository?
+
+/tmp/example-worktree
+
+❯ No, continue without trusting
+  Yes, I trust this folder
+Enter to confirm · Esc to cancel
+"""
+
+
+def test_claude_repo_trust_prompt_is_protected_and_never_escaped(
+    native_bridge: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Newer folder-and-repository trust wording blocks delivery and avoids Escape exit."""
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *_: _REPO_TRUST_PROMPT)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda *args: sent.append(args))
+    assert bridge.has_pending_user_prompt(native_bridge) is True
+    assert bridge._escape_quits_claude(_REPO_TRUST_PROMPT) is True
+    with pytest.raises(bridge.ClaudeUserPromptPending):
+        bridge.inject_user_message(native_bridge, content="Follow-up")
+    assert sent == []

@@ -12,7 +12,9 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import ContextVar
@@ -31,6 +33,8 @@ _GIT_TIMEOUT_S: float = 120.0
 _LIST_BUDGET_S: float = 110.0
 _STATUS_BUDGET_S: float = 60.0
 _STATUS_CALL_TIMEOUT_S: float = 15.0
+_STATUS_CACHE_TTL_S: float = 30.0
+_MAX_CONCURRENT_STATUS_SCANS: int = 4
 
 # Total time one create may spend. Fetching and populating a worktree scale
 # with repository size, so a large monorepo can legitimately take many minutes.
@@ -42,6 +46,70 @@ _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
 # Decode error handler for the git calls of the cleanup path; ``None`` is strict.
 _GIT_DECODE_ERRORS: ContextVar[str | None] = ContextVar("_GIT_DECODE_ERRORS", default=None)
+
+# When True, git commands run at low CPU/IO priority with GIT_OPTIONAL_LOCKS=0.
+_LOW_PRIORITY_GIT: ContextVar[bool] = ContextVar("_LOW_PRIORITY_GIT", default=False)
+
+
+def _detect_low_priority_prefix() -> tuple[str, ...]:
+    """Return argv prefix to lower CPU/IO priority for background status scans."""
+    if os.name == "nt":
+        return ()
+    prefix: list[str] = []
+    ionice = shutil.which("ionice")
+    true_bin = shutil.which("true")
+    if ionice is not None and true_bin is not None:
+        try:
+            probe = subprocess.run(
+                [ionice, "-c", "3", true_bin],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=2,
+                check=False,
+            )
+            if probe.returncode == 0:
+                prefix.extend((ionice, "-c", "3"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    nice = shutil.which("nice")
+    if nice is not None:
+        prefix.extend((nice, "-n", "19"))
+    return tuple(prefix)
+
+
+_LOW_PRIORITY_PREFIX: tuple[str, ...] = _detect_low_priority_prefix()
+
+_STATUS_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_STATUS_SCANS)
+_STATUS_CACHE_LOCK = threading.Lock()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _StatusFields:
+    ahead: int | None
+    behind: int | None
+    upstream: str | None
+    upstream_kind: str | None
+    dirty: int | None
+    last_commit_subject: str | None
+    status_state: str
+
+
+@dataclass(frozen=True)
+class _CachedStatus:
+    fingerprint: tuple[object, ...]
+    fetched_at: float
+    fields: _StatusFields
+
+
+class _InflightRepoScan:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.results: dict[str, WorktreeInfo] = {}
+
+
+_STATUS_CACHE: dict[str, _CachedStatus] = {}
+_INFLIGHT_REPO_SCANS: dict[str, _InflightRepoScan] = {}
 
 # Sibling of a worktree where it is held while its removal is checked.
 _QUARANTINE_DIR_NAME = ".omnigent-quarantine"
@@ -147,12 +215,18 @@ def _exec_git(
     :raises FileNotFoundError: If git is not installed.
     :raises subprocess.TimeoutExpired: If the command exceeds ``timeout``.
     """
+    low_priority = _LOW_PRIORITY_GIT.get()
+    # Keep failure diagnostics stable for repository classification, and
+    # fail a credential prompt at once instead of holding the create budget.
+    env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+    if low_priority:
+        # Read-only status scans must not refresh or lock the index.
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    cmd = [*(_LOW_PRIORITY_PREFIX if low_priority else ()), "git", *args]
     return subprocess.run(
-        ["git", *args],
+        cmd,
         cwd=cwd,
-        # Keep failure diagnostics stable for repository classification, and
-        # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
+        env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -386,30 +460,167 @@ def _is_registered_checkout(tree: WorktreeInfo, rev_parse_output: str, common_di
     return os.path.dirname(os.path.realpath(os.path.join(git_dir, registered))) == top
 
 
+def _stat_sig(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _read_small_text(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="surrogateescape").strip()
+    except OSError:
+        return None
+
+
+def _resolve_worktree_git_dir(worktree_path: str) -> str | None:
+    dot_git = os.path.join(worktree_path, ".git")
+    try:
+        if os.path.isdir(dot_git):
+            return os.path.realpath(dot_git)
+        if os.path.isfile(dot_git):
+            raw = _read_small_text(dot_git)
+            if raw is None or not raw.startswith("gitdir:"):
+                return None
+            target = raw[len("gitdir:") :].strip()
+            return os.path.realpath(os.path.join(worktree_path, target))
+    except OSError:
+        return None
+    return None
+
+
+def _worktree_status_fingerprint(tree: WorktreeInfo, common_dir: str) -> tuple[object, ...] | None:
+    git_dir = _resolve_worktree_git_dir(tree.path)
+    if git_dir is None:
+        return None
+    head_raw = _read_small_text(os.path.join(git_dir, "HEAD"))
+    if head_raw is None:
+        return None
+    head_ref_target: str | None = None
+    if head_raw.startswith("ref:"):
+        ref_name = head_raw[len("ref:") :].strip()
+        head_ref_target = _read_small_text(os.path.join(git_dir, ref_name))
+        if head_ref_target is None:
+            head_ref_target = _read_small_text(os.path.join(common_dir, ref_name))
+    return (
+        common_dir,
+        git_dir,
+        tree.is_main,
+        tree.branch,
+        tree.detached,
+        head_raw,
+        head_ref_target,
+        _stat_sig(os.path.join(common_dir, "packed-refs")),
+        _stat_sig(os.path.join(common_dir, "config")),
+        _stat_sig(os.path.join(git_dir, "index")),
+        _stat_sig(tree.path),
+    )
+
+
+def _apply_status_fields(tree: WorktreeInfo, fields: _StatusFields) -> WorktreeInfo:
+    return replace(
+        tree,
+        ahead=fields.ahead,
+        behind=fields.behind,
+        upstream=fields.upstream,
+        upstream_kind=fields.upstream_kind,
+        dirty=fields.dirty,
+        last_commit_subject=fields.last_commit_subject,
+        status_state=fields.status_state,
+    )
+
+
+def _extract_status_fields(tree: WorktreeInfo) -> _StatusFields:
+    return _StatusFields(
+        ahead=tree.ahead,
+        behind=tree.behind,
+        upstream=tree.upstream,
+        upstream_kind=tree.upstream_kind,
+        dirty=tree.dirty,
+        last_commit_subject=tree.last_commit_subject,
+        status_state=tree.status_state,
+    )
+
+
+def _get_cached_status(
+    cache_key: str, fingerprint: tuple[object, ...] | None
+) -> _StatusFields | None:
+    if fingerprint is None:
+        return None
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        entry = _STATUS_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        age = now - entry.fetched_at
+        if entry.fingerprint != fingerprint or age < 0 or age >= _STATUS_CACHE_TTL_S:
+            return None
+        return entry.fields
+
+
+def _store_cached_status(
+    cache_key: str, fingerprint: tuple[object, ...] | None, fields: _StatusFields
+) -> None:
+    if fingerprint is None or fields.status_state != "ready":
+        return
+    now = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        if len(_STATUS_CACHE) > 256:
+            expired = [
+                key
+                for key, entry in _STATUS_CACHE.items()
+                if (now - entry.fetched_at) < 0 or (now - entry.fetched_at) >= _STATUS_CACHE_TTL_S
+            ]
+            for key in expired:
+                del _STATUS_CACHE[key]
+        _STATUS_CACHE[cache_key] = _CachedStatus(
+            fingerprint=fingerprint, fetched_at=now, fields=fields
+        )
+
+
 def _populate_worktree_status(
     tree: WorktreeInfo, deadline: float, common_dir: str
 ) -> WorktreeInfo:
     """Collect status in a private copy, bounded by the listing deadline."""
-    result_tree = replace(tree)
+    cache_key = os.path.realpath(tree.path)
+    fingerprint = _worktree_status_fingerprint(tree, common_dir)
+    cached = _get_cached_status(cache_key, fingerprint)
+    if cached is not None:
+        return _apply_status_fields(tree, cached)
 
-    def run(args: list[str]) -> subprocess.CompletedProcess[str]:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise WorktreeError("worktree status budget exhausted")
-        return _run_git(
-            ["-c", "i18n.logOutputEncoding=UTF-8", *args],
-            cwd=tree.path,
-            timeout=min(_STATUS_CALL_TIMEOUT_S, remaining),
-            lossy_utf8=True,
-        )
-
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return tree
+    if not _STATUS_SEMAPHORE.acquire(timeout=remaining):
+        return tree
+    token = _LOW_PRIORITY_GIT.set(True)
     try:
+        # Re-check after waiting for a slot in case another scan just filled it.
+        cached = _get_cached_status(cache_key, fingerprint)
+        if cached is not None:
+            return _apply_status_fields(tree, cached)
+
+        result_tree = replace(tree)
+
+        def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+            remaining_inner = deadline - time.monotonic()
+            if remaining_inner <= 0:
+                raise WorktreeError("worktree status budget exhausted")
+            return _run_git(
+                ["-c", "i18n.logOutputEncoding=UTF-8", *args],
+                cwd=tree.path,
+                timeout=min(_STATUS_CALL_TIMEOUT_S, remaining_inner),
+                lossy_utf8=True,
+            )
+
         identity = run(["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"])
         if identity.returncode != 0 or not _is_registered_checkout(
             tree, identity.stdout, common_dir
         ):
             return tree
-        result = run(["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
+        result = run(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])
         if result.returncode != 0:
             return tree
         lines = result.stdout.splitlines()
@@ -441,10 +652,14 @@ def _populate_worktree_status(
         if subject.returncode == 0:
             result_tree.last_commit_subject = subject.stdout.rstrip("\n")
         result_tree.status_state = "ready"
+        _store_cached_status(cache_key, fingerprint, _extract_status_fields(result_tree))
         return result_tree
     except Exception:
         _logger.debug("Could not collect worktree status for %s", tree.path, exc_info=True)
         return tree
+    finally:
+        _LOW_PRIORITY_GIT.reset(token)
+        _STATUS_SEMAPHORE.release()
 
 
 def _commit_updated_ats(
@@ -604,21 +819,70 @@ def _add_worktree_statuses(trees: list[WorktreeInfo], *, repo_root: str, deadlin
     if common.returncode != 0 or budget <= 0:
         return
     common_dir = os.path.realpath(os.path.join(repo_root, common.stdout.rstrip("\n")))
-    status_deadline = time.monotonic() + budget
-    executor = ThreadPoolExecutor(max_workers=4)
+
+    # Coalesce concurrent listings of the same repository into one scan.
+    with _INFLIGHT_LOCK:
+        flight = _INFLIGHT_REPO_SCANS.get(common_dir)
+        is_leader = flight is None
+        if is_leader:
+            flight = _InflightRepoScan()
+            _INFLIGHT_REPO_SCANS[common_dir] = flight
+    assert flight is not None
+
+    if not is_leader:
+        if not flight.done.wait(timeout=budget):
+            return
+        for index, tree in enumerate(trees):
+            scanned = flight.results.get(os.path.realpath(tree.path))
+            if scanned is not None and scanned.status_state == "ready":
+                trees[index] = _apply_status_fields(tree, _extract_status_fields(scanned))
+        return
+
     try:
-        futures = {
-            executor.submit(_populate_worktree_status, tree, status_deadline, common_dir): index
-            for index, tree in enumerate(trees)
-        }
-        done, _ = wait(futures, timeout=budget)
-        for future in done:
-            try:
-                trees[futures[future]] = future.result()
-            except Exception:
-                _logger.debug("Could not collect worktree status", exc_info=True)
+        uncached: list[int] = []
+        for index, tree in enumerate(trees):
+            cache_key = os.path.realpath(tree.path)
+            fingerprint = _worktree_status_fingerprint(tree, common_dir)
+            cached = _get_cached_status(cache_key, fingerprint)
+            if cached is not None:
+                updated = _apply_status_fields(tree, cached)
+                trees[index] = updated
+                flight.results[cache_key] = updated
+            else:
+                uncached.append(index)
+
+        if not uncached:
+            return
+
+        remaining_budget = min(_STATUS_BUDGET_S, deadline - time.monotonic())
+        if remaining_budget <= 0:
+            return
+        status_deadline = time.monotonic() + remaining_budget
+        executor = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_STATUS_SCANS)
+        try:
+            futures = {
+                executor.submit(
+                    _populate_worktree_status, trees[index], status_deadline, common_dir
+                ): index
+                for index in uncached
+            }
+            done, _ = wait(futures, timeout=remaining_budget)
+            for future in done:
+                try:
+                    updated = future.result()
+                    index = futures[future]
+                    trees[index] = updated
+                    if updated.status_state == "ready":
+                        flight.results[os.path.realpath(updated.path)] = updated
+                except Exception:
+                    _logger.debug("Could not collect worktree status", exc_info=True)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_REPO_SCANS.get(common_dir) is flight:
+                del _INFLIGHT_REPO_SCANS[common_dir]
+        flight.done.set()
 
 
 def _local_branch_exists(repo_root: str, branch_name: str) -> bool:

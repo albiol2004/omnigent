@@ -767,6 +767,71 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_m2_
         await server.stop()
 
 
+async def test_start_turn_does_not_resurrect_turn_when_done_arrives_before_rpc_reply() -> None:
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        # Emit turn.done BEFORE returning the turn.start RPC response.
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": "edge-early-done",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-early-done", "fake", "/tmp/work")
+                await bridge.start_turn("sess-early-done", "turn-fast", "ping")
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-early-done")
+                assert state is not None
+                assert state.active_turn_id is None
+                assert state.status == "idle"
+                assert state.pending_start_turn_ids == set()
+                assert state.settled_before_start_turn_ids == set()
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
 async def test_cancel_turn_escalates_interrupt_to_hard_cancel_with_fake_clock() -> None:
     server = FakeHarnessdServer()
     await server.start()

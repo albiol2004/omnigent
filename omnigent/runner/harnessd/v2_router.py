@@ -246,11 +246,7 @@ class HarnessdV2SessionRunner:
             raise ValueError(
                 f"Unsupported M2 v2 harness {harness!r}; expected one of {sorted(M2_V2_HARNESSES)}"
             )
-        if env is not None:
-            isolated = _extract_isolated_tui_env(env)
-            if isolated:
-                self._session_envs[session_id] = isolated
-        return await self._bridge.open_session(
+        result = await self._bridge.open_session(
             session_id,
             canonical,
             cwd,
@@ -264,6 +260,13 @@ class HarnessdV2SessionRunner:
             cost_control_mode=cost_control_mode,
             external_session_id=external_session_id,
         )
+        # Replace isolated TUI env on every open/reopen so stale OPENCODE_DB/XDG_* never leak.
+        isolated = _extract_isolated_tui_env(env)
+        if isolated:
+            self._session_envs[session_id] = isolated
+        else:
+            self._session_envs.pop(session_id, None)
+        return result
 
     async def run_turn(
         self,
@@ -291,15 +294,12 @@ class HarnessdV2SessionRunner:
                 idempotency_key=idempotency_key,
                 resend=resend,
             )
-        except Exception:
-            self._turn_waiters.pop(key, None)
-            if not waiter.done():
-                waiter.cancel()
-            raise
-        try:
             return await waiter
         finally:
-            self._turn_waiters.pop(key, None)
+            if self._turn_waiters.get(key) is waiter:
+                self._turn_waiters.pop(key, None)
+            if not waiter.done():
+                waiter.cancel()
 
     async def steer_turn(
         self,

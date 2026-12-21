@@ -372,6 +372,8 @@ class SessionBridgeState:
     cwd: str | None = None
     external_session_id: str | None = None
     active_turn_id: str | None = None
+    pending_start_turn_ids: set[str] = field(default_factory=set)
+    settled_before_start_turn_ids: set[str] = field(default_factory=set)
     status: str = "idle"
     process_loss_count: int = 0
     latest_seq: int = 0
@@ -740,18 +742,33 @@ class HarnessdSessionBridge:
     ) -> dict[str, Any]:
         """Start a turn on ``omg-harnessd`` and track it as active."""
         state = self._ensure_session(session_id)
-        result = await self._client.turn_start(
-            session_id,
-            turn_id,
-            prompt,
-            input_items=input_items,
-            idempotency_key=idempotency_key,
-            resend=resend,
-        )
+        prior_active_turn_id = state.active_turn_id
+        prior_status = state.status
         state.active_turn_id = turn_id
         state.status = "running"
+        state.pending_start_turn_ids.add(turn_id)
+        state.settled_before_start_turn_ids.discard(turn_id)
         state.turn_unwind_events.pop(turn_id, None)
         state.turn_unwind_events.pop(None, None)
+        try:
+            result = await self._client.turn_start(
+                session_id,
+                turn_id,
+                prompt,
+                input_items=input_items,
+                idempotency_key=idempotency_key,
+                resend=resend,
+            )
+        except BaseException:
+            state.pending_start_turn_ids.discard(turn_id)
+            already_settled = turn_id in state.settled_before_start_turn_ids
+            state.settled_before_start_turn_ids.discard(turn_id)
+            if not already_settled and state.active_turn_id == turn_id:
+                state.active_turn_id = prior_active_turn_id
+                state.status = prior_status
+            raise
+        state.pending_start_turn_ids.discard(turn_id)
+        state.settled_before_start_turn_ids.discard(turn_id)
         return result
 
     async def cancel_turn(
@@ -1279,6 +1296,8 @@ class HarnessdSessionBridge:
         elif event_type == "turn.done":
             turn_id = event.get("turn_id")
             raw_status = str(event.get("status", "completed"))
+            if isinstance(turn_id, str) and turn_id in state.pending_start_turn_ids:
+                state.settled_before_start_turn_ids.add(turn_id)
             state.active_turn_id = None
             if raw_status == "failed":
                 state.status = "failed"
@@ -1288,6 +1307,8 @@ class HarnessdSessionBridge:
             self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
         elif event_type == "turn.cancelled":
             turn_id = event.get("turn_id")
+            if isinstance(turn_id, str) and turn_id in state.pending_start_turn_ids:
+                state.settled_before_start_turn_ids.add(turn_id)
             state.active_turn_id = None
             state.status = "idle"
             self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)

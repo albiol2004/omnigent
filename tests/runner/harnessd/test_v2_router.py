@@ -335,3 +335,276 @@ async def test_runner_tui_attach_without_external_session_id_raises() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_reopen_session_replaces_isolated_tui_env_instead_of_retaining_stale_db() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-reopen",
+                    "opencode",
+                    "/tmp/old-work",
+                    env={
+                        "OPENCODE_DB": "/tmp/old.db",
+                        "XDG_CONFIG_HOME": "/tmp/old-xdg",
+                    },
+                    external_session_id="ext-old",
+                )
+                await runner.open_session(
+                    "sess-reopen",
+                    "opencode",
+                    "/tmp/new-work",
+                    env={},
+                    external_session_id="ext-new",
+                )
+                await runner.open_tui_attach("sess-reopen")
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["args"] == ["--session", "ext-new"]
+                assert pty_call["cwd"] == "/tmp/new-work"
+                assert "OPENCODE_DB" not in (pty_call.get("env") or {})
+                assert "XDG_CONFIG_HOME" not in (pty_call.get("env") or {})
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_run_turn_cancellation_during_start_turn_releases_waiter_for_retry() -> None:
+    server = FakeHarnessdServer()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    attempts = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            first_started.set()
+            await release_first.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session("sess-cancel-wait", "opencode", "/tmp/work")
+                first_task = asyncio.create_task(
+                    runner.run_turn("sess-cancel-wait", "turn-retry", "first attempt")
+                )
+                await first_started.wait()
+                first_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first_task
+                assert runner._turn_waiters == {}
+
+                release_first.set()
+                await client.ping()
+
+                retry_task = asyncio.create_task(
+                    runner.run_turn("sess-cancel-wait", "turn-retry", "second attempt")
+                )
+                await client.ping()
+                await server.emit_session_event(
+                    "sess-cancel-wait",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-retry",
+                        "status": "completed",
+                        "turn_edge_id": "edge-retry",
+                    },
+                )
+                done_env = await retry_task
+                assert done_env.event_type == "turn.done"
+                assert done_env.event["turn_id"] == "turn-retry"
+                assert runner._turn_waiters == {}
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+class _NoV1ProcessManager:
+    """Stub process manager that fails loudly if v1 ``get_client`` is called."""
+
+    def __init__(self) -> None:
+        self.get_client_calls = 0
+
+    def set_respawn_hook(self, _hook: Any) -> None:
+        pass
+
+    def clear_in_flight(self, _session_id: str) -> None:
+        pass
+
+    def has_active_turn(self, _session_id: str) -> bool:
+        return False
+
+    def has_session(self, _session_id: str) -> bool:
+        return False
+
+    def registered_client(self, _session_id: str) -> None:
+        return None
+
+    async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
+        self.get_client_calls += 1
+        raise AssertionError("v1 process_manager.get_client must not be called for v2 turns")
+
+
+async def test_create_runner_app_delegates_opencode_turn_to_harnessd_v2_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.delta", "turn_id": tid, "delta": "hello from v2"},
+            writer=writer,
+        )
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": "edge-app-v2",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-app-v2/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "opencode-native",
+                            "content": [{"type": "text", "text": "say hi"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert process_manager.get_client_calls == 0
+
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert [ev["type"] for ev in sse_events] == [
+                    "response.created",
+                    "response.output_text.delta",
+                    "response.completed",
+                ]
+                assert sse_events[1]["delta"] == "hello from v2"
+                assert any(m == "session.open" for m, _ in server.received_calls)
+                turn_start = next(p for m, p in server.received_calls if m == "turn.start")
+                assert turn_start["session_id"] == "sess-app-v2"
+                assert turn_start["prompt"] == "say hi"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_returns_503_when_v2_enabled_without_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app = create_runner_app(
+            process_manager=process_manager,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        asgi_transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=asgi_transport,
+        ) as http_client:
+            resp = await http_client.post(
+                "/v1/sessions/sess-app-503/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "opencode-native",
+                    "content": [{"type": "text", "text": "say hi"}],
+                },
+            )
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "harness_v2_unavailable"
+    assert process_manager.get_client_calls == 0

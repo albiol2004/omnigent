@@ -2807,6 +2807,26 @@ async def test_runner_switch_route_refuses_live_default_session_and_flags_on_for
     handle.server_client.patch = patch_mock
     orchestration._CLAUDE_CSWAP_SESSIONS[sid] = handle
     switched_slots: list[int] = []
+
+    class _FakeSwitchProc:
+        returncode: int | None = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+        async def wait(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeSwitchProc:
+        switched_slots.append(int(str(args[2])))
+        return _FakeSwitchProc()
+
     try:
         app = create_runner_app(server_client=handle.server_client)
         transport = httpx.ASGITransport(app=app)
@@ -2816,9 +2836,10 @@ async def test_runner_switch_route_refuses_live_default_session_and_flags_on_for
                 new=AsyncMock(return_value=inv),
             ),
             patch(
-                "omnigent.harnesses.claude_native.cswap.run_cswap_switch",
-                side_effect=lambda slot, **_kw: switched_slots.append(slot.number),
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value="/fake/cswap",
             ),
+            patch.object(orchestration.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
         ):
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://runner.test"
@@ -3020,8 +3041,13 @@ async def test_non_boolean_force_never_forces_switch(
                 new=AsyncMock(return_value=inv),
             ),
             patch(
-                "omnigent.harnesses.claude_native.cswap.run_cswap_switch",
-                side_effect=lambda slot, **_kw: switched_slots.append(slot.number),
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value="/fake/cswap",
+            ),
+            patch.object(
+                orchestration.asyncio,
+                "create_subprocess_exec",
+                side_effect=AssertionError("unexpected cswap subprocess spawn"),
             ),
         ):
             async with httpx.AsyncClient(
@@ -4367,5 +4393,369 @@ async def test_prepare_timeout_on_second_runner_releases_both_runners() -> None:
         orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
         orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
         orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+        await r1.aclose()
+        await r2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_switch_subprocess_timeout_holds_fence_until_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timed-out switch terminates, awaits exit, and keeps fence/lock held until exit."""
+    import asyncio
+    from typing import Any
+
+    now = [100.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    events: list[str] = []
+    terminate_called = asyncio.Event()
+    allow_exit = asyncio.Event()
+    real_wait_for = asyncio.wait_for
+    communicate_calls = [0]
+
+    class _FakeSubprocess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.Event().wait()
+            return (b"", b"")
+
+        def terminate(self) -> None:
+            events.append("terminate")
+            terminate_called.set()
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        async def wait(self) -> int:
+            await allow_exit.wait()
+            self.returncode = -15
+            events.append("exit")
+            return -15
+
+    fake_proc = _FakeSubprocess()
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeSubprocess:
+        assert args == ("/fake/cswap", "switch", "2")
+        events.append("spawn")
+        return fake_proc
+
+    async def _controlled_wait_for(aw: Any, timeout: float | None = None) -> Any:
+        communicate_calls[0] += 1
+        if communicate_calls[0] == 1:
+            assert timeout == 8.0
+            if hasattr(aw, "close"):
+                aw.close()
+            raise TimeoutError("simulated switch timeout")
+        return await real_wait_for(aw, timeout=timeout)
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    try:
+        st, _ = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id="fence-wait-exit", ttl_s=60.0
+        )
+        assert st == 200
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value="/fake/cswap",
+            ),
+            patch.object(orchestration.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            patch.object(orchestration.asyncio, "wait_for", side_effect=_controlled_wait_for),
+        ):
+            switch_task = asyncio.create_task(
+                orchestration.switch_global_claude_cswap_slot(
+                    2,
+                    fence_id="fence-wait-exit",
+                    commit_deadline=150.0,
+                    switch_timeout_s=8.0,
+                    inventory=inv,
+                )
+            )
+            await terminate_called.wait()
+            assert events == ["spawn", "terminate"]
+            assert not switch_task.done()
+            assert orchestration._active_switch_fence() is not None
+
+            async def _attempt_launch() -> bool:
+                async with orchestration._claude_cswap_switch_lock():
+                    return orchestration._active_switch_fence() is None
+
+            release_task = asyncio.create_task(
+                orchestration.release_claude_cswap_switch_fence(fence_id="fence-wait-exit")
+            )
+            launch_task = asyncio.create_task(_attempt_launch())
+            await asyncio.sleep(0)
+            assert not release_task.done()
+            assert not launch_task.done()
+            assert orchestration._active_switch_fence() is not None
+
+            allow_exit.set()
+            code, payload = await switch_task
+            rel_code, rel_payload = await release_task
+            launch_allowed = await launch_task
+
+        assert events == ["spawn", "terminate", "exit"]
+        assert code == 503, payload
+        assert payload["error"] == "claude_cswap_switch_failed"
+        assert payload["fence_held"] is False
+        assert rel_code == 200, rel_payload
+        assert orchestration._active_switch_fence() is None
+        assert launch_allowed is True
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+
+
+@pytest.mark.asyncio
+async def test_switch_subprocess_unkillable_keeps_fence_until_ttl_and_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When terminate and kill cannot confirm exit, fence stays held until TTL and returns 503."""
+    from typing import Any
+
+    now = [100.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    events: list[str] = []
+    seen_timeouts: list[float | None] = []
+
+    class _UnkillableProc:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _UnkillableProc:
+        events.append("spawn")
+        return _UnkillableProc()
+
+    async def _always_timeout(aw: Any, timeout: float | None = None) -> Any:
+        seen_timeouts.append(timeout)
+        if hasattr(aw, "close"):
+            aw.close()
+        raise TimeoutError("simulated unkillable timeout")
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    try:
+        st, _ = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id="fence-unkillable", ttl_s=60.0
+        )
+        assert st == 200
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value="/fake/cswap",
+            ),
+            patch.object(orchestration.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            patch.object(orchestration.asyncio, "wait_for", side_effect=_always_timeout),
+        ):
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2,
+                fence_id="fence-unkillable",
+                commit_deadline=150.0,
+                switch_timeout_s=8.0,
+                inventory=inv,
+            )
+
+        assert events == ["spawn", "terminate", "kill"]
+        assert seen_timeouts == [
+            8.0,
+            orchestration._CLAUDE_CSWAP_SWITCH_TERMINATE_GRACE_S,
+            orchestration._CLAUDE_CSWAP_SWITCH_KILL_GRACE_S,
+        ]
+        assert code == 503, payload
+        assert payload["error"] == "claude_cswap_switch_failed"
+        assert payload["fence_held"] is True
+
+        active = orchestration._active_switch_fence()
+        assert active is not None
+        assert active.fence_id == "fence-unkillable"
+        assert active.hold_until_ttl is True
+
+        rel_code, rel_payload = await orchestration.release_claude_cswap_switch_fence(
+            fence_id="fence-unkillable"
+        )
+        assert rel_code == 503, rel_payload
+        assert rel_payload["fence_held"] is True
+        assert orchestration._active_switch_fence() is not None
+
+        now[0] = 161.0
+        assert orchestration._active_switch_fence() is None
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+
+
+@pytest.mark.asyncio
+async def test_switch_subprocess_kills_after_terminate_grace_and_waits_for_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Process ignoring SIGTERM is SIGKILLed and fence is held until exit is confirmed."""
+    from typing import Any
+
+    now = [100.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    events: list[str] = []
+    wait_for_calls = [0]
+
+    class _TermIgnoringProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"", b"")
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            events.append("exit")
+            return -9
+
+    fake_proc = _TermIgnoringProc()
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _TermIgnoringProc:
+        events.append("spawn")
+        return fake_proc
+
+    async def _fake_wait_for(aw: Any, timeout: float | None = None) -> Any:
+        wait_for_calls[0] += 1
+        if wait_for_calls[0] in (1, 2):
+            if hasattr(aw, "close"):
+                aw.close()
+            raise TimeoutError("still alive")
+        return await aw
+
+    prev_used = set(orchestration._CLAUDE_CSWAP_USED_FENCE_IDS)
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    try:
+        st, _ = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id="fence-sigkill", ttl_s=60.0
+        )
+        assert st == 200
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value="/fake/cswap",
+            ),
+            patch.object(orchestration.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            patch.object(orchestration.asyncio, "wait_for", side_effect=_fake_wait_for),
+        ):
+            code, payload = await orchestration.switch_global_claude_cswap_slot(
+                2,
+                fence_id="fence-sigkill",
+                commit_deadline=150.0,
+                switch_timeout_s=8.0,
+                inventory=inv,
+            )
+
+        assert events == ["spawn", "terminate", "kill", "exit"]
+        assert code == 503, payload
+        assert payload["fence_held"] is False
+        rel_code, _ = await orchestration.release_claude_cswap_switch_fence(
+            fence_id="fence-sigkill"
+        )
+        assert rel_code == 200
+        assert orchestration._active_switch_fence() is None
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.clear()
+        orchestration._CLAUDE_CSWAP_USED_FENCE_IDS.update(prev_used)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit_failure", ["fence_held", "read_timeout"])
+async def test_broker_does_not_release_fences_when_switch_exit_unconfirmed(
+    commit_failure: str,
+) -> None:
+    """Broker skips release when commit returns fence_held=True or times out."""
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    seen_calls: list[tuple[str, dict[str, object]]] = []
+
+    def _make_runner_client(name: str) -> httpx.AsyncClient:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_calls.append((name, body))
+            phase = body.get("phase")
+            if phase == "prepare":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "prepared",
+                        "fence_id": body.get("fence_id"),
+                        "blocking_sessions": [],
+                        "flagged_sessions": [],
+                    },
+                )
+            if phase == "confirm":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "confirmed",
+                        "fence_id": body.get("fence_id"),
+                        "fence_expires_at": 120.0,
+                        "blocking_sessions": [],
+                        "flagged_sessions": [],
+                    },
+                )
+            if phase == "release":
+                raise AssertionError(f"must not release fence on {name} when switch unconfirmed")
+            if commit_failure == "read_timeout":
+                raise httpx.ReadTimeout("switch request timed out while subprocess may run")
+            return httpx.Response(
+                503,
+                json={
+                    "error": "claude_cswap_switch_failed",
+                    "fence_held": True,
+                    "detail": "switch subprocess could not be confirmed exited",
+                },
+            )
+
+        return httpx.AsyncClient(
+            base_url=f"http://{name}.test",
+            transport=httpx.MockTransport(_handler),
+        )
+
+    r1 = _make_runner_client("r1")
+    r2 = _make_runner_client("r2")
+    fake_router = MagicMock()
+    fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
+    app = FastAPI()
+    app.include_router(create_harnesses_router(runner_router=fake_router), prefix="/v1")
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server.test"
+        ) as client:
+            resp = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+
+        assert resp.status_code == 503, resp.text
+        releases = [name for name, body in seen_calls if body.get("phase") == "release"]
+        assert releases == []
+    finally:
         await r1.aclose()
         await r2.aclose()

@@ -571,6 +571,7 @@ class _ClaudeCswapSwitchFence:
 
     fence_id: str
     expires_at: float
+    hold_until_ttl: bool = False
 
 
 _CLAUDE_CSWAP_SESSIONS: dict[str, _ClaudeCswapSessionHandle] = {}
@@ -584,6 +585,8 @@ _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S: float = 45.0
 _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S: float = 300.0
 _CLAUDE_CSWAP_SWITCH_SAFETY_MARGIN_S: float = 10.0
 _CLAUDE_CSWAP_SWITCH_TIMEOUT_S: float = 8.0
+_CLAUDE_CSWAP_SWITCH_TERMINATE_GRACE_S: float = 0.5
+_CLAUDE_CSWAP_SWITCH_KILL_GRACE_S: float = 0.5
 _CLAUDE_CSWAP_SWITCH_FENCE: _ClaudeCswapSwitchFence | None = None
 _CLAUDE_CSWAP_USED_FENCE_IDS: set[str] = set()
 _CLAUDE_CSWAP_CLOCK: Callable[[], float] = time.monotonic
@@ -612,6 +615,54 @@ def _resolve_switch_fence_ttl(ttl_s: float | None) -> float:
 
 class _SwitchFenceExpiredError(Exception):
     """Internal signal raised when the switch clock crosses ``commit_deadline``."""
+
+
+class _SwitchFenceHeldError(Exception):
+    """Internal signal raised when a switch subprocess cannot be confirmed exited."""
+
+
+def _hold_switch_fence_until_ttl(fence_id: str | None = None) -> None:
+    """Keep the switch fence active until its TTL after an unconfirmed switch exit."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    existing = _active_switch_fence()
+    if existing is not None and (fence_id is None or existing.fence_id == fence_id):
+        existing.hold_until_ttl = True
+        return
+    if existing is None:
+        held_id = fence_id if fence_id else uuid.uuid4().hex
+        _record_used_switch_fence_id(held_id)
+        _CLAUDE_CSWAP_SWITCH_FENCE = _ClaudeCswapSwitchFence(
+            fence_id=held_id,
+            expires_at=_CLAUDE_CSWAP_CLOCK() + _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+            hold_until_ttl=True,
+        )
+
+
+async def _terminate_switch_subprocess(
+    proc: Any,
+    *,
+    terminate_grace_s: float = _CLAUDE_CSWAP_SWITCH_TERMINATE_GRACE_S,
+    kill_grace_s: float = _CLAUDE_CSWAP_SWITCH_KILL_GRACE_S,
+) -> bool:
+    """Terminate, then kill, an owned cswap switch subprocess and confirm exit."""
+    if proc.returncode is not None:
+        return True
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=terminate_grace_s)
+        return proc.returncode is not None
+    except TimeoutError:
+        pass
+    if proc.returncode is not None:
+        return True
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=kill_grace_s)
+        return proc.returncode is not None
+    except TimeoutError:
+        return proc.returncode is not None
 
 
 def _record_used_switch_fence_id(fence_id: str) -> None:
@@ -734,6 +785,19 @@ async def release_claude_cswap_switch_fence(
     async with _claude_cswap_switch_lock():
         existing = _active_switch_fence()
         if existing is not None and (fence_id is None or existing.fence_id == fence_id):
+            if existing.hold_until_ttl:
+                return (
+                    503,
+                    {
+                        "error": "claude_cswap_switch_failed",
+                        "fence_id": existing.fence_id,
+                        "fence_held": True,
+                        "detail": (
+                            "Global Claude account switch process could not be confirmed exited; "
+                            "holding switch fence until TTL."
+                        ),
+                    },
+                )
             _CLAUDE_CSWAP_SWITCH_FENCE = None
     return (200, {"status": "released", "fence_id": fence_id})
 
@@ -886,7 +950,7 @@ async def switch_global_claude_cswap_slot(
         check_global_switch_allowed,
         find_account_slot,
         load_cswap_inventory_async,
-        run_cswap_switch,
+        resolve_cswap_binary,
         switch_global_cswap_slot_async,
     )
 
@@ -998,29 +1062,86 @@ async def switch_global_claude_cswap_slot(
                     return
                 if _is_past_commit_deadline():
                     raise _SwitchFenceExpiredError
+                if run_switch is not None:
+                    # Bump epoch before mutating the live login so any waiting launch
+                    # re-reads inventory even if the switch fails mid-flight.
+                    _CLAUDE_CSWAP_SWITCH_EPOCH += 1
+                    try:
+                        await asyncio.wait_for(
+                            run_switch(slot), timeout=effective_switch_timeout
+                        )
+                    except TimeoutError as exc:
+                        raise CswapError(
+                            f"cswap switch {slot.number} timed out after "
+                            f"{effective_switch_timeout:g}s"
+                        ) from exc
+                    return
+
+                binary = resolve_cswap_binary(cswap_bin)
+                if binary is None:
+                    raise CswapError("cswap executable was not found on PATH")
                 # Bump epoch before mutating the live login so any waiting launch
                 # re-reads inventory even if the subprocess fails mid-flight.
                 _CLAUDE_CSWAP_SWITCH_EPOCH += 1
                 try:
-                    if run_switch is not None:
-                        await asyncio.wait_for(
-                            run_switch(slot), timeout=effective_switch_timeout
-                        )
-                    else:
-                        await asyncio.wait_for(
-                            asyncio.to_thread(
-                                run_cswap_switch,
-                                slot,
-                                cswap_bin=cswap_bin,
-                                timeout_s=effective_switch_timeout,
-                            ),
-                            timeout=effective_switch_timeout,
-                        )
+                    proc = await asyncio.create_subprocess_exec(
+                        binary,
+                        "switch",
+                        str(slot.number),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except OSError as exc:
+                    raise CswapError(f"cswap switch {slot.number} failed: {exc}") from exc
+
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=effective_switch_timeout
+                    )
                 except TimeoutError as exc:
+                    exited = False
+                    try:
+                        exited = await _terminate_switch_subprocess(proc)
+                    except BaseException:
+                        if proc.returncode is None:
+                            _hold_switch_fence_until_ttl(fence_id)
+                        raise
+                    if not exited:
+                        _hold_switch_fence_until_ttl(fence_id)
+                        raise _SwitchFenceHeldError(
+                            f"cswap switch {slot.number} timed out after "
+                            f"{effective_switch_timeout:g}s and could not be confirmed exited; "
+                            "holding switch fence until TTL."
+                        ) from exc
                     raise CswapError(
                         f"cswap switch {slot.number} timed out after "
                         f"{effective_switch_timeout:g}s"
                     ) from exc
+                except BaseException:
+                    exited = proc.returncode is not None
+                    if not exited:
+                        try:
+                            exited = await _terminate_switch_subprocess(proc)
+                        except BaseException:  # noqa: BLE001 — fail closed on double cancellation
+                            exited = proc.returncode is not None
+                    if not exited:
+                        _hold_switch_fence_until_ttl(fence_id)
+                    raise
+
+                if proc.returncode is None:
+                    _hold_switch_fence_until_ttl(fence_id)
+                    raise _SwitchFenceHeldError(
+                        f"cswap switch {slot.number} did not report an exit status; "
+                        "holding switch fence until TTL."
+                    )
+                if proc.returncode != 0:
+                    detail = (
+                        (stderr or b"").decode("utf-8", errors="replace").strip()
+                        or (stdout or b"").decode("utf-8", errors="replace").strip()
+                    )[:400]
+                    raise CswapError(
+                        f"cswap switch {slot.number} exited with code {proc.returncode}: {detail}"
+                    )
 
             result = await switch_global_cswap_slot_async(
                 target,
@@ -1034,6 +1155,15 @@ async def switch_global_claude_cswap_slot(
             )
     except _SwitchFenceExpiredError:
         return _expired_deadline_response()
+    except _SwitchFenceHeldError as exc:
+        return (
+            503,
+            {
+                "error": "claude_cswap_switch_failed",
+                "fence_held": True,
+                "detail": str(exc),
+            },
+        )
     except CswapSwitchBlockedError as exc:
         return (
             409,
@@ -1048,6 +1178,7 @@ async def switch_global_claude_cswap_slot(
             503,
             {
                 "error": "claude_cswap_switch_failed",
+                "fence_held": False,
                 "detail": str(exc),
             },
         )

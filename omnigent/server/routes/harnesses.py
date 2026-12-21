@@ -193,6 +193,8 @@ def create_harnesses_router(
             if isinstance(detail, str) and detail:
                 details.append(detail)
 
+        commit_in_flight = False
+        hold_fences = False
         try:
             for rid, client in runners:
                 req_fence_id = uuid.uuid4().hex
@@ -318,6 +320,7 @@ def create_harnesses_router(
                             flagged.append(sid)
 
             last_rid, last_client, last_fence_id = fenced_runners[-1]
+            commit_in_flight = True
             last_st, last_data = await _call_runner(
                 last_rid,
                 last_client,
@@ -330,6 +333,11 @@ def create_harnesses_router(
                     "switch_timeout_s": switch_timeout_s,
                 },
             )
+            commit_in_flight = False
+            if last_data.get("fence_held") is True or (
+                last_st >= 500 and last_data.get("error") != "claude_cswap_switch_failed"
+            ):
+                hold_fences = True
             for sid in last_data.get("flagged_sessions") or ():
                 if isinstance(sid, str) and sid not in seen_flagged:
                     seen_flagged.add(sid)
@@ -338,12 +346,13 @@ def create_harnesses_router(
                 last_data["flagged_sessions"] = flagged
             return JSONResponse(status_code=last_st, content=last_data)
         finally:
-            for rid, client, runner_fence_id in fenced_runners:
-                await _call_runner(
-                    rid,
-                    client,
-                    {"phase": "release", "fence_id": runner_fence_id},
-                    timeout=10.0,
-                )
+            if not hold_fences and not commit_in_flight:
+                for rid, client, runner_fence_id in fenced_runners:
+                    await _call_runner(
+                        rid,
+                        client,
+                        {"phase": "release", "fence_id": runner_fence_id},
+                        timeout=10.0,
+                    )
 
     return router

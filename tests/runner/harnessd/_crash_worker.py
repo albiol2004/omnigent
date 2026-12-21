@@ -110,11 +110,11 @@ class _BrokerApprovalProxy:
         self.request_count += 1
         # Deterministic request body so re-POST after K1 crash computes the exact same
         # broker RequestDigest and hits omnigentd's early-verdict cache without a duplicate card.
-        tool = str(params.get("tool", "fake_tool"))
+        tool = str(params.get("tool_name") or params.get("tool") or "tool")
         body = {
             "elicitation_id": elicitation_id,
-            "agent": "Fake",
-            "message": f"Fake wants approval to run {tool}",
+            "agent": "Harness",
+            "message": f"Harness wants approval to run {tool}",
             "policy_name": "native_permission",
             "content_preview": json.dumps(
                 {"request_digest": request_digest, "params": params},
@@ -200,6 +200,7 @@ class CrashWorkerApp:
 
         # Policy evaluator configuration (changed via `configure_policy`).
         self._policy_mode = "allow"
+        self._policy_phase_modes: dict[str, str] = {}
         self._budget_policy_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None
         self._policy_hang_gate = asyncio.Event()
 
@@ -212,6 +213,7 @@ class CrashWorkerApp:
 
         self._before_ack_armed = False
         self._before_ack_min_floor = 1
+        self._before_ack_event_type: str | None = None
         self._before_ack_triggered = False
 
         self._before_send_armed = False
@@ -220,6 +222,7 @@ class CrashWorkerApp:
 
         self._after_event_armed = False
         self._after_event_type: str | None = None
+        self._after_event_types: set[str] | None = None
         self._after_event_pause = False
         self._after_event_triggered = False
 
@@ -260,10 +263,16 @@ class CrashWorkerApp:
             self._state_changed.notify_all()
 
     async def _on_before_session_ack(self, session_id: str, ack_floor: int) -> None:
+        event_type_ok = self._before_ack_event_type is None or any(
+            self._before_ack_event_type in ack["event_types"]
+            for ack in self._broker_acks
+            if ack["session_id"] == session_id and ack["outcome"] == "applied"
+        )
         if (
             self._before_ack_armed
             and not self._before_ack_triggered
             and ack_floor >= self._before_ack_min_floor
+            and event_type_ok
         ):
             self._before_ack_triggered = True
             self._breakpoint_release.clear()
@@ -296,16 +305,22 @@ class CrashWorkerApp:
         async with self._state_changed:
             self._state_changed.notify_all()
 
-        if (
-            self._after_event_armed
-            and not self._after_event_triggered
-            and (self._after_event_type is None or envelope.event_type == self._after_event_type)
-        ):
+        event_type_matches = (
+            (envelope.event_type in self._after_event_types)
+            if self._after_event_types is not None
+            else (self._after_event_type is None or envelope.event_type == self._after_event_type)
+        )
+        if self._after_event_armed and not self._after_event_triggered and event_type_matches:
             self._after_event_triggered = True
+            milestone_kind = (
+                "after_event:any"
+                if self._after_event_types is not None
+                else f"after_event:{envelope.event_type}"
+            )
             _emit(
                 {
                     "event": "milestone",
-                    "kind": f"after_event:{envelope.event_type}",
+                    "kind": milestone_kind,
                     "session_id": envelope.session_id,
                     "seq": envelope.seq,
                     "event_type": envelope.event_type,
@@ -323,7 +338,7 @@ class CrashWorkerApp:
         phase: str,
         data: dict[str, Any],
     ) -> PolicyVerdict:
-        mode = self._policy_mode
+        mode = self._policy_phase_modes.get(phase, self._policy_mode)
         if mode == "hang":
             _emit(
                 {
@@ -338,7 +353,20 @@ class CrashWorkerApp:
             return PolicyVerdict(action=POLICY_ACTION_DENY, reason="unblocked_after_hang")
 
         if mode == "raise":
-            raise RuntimeError("Simulated policy proxy disconnect/error")
+            raise RuntimeError(f"Simulated policy proxy disconnect/error for {phase}")
+
+        if mode == "ask":
+            verdict = PolicyVerdict(action="POLICY_ACTION_ASK", reason="Approval required")
+            self._policy_verdicts.append(
+                {
+                    "session_id": session_id,
+                    "evaluation_id": evaluation_id,
+                    "phase": phase,
+                    "action": verdict.action,
+                    "data": dict(data),
+                }
+            )
+            return verdict
 
         if mode == "deny":
             verdict = PolicyVerdict(action=POLICY_ACTION_DENY, reason="Configured deny")
@@ -348,6 +376,7 @@ class CrashWorkerApp:
                     "evaluation_id": evaluation_id,
                     "phase": phase,
                     "action": verdict.action,
+                    "data": dict(data),
                 }
             )
             return verdict
@@ -613,7 +642,14 @@ class CrashWorkerApp:
 
         if cmd == "configure_policy":
             self._policy_mode = str(msg.get("mode", "allow"))
-            if self._policy_mode == "cost_budget":
+            raw_phase_modes = msg.get("phase_modes")
+            if isinstance(raw_phase_modes, dict):
+                self._policy_phase_modes = {str(k): str(v) for k, v in raw_phase_modes.items()}
+            else:
+                self._policy_phase_modes = {}
+            if self._policy_mode == "cost_budget" or "cost_budget" in (
+                self._policy_phase_modes.values()
+            ):
                 max_cost = float(msg["max_cost_usd"])
                 expensive = msg.get("expensive_models")
                 self._budget_policy_fn = cost_budget(
@@ -622,7 +658,10 @@ class CrashWorkerApp:
                 )
             else:
                 self._budget_policy_fn = None
-            return {"mode": self._policy_mode}
+            return {
+                "mode": self._policy_mode,
+                "phase_modes": dict(self._policy_phase_modes),
+            }
 
         if cmd == "arm_breakpoint":
             kind = str(msg["kind"])
@@ -630,6 +669,8 @@ class CrashWorkerApp:
                 self._before_ack_armed = True
                 self._before_ack_triggered = False
                 self._before_ack_min_floor = int(msg.get("min_floor", 1))
+                raw_ev_type = msg.get("event_type")
+                self._before_ack_event_type = str(raw_ev_type) if raw_ev_type is not None else None
             elif kind == "before_broker_send":
                 self._before_send_armed = True
                 self._before_send_triggered = False
@@ -642,7 +683,11 @@ class CrashWorkerApp:
                 self._after_event_armed = True
                 self._after_event_triggered = False
                 raw_type = msg.get("event_type")
+                raw_types = msg.get("event_types")
                 self._after_event_type = str(raw_type) if raw_type is not None else None
+                self._after_event_types = (
+                    {str(t) for t in raw_types} if isinstance(raw_types, list) else None
+                )
                 self._after_event_pause = bool(msg.get("pause", False))
             else:
                 raise ValueError(f"Unknown breakpoint kind: {kind!r}")
@@ -657,10 +702,15 @@ class CrashWorkerApp:
         if cmd == "open_session":
             assert self._bridge is not None
             baseline = msg.get("native_usage_baseline")
+            raw_env = msg.get("env")
+            env_map = (
+                {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else None
+            )
             res = await self._bridge.open_session(
                 str(msg["session_id"]),
                 str(msg.get("harness", "fake")),
                 str(msg["cwd"]),
+                env=env_map,
                 model=msg.get("model"),
                 native_usage_baseline=UsageSnapshot.from_dict(baseline) if baseline else None,
                 external_session_id=msg.get("external_session_id"),
@@ -762,6 +812,16 @@ class CrashWorkerApp:
             )
             return dict(res)
 
+        if cmd == "steer_turn":
+            assert self._client is not None
+            res = await self._client.turn_steer(
+                str(msg["session_id"]),
+                str(msg["prompt"]),
+                turn_id=msg.get("turn_id"),
+                input_items=msg.get("input_items"),
+            )
+            return dict(res)
+
         if cmd == "cancel_turn":
             assert self._client is not None
             res = await self._client.turn_cancel(
@@ -776,7 +836,17 @@ class CrashWorkerApp:
             session_id = str(msg["session_id"])
             min_ack_floor = int(msg.get("min_ack_floor", 0))
             required_types = list(msg.get("expect_event_types", []))
+            any_types = list(msg.get("expect_any_event_types", []))
+            raw_type_counts = msg.get("expect_event_type_counts")
+            required_type_counts = (
+                {str(k): int(v) for k, v in raw_type_counts.items()}
+                if isinstance(raw_type_counts, dict)
+                else {}
+            )
             min_event_count = int(msg.get("min_event_count", 0))
+            min_approval_count = int(msg.get("min_approval_count", 0))
+            min_policy_verdict_count = int(msg.get("min_policy_verdict_count", 0))
+            turn_id_filter = msg.get("turn_id")
             timeout = float(msg.get("timeout", 10.0))
 
             async def _wait_conditions() -> None:
@@ -785,16 +855,40 @@ class CrashWorkerApp:
                         sess_events = [
                             e for e in self._seen_events if e["session_id"] == session_id
                         ]
-                        seen_types = {e["type"] for e in sess_events}
+                        filtered_events = (
+                            [
+                                e
+                                for e in sess_events
+                                if (
+                                    e["event"].get("turn_id") == turn_id_filter
+                                    or "turn_id" not in e["event"]
+                                )
+                            ]
+                            if isinstance(turn_id_filter, str) and turn_id_filter
+                            else sess_events
+                        )
+                        seen_types = {e["type"] for e in filtered_events}
                         state = self._bridge.get_session(session_id) if self._bridge else None
                         acked_floor = max(
                             state.ack_tracker.acked_floor if state is not None else 0,
                             self._daemon_acked_floors.get(session_id, 0),
                         )
-                        types_ok = all(t in seen_types for t in required_types)
-                        count_ok = len(sess_events) >= min_event_count
+                        types_ok = (
+                            all(t in seen_types for t in required_types)
+                            and (not any_types or any(t in seen_types for t in any_types))
+                            and all(
+                                sum(1 for e in filtered_events if e["type"] == t) >= cnt
+                                for t, cnt in required_type_counts.items()
+                            )
+                        )
+                        count_ok = len(filtered_events) >= min_event_count
                         floor_ok = acked_floor >= min_ack_floor
-                        if types_ok and count_ok and floor_ok:
+                        approval_ok = self._approval_proxy.request_count >= min_approval_count
+                        policy_ok = (
+                            sum(1 for v in self._policy_verdicts if v["session_id"] == session_id)
+                            >= min_policy_verdict_count
+                        )
+                        if types_ok and count_ok and floor_ok and approval_ok and policy_ok:
                             return
                         await self._state_changed.wait()
 

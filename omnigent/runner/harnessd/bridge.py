@@ -172,6 +172,52 @@ def default_policy_verdict_for_phase(
     )
 
 
+def _normalize_turn_item_for_broker(
+    raw_item: Mapping[str, Any],
+    *,
+    source_id: str,
+    turn_id: str | None,
+) -> dict[str, Any]:
+    """Normalize an ACP ``turn.item`` payload to ``omg-broker``'s external item schema.
+
+    Payloads that already specify ``item_type`` and ``item_data`` pass through
+    unchanged so M1 ``fake-harness-child`` and existing callers stay verbatim.
+    """
+    data: dict[str, Any] = dict(raw_item)
+    if "item_type" not in data or not isinstance(data.get("item_data"), dict):
+        kind = data.get("kind")
+        response_id = data.get("response_id")
+        if not isinstance(response_id, str) or not response_id.strip():
+            response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
+        if kind == "assistant_message":
+            text = str(data.get("text", ""))
+            model = data.get("model")
+            agent = model if isinstance(model, str) and model else "opencode"
+            normalized: dict[str, Any] = {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": agent,
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif kind == "tool_call":
+            normalized = {
+                "item_type": "native_tool",
+                "item_data": {"item": dict(raw_item)},
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+    data["source_id"] = source_id
+    if isinstance(turn_id, str) and "turn_id" not in data:
+        data["turn_id"] = turn_id
+    return data
+
+
 def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
     """Translate a daemon ``session.event`` into a broker ``event.batch`` payload.
 
@@ -185,11 +231,12 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
         if not isinstance(source_id, str) or not source_id:
             return None
         raw_item = event.get("item")
-        data: dict[str, Any] = dict(raw_item) if isinstance(raw_item, dict) else {}
-        data["source_id"] = source_id
         turn_id = event.get("turn_id")
-        if isinstance(turn_id, str) and "turn_id" not in data:
-            data["turn_id"] = turn_id
+        data = _normalize_turn_item_for_broker(
+            raw_item if isinstance(raw_item, Mapping) else {},
+            source_id=source_id,
+            turn_id=turn_id if isinstance(turn_id, str) else None,
+        )
         return {"type": "external_conversation_item", "data": data}
 
     if event_type == "turn.delta":
@@ -225,6 +272,8 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
             "turn_id": str(event.get("turn_id", "")),
             "turn_edge_id": str(event.get("turn_edge_id", "")),
         }
+        if raw_status == "completed":
+            done_data["turn_completed"] = True
         if isinstance(event.get("error"), dict):
             done_data["error"] = dict(event["error"])
         return {"type": "external_session_status", "data": done_data}

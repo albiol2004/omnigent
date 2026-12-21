@@ -4795,3 +4795,24 @@ def test_parse_tool_groups_os_string_cannot_silently_leave_mutators_enabled(
     (tmp_path / "config.yaml").write_text(yaml.dump(config))
     with pytest.raises(OmnigentError, match=r"tool_groups\.os must be a boolean, got str"):
         parse(tmp_path)
+
+
+def test_discover_host_skills_skips_unreadable_ancestor_dirs(tmp_path, monkeypatch):
+    """Bug: on project-homes hosts the upward walk reaches another user's home
+    (e.g. /home/coder/.claude, mode 0700) and stat() raised PermissionError,
+    so every Antigravity launch for a project account failed."""
+    from omnigent.spec import parser as _parser
+
+    agent_root = tmp_path / "people" / "proj" / "work"
+    agent_root.mkdir(parents=True)
+    blocked = tmp_path / ".claude" / "skills"
+    real_is_dir = Path.is_dir
+
+    def fake_is_dir(self):
+        if self == blocked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "home"))
+    assert _parser.discover_host_skills(agent_root, "all") == []

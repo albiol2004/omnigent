@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -2090,13 +2090,9 @@ def test_ensure_default_polly_agent_no_churn_on_mtime_change(
 
 
 def test_ensure_default_polly_agent_repairs_stale_cache(
-    seed_stores: _SeedStores, polly_src_copy: Path
+    seed_stores: _SeedStores, polly_src_copy: Path, tmp_path: Path
 ) -> None:
-    """
-    A matching-hash re-seed repairs a stale in-memory agent spec.
-    """
-    import shutil
-
+    """A lagging replica must load the current bundle after a matching-hash re-seed."""
     import yaml
 
     server_app._ensure_default_polly_agent(
@@ -2104,25 +2100,25 @@ def test_ensure_default_polly_agent_repairs_stale_cache(
         seed_stores.artifact_store,
         seed_stores.agent_cache,
     )
-    agent = seed_stores.agent_store.get_by_name(server_app._POLLY_AGENT_NAME)
-    assert agent is not None
-    real_desc = seed_stores.agent_cache.load(agent.id, agent.bundle_location).spec.description
+    old = seed_stores.agent_store.get_by_name(server_app._POLLY_AGENT_NAME)
+    assert old is not None
+    old_loaded = seed_stores.agent_cache.load(old.id, old.bundle_location)
+    old_description = old_loaded.spec.description
 
-    # Poison the local cache with a different spec (a lagging replica's stale cache).
-    stale_src = polly_src_copy.parent / "stale"
-    shutil.copytree(polly_src_copy, stale_src)
-    config = stale_src / "config.yaml"
+    # Another replica publishes an updated bundle using the same stores and cache directory.
+    replica_b = AgentCache(seed_stores.artifact_store, tmp_path / "cache")
+    config = polly_src_copy / "config.yaml"
     raw = yaml.safe_load(config.read_text())
-    raw["description"] = "STALE CACHED SPEC"
+    raw["description"] = "Updated Polly description"
     config.write_text(yaml.safe_dump(raw, sort_keys=False))
-    stale_location = f"{agent.id}/stale"
-    seed_stores.agent_cache.replace(agent.id, stale_location, server_app._tar_gz_dir(stale_src))
-    current_key = (agent.id, agent.bundle_location)
-    stale_key = (agent.id, stale_location)
-    cached = seed_stores.agent_cache._specs
-    cached[current_key] = replace(cached[current_key], spec=cached[stale_key].spec)
-    poisoned = seed_stores.agent_cache.load(agent.id, agent.bundle_location).spec.description
-    assert poisoned == "STALE CACHED SPEC"
+    server_app._ensure_default_polly_agent(
+        seed_stores.agent_store, seed_stores.artifact_store, replica_b
+    )
+    current = seed_stores.agent_store.get_by_name(server_app._POLLY_AGENT_NAME)
+    assert current is not None
+    assert current.id == old.id
+    assert current.bundle_location != old.bundle_location
+    assert old_description != raw["description"]
 
     # Re-seed: source unchanged → hash matches the row (the early-return path).
     server_app._ensure_default_polly_agent(
@@ -2131,10 +2127,12 @@ def test_ensure_default_polly_agent_repairs_stale_cache(
         seed_stores.agent_cache,
     )
 
-    # Cache eviction reloads the row's real bundle, not the stale in-memory spec.
-    repaired = seed_stores.agent_cache.load(agent.id, agent.bundle_location).spec.description
-    assert repaired == real_desc
-    assert repaired != "STALE CACHED SPEC"
+    loaded = seed_stores.agent_cache.load(current.id, current.bundle_location)
+    assert loaded.spec.description == raw["description"]
+    assert old_loaded.workdir.is_dir()
+    assert yaml.safe_load((old_loaded.workdir / "config.yaml").read_text())["description"] == (
+        old_description
+    )
 
 
 def test_ensure_default_polly_agent_repairs_lost_bundle_blob(

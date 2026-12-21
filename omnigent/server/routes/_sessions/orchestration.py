@@ -491,10 +491,14 @@ from omnigent.stores.conversation_store import (
     ARCHIVE_SCRIPT_OUTPUT_LABEL_KEY,
     ARCHIVE_SCRIPT_REASON_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
@@ -1559,9 +1563,20 @@ def _cancel_pending_archive_stop(session_id: str) -> None:
         task.cancel()
 
 
+# Model/effort pick ordering labels are broker bookkeeping, never session metadata.
+_MODEL_PICK_BOOKKEEPING_LABELS = frozenset(
+    {
+        MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+        MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+        MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
+        REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
+    }
+)
+
+
 def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str, str]:
     """
-    Collapse the dynamic-suffix label families to their canonical bare keys.
+    Collapse dynamic-suffix label families and drop internal bookkeeping keys.
 
     Two families are stored under indexed/per-user keys but presented on the
     wire as one bare key, so the client reads the same key it writes:
@@ -1598,6 +1613,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
         # Server-owned and per user: a client copying its labels must never carry one.
         and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
+        and k not in _MODEL_PICK_BOOKKEEPING_LABELS
         and not k.startswith(PROFILE_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
         and not k.startswith(f"{PINNED_LABEL_KEY}.")

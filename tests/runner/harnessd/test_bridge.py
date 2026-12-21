@@ -1701,3 +1701,85 @@ async def test_failed_attach_session_does_not_corrupt_ack_floor() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_ack_floor_advances_across_internal_journal_record_seq_gap() -> None:
+    """Internal daemon records (e.g. ``policy.verdict``) take a journal seq without streaming."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(
+                id=frame.id,
+                applied=len(frame.events),
+                status=202,
+                outcome="applied",
+            )
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+
+            async def _deny(*_args: Any) -> PolicyVerdict:
+                return PolicyVerdict(action=POLICY_ACTION_DENY, reason="denied")
+
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                policy_evaluator=_deny,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-gap", "fake", "/tmp/work")
+                # seq 1: policy.evaluate (streamed)
+                await server.emit_session_event(
+                    "sess-gap",
+                    1,
+                    {
+                        "type": "policy.evaluate",
+                        "evaluation_id": "eval-1",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool": "bash"},
+                    },
+                )
+                # seq 2 is internal-only `policy.verdict` (never sent on UDS).
+                # seq 3: policy.verdict_applied (streamed)
+                await server.emit_session_event(
+                    "sess-gap",
+                    3,
+                    {
+                        "type": "policy.verdict_applied",
+                        "evaluation_id": "eval-1",
+                        "phase": "PHASE_TOOL_CALL",
+                        "action": POLICY_ACTION_DENY,
+                    },
+                )
+                # seq 4: turn.done (streamed and broker-committed)
+                await server.emit_session_event(
+                    "sess-gap",
+                    4,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t1",
+                        "status": "failed",
+                        "turn_edge_id": "edge-gap-1",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert server.ack_floors.get("sess-gap") == 4
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

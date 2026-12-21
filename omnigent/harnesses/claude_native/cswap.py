@@ -917,9 +917,10 @@ def prepare_slot_config_dir(
         if "stored login is the live login right now" in detail.lower():
             # Slot became cswap's live login between inventory read and setup_session;
             # use the default profile directly and let startup verification check identity.
+            default_dir = (default_config_dir or resolve_default_claude_config_dir()).expanduser()
             return PreparedCswapProfile(
                 slot=slot,
-                config_dir=(default_config_dir or resolve_default_claude_config_dir()).expanduser(),
+                config_dir=default_dir,
                 is_default_profile=True,
             )
         raise CswapError(
@@ -1203,6 +1204,11 @@ def find_account_slot(
         (slot for slot in inventory.accounts if (slot.email or "").strip().lower() == wanted),
         None,
     )
+
+
+def parse_bool_flag(value: object) -> bool:
+    """Strictly parse a JSON boolean request flag (only ``True`` is truthy)."""
+    return value is True
 
 
 def parse_account_selector(value: object) -> int | str:

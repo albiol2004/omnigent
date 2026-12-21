@@ -565,14 +565,96 @@ class _PendingDefaultProfileLaunch:
     invalidated: bool = False
 
 
+@dataclasses.dataclass
+class _ClaudeCswapSwitchFence:
+    """Bounded fence blocking new default-profile launches during a broker switch."""
+
+    fence_id: str
+    expires_at: float
+
+
 _CLAUDE_CSWAP_SESSIONS: dict[str, _ClaudeCswapSessionHandle] = {}
 _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES: dict[str, _PendingDefaultProfileLaunch] = {}
 _CLAUDE_CSWAP_SWITCH_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Lock
 ] = weakref.WeakKeyDictionary()
 _CLAUDE_CSWAP_SWITCH_EPOCH: int = 0
+_CLAUDE_CSWAP_SWITCH_FENCE_TTL_S: float = 60.0
+_CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S: float = 300.0
+_CLAUDE_CSWAP_SWITCH_FENCE: _ClaudeCswapSwitchFence | None = None
+_CLAUDE_CSWAP_CLOCK: Callable[[], float] = time.monotonic
 _CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
 _CLAUDE_CSWAP_IDLE_RETRY_S: float = 3.0
+
+
+def _active_switch_fence() -> _ClaudeCswapSwitchFence | None:
+    """Return the active switch fence, clearing it automatically once its TTL expires."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    fence = _CLAUDE_CSWAP_SWITCH_FENCE
+    if fence is None:
+        return None
+    if _CLAUDE_CSWAP_CLOCK() >= fence.expires_at:
+        _CLAUDE_CSWAP_SWITCH_FENCE = None
+        return None
+    return fence
+
+
+def _resolve_switch_fence_ttl(ttl_s: float | None) -> float:
+    """Clamp *ttl_s* to a finite positive bound so a crashed switch cannot wedge launches."""
+    if ttl_s is None or not math.isfinite(ttl_s) or ttl_s <= 0:
+        return _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S
+    return min(float(ttl_s), _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S)
+
+
+async def prepare_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+    ttl_s: float = _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+) -> tuple[int, dict[str, object]]:
+    """Phase 1 of broker-coordinated switch: set fence and report live default sessions."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    effective_fence_id = fence_id if fence_id else uuid.uuid4().hex
+    effective_ttl = _resolve_switch_fence_ttl(ttl_s)
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is not None and existing.fence_id != effective_fence_id:
+            return (
+                409,
+                {
+                    "error": "claude_switch_in_progress",
+                    "detail": (
+                        "Another global Claude account switch is already in progress. "
+                        "Please retry in a moment."
+                    ),
+                },
+            )
+        _CLAUDE_CSWAP_SWITCH_FENCE = _ClaudeCswapSwitchFence(
+            fence_id=effective_fence_id,
+            expires_at=_CLAUDE_CSWAP_CLOCK() + effective_ttl,
+        )
+        live_sessions = list_live_default_profile_claude_sessions()
+    return (
+        200,
+        {
+            "status": "prepared",
+            "fence_id": effective_fence_id,
+            "blocking_sessions": [sess.session_id for sess in live_sessions],
+            "flagged_sessions": [],
+        },
+    )
+
+
+async def release_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Phase 3 of broker-coordinated switch: idempotently clear the matching switch fence."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is not None and (fence_id is None or existing.fence_id == fence_id):
+            _CLAUDE_CSWAP_SWITCH_FENCE = None
+    return (200, {"status": "released", "fence_id": fence_id})
 
 
 def _claude_cswap_switch_lock() -> asyncio.Lock:
@@ -683,6 +765,7 @@ async def switch_global_claude_cswap_slot(
     force: bool = False,
     dry_run: bool = False,
     skip_switch: bool = False,
+    fence_id: str | None = None,
     inventory: Any = None,
     cswap_bin: str | None = None,
     run_switch: Callable[[Any], Awaitable[None]] | None = None,
@@ -700,6 +783,8 @@ async def switch_global_claude_cswap_slot(
     :param dry_run: When ``True``, only check for blocking sessions without flagging or switching.
     :param skip_switch: When ``True``, flag affected sessions on *force* without
         running ``cswap switch``.
+    :param fence_id: Optional broker switch fence id; when provided, requires the
+        matching fence to still be active.
     :param inventory: Optional pre-loaded :class:`CswapInventory` (tests).
     :param cswap_bin: Optional explicit path to ``cswap`` executable.
     :param run_switch: Optional async override for running ``cswap switch`` (tests).
@@ -718,6 +803,41 @@ async def switch_global_claude_cswap_slot(
 
     try:
         async with _claude_cswap_switch_lock():
+            active_fence = _active_switch_fence()
+            if fence_id is not None:
+                if active_fence is None:
+                    return (
+                        409,
+                        {
+                            "error": "claude_switch_fence_expired",
+                            "detail": (
+                                "Global Claude account switch fence expired before commit. "
+                                "Please retry the switch."
+                            ),
+                        },
+                    )
+                if active_fence.fence_id != fence_id:
+                    return (
+                        409,
+                        {
+                            "error": "claude_switch_in_progress",
+                            "detail": (
+                                "Another global Claude account switch is already in progress. "
+                                "Please retry in a moment."
+                            ),
+                        },
+                    )
+            elif active_fence is not None:
+                return (
+                    409,
+                    {
+                        "error": "claude_switch_in_progress",
+                        "detail": (
+                            "Another global Claude account switch is already in progress. "
+                            "Please retry in a moment."
+                        ),
+                    },
+                )
             inv = (
                 inventory
                 if inventory is not None
@@ -11600,9 +11720,15 @@ async def _auto_create_claude_terminal_impl(
                 _cswap_inventory
             )
             # Serialize default-profile registration with global cswap switches.
-            # If a switch ran while inventory was loading or preparing, re-read
+            # If a switch fence is active, refuse immediately (retryable); if a
+            # switch ran while inventory was loading or preparing, re-read
             # inventory and re-verify while holding the switch lock.
             async with _claude_cswap_switch_lock():
+                if cswap_profile.is_default_profile and _active_switch_fence() is not None:
+                    raise CswapError(
+                        f"Cannot launch session {session_id}: a global Claude account switch "
+                        "is in progress. Please retry in a moment."
+                    )
                 if cswap_switch_epoch != _CLAUDE_CSWAP_SWITCH_EPOCH:
                     _cswap_inventory = await load_cswap_inventory_async()
                     if _cswap_inventory is None:
@@ -11614,6 +11740,11 @@ async def _auto_create_claude_terminal_impl(
                         await _prepare_and_verify_cswap(_cswap_inventory)
                     )
                 if cswap_profile.is_default_profile:
+                    if _active_switch_fence() is not None:
+                        raise CswapError(
+                            f"Cannot launch session {session_id}: a global Claude account switch "
+                            "is in progress. Please retry in a moment."
+                        )
                     _pending_default = _PendingDefaultProfileLaunch(
                         session_id=session_id,
                         slot_number=cswap_profile.slot.number,

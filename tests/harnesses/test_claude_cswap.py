@@ -2567,7 +2567,7 @@ async def test_rotation_preflight_verifies_identity_before_closing_live_terminal
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches rotation killing the live pane when the default profile holds another user."""
+    """Catches rotation killing the pane when target default profile holds another user."""
     inv = _healthy_active_slot_inventory(active_slot=2)
     slot1 = inv.slot_by_number(1)
     slot2 = inv.slot_by_number(2)
@@ -2679,7 +2679,7 @@ async def test_rotation_recovers_unstarted_session_when_no_live_handle_exists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches rotation deadlocking with 409 when launch failed due to an invalid pin."""
+    """Catches rotation deadlocking with 409 when initial launch failed (expired/invalidated)."""
     import httpx
 
     default_dir = tmp_path / "default-claude"
@@ -2850,30 +2850,39 @@ async def test_runner_switch_route_refuses_live_default_session_and_flags_on_for
 
 @pytest.mark.asyncio
 async def test_server_switch_route_coordinates_multiple_runners() -> None:
-    """Server POST /v1/claude-accounts/switch coordinates checks and force-flagging."""
+    """Server POST /v1/claude-accounts/switch runs two-phase prepare/switch/release."""
     import httpx
     from fastapi import FastAPI
 
     from omnigent.server.routes.harnesses import create_harnesses_router
 
     seen_calls: list[tuple[str, dict[str, object]]] = []
+    fail_last_switch = False
 
     def _make_runner_client(name: str, *, blocking: list[str]) -> httpx.AsyncClient:
         def _handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
             seen_calls.append((name, body))
-            if body.get("dry_run"):
-                if blocking:
-                    return httpx.Response(
-                        409,
-                        json={
-                            "error": "claude_default_profile_in_use",
-                            "detail": f"blocked on {name}",
-                            "blocking_sessions": blocking,
-                        },
-                    )
+            phase = body.get("phase")
+            if phase == "prepare":
                 return httpx.Response(
-                    200, json={"status": "allowed", "slot": 2, "flagged_sessions": []}
+                    200,
+                    json={
+                        "status": "prepared",
+                        "fence_id": body.get("fence_id"),
+                        "blocking_sessions": blocking,
+                        "flagged_sessions": [],
+                    },
+                )
+            if phase == "release":
+                return httpx.Response(
+                    200,
+                    json={"status": "released", "fence_id": body.get("fence_id")},
+                )
+            if fail_last_switch and not body.get("skip_switch"):
+                return httpx.Response(
+                    503,
+                    json={"error": "claude_cswap_switch_failed", "detail": "boom"},
                 )
             flagged = blocking if body.get("force") else []
             return httpx.Response(
@@ -2890,7 +2899,7 @@ async def test_server_switch_route_coordinates_multiple_runners() -> None:
             transport=httpx.MockTransport(_handler),
         )
 
-    r1 = _make_runner_client("r1", blocking=[])
+    r1 = _make_runner_client("r1", blocking=["conv_on_r1"])
     r2 = _make_runner_client("r2", blocking=["conv_on_r2"])
     fake_router = MagicMock()
     fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
@@ -2903,23 +2912,524 @@ async def test_server_switch_route_coordinates_multiple_runners() -> None:
         ) as client:
             refused = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
             assert refused.status_code == 409, refused.text
-            assert refused.json()["blocking_sessions"] == ["conv_on_r2"]
-            # No runner was told to flag or switch during the refused request.
-            assert all(call[1].get("dry_run") is True for call in seen_calls)
+            assert refused.json()["blocking_sessions"] == ["conv_on_r1", "conv_on_r2"]
+            fence_id = seen_calls[0][1]["fence_id"]
+            assert isinstance(fence_id, str) and fence_id
+            assert seen_calls == [
+                ("r1", {"phase": "prepare", "fence_id": fence_id}),
+                ("r2", {"phase": "prepare", "fence_id": fence_id}),
+                ("r1", {"phase": "release", "fence_id": fence_id}),
+                ("r2", {"phase": "release", "fence_id": fence_id}),
+            ]
 
             seen_calls.clear()
             forced = await client.post(
                 "/v1/claude-accounts/switch", json={"slot": 2, "force": True}
             )
             assert forced.status_code == 200, forced.text
-            assert forced.json()["flagged_sessions"] == ["conv_on_r2"]
+            assert forced.json()["flagged_sessions"] == ["conv_on_r1", "conv_on_r2"]
+            fence_id = seen_calls[0][1]["fence_id"]
             assert seen_calls == [
-                ("r1", {"target": 2, "force": True, "skip_switch": True}),
-                ("r2", {"target": 2, "force": True, "skip_switch": False}),
+                ("r1", {"phase": "prepare", "fence_id": fence_id}),
+                ("r2", {"phase": "prepare", "fence_id": fence_id}),
+                ("r1", {"target": 2, "force": True, "skip_switch": True, "fence_id": fence_id}),
+                ("r2", {"target": 2, "force": True, "skip_switch": False, "fence_id": fence_id}),
+                ("r1", {"phase": "release", "fence_id": fence_id}),
+                ("r2", {"phase": "release", "fence_id": fence_id}),
             ]
+
+            # Failure during switch still releases fences on every prepared runner.
+            seen_calls.clear()
+            fail_last_switch = True
+            failed = await client.post(
+                "/v1/claude-accounts/switch", json={"slot": 2, "force": True}
+            )
+            assert failed.status_code == 503, failed.text
+            releases = [name for name, body in seen_calls if body.get("phase") == "release"]
+            assert releases == ["r1", "r2"]
     finally:
         await r1.aclose()
         await r2.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_force", ["false", "true", "1", 1, 0, None, {}, []])
+async def test_non_boolean_force_never_forces_switch(
+    tmp_path: Path,
+    raw_force: object,
+) -> None:
+    """String 'false' and other non-booleans must never coerce to force=True."""
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.runner.app import create_runner_app
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    assert cswap.parse_bool_flag(raw_force) is False
+    assert cswap.parse_bool_flag(True) is True
+
+    sid = "conv_bool_guard"
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    handle = _rotation_handle(tmp_path, sid, inv.accounts[0])
+    handle.is_default_profile = True
+    handle.server_client.patch = AsyncMock()
+    orchestration._CLAUDE_CSWAP_SESSIONS[sid] = handle
+    switched_slots: list[int] = []
+    seen_server_calls: list[dict[str, object]] = []
+    try:
+        runner_app = create_runner_app(server_client=handle.server_client)
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.run_cswap_switch",
+                side_effect=lambda slot, **_kw: switched_slots.append(slot.number),
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=runner_app), base_url="http://runner.test"
+            ) as client:
+                resp = await client.post(
+                    "/v1/claude-accounts/switch",
+                    json={"slot": 2, "force": raw_force, "dry_run": raw_force},
+                )
+        assert resp.status_code == 409, resp.text
+        assert sid in resp.json()["blocking_sessions"]
+        assert switched_slots == []
+        handle.server_client.patch.assert_not_awaited()
+
+        def _server_runner(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_server_calls.append(body)
+            return httpx.Response(409, json={"error": "claude_default_profile_in_use"})
+
+        r1 = httpx.AsyncClient(
+            base_url="http://r1.test", transport=httpx.MockTransport(_server_runner)
+        )
+        fake_router = MagicMock()
+        fake_router.online_runner_clients_for_owner.return_value = [("r1", r1)]
+        server_app = FastAPI()
+        server_app.include_router(create_harnesses_router(runner_router=fake_router), prefix="/v1")
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server_app), base_url="http://server.test"
+            ) as client:
+                sresp = await client.post(
+                    "/v1/claude-accounts/switch", json={"slot": 2, "force": raw_force}
+                )
+        finally:
+            await r1.aclose()
+        assert sresp.status_code == 409, sresp.text
+        assert seen_server_calls == [{"target": 2, "force": False}]
+    finally:
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_two_runner_prepare_fence_closes_interleaving_race(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registration on runner A between prepare and switch on B is refused by the fence."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.harnesses import create_harnesses_router
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    sid_a = "conv_interleaved_on_a"
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("launch-reached"))
+    server_client = MagicMock()
+    server_client.patch = AsyncMock()
+
+    runner_a_fence: list[orchestration._ClaudeCswapSwitchFence | None] = [None]
+    runner_b_fence: list[orchestration._ClaudeCswapSwitchFence | None] = [None]
+    launch_attempt_result: list[BaseException | str] = []
+    switched_slots: list[int] = []
+
+    def _swap_runner_state(
+        slot_fence: list[orchestration._ClaudeCswapSwitchFence | None],
+    ) -> orchestration._ClaudeCswapSwitchFence | None:
+        prev = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = slot_fence[0]
+        return prev
+
+    async def _run_on_runner(
+        name: str,
+        slot_fence: list[orchestration._ClaudeCswapSwitchFence | None],
+        body: dict[str, object],
+    ) -> tuple[int, dict[str, object]]:
+        prev = _swap_runner_state(slot_fence)
+        try:
+            phase = body.get("phase")
+            if phase == "prepare":
+                return await orchestration.prepare_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+            if phase == "release":
+                return await orchestration.release_claude_cswap_switch_fence(
+                    fence_id=str(body["fence_id"])
+                )
+            return await orchestration.switch_global_claude_cswap_slot(
+                int(str(body["target"])),
+                force=bool(body.get("force")),
+                skip_switch=bool(body.get("skip_switch")),
+                fence_id=str(body["fence_id"]),
+                inventory=inv,
+                run_switch=lambda s: _record_switch(s.number),
+            )
+        finally:
+            slot_fence[0] = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+            orchestration._CLAUDE_CSWAP_SWITCH_FENCE = prev
+
+    async def _record_switch(slot_num: int) -> None:
+        switched_slots.append(slot_num)
+
+    class _AsyncHandlerTransport(httpx.AsyncBaseTransport):
+        def __init__(self, handler: Any) -> None:
+            self._handler = handler
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return await self._handler(request)
+
+    async def _handle_a(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        st, payload = await _run_on_runner("r1", runner_a_fence, body)
+        return httpx.Response(st, json=payload)
+
+    async def _handle_b(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("phase") == "prepare":
+            # Deterministic interleaving: attempt registration on runner A AFTER A
+            # prepared its fence and BEFORE B switches.
+            prev = _swap_runner_state(runner_a_fence)
+            try:
+                await orchestration._auto_create_claude_terminal(
+                    sid_a,
+                    registry,
+                    MagicMock(),
+                    server_client=server_client,
+                    session_init=_launch_session_init(
+                        workspace,
+                        labels={
+                            cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                            cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                            cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                            cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                        },
+                        external_session_id="ext-interleave",
+                    ),
+                )
+                launch_attempt_result.append("launched")
+            except BaseException as exc:
+                launch_attempt_result.append(exc)
+            finally:
+                runner_a_fence[0] = orchestration._CLAUDE_CSWAP_SWITCH_FENCE
+                orchestration._CLAUDE_CSWAP_SWITCH_FENCE = prev
+        st, payload = await _run_on_runner("r2", runner_b_fence, body)
+        return httpx.Response(st, json=payload)
+
+    r1 = httpx.AsyncClient(base_url="http://r1.test", transport=_AsyncHandlerTransport(_handle_a))
+    r2 = httpx.AsyncClient(base_url="http://r2.test", transport=_AsyncHandlerTransport(_handle_b))
+    fake_router = MagicMock()
+    fake_router.online_runner_clients_for_owner.return_value = [("r1", r1), ("r2", r2)]
+    server_app = FastAPI()
+    server_app.include_router(create_harnesses_router(runner_router=fake_router), prefix="/v1")
+
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid_a, None)
+    orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid_a, None)
+    try:
+        with (
+            patch("omnigent.inference_config.binding_for_harness", return_value=None),
+            patch(
+                "omnigent.inference_config.load_runtime_inference_config",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+                return_value=True,
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server_app), base_url="http://server.test"
+            ) as client:
+                resp = await client.post("/v1/claude-accounts/switch", json={"slot": 2})
+
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["flagged_sessions"] == []
+            assert switched_slots == [2]
+            # The interleaved launch on runner A was refused by the switch fence.
+            assert len(launch_attempt_result) == 1
+            exc = launch_attempt_result[0]
+            assert isinstance(exc, cswap.CswapError), exc
+            assert "switch is in progress" in str(exc)
+            assert sid_a not in orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES
+            assert sid_a not in orchestration._CLAUDE_CSWAP_SESSIONS
+            registry.launch_required_terminal.assert_not_awaited()
+            # Both runner fences were released after the switch completed.
+            assert runner_a_fence[0] is None
+            assert runner_b_fence[0] is None
+
+            # Once released, a new default-profile launch on A proceeds past the fence.
+            with pytest.raises(RuntimeError, match="launch-reached"):
+                await orchestration._auto_create_claude_terminal(
+                    sid_a,
+                    registry,
+                    MagicMock(),
+                    server_client=server_client,
+                    session_init=_launch_session_init(
+                        workspace,
+                        labels={
+                            cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                            cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                            cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                            cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                        },
+                        external_session_id="ext-interleave",
+                    ),
+                )
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid_a, None)
+        orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid_a, None)
+        await r1.aclose()
+        await r2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_switch_fence_ttl_expires_via_injected_clock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired switch fence never wedges launches and rejects stale commits."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    now = [100.0]
+    monkeypatch.setattr(orchestration, "_CLAUDE_CSWAP_CLOCK", lambda: now[0])
+    orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "alice@example.com", "org-a")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    sid = "conv_ttl_fence"
+    registry = MagicMock()
+    registry.get_launch_metadata.return_value = SimpleNamespace(
+        side_chat=False, resume_cost_usd=None, workspace=str(workspace)
+    )
+    registry.launch_required_terminal = AsyncMock(side_effect=RuntimeError("launch-reached"))
+    server_client = MagicMock()
+    server_client.patch = AsyncMock(
+        return_value=httpx.Response(200, request=httpx.Request("PATCH", "http://test"))
+    )
+    try:
+        st, prep = await orchestration.prepare_claude_cswap_switch_fence(
+            fence_id="fence-1", ttl_s=10.0
+        )
+        assert st == 200 and prep["status"] == "prepared"
+
+        with (
+            patch("omnigent.inference_config.binding_for_harness", return_value=None),
+            patch(
+                "omnigent.inference_config.load_runtime_inference_config",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.cswap_rotation_enabled",
+                return_value=True,
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+        ):
+            # Before TTL expiry, launch is refused with a retryable error.
+            now[0] = 109.9
+            with pytest.raises(cswap.CswapError, match="switch is in progress"):
+                await orchestration._auto_create_claude_terminal(
+                    sid,
+                    registry,
+                    MagicMock(),
+                    server_client=server_client,
+                    session_init=_launch_session_init(
+                        workspace,
+                        labels={
+                            cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                            cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                            cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                            cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                        },
+                        external_session_id="ext-ttl",
+                    ),
+                )
+
+            # At TTL expiry, stale commit is refused and launch is unblocked.
+            now[0] = 110.0
+            commit_st, commit_body = await orchestration.switch_global_claude_cswap_slot(
+                2, fence_id="fence-1", inventory=inv, run_switch=AsyncMock()
+            )
+            assert commit_st == 409
+            assert commit_body["error"] == "claude_switch_fence_expired"
+
+            with pytest.raises(RuntimeError, match="launch-reached"):
+                await orchestration._auto_create_claude_terminal(
+                    sid,
+                    registry,
+                    MagicMock(),
+                    server_client=server_client,
+                    session_init=_launch_session_init(
+                        workspace,
+                        labels={
+                            cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                            cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                            cswap.CLAUDE_ACCOUNT_ORG_LABEL_KEY: "org-a",
+                            cswap.CLAUDE_PROFILE_LABEL_KEY: cswap.CLAUDE_PROFILE_DEFAULT_VALUE,
+                        },
+                        external_session_id="ext-ttl",
+                    ),
+                )
+    finally:
+        orchestration._CLAUDE_CSWAP_SWITCH_FENCE = None
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+        orchestration._CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.pop(sid, None)
+
+
+@pytest.mark.asyncio
+async def test_public_rotation_route_recovers_unstarted_session_without_name_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /v1/sessions/{id}/events rotate_claude_account works after failed start."""
+    import httpx
+
+    from omnigent.runner.app import create_runner_app
+    from omnigent.terminals.registry import TerminalRegistry
+
+    sid = "conv_rot_after_fail"
+    default_dir = tmp_path / "default-claude"
+    _write_claude_identity(default_dir, "bob@example.com", "org-b")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+    fake_cswap = tmp_path / "cswap"
+    fake_cswap.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    inv = _healthy_active_slot_inventory(active_slot=2)
+
+    def _broker(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sessions/{sid}/labels":
+            return httpx.Response(
+                200,
+                json={
+                    "labels": {
+                        cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                        cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                    }
+                },
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    server_client = httpx.AsyncClient(
+        base_url="http://broker.test", transport=httpx.MockTransport(_broker)
+    )
+    pm = MagicMock()
+    pm.get_client = AsyncMock(side_effect=cswap.CswapError("initial-start-failed"))
+    app = create_runner_app(
+        process_manager=pm,
+        server_client=server_client,
+        terminal_registry=TerminalRegistry(),
+    )
+    orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
+    auto_create_mock = AsyncMock(return_value=None)
+    try:
+        with (
+            patch(
+                "omnigent.harnesses.claude_native.cswap.resolve_cswap_binary",
+                return_value=str(fake_cswap),
+            ),
+            patch(
+                "omnigent.harnesses.claude_native.cswap.load_cswap_inventory_async",
+                new=AsyncMock(return_value=inv),
+            ),
+            patch(
+                "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+                new=auto_create_mock,
+            ),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://runner.test"
+            ) as client:
+                # Real session init records harness_override=claude-native, then
+                # initial terminal start fails so no live handle exists.
+                init_resp = await client.post(
+                    "/v1/sessions",
+                    json={
+                        "session_id": sid,
+                        "agent_id": "agent_test",
+                        "session_init": {
+                            "protocol_version": 2,
+                            "server_version": "0.0.0",
+                            "session_id": sid,
+                            "agent_id": "agent_test",
+                            "snapshot": {
+                                "created_at": 1,
+                                "updated_at": 1,
+                                "workspace": str(tmp_path),
+                                "harness_override": "claude-native",
+                                "labels": {
+                                    cswap.CLAUDE_ACCOUNT_SLOT_LABEL_KEY: "1",
+                                    cswap.CLAUDE_ACCOUNT_EMAIL_LABEL_KEY: "alice@example.com",
+                                },
+                            },
+                        },
+                    },
+                )
+                assert init_resp.status_code >= 400 or (
+                    sid not in orchestration._CLAUDE_CSWAP_SESSIONS
+                )
+                auto_create_mock.reset_mock()
+                resp = await client.post(
+                    f"/v1/sessions/{sid}/events",
+                    json={
+                        "type": "rotate_claude_account",
+                        "slot": 2,
+                        "email": "bob@example.com",
+                        "force": "false",
+                    },
+                )
+        # If event_dispatcher were undefined, _relaunch_unstarted_claude would raise NameError.
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "rotated"
+        auto_create_mock.assert_awaited_once()
+        kwargs = auto_create_mock.await_args.kwargs
+        assert kwargs["cswap_override_slot"] == 2
+        assert kwargs["cswap_override_email"] == "bob@example.com"
+        assert kwargs["event_dispatcher"] is None
+    finally:
+        await server_client.aclose()
+        orchestration._CLAUDE_CSWAP_SESSIONS.pop(sid, None)
 
 
 @pytest.mark.asyncio

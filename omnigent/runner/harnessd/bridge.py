@@ -1,0 +1,1497 @@
+"""Session bridge connecting ``HarnessdClient`` to Python runner broker interfaces.
+
+Bridges ``omg-harnessd`` stream events onto :class:`RunnerEventDispatcher` with
+broker-committed ``ackFloor`` advancement, disconnected approval proxying and
+reattach replay, fail-closed/fail-open policy sidecar evaluation, clock-injected
+cancel/interrupt deadlines, daemon-loss recovery admission, startup
+reconciliation, and detached PTY proxying.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.runner.harnessd.client import HarnessdClient
+from omnigent.runner.harnessd.errors import (
+    HarnessdDisconnectedError,
+    HarnessdError,
+    HarnessdTurnStateError,
+)
+from omnigent.runner.harnessd.protocol import (
+    CANCEL_HARD_DEADLINE_S,
+    CANCEL_INTERRUPT_WINDOW_S,
+    MAX_PROCESS_LOSS,
+    ApprovalAction,
+    ApprovalRequestPayload,
+    PolicyEvaluatePayload,
+    ReconcileResult,
+    SessionAttachResult,
+    SessionEventEnvelope,
+    SessionOpenResult,
+    UsageSnapshot,
+    monotonic_merge_usage,
+)
+from omnigent.runner.harnessd.pty_proxy import HarnessdPtyProxy
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+_logger = logging.getLogger(__name__)
+
+_BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "waiting", "failed"})
+
+POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
+POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
+
+
+@dataclass(frozen=True)
+class ApprovalVerdict:
+    """Verdict returned by the broker approval hook proxy."""
+
+    action: ApprovalAction
+    content: dict[str, Any] | None = None
+    verdict_seq: int | None = None
+
+
+class ApprovalProxy(Protocol):
+    """Injectable broker approval proxy (e.g. ``/hooks/*-request`` long-poll)."""
+
+    async def request_approval(
+        self,
+        session_id: str,
+        elicitation_id: str,
+        request_digest: str,
+        params: dict[str, Any],
+        *,
+        turn_id: str | None = None,
+    ) -> ApprovalVerdict: ...
+
+    async def cancel_approval(
+        self,
+        session_id: str,
+        elicitation_id: str,
+        *,
+        reason: str = "daemon_lost",
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class PolicyVerdict:
+    """Verdict returned by the broker policy sidecar evaluator."""
+
+    action: str
+    reason: str | None = None
+    data: dict[str, Any] | None = None
+
+
+PolicyEvaluator = Callable[
+    [str, str, str, dict[str, Any]],
+    Awaitable[PolicyVerdict | Mapping[str, Any]],
+]
+
+
+@dataclass(frozen=True)
+class RecoveryAdmissionResult:
+    """Decision returned by ``POST /v1/sessions/{id}/recovery/admit``."""
+
+    admitted: bool
+    reason: str | None = None
+    recovery_id: str | None = None
+
+
+RecoveryAdmitter = Callable[
+    [str, str | None, int],
+    Awaitable[RecoveryAdmissionResult | bool | Mapping[str, Any]],
+]
+
+ColdResumeHandler = Callable[[str, str | None], Awaitable[None]]
+SettingsAppliedHandler = Callable[[str, str | None, str | None], Awaitable[None] | None]
+
+
+@dataclass(frozen=True)
+class CancelTurnResult:
+    """Outcome of :meth:`HarnessdSessionBridge.cancel_turn`."""
+
+    session_id: str
+    turn_id: str | None
+    stage: Literal["interrupted", "cancelled", "deadline_exceeded", "already_inactive"]
+    emitted_synthetic_status: bool
+
+
+@dataclass(frozen=True)
+class DaemonLossOutcome:
+    """Per-session settlement summary from :meth:`HarnessdSessionBridge.handle_daemon_lost`."""
+
+    session_id: str
+    cancelled_elicitation_ids: tuple[str, ...]
+    emitted_failed_turn_id: str | None
+    process_loss_count: int
+    limit_exceeded: bool
+    recovery_admitted: bool
+    cold_resume_external_session_id: str | None
+
+
+def default_policy_verdict_for_phase(
+    phase: str,
+    *,
+    reason: str | None = None,
+) -> PolicyVerdict:
+    """Return the phase-aware fallback verdict when policy evaluation fails or times out.
+
+    ``FAIL_CLOSED_PHASES`` (e.g. ``PHASE_TOOL_CALL``, ``PHASE_REQUEST``) fail CLOSED
+    with ``POLICY_ACTION_DENY``; advisory phases (``PHASE_LLM_REQUEST``,
+    ``PHASE_LLM_RESPONSE``, ``PHASE_TOOL_RESULT``) fail OPEN with ``POLICY_ACTION_ALLOW``.
+    """
+    if phase in FAIL_CLOSED_PHASES:
+        return PolicyVerdict(
+            action=POLICY_ACTION_DENY,
+            reason=reason or f"Policy evaluation unavailable; failing closed for {phase}.",
+        )
+    return PolicyVerdict(action=POLICY_ACTION_ALLOW, reason=None)
+
+
+def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
+    """Translate a daemon ``session.event`` into a broker ``event.batch`` payload.
+
+    Returns ``None`` for control/sidecar/PTY events that do not ride ``event.batch``.
+    """
+    event = envelope.event
+    event_type = envelope.event_type
+
+    if event_type == "turn.item":
+        source_id = event.get("source_id")
+        if not isinstance(source_id, str) or not source_id:
+            return None
+        raw_item = event.get("item")
+        data: dict[str, Any] = dict(raw_item) if isinstance(raw_item, dict) else {}
+        data["source_id"] = source_id
+        turn_id = event.get("turn_id")
+        if isinstance(turn_id, str) and "turn_id" not in data:
+            data["turn_id"] = turn_id
+        return {"type": "external_conversation_item", "data": data}
+
+    if event_type == "turn.delta":
+        delta_data: dict[str, Any] = {"delta": str(event.get("delta", ""))}
+        if isinstance(event.get("turn_id"), str):
+            delta_data["turn_id"] = event["turn_id"]
+        if isinstance(event.get("item_id"), str):
+            delta_data["item_id"] = event["item_id"]
+        if isinstance(event.get("channel"), str):
+            delta_data["channel"] = event["channel"]
+        return {"type": "external_output_text_delta", "data": delta_data}
+
+    if event_type == "turn.status":
+        raw_status = str(event.get("status", "running"))
+        normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
+        status_data: dict[str, Any] = {"status": normalized}
+        if normalized != raw_status:
+            status_data["turn_outcome"] = raw_status
+        if isinstance(event.get("turn_id"), str):
+            status_data["turn_id"] = event["turn_id"]
+        if isinstance(event.get("turn_edge_id"), str):
+            status_data["turn_edge_id"] = event["turn_edge_id"]
+        if isinstance(event.get("detail"), dict):
+            status_data["detail"] = dict(event["detail"])
+        return {"type": "external_session_status", "data": status_data}
+
+    if event_type == "turn.done":
+        raw_status = str(event.get("status", "completed"))
+        broker_status = "failed" if raw_status == "failed" else "idle"
+        done_data: dict[str, Any] = {
+            "status": broker_status,
+            "turn_outcome": raw_status,
+            "turn_id": str(event.get("turn_id", "")),
+            "turn_edge_id": str(event.get("turn_edge_id", "")),
+        }
+        if isinstance(event.get("error"), dict):
+            done_data["error"] = dict(event["error"])
+        return {"type": "external_session_status", "data": done_data}
+
+    if event_type == "turn.cancelled":
+        cancel_data: dict[str, Any] = {
+            "status": "idle",
+            "cancelled": True,
+            "turn_outcome": "cancelled",
+            "turn_id": str(event.get("turn_id", "")),
+            "turn_edge_id": str(event.get("turn_edge_id", "")),
+        }
+        if isinstance(event.get("reason"), str):
+            cancel_data["reason"] = event["reason"]
+        return {"type": "external_session_status", "data": cancel_data}
+
+    if event_type == "usage.report":
+        cumulative = bool(event.get("cumulative", True))
+        input_tokens = int(event.get("input_tokens", 0))
+        output_tokens = int(event.get("output_tokens", 0))
+        cost_usd = float(event.get("cost_usd", 0.0))
+        usage_data: dict[str, Any] = {
+            "usage_seq": int(event.get("usage_seq", 0)),
+            "model": str(event.get("model", "")),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": int(event.get("cache_read_tokens", 0)),
+            "cache_write_tokens": int(event.get("cache_write_tokens", 0)),
+            "cost_usd": cost_usd,
+            "cumulative": cumulative,
+        }
+        if cumulative:
+            usage_data["cumulative_input_tokens"] = input_tokens
+            usage_data["cumulative_output_tokens"] = output_tokens
+            usage_data["cumulative_cost_usd"] = cost_usd
+        if isinstance(event.get("turn_edge_id"), str):
+            usage_data["turn_edge_id"] = event["turn_edge_id"]
+        if "reconciled" in event:
+            usage_data["reconciled"] = bool(event["reconciled"])
+        return {"type": "external_session_usage", "data": usage_data}
+
+    return None
+
+
+class AckFloorTracker:
+    """Tracks per-session monotonic ``seq`` commits without skipping uncommitted gaps."""
+
+    def __init__(self, initial_floor: int = 0) -> None:
+        self.floor = initial_floor
+        self.acked_floor = initial_floor
+        self._entries: dict[int, bool] = {}
+
+    def seed_floor(self, ack_floor: int) -> None:
+        """Raise the known durable floor after ``session.open`` or ``session.attach``."""
+        if ack_floor > self.floor:
+            self.floor = ack_floor
+        if ack_floor > self.acked_floor:
+            self.acked_floor = ack_floor
+        for seq in [candidate for candidate in self._entries if candidate <= self.floor]:
+            del self._entries[seq]
+
+    def register(self, seq: int) -> bool:
+        """Track *seq* as uncommitted if it is strictly above the current committed floor."""
+        if seq <= self.floor:
+            return False
+        self._entries.setdefault(seq, False)
+        return True
+
+    def mark_committed(self, seq: int) -> int:
+        """Mark *seq* committed and return the highest contiguous committed floor."""
+        if seq <= self.floor:
+            return self.floor
+        self._entries[seq] = True
+        while self._entries:
+            smallest = min(self._entries)
+            if not self._entries[smallest]:
+                break
+            self.floor = smallest
+            del self._entries[smallest]
+        return self.floor
+
+    def has_uncommitted(self) -> bool:
+        """Return whether any tracked ``seq`` above ``floor`` is still uncommitted."""
+        return bool(self._entries)
+
+
+@dataclass
+class _TrackedBrokerEvent:
+    seq: int
+    payload: dict[str, Any]
+
+
+@dataclass
+class _OpenApproval:
+    elicitation_id: str
+    request_digest: str
+    task: asyncio.Task[None] | None = None
+
+
+@dataclass
+class SessionBridgeState:
+    """Per-session bridge bookkeeping."""
+
+    session_id: str
+    harness: str | None = None
+    cwd: str | None = None
+    external_session_id: str | None = None
+    active_turn_id: str | None = None
+    status: str = "idle"
+    process_loss_count: int = 0
+    latest_seq: int = 0
+    last_usage: UsageSnapshot | None = None
+    halted: bool = False
+    halted_reason: str | None = None
+    ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
+    ack_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    submitted_by_id: dict[int, int] = field(default_factory=dict)
+    submitted_fifo: deque[_TrackedBrokerEvent] = field(default_factory=deque)
+    forward_queue: asyncio.Queue[tuple[int, dict[str, Any]] | None] = field(
+        default_factory=asyncio.Queue
+    )
+    forward_task: asyncio.Task[None] | None = None
+    turn_unwind_events: dict[str | None, asyncio.Event] = field(default_factory=dict)
+
+
+async def _await_any(awaitable: Awaitable[Any]) -> Any:
+    return await awaitable
+
+
+async def _wait_event_or_timeout(
+    event: asyncio.Event,
+    timeout_s: float,
+    *,
+    sleep: Callable[[float], Awaitable[None]],
+) -> bool:
+    """Await *event* up to *timeout_s* using an injectable *sleep* coroutine."""
+    if event.is_set():
+        return True
+    if timeout_s <= 0.0:
+        return event.is_set()
+    wait_task = asyncio.create_task(event.wait())
+    timer_task = asyncio.create_task(_await_any(sleep(timeout_s)))
+    try:
+        _done, pending = await asyncio.wait(
+            {wait_task, timer_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return event.is_set()
+    except asyncio.CancelledError:
+        wait_task.cancel()
+        timer_task.cancel()
+        await asyncio.gather(wait_task, timer_task, return_exceptions=True)
+        raise
+
+
+def _normalize_policy_verdict(
+    raw: PolicyVerdict | Mapping[str, Any],
+    phase: str,
+) -> PolicyVerdict:
+    if isinstance(raw, PolicyVerdict):
+        if not raw.action:
+            return default_policy_verdict_for_phase(phase)
+        return raw
+    action = raw.get("action")
+    if not isinstance(action, str) or not action:
+        action = raw.get("result")
+    if not isinstance(action, str) or not action:
+        return default_policy_verdict_for_phase(phase)
+    reason = raw.get("reason")
+    data = raw.get("data")
+    return PolicyVerdict(
+        action=action,
+        reason=str(reason) if isinstance(reason, str) else None,
+        data=dict(data) if isinstance(data, Mapping) else None,
+    )
+
+
+def _normalize_recovery_admission(
+    raw: RecoveryAdmissionResult | bool | Mapping[str, Any],
+) -> RecoveryAdmissionResult:
+    if isinstance(raw, RecoveryAdmissionResult):
+        return raw
+    if isinstance(raw, bool):
+        return RecoveryAdmissionResult(admitted=raw)
+    admitted = raw.get("admitted") is True
+    reason = raw.get("reason")
+    recovery_id = raw.get("recovery_id")
+    return RecoveryAdmissionResult(
+        admitted=admitted,
+        reason=str(reason) if isinstance(reason, str) else None,
+        recovery_id=str(recovery_id) if isinstance(recovery_id, str) else None,
+    )
+
+
+class HarnessdSessionBridge:
+    """Bridges ``omg-harnessd`` UDS sessions onto Python runner broker primitives."""
+
+    def __init__(
+        self,
+        client: HarnessdClient,
+        dispatcher: RunnerEventDispatcher,
+        *,
+        approval_proxy: ApprovalProxy | None = None,
+        policy_evaluator: PolicyEvaluator | None = None,
+        admit_recovery: RecoveryAdmitter | None = None,
+        cold_resume_handler: ColdResumeHandler | None = None,
+        on_settings_applied: SettingsAppliedHandler | None = None,
+        pty_proxy: HarnessdPtyProxy | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        interrupt_window_s: float = CANCEL_INTERRUPT_WINDOW_S,
+        hard_cancel_deadline_s: float = CANCEL_HARD_DEADLINE_S,
+        policy_timeout_s: float | None = None,
+        auto_handle_disconnect: bool = False,
+    ) -> None:
+        self._client = client
+        self._dispatcher = dispatcher
+        self._approval_proxy = approval_proxy
+        self._policy_evaluator = policy_evaluator
+        self._admit_recovery = admit_recovery
+        self._cold_resume_handler = cold_resume_handler
+        self._on_settings_applied = on_settings_applied
+        self._pty_proxy = (
+            pty_proxy
+            if pty_proxy is not None
+            else HarnessdPtyProxy(client, attach_to_client=False)
+        )
+        self._clock = clock
+        self._sleep = sleep
+        self._interrupt_window_s = interrupt_window_s
+        self._hard_cancel_deadline_s = hard_cancel_deadline_s
+        self._policy_timeout_s = policy_timeout_s
+
+        self._sessions: dict[str, SessionBridgeState] = {}
+        self._open_approvals: dict[tuple[str, str], _OpenApproval] = {}
+        self._resolved_approvals: set[tuple[str, str]] = set()
+        self._open_policies: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._resolved_policies: set[tuple[str, str]] = set()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+
+        self._unregister_event = client.register_event_listener(self._on_session_event)
+        self._unregister_applied = dispatcher.register_applied_listener(self._on_ack_applied)
+        self._unregister_disconnect: Callable[[], None] | None = (
+            client.register_disconnect_listener(self._on_client_disconnected)
+            if auto_handle_disconnect
+            else None
+        )
+
+    @property
+    def client(self) -> HarnessdClient:
+        """Underlying :class:`HarnessdClient`."""
+        return self._client
+
+    @property
+    def dispatcher(self) -> RunnerEventDispatcher:
+        """Underlying :class:`RunnerEventDispatcher`."""
+        return self._dispatcher
+
+    @property
+    def pty_proxy(self) -> HarnessdPtyProxy:
+        """Detached PTY proxy for ``direct_attach`` integration."""
+        return self._pty_proxy
+
+    def get_session(self, session_id: str) -> SessionBridgeState | None:
+        """Return tracked state for *session_id*, if registered."""
+        return self._sessions.get(session_id)
+
+    def _ensure_session(self, session_id: str) -> SessionBridgeState:
+        state = self._sessions.get(session_id)
+        if state is None:
+            state = SessionBridgeState(session_id=session_id)
+            self._sessions[session_id] = state
+        return state
+
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def rebind_session(self, session_id: str) -> int:
+        """Clear local and dispatcher terminal halts after a session is rebound."""
+        state = self._ensure_session(session_id)
+        state.halted = False
+        state.halted_reason = None
+        return self._dispatcher.rebind_session(session_id)
+
+    async def open_session(
+        self,
+        session_id: str,
+        harness: str,
+        cwd: str,
+        *,
+        env: Mapping[str, str] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        account_key: str | None = None,
+        tools_key: str | None = None,
+        mcp_config: Mapping[str, Any] | None = None,
+        native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
+        cost_control_mode: str | None = None,
+        external_session_id: str | None = None,
+    ) -> SessionOpenResult:
+        """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
+        state = self._ensure_session(session_id)
+        state.harness = harness
+        state.cwd = cwd
+        if native_usage_baseline is not None:
+            baseline = (
+                native_usage_baseline
+                if isinstance(native_usage_baseline, UsageSnapshot)
+                else UsageSnapshot.from_dict(dict(native_usage_baseline))
+            )
+            state.last_usage = monotonic_merge_usage(state.last_usage, baseline)
+
+        result = await self._client.session_open(
+            session_id,
+            harness,
+            cwd,
+            env=env,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            account_key=account_key,
+            tools_key=tools_key,
+            mcp_config=mcp_config,
+            native_usage_baseline=native_usage_baseline,
+            cost_control_mode=cost_control_mode,
+            external_session_id=external_session_id,
+        )
+        if result.external_session_id is not None:
+            state.external_session_id = result.external_session_id
+        state.ack_tracker.seed_floor(result.ack_floor)
+        state.latest_seq = max(state.latest_seq, result.latest_seq)
+        state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
+        return result
+
+    async def attach_session(
+        self,
+        session_id: str,
+        *,
+        ack_floor: int | None = None,
+        account_key: str | None = None,
+        tools_key: str | None = None,
+        native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
+    ) -> SessionAttachResult:
+        """Reattach to a kept daemon session, reconcile usage, and replay open gates.
+
+        Open approvals are replayed with the exact ``(elicitation_id, request_digest)``
+        so the broker re-parks the same card or returns its cached early verdict with
+        zero duplicates. Buffered ``session.event`` notifications (including
+        ``usage.report``) with ``seq > effective_ack_floor`` stream through the normal
+        broker-committed ``ackFloor`` pipeline.
+        """
+        state = self._ensure_session(session_id)
+        effective_floor = state.ack_tracker.acked_floor if ack_floor is None else ack_floor
+        baseline_snap: UsageSnapshot | None = None
+        if native_usage_baseline is not None:
+            baseline_snap = (
+                native_usage_baseline
+                if isinstance(native_usage_baseline, UsageSnapshot)
+                else UsageSnapshot.from_dict(dict(native_usage_baseline))
+            )
+
+        result = await self._client.session_attach(
+            session_id,
+            ack_floor=effective_floor,
+            account_key=account_key,
+            tools_key=tools_key,
+            native_usage_baseline=native_usage_baseline,
+        )
+        state.ack_tracker.seed_floor(result.ack_floor)
+        state.latest_seq = max(state.latest_seq, result.latest_seq)
+        if result.reconciled_usage is not None or baseline_snap is not None:
+            state.last_usage = monotonic_merge_usage(
+                state.last_usage,
+                baseline_snap,
+                result.reconciled_usage,
+            )
+
+        for approval in result.open_approvals:
+            self._dispatch_approval_request(session_id, approval, seq=None)
+        for policy in result.open_policies:
+            self._dispatch_policy_evaluate(session_id, policy, seq=None)
+
+        return result
+
+    async def start_turn(
+        self,
+        session_id: str,
+        turn_id: str,
+        prompt: str,
+        *,
+        input_items: Sequence[Any] | None = None,
+        idempotency_key: str | None = None,
+        resend: bool | None = None,
+    ) -> dict[str, Any]:
+        """Start a turn on ``omg-harnessd`` and track it as active."""
+        state = self._ensure_session(session_id)
+        result = await self._client.turn_start(
+            session_id,
+            turn_id,
+            prompt,
+            input_items=input_items,
+            idempotency_key=idempotency_key,
+            resend=resend,
+        )
+        state.active_turn_id = turn_id
+        state.status = "running"
+        state.turn_unwind_events.pop(turn_id, None)
+        state.turn_unwind_events.pop(None, None)
+        return result
+
+    async def cancel_turn(
+        self,
+        session_id: str,
+        turn_id: str | None = None,
+        reason: str | None = None,
+    ) -> CancelTurnResult:
+        """Cancel an active turn with a 3s ``turn.interrupt`` window and 5s hard deadline.
+
+        Uses the injected ``clock`` and ``sleep`` (zero real sleeps in tests). If the
+        daemon fails to emit ``turn.cancelled`` or ``turn.done`` within the hard
+        deadline, emits a synthetic terminal cancel ``external_session_status`` onto
+        :class:`RunnerEventDispatcher`.
+        """
+        state = self._ensure_session(session_id)
+        target_turn_id = turn_id if turn_id is not None else state.active_turn_id
+        unwind_event = state.turn_unwind_events.setdefault(target_turn_id, asyncio.Event())
+        start_time = self._clock()
+
+        try:
+            await self._client.turn_interrupt(session_id, turn_id=target_turn_id)
+        except HarnessdTurnStateError:
+            state.active_turn_id = None
+            state.status = "idle"
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="already_inactive",
+                emitted_synthetic_status=False,
+            )
+        except HarnessdDisconnectedError:
+            await self._emit_synthetic_cancel_status(
+                state,
+                turn_id=target_turn_id,
+                reason=reason or "daemon_disconnected",
+            )
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="deadline_exceeded",
+                emitted_synthetic_status=True,
+            )
+
+        if await _wait_event_or_timeout(
+            unwind_event,
+            self._interrupt_window_s,
+            sleep=self._sleep,
+        ):
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="interrupted",
+                emitted_synthetic_status=False,
+            )
+
+        try:
+            await self._client.turn_cancel(
+                session_id,
+                turn_id=target_turn_id,
+                reason=reason,
+            )
+        except HarnessdTurnStateError:
+            state.active_turn_id = None
+            state.status = "idle"
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="already_inactive",
+                emitted_synthetic_status=False,
+            )
+        except HarnessdDisconnectedError:
+            await self._emit_synthetic_cancel_status(
+                state,
+                turn_id=target_turn_id,
+                reason=reason or "daemon_disconnected",
+            )
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="deadline_exceeded",
+                emitted_synthetic_status=True,
+            )
+
+        elapsed = self._clock() - start_time
+        remaining_hard_s = max(0.0, self._hard_cancel_deadline_s - elapsed)
+        if await _wait_event_or_timeout(
+            unwind_event,
+            remaining_hard_s,
+            sleep=self._sleep,
+        ):
+            return CancelTurnResult(
+                session_id=session_id,
+                turn_id=target_turn_id,
+                stage="cancelled",
+                emitted_synthetic_status=False,
+            )
+
+        await self._emit_synthetic_cancel_status(
+            state,
+            turn_id=target_turn_id,
+            reason=reason or "cancel_deadline_exceeded",
+        )
+        return CancelTurnResult(
+            session_id=session_id,
+            turn_id=target_turn_id,
+            stage="deadline_exceeded",
+            emitted_synthetic_status=True,
+        )
+
+    async def _emit_synthetic_cancel_status(
+        self,
+        state: SessionBridgeState,
+        *,
+        turn_id: str | None,
+        reason: str,
+    ) -> None:
+        state.active_turn_id = None
+        state.status = "idle"
+        if state.halted or self._dispatcher.is_session_halted(state.session_id):
+            return
+        edge_target = turn_id or state.session_id
+        payload: dict[str, Any] = {
+            "type": "external_session_status",
+            "data": {
+                "status": "idle",
+                "cancelled": True,
+                "turn_outcome": "cancelled",
+                "turn_id": turn_id or "",
+                "turn_edge_id": f"cancel-deadline:{edge_target}",
+                "reason": reason,
+            },
+        }
+        ack = await self._dispatcher.submit(state.session_id, [payload])
+        self._check_terminal_ack(state, ack)
+
+    async def reconcile_on_startup(
+        self,
+        *,
+        known_sessions: Sequence[Mapping[str, Any]] | None = None,
+    ) -> ReconcileResult:
+        """Run ``daemon.reconcile`` on startup/reconnect and settle any orphaned sessions."""
+        if known_sessions is None:
+            payload_sessions: list[dict[str, Any]] = []
+            for session_id, state in self._sessions.items():
+                pending_elicitations = [
+                    elicit_id for (sid, elicit_id) in self._open_approvals if sid == session_id
+                ]
+                payload_sessions.append(
+                    {
+                        "session_id": session_id,
+                        "status": state.status,
+                        "pending_elicitation_ids": pending_elicitations,
+                    }
+                )
+        else:
+            payload_sessions = [dict(item) for item in known_sessions]
+
+        result = await self._client.reconcile(known_sessions=payload_sessions)
+        for orphan in result.orphaned_sessions:
+            state = self._ensure_session(orphan.session_id)
+            state.process_loss_count = max(state.process_loss_count, orphan.process_loss_count)
+            state.active_turn_id = None
+            state.status = "failed"
+
+            elicitations_to_cancel: list[str] = list(orphan.cancelled_elicitation_ids)
+            for sid, elicit_id in list(self._open_approvals):
+                if sid == orphan.session_id:
+                    open_entry = self._open_approvals.pop((sid, elicit_id), None)
+                    if open_entry is not None and open_entry.task is not None:
+                        open_entry.task.cancel()
+                    if elicit_id not in elicitations_to_cancel:
+                        elicitations_to_cancel.append(elicit_id)
+
+            if self._approval_proxy is not None:
+                for elicit_id in elicitations_to_cancel:
+                    await self._approval_proxy.cancel_approval(
+                        orphan.session_id,
+                        elicit_id,
+                        reason=orphan.reason or "reconcile_orphan",
+                    )
+
+            if not state.halted and not self._dispatcher.is_session_halted(orphan.session_id):
+                status_payload: dict[str, Any] = {
+                    "type": "external_session_status",
+                    "data": {
+                        "status": "failed",
+                        "turn_edge_id": f"reconcile-orphan:{orphan.session_id}",
+                        "reason": orphan.reason,
+                    },
+                }
+                ack = await self._dispatcher.submit(orphan.session_id, [status_payload])
+                self._check_terminal_ack(state, ack)
+
+        return result
+
+    async def handle_daemon_lost(
+        self,
+        reason: str = "daemon_disconnected",
+    ) -> list[DaemonLossOutcome]:
+        """Settle all active turns, open approvals, and PTYs after daemon crash/disconnect.
+
+        Cancels open broker approval cards, emits terminal ``failed`` status for active
+        turns, enforces ``MAX_PROCESS_LOSS = 3``, queries ``admit_recovery`` for sessions
+        below the cap, and invokes ``cold_resume_handler`` when admitted.
+        """
+        await self._pty_proxy.handle_daemon_lost(reason)
+
+        # Cancel in-flight policy evaluator tasks so they cannot deliver to a dead daemon.
+        for key, task in list(self._open_policies.items()):
+            self._open_policies.pop(key, None)
+            if not task.done():
+                task.cancel()
+
+        outcomes: list[DaemonLossOutcome] = []
+        for session_id, state in list(self._sessions.items()):
+            cancelled_elicitations: list[str] = []
+            for sid, elicit_id in list(self._open_approvals):
+                if sid != session_id:
+                    continue
+                open_entry = self._open_approvals.pop((sid, elicit_id), None)
+                if open_entry is not None and open_entry.task is not None:
+                    open_entry.task.cancel()
+                cancelled_elicitations.append(elicit_id)
+                if self._approval_proxy is not None:
+                    await self._approval_proxy.cancel_approval(
+                        session_id,
+                        elicit_id,
+                        reason=reason,
+                    )
+
+            had_active_turn = state.active_turn_id is not None or state.status == "running"
+            failed_turn_id = state.active_turn_id
+            limit_exceeded = False
+            recovery_admitted = False
+            cold_resume_id: str | None = None
+
+            if had_active_turn:
+                state.process_loss_count += 1
+                state.active_turn_id = None
+                state.status = "failed"
+                self._signal_turn_unwound(state, failed_turn_id)
+
+                if not state.halted and not self._dispatcher.is_session_halted(session_id):
+                    fail_payload: dict[str, Any] = {
+                        "type": "external_session_status",
+                        "data": {
+                            "status": "failed",
+                            "turn_id": failed_turn_id or "",
+                            "turn_edge_id": (
+                                f"daemon-loss:{failed_turn_id or session_id}:"
+                                f"{state.process_loss_count}"
+                            ),
+                            "error": {"code": "daemon_lost", "message": reason},
+                        },
+                    }
+                    ack = await self._dispatcher.submit(session_id, [fail_payload])
+                    self._check_terminal_ack(state, ack)
+
+                if state.process_loss_count >= MAX_PROCESS_LOSS:
+                    limit_exceeded = True
+                elif self._admit_recovery is not None:
+                    try:
+                        raw_admission = await self._admit_recovery(
+                            session_id,
+                            state.external_session_id,
+                            state.process_loss_count,
+                        )
+                        admission = _normalize_recovery_admission(raw_admission)
+                        recovery_admitted = admission.admitted
+                    except Exception:
+                        _logger.warning(
+                            "Recovery admission failed for session %s; skipping cold resume",
+                            session_id,
+                            exc_info=True,
+                        )
+                        recovery_admitted = False
+
+                    if recovery_admitted:
+                        cold_resume_id = state.external_session_id
+                        if self._cold_resume_handler is not None:
+                            await self._cold_resume_handler(session_id, cold_resume_id)
+
+            outcomes.append(
+                DaemonLossOutcome(
+                    session_id=session_id,
+                    cancelled_elicitation_ids=tuple(cancelled_elicitations),
+                    emitted_failed_turn_id=failed_turn_id if had_active_turn else None,
+                    process_loss_count=state.process_loss_count,
+                    limit_exceeded=limit_exceeded,
+                    recovery_admitted=recovery_admitted,
+                    cold_resume_external_session_id=cold_resume_id,
+                )
+            )
+        return outcomes
+
+    async def forward_event_batch(
+        self,
+        session_id: str,
+        envelopes: Sequence[SessionEventEnvelope],
+    ) -> EventAckFrame | None:
+        """Translate and submit a batch of daemon events as one broker ``event.batch``.
+
+        Tracks every envelope's ``seq`` before submitting so partial prefix
+        ``Ack(outcome="applied", applied=k)`` advances ``ackFloor`` only through the
+        committed prefix without ever skipping uncommitted ``seq`` values.
+        """
+        state = self._ensure_session(session_id)
+        if state.halted or self._dispatcher.is_session_halted(session_id):
+            state.halted = True
+            return self._dispatcher.halted_ack(session_id)
+
+        batch_entries: list[tuple[int, dict[str, Any]]] = []
+        for envelope in envelopes:
+            state.latest_seq = max(state.latest_seq, envelope.seq)
+            self._update_session_state_from_envelope(state, envelope)
+            broker_event = translate_session_event(envelope)
+            if broker_event is None:
+                continue
+            state.ack_tracker.register(envelope.seq)
+            batch_entries.append((envelope.seq, broker_event))
+
+        if not batch_entries:
+            return None
+
+        return await self._submit_tracked_batch(state, batch_entries)
+
+    async def flush(self) -> None:
+        """Await all pending event-client dispatches, forwarding queues, and background tasks."""
+        await self._client.flush_events()
+        for state in list(self._sessions.values()):
+            await state.forward_queue.join()
+        while self._background_tasks:
+            pending = [task for task in self._background_tasks if not task.done()]
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def close(self) -> None:
+        """Unregister callbacks and cancel all bridge background tasks cleanly."""
+        self._unregister_event()
+        self._unregister_applied()
+        if self._unregister_disconnect is not None:
+            self._unregister_disconnect()
+            self._unregister_disconnect = None
+        self._pty_proxy.detach()
+
+        tasks: list[asyncio.Task[Any]] = list(self._background_tasks)
+        for state in self._sessions.values():
+            if state.forward_task is not None and not state.forward_task.done():
+                state.forward_task.cancel()
+                tasks.append(state.forward_task)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
+
+    # ── Internal event & ACK pipeline ──────────────────────────────────
+
+    async def _on_client_disconnected(self, error: BaseException | None) -> None:
+        reason = str(error) if error is not None else "daemon_disconnected"
+        await self.handle_daemon_lost(reason=reason)
+
+    async def _on_session_event(self, envelope: SessionEventEnvelope) -> None:
+        session_id = envelope.session_id
+        state = self._ensure_session(session_id)
+        state.latest_seq = max(state.latest_seq, envelope.seq)
+        event_type = envelope.event_type
+
+        self._update_session_state_from_envelope(state, envelope)
+
+        if event_type in ("pty.output", "pty.exit"):
+            state.ack_tracker.register(envelope.seq)
+            await self._pty_proxy.handle_event(envelope)
+            await self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "approval.request":
+            state.ack_tracker.register(envelope.seq)
+            payload = ApprovalRequestPayload.from_dict(envelope.event)
+            self._dispatch_approval_request(session_id, payload, seq=envelope.seq)
+            return
+
+        if event_type == "approval.verdict_applied":
+            state.ack_tracker.register(envelope.seq)
+            elicit_id = envelope.event.get("elicitation_id")
+            if isinstance(elicit_id, str):
+                key = (session_id, elicit_id)
+                self._resolved_approvals.add(key)
+                open_entry = self._open_approvals.pop(key, None)
+                if open_entry is not None and open_entry.task is not None:
+                    open_entry.task.cancel()
+            await self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "policy.evaluate":
+            state.ack_tracker.register(envelope.seq)
+            policy_payload = PolicyEvaluatePayload.from_dict(envelope.event)
+            self._dispatch_policy_evaluate(session_id, policy_payload, seq=envelope.seq)
+            return
+
+        if event_type == "policy.verdict_applied":
+            state.ack_tracker.register(envelope.seq)
+            eval_id = envelope.event.get("evaluation_id")
+            if isinstance(eval_id, str):
+                key = (session_id, eval_id)
+                self._resolved_policies.add(key)
+                task = self._open_policies.pop(key, None)
+                if task is not None and not task.done():
+                    task.cancel()
+            await self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "session.settings_applied":
+            state.ack_tracker.register(envelope.seq)
+            if self._on_settings_applied is not None:
+                model = envelope.event.get("model")
+                effort = envelope.event.get("reasoning_effort")
+                maybe_awaitable = self._on_settings_applied(
+                    session_id,
+                    model if isinstance(model, str) else None,
+                    effort if isinstance(effort, str) else None,
+                )
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+            await self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "mcp.status":
+            state.ack_tracker.register(envelope.seq)
+            await self._commit_local_seq(state, envelope.seq)
+            return
+
+        broker_event = translate_session_event(envelope)
+        if broker_event is None:
+            return
+        if state.halted or self._dispatcher.is_session_halted(session_id):
+            state.halted = True
+            return
+
+        state.ack_tracker.register(envelope.seq)
+        state.forward_queue.put_nowait((envelope.seq, broker_event))
+        if state.forward_task is None or state.forward_task.done():
+            state.forward_task = asyncio.create_task(
+                self._session_forward_loop(state),
+                name=f"harnessd-forward-{session_id}",
+            )
+
+    def _update_session_state_from_envelope(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
+        event = envelope.event
+        event_type = envelope.event_type
+        if event_type == "turn.status":
+            raw_status = str(event.get("status", ""))
+            turn_id = event.get("turn_id")
+            if raw_status == "running":
+                state.status = "running"
+                if isinstance(turn_id, str):
+                    state.active_turn_id = turn_id
+            elif raw_status in ("idle", "waiting"):
+                state.status = raw_status
+                state.process_loss_count = 0
+                if raw_status == "idle":
+                    state.active_turn_id = None
+            elif raw_status == "failed":
+                state.status = "failed"
+                state.active_turn_id = None
+        elif event_type == "turn.done":
+            turn_id = event.get("turn_id")
+            raw_status = str(event.get("status", "completed"))
+            state.active_turn_id = None
+            if raw_status == "failed":
+                state.status = "failed"
+            else:
+                state.status = "idle"
+                state.process_loss_count = 0
+            self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
+        elif event_type == "turn.cancelled":
+            turn_id = event.get("turn_id")
+            state.active_turn_id = None
+            state.status = "idle"
+            self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
+        elif event_type == "usage.report":
+            snap = UsageSnapshot.from_dict(event)
+            state.last_usage = monotonic_merge_usage(state.last_usage, snap)
+
+    def _signal_turn_unwound(self, state: SessionBridgeState, turn_id: str | None) -> None:
+        for key in (turn_id, None):
+            event = state.turn_unwind_events.get(key)
+            if event is not None:
+                event.set()
+
+    async def _session_forward_loop(self, state: SessionBridgeState) -> None:
+        while True:
+            item = await state.forward_queue.get()
+            try:
+                if item is None:
+                    return
+                if state.halted or self._dispatcher.is_session_halted(state.session_id):
+                    state.halted = True
+                    continue
+                await self._submit_tracked_batch(state, [item])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception("Forward loop error for session %s", state.session_id)
+            finally:
+                state.forward_queue.task_done()
+
+    async def _submit_tracked_batch(
+        self,
+        state: SessionBridgeState,
+        entries: Sequence[tuple[int, dict[str, Any]]],
+    ) -> EventAckFrame | None:
+        payloads: list[dict[str, Any]] = []
+        for seq, payload in entries:
+            payloads.append(payload)
+            state.submitted_by_id[id(payload)] = seq
+            state.submitted_fifo.append(_TrackedBrokerEvent(seq=seq, payload=payload))
+
+        try:
+            ack = await self._dispatcher.submit(state.session_id, payloads)
+        except ConnectionError:
+            # Best-effort preview delta dropped while tunnel was disconnected.
+            self._discard_uncommitted_entries(state, payloads)
+            return None
+        except Exception:
+            self._discard_uncommitted_entries(state, payloads)
+            raise
+
+        self._check_terminal_ack(state, ack)
+        if ack.outcome != "applied":
+            self._discard_uncommitted_entries(state, payloads)
+        return ack
+
+    def _discard_uncommitted_entries(
+        self,
+        state: SessionBridgeState,
+        payloads: Sequence[dict[str, Any]],
+    ) -> None:
+        payload_ids = {id(payload) for payload in payloads}
+        for payload_id in payload_ids:
+            state.submitted_by_id.pop(payload_id, None)
+        if state.submitted_fifo:
+            state.submitted_fifo = deque(
+                entry for entry in state.submitted_fifo if id(entry.payload) not in payload_ids
+            )
+
+    def _check_terminal_ack(self, state: SessionBridgeState, ack: EventAckFrame) -> None:
+        if ack.outcome in ("moved", "not_found") or ack.status in (409, 404):
+            state.halted = True
+            state.halted_reason = ack.outcome or str(ack.status)
+            self._drain_halted_queue(state)
+
+    def _drain_halted_queue(self, state: SessionBridgeState) -> None:
+        while True:
+            try:
+                state.forward_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            else:
+                state.forward_queue.task_done()
+
+    async def _on_ack_applied(
+        self,
+        session_id: str,
+        _batch_id: str,
+        committed_events: list[dict[str, Any]],
+        ack: EventAckFrame,
+    ) -> None:
+        # Advance ackFloor ONLY on explicit broker-committed v2 `outcome="applied"`.
+        if (
+            ack.outcome != "applied"
+            or ack.error is not None
+            or ack.status in (404, 409)
+            or ack.applied <= 0
+        ):
+            return
+
+        state = self._sessions.get(session_id)
+        if state is None or state.halted:
+            return
+
+        count = min(ack.applied, len(committed_events))
+        committed_seqs: list[int] = []
+        for event in committed_events[:count]:
+            seq = state.submitted_by_id.pop(id(event), None)
+            if seq is not None:
+                self._pop_fifo_entry(state, event, seq)
+                committed_seqs.append(seq)
+            else:
+                matched_seq = self._pop_fifo_by_value(state, event)
+                if matched_seq is not None:
+                    committed_seqs.append(matched_seq)
+
+        if not committed_seqs:
+            return
+
+        for seq in committed_seqs:
+            state.ack_tracker.mark_committed(seq)
+
+        await self._send_ack_floor_if_advanced(state)
+
+    def _pop_fifo_entry(
+        self,
+        state: SessionBridgeState,
+        payload: dict[str, Any],
+        seq: int,
+    ) -> None:
+        for idx, entry in enumerate(state.submitted_fifo):
+            if id(entry.payload) == id(payload) and entry.seq == seq:
+                del state.submitted_fifo[idx]
+                return
+
+    def _pop_fifo_by_value(
+        self,
+        state: SessionBridgeState,
+        payload: dict[str, Any],
+    ) -> int | None:
+        for idx, entry in enumerate(state.submitted_fifo):
+            if entry.payload == payload:
+                del state.submitted_fifo[idx]
+                state.submitted_by_id.pop(id(entry.payload), None)
+                return entry.seq
+        return None
+
+    async def _commit_local_seq(self, state: SessionBridgeState, seq: int) -> None:
+        state.ack_tracker.mark_committed(seq)
+        await self._send_ack_floor_if_advanced(state)
+
+    async def _send_ack_floor_if_advanced(self, state: SessionBridgeState) -> None:
+        async with state.ack_lock:
+            target_floor = state.ack_tracker.floor
+            if target_floor <= state.ack_tracker.acked_floor:
+                return
+            if not self._client.connected:
+                return
+            try:
+                ack_result = await self._client.session_ack(state.session_id, target_floor)
+            except HarnessdError:
+                _logger.warning(
+                    "Failed to advance daemon ack_floor=%d for session %s",
+                    target_floor,
+                    state.session_id,
+                    exc_info=True,
+                )
+                return
+            state.ack_tracker.acked_floor = max(
+                state.ack_tracker.acked_floor,
+                ack_result.ack_floor,
+            )
+
+    # ── Approvals & disconnected permissions ───────────────────────────
+
+    def _dispatch_approval_request(
+        self,
+        session_id: str,
+        payload: ApprovalRequestPayload,
+        *,
+        seq: int | None,
+    ) -> None:
+        key = (session_id, payload.elicitation_id)
+        if key in self._resolved_approvals:
+            return
+        existing = self._open_approvals.get(key)
+        if existing is not None and existing.request_digest == payload.request_digest:
+            return
+        if existing is not None and existing.task is not None and not existing.task.done():
+            existing.task.cancel()
+
+        open_entry = _OpenApproval(
+            elicitation_id=payload.elicitation_id,
+            request_digest=payload.request_digest,
+        )
+        self._open_approvals[key] = open_entry
+
+        if self._approval_proxy is None:
+            return
+
+        task = asyncio.create_task(
+            self._run_approval_proxy(session_id, payload, seq=seq),
+            name=f"harnessd-approval-{session_id}-{payload.elicitation_id}",
+        )
+        open_entry.task = task
+        self._track_task(task)
+
+    async def _run_approval_proxy(
+        self,
+        session_id: str,
+        payload: ApprovalRequestPayload,
+        *,
+        seq: int | None,
+    ) -> None:
+        assert self._approval_proxy is not None
+        key = (session_id, payload.elicitation_id)
+        try:
+            verdict = await self._approval_proxy.request_approval(
+                session_id,
+                payload.elicitation_id,
+                payload.request_digest,
+                payload.params,
+                turn_id=payload.turn_id,
+            )
+            if key in self._resolved_approvals:
+                return
+            await self._client.approval_verdict(
+                session_id,
+                payload.elicitation_id,
+                payload.request_digest,
+                verdict.action,
+                content=verdict.content,
+                verdict_seq=verdict.verdict_seq,
+            )
+            self._open_approvals.pop(key, None)
+            if seq is not None:
+                state = self._sessions.get(session_id)
+                if state is not None:
+                    await self._commit_local_seq(state, seq)
+        except asyncio.CancelledError:
+            raise
+        except HarnessdError:
+            _logger.warning(
+                "Could not deliver approval verdict for session=%s elicitation=%s",
+                session_id,
+                payload.elicitation_id,
+                exc_info=True,
+            )
+        except Exception:
+            _logger.exception(
+                "Approval proxy failed for session=%s elicitation=%s",
+                session_id,
+                payload.elicitation_id,
+            )
+
+    # ── Policy sidecar ─────────────────────────────────────────────────
+
+    def _dispatch_policy_evaluate(
+        self,
+        session_id: str,
+        payload: PolicyEvaluatePayload,
+        *,
+        seq: int | None,
+    ) -> None:
+        key = (session_id, payload.evaluation_id)
+        if key in self._resolved_policies or key in self._open_policies:
+            return
+        task = asyncio.create_task(
+            self._run_policy_evaluation(session_id, payload, seq=seq),
+            name=f"harnessd-policy-{session_id}-{payload.evaluation_id}",
+        )
+        self._open_policies[key] = task
+        self._track_task(task)
+
+    async def _run_policy_evaluation(
+        self,
+        session_id: str,
+        payload: PolicyEvaluatePayload,
+        *,
+        seq: int | None,
+    ) -> None:
+        key = (session_id, payload.evaluation_id)
+        try:
+            if self._policy_evaluator is None:
+                verdict = default_policy_verdict_for_phase(payload.phase)
+            else:
+                try:
+                    raw_verdict = await self._invoke_policy_evaluator(session_id, payload)
+                    verdict = _normalize_policy_verdict(raw_verdict, payload.phase)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - phase-aware fail-closed/open fallback
+                    _logger.warning(
+                        "Policy evaluation failed for session=%s eval=%s phase=%s (%s); "
+                        "using phase-aware fallback",
+                        session_id,
+                        payload.evaluation_id,
+                        payload.phase,
+                        exc,
+                    )
+                    verdict = default_policy_verdict_for_phase(payload.phase)
+
+            if key in self._resolved_policies:
+                return
+            await self._client.policy_verdict(
+                session_id,
+                payload.evaluation_id,
+                payload.phase,
+                verdict.action,
+                reason=verdict.reason,
+                data=verdict.data,
+            )
+            if seq is not None:
+                state = self._sessions.get(session_id)
+                if state is not None:
+                    await self._commit_local_seq(state, seq)
+        except asyncio.CancelledError:
+            raise
+        except HarnessdError:
+            _logger.warning(
+                "Could not deliver policy verdict for session=%s eval=%s",
+                session_id,
+                payload.evaluation_id,
+                exc_info=True,
+            )
+        finally:
+            self._open_policies.pop(key, None)
+
+    async def _invoke_policy_evaluator(
+        self,
+        session_id: str,
+        payload: PolicyEvaluatePayload,
+    ) -> PolicyVerdict | Mapping[str, Any]:
+        assert self._policy_evaluator is not None
+        coro = self._policy_evaluator(
+            session_id,
+            payload.evaluation_id,
+            payload.phase,
+            payload.data,
+        )
+        if self._policy_timeout_s is None:
+            return await coro
+        eval_task: asyncio.Task[PolicyVerdict | Mapping[str, Any]] = asyncio.create_task(
+            _await_any(coro)
+        )
+        timer_task: asyncio.Task[Any] = asyncio.create_task(
+            _await_any(self._sleep(self._policy_timeout_s))
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {eval_task, timer_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if eval_task in done:
+                return eval_task.result()
+            raise TimeoutError(
+                f"Policy evaluation {payload.evaluation_id} timed out after "
+                f"{self._policy_timeout_s}s"
+            )
+        except asyncio.CancelledError:
+            eval_task.cancel()
+            timer_task.cancel()
+            await asyncio.gather(eval_task, timer_task, return_exceptions=True)
+            raise
+
+
+__all__ = [
+    "POLICY_ACTION_ALLOW",
+    "POLICY_ACTION_DENY",
+    "AckFloorTracker",
+    "ApprovalProxy",
+    "ApprovalVerdict",
+    "CancelTurnResult",
+    "ColdResumeHandler",
+    "DaemonLossOutcome",
+    "HarnessdSessionBridge",
+    "PolicyEvaluator",
+    "PolicyVerdict",
+    "RecoveryAdmissionResult",
+    "RecoveryAdmitter",
+    "SessionBridgeState",
+    "SettingsAppliedHandler",
+    "default_policy_verdict_for_phase",
+    "translate_session_event",
+]

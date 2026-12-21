@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -17,11 +18,13 @@ from omnigent.runner.harness_v2_config import (
 from omnigent.runner.harnessd import (
     POLICY_ACTION_ALLOW,
     POLICY_ACTION_DENY,
+    ROUTABLE_V2_HARNESSES,
     BrokerPolicyEvaluator,
     HarnessdClient,
     HarnessdSessionBridge,
     HarnessdV2SessionRunner,
     LegacyTuiFallbackRequiredError,
+    has_routable_v2_harnesses,
     should_route_harness_v2,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -37,10 +40,41 @@ async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
 
 @pytest.mark.parametrize(
     "harness_id",
-    ["opencode", "opencode-native", "deepseek", "dsh", "claude", "codex"],
+    [
+        "opencode",
+        "opencode-native",
+        "deepseek",
+        "dsh",
+        "claude",
+        "codex",
+        "codex-native",
+        "native-codex",
+        "agy",
+        "cursor",
+    ],
 )
 def test_should_route_harness_v2_defaults_off_for_every_harness(harness_id: str) -> None:
     assert should_route_harness_v2(harness_id, env={}) is False
+
+
+def test_should_route_harness_v2_codex_flag_routes_only_codex_aliases() -> None:
+    assert "codex" in ROUTABLE_V2_HARNESSES
+    for flag_value in ("codex", "codex-native"):
+        env = {HARNESS_V2_ENV_VAR: flag_value}
+        assert should_route_harness_v2("codex", env=env) is True
+        assert should_route_harness_v2("codex-native", env=env) is True
+        assert should_route_harness_v2("native-codex", env=env) is True
+        assert should_route_harness_v2("opencode", env=env) is False
+        assert should_route_harness_v2("deepseek", env=env) is False
+        assert should_route_harness_v2("claude", env=env) is False
+        assert should_route_harness_v2("agy", env=env) is False
+        assert should_route_harness_v2("cursor", env=env) is False
+
+
+def test_has_routable_v2_harnesses_true_for_codex_flag() -> None:
+    assert has_routable_v2_harnesses(env={}) is False
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "codex"}) is True
+    assert has_routable_v2_harnesses(env={HARNESS_V2_ENV_VAR: "codex-native"}) is True
 
 
 def test_should_route_harness_v2_opencode_flag_does_not_route_deepseek_or_claude() -> None:
@@ -74,16 +108,21 @@ def test_should_route_harness_v2_deepseek_requires_own_dsh_acp_opt_in_flag() -> 
         assert should_route_harness_v2("deepseek", env=env_with_false_flag) is False
 
 
-def test_should_route_harness_v2_all_only_routes_m2_shipped_harnesses() -> None:
+def test_should_route_harness_v2_all_only_routes_shipped_harnesses() -> None:
     env = {HARNESS_V2_ENV_VAR: "all"}
     assert should_route_harness_v2("opencode", env=env) is True
+    assert should_route_harness_v2("codex", env=env) is True
     assert should_route_harness_v2("deepseek", env=env) is False
     assert should_route_harness_v2("claude", env=env) is False
-    assert should_route_harness_v2("codex", env=env) is False
+    assert should_route_harness_v2("agy", env=env) is False
+    assert should_route_harness_v2("cursor", env=env) is False
 
     env_with_dsh = {HARNESS_V2_ENV_VAR: "all", DSH_ACP_FLAG_ENV_VAR: "1"}
     assert should_route_harness_v2("deepseek", env=env_with_dsh) is True
+    assert should_route_harness_v2("codex", env=env_with_dsh) is True
     assert should_route_harness_v2("claude", env=env_with_dsh) is False
+    assert should_route_harness_v2("agy", env=env_with_dsh) is False
+    assert should_route_harness_v2("cursor", env=env_with_dsh) is False
 
 
 async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_verdict() -> None:
@@ -253,8 +292,8 @@ async def test_runner_executes_turn_steer_cancel_and_resume_against_fake_daemon(
                 cancel_res = await cancel_task
                 assert cancel_res.stage == "interrupted"
 
-                # Unsupported non-M2 harness is rejected up front.
-                with pytest.raises(ValueError, match="Unsupported M2 v2 harness"):
+                # Unsupported non-routable harness is rejected up front.
+                with pytest.raises(ValueError, match="Unsupported v2 harness"):
                     await runner.open_session("sess-bad", "claude", "/tmp/project")
             finally:
                 runner.close()
@@ -983,6 +1022,625 @@ async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
             assert any(m == "daemon.hello" for m, _ in server.received_calls)
         assert getattr(app_on.state, "harnessd_v2_runner", None) is None
         assert getattr(app_on.state, "harnessd_v2_lifecycle", None) is None
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_codex_turn_steer_cancel_resume_and_isolated_codex_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    fake_home = tmp_path / "home"
+    isolated_codex = tmp_path / "isolated-codex-home"
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                open_res = await runner.open_session(
+                    "sess-cx-1",
+                    "codex-native",
+                    "/tmp/project",
+                    env={
+                        "CODEX_HOME": str(isolated_codex),
+                        "UNRELATED": "drop-me",
+                    },
+                    model="gpt-5-codex",
+                    external_session_id="thread-prev-42",
+                )
+                assert open_res.external_session_id == "thread-prev-42"
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert open_call["harness"] == "codex"
+                assert open_call["external_session_id"] == "thread-prev-42"
+
+                turn_task = asyncio.create_task(
+                    runner.run_turn("sess-cx-1", "turn-cx-1", "fix bug")
+                )
+                for _ in range(10):
+                    state = bridge.get_session("sess-cx-1")
+                    if state is not None and state.active_turn_id == "turn-cx-1":
+                        break
+                    await client.ping()
+                await runner.steer_turn("sess-cx-1", "keep diff minimal")
+                await server.emit_session_event(
+                    "sess-cx-1",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-cx-1",
+                        "status": "completed",
+                        "turn_edge_id": "edge-cx-1",
+                    },
+                )
+                done_env = await turn_task
+                assert done_env.event_type == "turn.done"
+                assert done_env.event["turn_id"] == "turn-cx-1"
+
+                steer_call = next(p for m, p in server.received_calls if m == "turn.steer")
+                assert steer_call == {
+                    "session_id": "sess-cx-1",
+                    "turn_id": "turn-cx-1",
+                    "prompt": "keep diff minimal",
+                }
+
+                await bridge.start_turn("sess-cx-1", "turn-cx-2", "long task")
+                cancel_task = asyncio.create_task(
+                    runner.cancel_turn("sess-cx-1", "turn-cx-2", reason="user")
+                )
+                await clock.wait_until_sleeping()
+                await server.emit_session_event(
+                    "sess-cx-1",
+                    2,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "turn-cx-2",
+                        "turn_edge_id": "edge-cx-2",
+                        "reason": "user",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+                cancel_res = await cancel_task
+                assert cancel_res.stage == "interrupted"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_rejects_real_codex_home_before_opening_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_codex = fake_home / ".codex"
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_session(
+                        "sess-cx-real-home",
+                        "codex",
+                        "/tmp/project",
+                        env={"CODEX_HOME": str(real_codex)},
+                    )
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_session(
+                        "sess-cx-tilde-home",
+                        "codex",
+                        "/tmp/project",
+                        env={"CODEX_HOME": "~/.codex"},
+                    )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_codex_tui_attach_uses_codex_resume_and_isolated_codex_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    fake_home = tmp_path / "home"
+    isolated_codex = tmp_path / "isolated-codex"
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-cx-tui",
+                    "codex-native",
+                    "/tmp/cx-work",
+                    env={
+                        "CODEX_HOME": str(isolated_codex),
+                        "SECRET_ENV": "drop-me",
+                    },
+                    external_session_id="thread-ext-77",
+                )
+                handle = await runner.open_tui_attach("sess-cx-tui", cols=100, rows=30)
+                assert handle.cols == 100
+                assert handle.rows == 30
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["command"] == "codex"
+                assert pty_call["args"] == ["resume", "thread-ext-77"]
+                assert pty_call["cwd"] == "/tmp/cx-work"
+                assert pty_call["env"] == {"CODEX_HOME": str(isolated_codex)}
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_codex_tui_attach_requires_external_session_id_and_rejects_real_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_codex = fake_home / ".codex"
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session("sess-cx-no-ext", "codex", "/tmp/cx-work")
+                # Force empty external_session_id to verify missing-id guard.
+                state = bridge.get_session("sess-cx-no-ext")
+                assert state is not None
+                state.external_session_id = None
+                with pytest.raises(ValueError, match=r"Codex TUI attach.*external_session_id"):
+                    await runner.open_tui_attach("sess-cx-no-ext")
+
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_tui_attach(
+                        "sess-cx-no-ext",
+                        external_session_id="thread-ok",
+                        env={"CODEX_HOME": str(real_codex)},
+                    )
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "real_root",
+        "tilde_root",
+        "direct_descendant",
+        "tilde_descendant",
+        "dotdot_normalized",
+        "tilde_dotdot_normalized",
+        "symlink_to_root",
+        "symlink_to_descendant",
+        "nested_under_symlink_root",
+        "empty",
+        "whitespace",
+    ],
+)
+async def test_runner_rejects_non_isolated_or_blank_codex_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_codex = fake_home / ".codex"
+    descendant = real_codex / "profiles" / "work"
+    descendant.mkdir(parents=True)
+    symlink_root = tmp_path / "codex-root-link"
+    symlink_root.symlink_to(real_codex)
+    symlink_descendant = tmp_path / "codex-desc-link"
+    symlink_descendant.symlink_to(descendant)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    cases: dict[str, str] = {
+        "real_root": str(real_codex),
+        "tilde_root": "~/.codex",
+        "direct_descendant": str(descendant),
+        "tilde_descendant": "~/.codex/profiles/work",
+        "dotdot_normalized": str(real_codex / "a" / ".." / "work"),
+        "tilde_dotdot_normalized": "~/.codex/a/../work",
+        "symlink_to_root": str(symlink_root),
+        "symlink_to_descendant": str(symlink_descendant),
+        "nested_under_symlink_root": str(symlink_root / "nested"),
+        "empty": "",
+        "whitespace": "   \t\n",
+    }
+    bad_codex_home = cases[case]
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_session(
+                        f"sess-cx-bad-{case}",
+                        "codex",
+                        "/tmp/project",
+                        env={"CODEX_HOME": bad_codex_home},
+                    )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+
+                # Seed a valid isolated session, then confirm open_tui_attach rejects
+                # the invalid override without calling pty.open.
+                isolated_codex = fake_home / ".codex-isolated"
+                await runner.open_session(
+                    "sess-cx-valid",
+                    "codex",
+                    "/tmp/project",
+                    env={"CODEX_HOME": str(isolated_codex)},
+                    external_session_id="thread-ok",
+                )
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_tui_attach(
+                        "sess-cx-valid",
+                        external_session_id="thread-ok",
+                        env={"CODEX_HOME": bad_codex_home},
+                    )
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+
+                # Verify cached isolated CODEX_HOME was preserved after rejected override.
+                await runner.open_tui_attach("sess-cx-valid", external_session_id="thread-ok")
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["env"] == {"CODEX_HOME": str(isolated_codex)}
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_delegates_codex_native_turn_to_harnessd_v2_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.delta", "turn_id": tid, "delta": "codex v2 reply"},
+            writer=writer,
+        )
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": "edge-app-cx-v2",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-app-cx-v2/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "run codex"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert process_manager.get_client_calls == 0
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert open_call["harness"] == "codex"
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert [ev["type"] for ev in sse_events] == [
+                    "response.created",
+                    "response.output_text.delta",
+                    "response.completed",
+                ]
+                assert sse_events[1]["delta"] == "codex v2 reply"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_returns_503_for_codex_when_v2_enabled_without_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app = create_runner_app(
+            process_manager=process_manager,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        asgi_transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=asgi_transport,
+        ) as http_client:
+            resp = await http_client.post(
+                "/v1/sessions/sess-app-cx-503/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "codex-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "harness_v2_unavailable"
+    assert process_manager.get_client_calls == 0
+
+
+async def test_create_runner_app_routes_codex_interrupt_to_v2_runner_not_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer()
+    turn_start_seen = asyncio.Event()
+    release_turn_start = asyncio.Event()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_start_seen.set()
+        await release_turn_start.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": "edge-cx-int",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_turn_start.set()
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            "/v1/sessions/sess-cx-int-v2/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "slow codex turn"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    stream_task = asyncio.create_task(_stream_turn())
+                    await turn_start_seen.wait()
+
+                    int_resp = await http_client.post(
+                        "/v1/sessions/sess-cx-int-v2/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert int_resp.status_code == 204
+                    raw_sse = await stream_task
+
+                assert process_manager.get_client_calls == 0
+                assert any(m == "turn.interrupt" for m, _ in server.received_calls)
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in raw_sse.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert sse_events[0]["type"] == "response.created"
+                assert sse_events[-1]["type"] == "response.cancelled"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_leaves_codex_on_v1_path_when_flag_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    with pytest.raises(
+                        AssertionError,
+                        match=r"v1 process_manager\.get_client must not be called",
+                    ):
+                        await http_client.post(
+                            "/v1/sessions/sess-cx-v1-off/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "stay on v1"}],
+                            },
+                        )
+                assert process_manager.get_client_calls == 1
+                assert not any(
+                    m in ("session.open", "turn.start") for m, _ in server.received_calls
+                )
+            finally:
+                runner.close()
+                await bridge.close()
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()

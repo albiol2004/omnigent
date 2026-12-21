@@ -593,13 +593,13 @@ async def flag_default_profile_claude_session(session_id: str) -> None:
         )
     if handle.server_client is not None:
         try:
-            resp = await wait_out_rate_limits(
-                lambda: handle.server_client.patch(
-                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-                    json={"labels": {CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: "true"}},
-                    params={"include_usage": "false"},
-                    timeout=10.0,
-                )
+            client = handle.server_client
+            # Waiting can miss sessions launched after the switch's list was captured.
+            resp = await client.patch(  # custom-lint: disable=server-call-retry -- Stale list.
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                json={"labels": {CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: "true"}},
+                params={"include_usage": "false"},
+                timeout=10.0,
             )
             resp.raise_for_status()
         except httpx.HTTPError as exc:
@@ -1120,12 +1120,12 @@ async def request_claude_cswap_rotation(
         current_num = None
         pinned_email = None
         if server_client is not None:
+            client = server_client
             with contextlib.suppress(Exception):
-                resp = await wait_out_rate_limits(
-                    lambda: server_client.get(
-                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
-                        timeout=5.0,
-                    )
+                # Leave time for relaunch within the rotation deadline.
+                resp = await client.get(  # custom-lint: disable=server-call-retry -- Deadline.
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels",
+                    timeout=5.0,
                 )
                 if resp.status_code == 200:
                     raw_labels = resp.json().get("labels")

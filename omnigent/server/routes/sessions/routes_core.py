@@ -278,7 +278,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_session_initialized,
     _get_session_snapshot,
     _host_row_offline,
-    _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
     _native_terminal_unavailable_error,
@@ -5925,7 +5924,7 @@ def register_core_routes(
                     ),
                     surface_failure=_surface_failure,
                     codex_native=codex_native,
-                    native_terminal=_is_native_terminal_session(updated),
+                    native_terminal=await native_terminal(updated),
                     antigravity_native=updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
                     == ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
                     wake_for_model_change=wake_for_model_change,

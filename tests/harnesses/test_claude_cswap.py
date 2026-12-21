@@ -2316,6 +2316,41 @@ async def test_forced_global_switch_aborts_when_flag_patch_fails(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_forced_switch_does_not_wait_on_rate_limited_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrying invalidation lets new sessions escape the switch's captured session list."""
+    import httpx
+
+    inv = _healthy_active_slot_inventory(active_slot=1)
+    slot = inv.slot_by_number(1)
+    assert slot is not None
+    handle = _rotation_handle(tmp_path, "conv_rate_limited", slot)
+    handle.is_default_profile = True
+    request = httpx.Request("PATCH", "http://example.test/v1/sessions/conv_rate_limited")
+    handle.server_client.patch = AsyncMock(return_value=httpx.Response(429, request=request))
+    waits: list[float] = []
+    clock = [0.0]
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("omnigent.util.http_retry._sleep", record_wait)
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: clock[0])
+    monkeypatch.setitem(orchestration._CLAUDE_CSWAP_SESSIONS, "conv_rate_limited", handle)
+    run_switch = AsyncMock()
+    code, _ = await orchestration.switch_global_claude_cswap_slot(
+        2, force=True, inventory=inv, run_switch=run_switch
+    )
+    assert code == 503
+    assert waits == []
+    handle.server_client.patch.assert_awaited_once()
+    run_switch.assert_not_awaited()
+    assert not handle.profile_invalidated
+
+
+@pytest.mark.asyncio
 async def test_non_active_slot_launch_keeps_isolated_profile(tmp_path: Path) -> None:
     """Catches non-active slot launch losing isolated CLAUDE_CONFIG_DIR or profile label."""
     from types import SimpleNamespace
@@ -2447,7 +2482,7 @@ async def test_rotation_preflight_verifies_identity_before_closing_live_terminal
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches rotation killing the live pane when the target default profile holds another user."""
+    """Catches rotation killing the live pane when the default profile holds another user."""
     inv = _healthy_active_slot_inventory(active_slot=2)
     slot1 = inv.slot_by_number(1)
     slot2 = inv.slot_by_number(2)
@@ -2559,7 +2594,7 @@ async def test_rotation_recovers_unstarted_session_when_no_live_handle_exists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Catches rotation deadlocking with 409 when initial launch failed (expired/invalidated pin)."""
+    """Catches rotation deadlocking with 409 when launch failed due to an invalid pin."""
     import httpx
 
     default_dir = tmp_path / "default-claude"
@@ -2608,6 +2643,43 @@ async def test_rotation_recovers_unstarted_session_when_no_live_handle_exists(
     assert payload["slot"] == 2
     assert payload["email"] == "bob@example.com"
     relaunch.assert_awaited_once_with(2, "bob@example.com")
+
+
+@pytest.mark.asyncio
+async def test_unstarted_rotation_does_not_wait_on_rate_limited_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrying labels exhausts the rotation deadline before relaunch can finish."""
+    import httpx
+
+    inv = _healthy_active_slot_inventory(active_slot=2)
+    request = httpx.Request("GET", "http://example.test/v1/sessions/conv_unstarted_429/labels")
+    client = MagicMock()
+    client.get = AsyncMock(return_value=httpx.Response(429, request=request))
+    waits: list[float] = []
+    clock = [0.0]
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("omnigent.util.http_retry._sleep", record_wait)
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: clock[0])
+    monkeypatch.setattr(cswap, "resolve_cswap_binary", lambda: "cswap")
+    monkeypatch.setattr(cswap, "load_cswap_inventory_async", AsyncMock(return_value=inv))
+    slot = inv.slot_by_number(2)
+    assert slot is not None
+    prepared = cswap.PreparedCswapProfile(slot=slot, config_dir=tmp_path, is_default_profile=True)
+    monkeypatch.setattr(cswap, "prepare_slot_config_dir_async", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(cswap, "verify_config_dir_account_email", MagicMock())
+    relaunch = AsyncMock()
+    code, payload = await orchestration.request_claude_cswap_rotation(
+        "conv_unstarted_429", target_slot=2, server_client=client, relaunch_unstarted=relaunch
+    )
+    assert code == 200, payload
+    assert waits == []
+    client.get.assert_awaited_once()
+    relaunch.assert_awaited_once()
 
 
 def test_runner_503_rotation_failure_maps_to_runner_unavailable_not_500() -> None:

@@ -356,6 +356,11 @@ class HarnessdV2SessionRunner:
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
 
+    def has_active_turn(self, session_id: str) -> bool:
+        """Return whether *session_id* currently has an active turn on the bridge."""
+        state = self._bridge.get_session(session_id)
+        return bool(state is not None and state.active_turn_id)
+
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or resume a routable v2 session from a typed :class:`SessionLaunchConfig`."""
         return await self.open_session(
@@ -552,15 +557,16 @@ class HarnessdV2SessionRunner:
             await self._client.connect()
             return await self._client.session_set_model(session_id, model)
 
-    async def set_effort(self, session_id: str, reasoning_effort: str) -> dict[str, Any]:
-        """Update the reasoning effort for *session_id* on ``omg-harnessd``."""
+    async def set_effort(self, session_id: str, reasoning_effort: str | None) -> dict[str, Any]:
+        """Update or clear the reasoning effort for *session_id* on ``omg-harnessd``."""
         if not self._client.connected:
             await self._client.connect()
+        normalized = reasoning_effort if reasoning_effort else ""
         try:
-            return await self._client.session_set_effort(session_id, reasoning_effort)
+            return await self._client.session_set_effort(session_id, normalized)
         except HarnessdDisconnectedError:
             await self._client.connect()
-            return await self._client.session_set_effort(session_id, reasoning_effort)
+            return await self._client.session_set_effort(session_id, normalized)
 
     async def cancel_turn(
         self,

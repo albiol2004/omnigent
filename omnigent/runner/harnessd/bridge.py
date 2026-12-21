@@ -18,7 +18,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from omnigent.policies.types import FAIL_CLOSED_PHASES
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
@@ -49,6 +48,21 @@ _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "w
 
 POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
 POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
+
+# All three M2 enforcement phases fail closed on errors, timeouts, or stalls.
+HARNESSD_FAIL_CLOSED_PHASES: frozenset[str] = frozenset(
+    {
+        "PHASE_REQUEST",
+        "PHASE_TOOL_CALL",
+        "PHASE_TOOL_RESULT",
+    }
+)
+_HARNESSD_FAIL_OPEN_PHASES: frozenset[str] = frozenset(
+    {
+        "PHASE_LLM_REQUEST",
+        "PHASE_LLM_RESPONSE",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -145,16 +159,63 @@ def default_policy_verdict_for_phase(
 ) -> PolicyVerdict:
     """Return the phase-aware fallback verdict when policy evaluation fails or times out.
 
-    ``FAIL_CLOSED_PHASES`` (e.g. ``PHASE_TOOL_CALL``, ``PHASE_REQUEST``) fail CLOSED
-    with ``POLICY_ACTION_DENY``; advisory phases (``PHASE_LLM_REQUEST``,
-    ``PHASE_LLM_RESPONSE``, ``PHASE_TOOL_RESULT``) fail OPEN with ``POLICY_ACTION_ALLOW``.
+    ``HARNESSD_FAIL_CLOSED_PHASES`` (``PHASE_REQUEST``, ``PHASE_TOOL_CALL``,
+    ``PHASE_TOOL_RESULT``) and unknown phases fail CLOSED with ``POLICY_ACTION_DENY``.
+    Only advisory LLM phases (``PHASE_LLM_REQUEST``, ``PHASE_LLM_RESPONSE``) fail
+    OPEN with ``POLICY_ACTION_ALLOW``.
     """
-    if phase in FAIL_CLOSED_PHASES:
-        return PolicyVerdict(
-            action=POLICY_ACTION_DENY,
-            reason=reason or f"Policy evaluation unavailable; failing closed for {phase}.",
-        )
-    return PolicyVerdict(action=POLICY_ACTION_ALLOW, reason=None)
+    if phase in _HARNESSD_FAIL_OPEN_PHASES:
+        return PolicyVerdict(action=POLICY_ACTION_ALLOW, reason=None)
+    return PolicyVerdict(
+        action=POLICY_ACTION_DENY,
+        reason=reason or f"Policy evaluation unavailable; failing closed for {phase}.",
+    )
+
+
+def _normalize_turn_item_for_broker(
+    raw_item: Mapping[str, Any],
+    *,
+    source_id: str,
+    turn_id: str | None,
+) -> dict[str, Any]:
+    """Normalize an ACP ``turn.item`` payload to ``omg-broker``'s external item schema.
+
+    Payloads that already specify ``item_type`` and ``item_data`` pass through
+    unchanged so M1 ``fake-harness-child`` and existing callers stay verbatim.
+    """
+    data: dict[str, Any] = dict(raw_item)
+    if "item_type" not in data or not isinstance(data.get("item_data"), dict):
+        kind = data.get("kind")
+        response_id = data.get("response_id")
+        if not isinstance(response_id, str) or not response_id.strip():
+            response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
+        if kind == "assistant_message":
+            text = str(data.get("text", ""))
+            model = data.get("model")
+            agent = model if isinstance(model, str) and model else "opencode"
+            normalized: dict[str, Any] = {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": agent,
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif kind == "tool_call":
+            normalized = {
+                "item_type": "native_tool",
+                "item_data": {"item": dict(raw_item)},
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+    data["source_id"] = source_id
+    if isinstance(turn_id, str) and "turn_id" not in data:
+        data["turn_id"] = turn_id
+    return data
 
 
 def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
@@ -170,11 +231,12 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
         if not isinstance(source_id, str) or not source_id:
             return None
         raw_item = event.get("item")
-        data: dict[str, Any] = dict(raw_item) if isinstance(raw_item, dict) else {}
-        data["source_id"] = source_id
         turn_id = event.get("turn_id")
-        if isinstance(turn_id, str) and "turn_id" not in data:
-            data["turn_id"] = turn_id
+        data = _normalize_turn_item_for_broker(
+            raw_item if isinstance(raw_item, Mapping) else {},
+            source_id=source_id,
+            turn_id=turn_id if isinstance(turn_id, str) else None,
+        )
         return {"type": "external_conversation_item", "data": data}
 
     if event_type == "turn.delta":
@@ -210,6 +272,8 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
             "turn_id": str(event.get("turn_id", "")),
             "turn_edge_id": str(event.get("turn_edge_id", "")),
         }
+        if raw_status == "completed":
+            done_data["turn_completed"] = True
         if isinstance(event.get("error"), dict):
             done_data["error"] = dict(event["error"])
         return {"type": "external_session_status", "data": done_data}
@@ -357,6 +421,8 @@ class SessionBridgeState:
     cwd: str | None = None
     external_session_id: str | None = None
     active_turn_id: str | None = None
+    pending_start_turn_ids: set[str] = field(default_factory=set)
+    settled_before_start_turn_ids: set[str] = field(default_factory=set)
     status: str = "idle"
     process_loss_count: int = 0
     latest_seq: int = 0
@@ -485,8 +551,11 @@ class HarnessdSessionBridge:
         interrupt_window_s: float = CANCEL_INTERRUPT_WINDOW_S,
         hard_cancel_deadline_s: float = CANCEL_HARD_DEADLINE_S,
         policy_timeout_s: float | None = None,
+        policy_eval_timeout_s: float | None = None,
         auto_handle_disconnect: bool = False,
     ) -> None:
+        if policy_eval_timeout_s is not None and policy_timeout_s is not None:
+            raise ValueError("Pass only one of policy_eval_timeout_s or policy_timeout_s")
         self._client = client
         self._dispatcher = dispatcher
         self._approval_proxy = approval_proxy
@@ -503,7 +572,9 @@ class HarnessdSessionBridge:
         self._sleep = sleep
         self._interrupt_window_s = interrupt_window_s
         self._hard_cancel_deadline_s = hard_cancel_deadline_s
-        self._policy_timeout_s = policy_timeout_s
+        self._policy_timeout_s = (
+            policy_eval_timeout_s if policy_eval_timeout_s is not None else policy_timeout_s
+        )
 
         self._sessions: dict[str, SessionBridgeState] = {}
         self._open_approvals: dict[tuple[str, str], _OpenApproval] = {}
@@ -603,7 +674,7 @@ class HarnessdSessionBridge:
                 external_session_id=external_session_id,
             )
 
-            if result.external_session_id is not None:
+            if not result.reattached or result.external_session_id is not None:
                 state.external_session_id = result.external_session_id
             state.ack_tracker.seed_floor(result.ack_floor)
             state.latest_seq = max(state.latest_seq, result.latest_seq)
@@ -720,18 +791,33 @@ class HarnessdSessionBridge:
     ) -> dict[str, Any]:
         """Start a turn on ``omg-harnessd`` and track it as active."""
         state = self._ensure_session(session_id)
-        result = await self._client.turn_start(
-            session_id,
-            turn_id,
-            prompt,
-            input_items=input_items,
-            idempotency_key=idempotency_key,
-            resend=resend,
-        )
+        prior_active_turn_id = state.active_turn_id
+        prior_status = state.status
         state.active_turn_id = turn_id
         state.status = "running"
+        state.pending_start_turn_ids.add(turn_id)
+        state.settled_before_start_turn_ids.discard(turn_id)
         state.turn_unwind_events.pop(turn_id, None)
         state.turn_unwind_events.pop(None, None)
+        try:
+            result = await self._client.turn_start(
+                session_id,
+                turn_id,
+                prompt,
+                input_items=input_items,
+                idempotency_key=idempotency_key,
+                resend=resend,
+            )
+        except BaseException:
+            state.pending_start_turn_ids.discard(turn_id)
+            already_settled = turn_id in state.settled_before_start_turn_ids
+            state.settled_before_start_turn_ids.discard(turn_id)
+            if not already_settled and state.active_turn_id == turn_id:
+                state.active_turn_id = prior_active_turn_id
+                state.status = prior_status
+            raise
+        state.pending_start_turn_ids.discard(turn_id)
+        state.settled_before_start_turn_ids.discard(turn_id)
         return result
 
     async def cancel_turn(
@@ -1259,6 +1345,8 @@ class HarnessdSessionBridge:
         elif event_type == "turn.done":
             turn_id = event.get("turn_id")
             raw_status = str(event.get("status", "completed"))
+            if isinstance(turn_id, str) and turn_id in state.pending_start_turn_ids:
+                state.settled_before_start_turn_ids.add(turn_id)
             state.active_turn_id = None
             if raw_status == "failed":
                 state.status = "failed"
@@ -1268,6 +1356,8 @@ class HarnessdSessionBridge:
             self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
         elif event_type == "turn.cancelled":
             turn_id = event.get("turn_id")
+            if isinstance(turn_id, str) and turn_id in state.pending_start_turn_ids:
+                state.settled_before_start_turn_ids.add(turn_id)
             state.active_turn_id = None
             state.status = "idle"
             self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
@@ -1613,7 +1703,10 @@ class HarnessdSessionBridge:
                         payload.phase,
                         exc,
                     )
-                    verdict = default_policy_verdict_for_phase(payload.phase)
+                    verdict = default_policy_verdict_for_phase(
+                        payload.phase,
+                        reason=f"Policy evaluation failed for {payload.phase}: {exc}",
+                    )
 
             if key in self._resolved_policies:
                 state = self._sessions.get(session_id)
@@ -1688,6 +1781,7 @@ class HarnessdSessionBridge:
 
 
 __all__ = [
+    "HARNESSD_FAIL_CLOSED_PHASES",
     "POLICY_ACTION_ALLOW",
     "POLICY_ACTION_DENY",
     "AckFloorTracker",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from omnigent.runner.harnessd.bridge import (
+    HARNESSD_FAIL_CLOSED_PHASES,
     POLICY_ACTION_ALLOW,
     POLICY_ACTION_DENY,
     AckFloorTracker,
@@ -55,11 +56,15 @@ from omnigent.runner.harnessd.errors import (
 from omnigent.runner.harnessd.paths import (
     MAX_SOCKET_PATH_BYTES,
     SOCKET_FILENAME,
+    SOCKET_PATH_ENV_VAR,
     STATE_DIR_ENV_VAR,
+    TOKEN_FILE_ENV_VAR,
     TOKEN_FILENAME,
     HarnessdPaths,
     read_private_token,
     resolve_harnessd_paths,
+    resolve_socket_path,
+    resolve_token_path,
     verify_private_socket_dir,
 )
 from omnigent.runner.harnessd.protocol import (
@@ -90,10 +95,23 @@ from omnigent.runner.harnessd.pty_proxy import (
     PtyExitListener,
     PtyOutputListener,
 )
+from omnigent.runner.harnessd.v2_router import (
+    M2_V2_HARNESSES,
+    BrokerApprovalProxy,
+    BrokerPolicyEvaluator,
+    HarnessdV2Lifecycle,
+    HarnessdV2SessionRunner,
+    LegacyTuiFallbackRequiredError,
+    create_and_start_harnessd_v2_runner,
+    has_routable_v2_harnesses,
+    should_route_harness_v2,
+)
 
 __all__ = [
     "CANCEL_HARD_DEADLINE_S",
     "CANCEL_INTERRUPT_WINDOW_S",
+    "HARNESSD_FAIL_CLOSED_PHASES",
+    "M2_V2_HARNESSES",
     "MAX_NDJSON_LINE_BYTES",
     "MAX_PROCESS_LOSS",
     "MAX_RESENDS",
@@ -111,13 +129,17 @@ __all__ = [
     "RPC_ERR_UNAUTHORIZED",
     "RPC_ERR_UNSUPPORTED_PLATFORM",
     "SOCKET_FILENAME",
+    "SOCKET_PATH_ENV_VAR",
     "STATE_DIR_ENV_VAR",
     "TOKEN_FILENAME",
+    "TOKEN_FILE_ENV_VAR",
     "AckFloorTracker",
     "ApprovalAction",
     "ApprovalProxy",
     "ApprovalRequestPayload",
     "ApprovalVerdict",
+    "BrokerApprovalProxy",
+    "BrokerPolicyEvaluator",
     "CancelTurnResult",
     "ColdResumeHandler",
     "DaemonLossOutcome",
@@ -141,7 +163,10 @@ __all__ = [
     "HarnessdTurnStateError",
     "HarnessdUnauthorizedError",
     "HarnessdUnsupportedPlatformError",
+    "HarnessdV2Lifecycle",
+    "HarnessdV2SessionRunner",
     "HelloResult",
+    "LegacyTuiFallbackRequiredError",
     "OrphanedSession",
     "PingResult",
     "PolicyEvaluatePayload",
@@ -161,11 +186,16 @@ __all__ = [
     "SessionOpenResult",
     "SettingsAppliedHandler",
     "UsageSnapshot",
+    "create_and_start_harnessd_v2_runner",
     "default_policy_verdict_for_phase",
+    "has_routable_v2_harnesses",
     "monotonic_merge_usage",
     "read_private_token",
     "resolve_harnessd_paths",
+    "resolve_socket_path",
+    "resolve_token_path",
     "rpc_error_from_payload",
+    "should_route_harness_v2",
     "translate_session_event",
     "verify_private_socket_dir",
 ]

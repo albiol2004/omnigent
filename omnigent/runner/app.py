@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
     from omnigent.inner.claude_model_access import ClaudeModelAccess
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+    from omnigent.runner.harnessd.v2_router import HarnessdV2SessionRunner
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
     from omnigent.terminals.registry import TerminalRegistry
@@ -124,6 +126,7 @@ from omnigent.runner.bounded_queue import (
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -387,6 +390,54 @@ def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> N
         sub_agent_name,
         session_id,
     )
+
+
+def _extract_v2_content_text(items: list[object]) -> str:
+    parts: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, Mapping):
+            if item.get("type") in ("text", "input_text") and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+    return "\n".join(parts)
+
+
+def _extract_v2_prompt(body: Mapping[str, object]) -> str:
+    """Extract prompt text from a runner turn request body for ``omg-harnessd`` v2."""
+    raw_prompt = body.get("prompt")
+    if isinstance(raw_prompt, str):
+        return raw_prompt
+    content = body.get("content")
+    if content is None:
+        content = body.get("input")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        for item in reversed(content):
+            if (
+                isinstance(item, Mapping)
+                and item.get("type") == "message"
+                and item.get("role", "user") == "user"
+            ):
+                nested = item.get("content")
+                if isinstance(nested, str):
+                    return nested
+                if isinstance(nested, list):
+                    return _extract_v2_content_text(nested)
+        return _extract_v2_content_text(content)
+    return ""
+
+
+def _should_delegate_harness_v2(harness_name: str | None) -> bool:
+    """Return whether *harness_name* routes through ``omg-harnessd`` v2.
+
+    Reads ``OMNIGENT_HARNESS_V2`` (and ``OMNIGENT_DSH_ACP_ENABLED`` for DeepSeek)
+    live on every call; always ``False`` when ``OMNIGENT_HARNESS_V2`` is OFF.
+    """
+    if not harness_name:
+        return False
+    return should_route_harness_v2(harness_name)
 
 
 def __getattr__(name: str) -> object:
@@ -1520,6 +1571,7 @@ def create_runner_app(
     auth_token_factory: Callable[[], str | None] | None = None,
     native_pane_idle_timeout_s: float | None = None,
     wake_outbox_path: Path | None = None,
+    harnessd_v2_runner: HarnessdV2SessionRunner | None = None,
 ) -> FastAPI:
     """Build a fresh runner FastAPI app.
 
@@ -1795,6 +1847,7 @@ def create_runner_app(
     app.state.native_terminal_ensure_locks = _native_terminal_ensure_locks
     _repl_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _active_turns: dict[str, asyncio.Task[None] | None] = {}
+    _v2_turn_interrupt_events: dict[str, asyncio.Event] = {}
     app.state.active_turns = _active_turns
     # Conversations whose claude-sdk `/compact` published an up-front
     # `response.compaction.in_progress`. Used to (a) swallow the executor's own
@@ -3873,29 +3926,30 @@ def create_runner_app(
             harness_name = "runner-test-default"
             spawn_env = None
 
-        try:
-            await process_manager.get_client(
-                session_id,
-                harness_name,
-                env=spawn_env,
-            )
-        except RuntimeError as exc:
-            _logger.error(
-                "Runner session initialization failed",
-                extra=debug_event(
-                    "runner_session_init_failed",
-                    stage="session_init",
+        if not _should_delegate_harness_v2(harness_name):
+            try:
+                await process_manager.get_client(
+                    session_id,
+                    harness_name,
+                    env=spawn_env,
+                )
+            except RuntimeError as exc:
+                _logger.error(
+                    "Runner session initialization failed",
+                    extra=debug_event(
+                        "runner_session_init_failed",
+                        stage="session_init",
+                        status_code=503,
+                        error_code="harness_spawn_failed",
+                    ),
+                )
+                return JSONResponse(
                     status_code=503,
-                    error_code="harness_spawn_failed",
-                ),
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "harness_spawn_failed",
-                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
-                },
-            )
+                    content={
+                        "error": "harness_spawn_failed",
+                        "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                    },
+                )
 
         _session_start_cache.setdefault(session_id, time.time())
         # Keep the binding and cached spec in the same generation; an older
@@ -3940,7 +3994,7 @@ def create_runner_app(
         terminal_ready: bool | None = None
 
         _native_agent = native_coding_agent_for_harness(harness_name)
-        if _native_agent is not None:
+        if _native_agent is not None and not _should_delegate_harness_v2(harness_name):
             # Each native harness contributes only its launch parameters here;
             # a single _launch_native_terminal call at the end runs them. The
             # 8 uniform harnesses differ only in their lock dict and whether
@@ -5631,6 +5685,27 @@ def create_runner_app(
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param turn_epoch: Turn generation captured before resolving its harness.
         """
+        v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
+        if v2_runner is not None and (
+            conv_id in _v2_turn_interrupt_events
+            or v2_runner.bridge.get_session(conv_id) is not None
+            or _should_delegate_harness_v2(_session_harness_name(conv_id))
+        ):
+            if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
+                return
+            interrupt_ev = _v2_turn_interrupt_events.get(conv_id)
+            if interrupt_ev is not None:
+                interrupt_ev.set()
+            try:
+                await v2_runner.cancel_turn(conv_id, reason="interrupt")
+            except Exception:
+                _logger.warning(
+                    "Interrupt forward to omg-harnessd v2 failed for %s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            return
         if process_manager is None:
             return
         try:
@@ -8043,6 +8118,206 @@ def create_runner_app(
         if agent_version is not None:
             _version_cache[conv_id] = agent_version
 
+        if _should_delegate_harness_v2(harness_name):
+            _logger.info(
+                "Harness %r matches omg-harnessd v2 routing gate for session %s",
+                harness_name,
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            v2_runner: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            if v2_runner is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "harness_v2_unavailable",
+                        "detail": (
+                            f"Harness {harness_name!r} is routed to omg-harnessd v2, "
+                            "but no HarnessdV2SessionRunner is configured."
+                        ),
+                    },
+                )
+
+            _v2_identity = _input_identity(body)
+            _v2_turn_id = f"turn_{uuid.uuid4().hex}"
+            _v2_response_id = f"resp_{uuid.uuid4().hex}"
+            _v2_prompt = _extract_v2_prompt(body)
+            _v2_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
+            _v2_model = cast(str | None, body.get("model_override"))
+            _v2_harness = cast(str, harness_name)
+            _v2_spawn_env: dict[str, str] | None = dict(spawn_env) if spawn_env else None
+            _opencode_env_passthrough = {
+                key: value
+                for key, value in os.environ.items()
+                if key.startswith("OMNIGENT_OPENCODE_") and value
+            }
+            if _opencode_env_passthrough:
+                merged_env = dict(_opencode_env_passthrough)
+                if _v2_spawn_env:
+                    merged_env.update(_v2_spawn_env)
+                _v2_spawn_env = merged_env
+
+            async def _v2_turn_stream() -> AsyncIterator[bytes]:
+                event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
+                interrupt_event = asyncio.Event()
+                _v2_turn_interrupt_events[conv_id] = interrupt_event
+
+                def _on_v2_event(envelope: SessionEventEnvelope) -> None:
+                    if envelope.event_type not in ("turn.delta", "turn.item"):
+                        return
+                    ev_turn_id = envelope.event.get("turn_id")
+                    if isinstance(ev_turn_id, str) and ev_turn_id != _v2_turn_id:
+                        return
+                    event_queue.put_nowait(envelope)
+
+                def _encode_v2_envelope(envelope: SessionEventEnvelope) -> dict[str, object]:
+                    if envelope.event_type == "turn.delta":
+                        return {
+                            "type": "response.output_text.delta",
+                            "delta": str(envelope.event.get("delta", "")),
+                            "response_id": _v2_response_id,
+                            **_v2_identity,
+                        }
+                    raw_item = envelope.event.get("item")
+                    return {
+                        "type": "response.output_item.done",
+                        "item": dict(raw_item) if isinstance(raw_item, Mapping) else {},
+                        "response_id": _v2_response_id,
+                        **_v2_identity,
+                    }
+
+                unregister = v2_runner.client.register_event_listener(
+                    _on_v2_event, session_id=conv_id
+                )
+                turn_task: asyncio.Task[SessionEventEnvelope] | None = None
+                interrupt_task: asyncio.Task[bool] | None = None
+                try:
+                    created_event: dict[str, object] = {
+                        "type": "response.created",
+                        "response": {"id": _v2_response_id, "status": "in_progress"},
+                        **_v2_identity,
+                    }
+                    _publish_event(conv_id, created_event)
+                    yield _encode_sse_event(created_event)
+
+                    if v2_runner.bridge.get_session(conv_id) is None:
+                        await v2_runner.open_session(
+                            conv_id,
+                            _v2_harness,
+                            _v2_cwd,
+                            env=_v2_spawn_env,
+                            model=_v2_model,
+                        )
+
+                    turn_task = asyncio.create_task(
+                        v2_runner.run_turn(conv_id, _v2_turn_id, _v2_prompt),
+                        name=f"harnessd-v2-turn-{conv_id}-{_v2_turn_id}",
+                    )
+                    interrupt_task = asyncio.create_task(interrupt_event.wait())
+                    while not turn_task.done():
+                        get_task = asyncio.create_task(event_queue.get())
+                        done, _pending = await asyncio.wait(
+                            {turn_task, get_task, interrupt_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if interrupt_task in done:
+                            get_task.cancel()
+                            if not turn_task.done():
+                                turn_task.cancel()
+                            await asyncio.gather(get_task, turn_task, return_exceptions=True)
+                            cancelled_event: dict[str, object] = {
+                                "type": "response.cancelled",
+                                "response": {"id": _v2_response_id, "status": "cancelled"},
+                                **_v2_identity,
+                            }
+                            _publish_event(conv_id, cancelled_event)
+                            _on_proxy_stream_end(conv_id)
+                            yield _encode_sse_event(cancelled_event)
+                            return
+                        if get_task in done:
+                            payload = _encode_v2_envelope(get_task.result())
+                            _publish_event(conv_id, payload)
+                            yield _encode_sse_event(payload)
+                        else:
+                            get_task.cancel()
+                            await asyncio.gather(get_task, return_exceptions=True)
+
+                    while not event_queue.empty():
+                        payload = _encode_v2_envelope(event_queue.get_nowait())
+                        _publish_event(conv_id, payload)
+                        yield _encode_sse_event(payload)
+
+                    terminal_env = turn_task.result()
+                    if interrupt_event.is_set() or terminal_env.event_type == "turn.cancelled":
+                        cancelled_event = {
+                            "type": "response.cancelled",
+                            "response": {"id": _v2_response_id, "status": "cancelled"},
+                            **_v2_identity,
+                        }
+                        _publish_event(conv_id, cancelled_event)
+                        _on_proxy_stream_end(conv_id)
+                        yield _encode_sse_event(cancelled_event)
+                    elif str(terminal_env.event.get("status", "completed")) == "failed":
+                        raw_error = terminal_env.event.get("error")
+                        error_obj: dict[str, object] = (
+                            dict(raw_error)
+                            if isinstance(raw_error, Mapping)
+                            else {
+                                "code": "harness_v2_turn_failed",
+                                "message": "Turn failed on omg-harnessd.",
+                            }
+                        )
+                        failed_payload = _response_failed_payload(
+                            error_obj, source="harness", input_identity=_v2_identity
+                        )
+                        _publish_event(conv_id, failed_payload)
+                        _on_proxy_stream_end(conv_id, error=error_obj)
+                        yield _encode_sse_event(failed_payload)
+                    else:
+                        completed_event: dict[str, object] = {
+                            "type": "response.completed",
+                            "response": {"id": _v2_response_id, "status": "completed"},
+                            **_v2_identity,
+                        }
+                        _publish_event(conv_id, completed_event)
+                        _on_proxy_stream_end(conv_id)
+                        yield _encode_sse_event(completed_event)
+                except asyncio.CancelledError:
+                    if turn_task is not None and not turn_task.done():
+                        turn_task.cancel()
+                        await asyncio.gather(turn_task, return_exceptions=True)
+                    raise
+                except Exception as exc:
+                    _logger.exception(
+                        "omg-harnessd v2 turn failed for %s",
+                        conv_id,
+                        extra={"session_id": conv_id},
+                    )
+                    error_obj = {
+                        "code": "harness_v2_error",
+                        "message": _client_safe_error_detail(exc, context="omg-harnessd v2 turn"),
+                    }
+                    failed_payload = _response_failed_payload(
+                        error_obj, source="harness", input_identity=_v2_identity
+                    )
+                    _publish_event(conv_id, failed_payload)
+                    _on_proxy_stream_end(conv_id, error=error_obj)
+                    yield _encode_sse_event(failed_payload)
+                finally:
+                    if interrupt_task is not None and not interrupt_task.done():
+                        interrupt_task.cancel()
+                        await asyncio.gather(interrupt_task, return_exceptions=True)
+                    if _v2_turn_interrupt_events.get(conv_id) is interrupt_event:
+                        _v2_turn_interrupt_events.pop(conv_id, None)
+                    unregister()
+
+            return StreamingResponse(
+                _v2_turn_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
         if harness_name == "opencode-native":
             # Turn-path cold-boot: ensure the terminal exists before the turn.
             # A launch failure here aborts the turn with a 503 (reraise=True),
@@ -9147,7 +9422,22 @@ def create_runner_app(
         request: Request,
         stream: bool = Query(default=False),
     ) -> Response:
-        if process_manager is None:
+        body = await request.json()
+        if process_manager is None and getattr(app.state, "harnessd_v2_runner", None) is None:
+            requested_harness = (
+                cast(str | None, body.get("harness")) if isinstance(body, dict) else None
+            ) or _session_harness_name(conversation_id)
+            if _should_delegate_harness_v2(requested_harness):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "harness_v2_unavailable",
+                        "detail": (
+                            f"Harness {requested_harness!r} is routed to omg-harnessd v2, "
+                            "but no HarnessdV2SessionRunner is configured."
+                        ),
+                    },
+                )
             return JSONResponse(
                 status_code=501,
                 content={
@@ -9159,8 +9449,6 @@ def create_runner_app(
                     ),
                 },
             )
-
-        body = await request.json()
         if isinstance(body, dict):
             from omnigent.harnesses.codex_native.shell_input import (
                 CODEX_SHELL_AUTHORIZED_HEADER,
@@ -9622,6 +9910,47 @@ def create_runner_app(
                 _recovery_blocked_sessions.add(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
+                _v2_harness = _harness or (
+                    cast(str | None, body.get("harness")) if isinstance(body, dict) else None
+                )
+                _v2_runner: HarnessdV2SessionRunner | None = getattr(
+                    app.state, "harnessd_v2_runner", None
+                )
+                if _v2_runner is None and _should_delegate_harness_v2(_v2_harness):
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "harness_v2_unavailable",
+                            "detail": (
+                                f"Harness {_v2_harness!r} is routed to omg-harnessd v2, "
+                                "but no HarnessdV2SessionRunner is configured."
+                            ),
+                        },
+                    )
+                if _v2_runner is not None and (
+                    conversation_id in _v2_turn_interrupt_events
+                    or _v2_runner.bridge.get_session(conversation_id) is not None
+                    or _should_delegate_harness_v2(_v2_harness)
+                ):
+                    _interrupt_ev = _v2_turn_interrupt_events.get(conversation_id)
+                    if _interrupt_ev is not None:
+                        _interrupt_ev.set()
+                    try:
+                        await _v2_runner.cancel_turn(conversation_id, reason="interrupt")
+                    except Exception:
+                        _logger.warning(
+                            "Interrupt to omg-harnessd v2 failed for %s",
+                            conversation_id,
+                            exc_info=True,
+                            extra={"session_id": conversation_id},
+                        )
+                    _had_live_turn = _has_live_turn(conversation_id)
+                    await _cancel_inprocess_turn(
+                        conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+                    )
+                    if not _had_live_turn:
+                        _settle_stop_without_turn(conversation_id)
+                    return Response(status_code=204)
                 resource_registry.note_terminal_control_request(conversation_id, "interrupt")
                 _interrupt_resp = await _native_interrupt_runner.interrupt(
                     _harness, conversation_id
@@ -10787,6 +11116,8 @@ def create_runner_app(
 
     app.state.request_session_compaction = _request_session_compaction
     app.state.withdraw_session_compactions = _withdraw_session_compactions
+    app.state.should_delegate_harness_v2 = _should_delegate_harness_v2
+    app.state.harnessd_v2_runner = harnessd_v2_runner
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(

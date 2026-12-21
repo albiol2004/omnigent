@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from omnigent.runner.harnessd.bridge import (
+    HARNESSD_FAIL_CLOSED_PHASES,
     POLICY_ACTION_ALLOW,
     POLICY_ACTION_DENY,
     AckFloorTracker,
@@ -15,6 +16,7 @@ from omnigent.runner.harnessd.bridge import (
     HarnessdSessionBridge,
     PolicyVerdict,
     RecoveryAdmissionResult,
+    default_policy_verdict_for_phase,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdRpcError
@@ -622,17 +624,23 @@ async def test_approval_verdict_applied_suppresses_duplicate_verdict_send() -> N
 @pytest.mark.parametrize(
     ("phase", "expected_action"),
     [
-        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
         ("PHASE_REQUEST", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_RESULT", POLICY_ACTION_DENY),
+        ("PHASE_UNKNOWN_FUTURE", POLICY_ACTION_DENY),
         ("PHASE_LLM_REQUEST", POLICY_ACTION_ALLOW),
         ("PHASE_LLM_RESPONSE", POLICY_ACTION_ALLOW),
-        ("PHASE_TOOL_RESULT", POLICY_ACTION_ALLOW),
     ],
 )
 async def test_policy_proxy_failure_respects_fail_closed_and_advisory_phases(
     phase: str,
     expected_action: str,
 ) -> None:
+    assert (
+        frozenset({"PHASE_REQUEST", "PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"})
+        == HARNESSD_FAIL_CLOSED_PHASES
+    )
+    assert default_policy_verdict_for_phase(phase).action == expected_action
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
@@ -685,7 +693,20 @@ async def test_policy_proxy_failure_respects_fail_closed_and_advisory_phases(
         await server.stop()
 
 
-async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_tool_call() -> None:
+@pytest.mark.parametrize(
+    ("phase", "expected_action"),
+    [
+        ("PHASE_REQUEST", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_CALL", POLICY_ACTION_DENY),
+        ("PHASE_TOOL_RESULT", POLICY_ACTION_DENY),
+        ("PHASE_LLM_REQUEST", POLICY_ACTION_ALLOW),
+        ("PHASE_LLM_RESPONSE", POLICY_ACTION_ALLOW),
+    ],
+)
+async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_m2_phases(
+    phase: str,
+    expected_action: str,
+) -> None:
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
@@ -714,7 +735,7 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
                 policy_evaluator=hanging_evaluator,
                 clock=clock,
                 sleep=clock.sleep,
-                policy_timeout_s=10.0,
+                policy_eval_timeout_s=10.0,
             )
             try:
                 await bridge.open_session("sess-pol-to", "fake", "/tmp/work")
@@ -723,8 +744,8 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
                     1,
                     {
                         "type": "policy.evaluate",
-                        "evaluation_id": "eval-timeout",
-                        "phase": "PHASE_TOOL_CALL",
+                        "evaluation_id": f"eval-timeout-{phase}",
+                        "phase": phase,
                         "data": {"tool": "write_file"},
                     },
                 )
@@ -737,8 +758,140 @@ async def test_policy_proxy_timeout_uses_injected_clock_and_fails_closed_for_too
 
                 verdict_calls = [p for m, p in server.received_calls if m == "policy.verdict"]
                 assert len(verdict_calls) == 1
-                assert verdict_calls[0]["action"] == POLICY_ACTION_DENY
+                assert verdict_calls[0]["action"] == expected_action
+                assert verdict_calls[0]["phase"] == phase
             finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_start_turn_does_not_resurrect_turn_when_done_arrives_before_rpc_reply() -> None:
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        # Emit turn.done BEFORE returning the turn.start RPC response.
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": "edge-early-done",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-early-done", "fake", "/tmp/work")
+                await bridge.start_turn("sess-early-done", "turn-fast", "ping")
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-early-done")
+                assert state is not None
+                assert state.active_turn_id is None
+                assert state.status == "idle"
+                assert state.pending_start_turn_ids == set()
+                assert state.settled_before_start_turn_ids == set()
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_reopen_non_reattached_clears_stale_external_session_id() -> None:
+    from omnigent.runner.harnessd.v2_router import HarnessdV2SessionRunner
+
+    server = FakeHarnessdServer()
+    open_calls = 0
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal open_calls
+        open_calls += 1
+        ext_id = "ext-old" if open_calls == 1 else None
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": ext_id,
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 4242 + open_calls,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-reopen-ext",
+                    "opencode",
+                    "/tmp/old-cwd",
+                    env={"OPENCODE_DB": "/tmp/old.db"},
+                    external_session_id="ext-old",
+                )
+                state = bridge.get_session("sess-reopen-ext")
+                assert state is not None
+                assert state.external_session_id == "ext-old"
+
+                await runner.open_session(
+                    "sess-reopen-ext",
+                    "opencode",
+                    "/tmp/new-cwd",
+                    env={},
+                )
+                assert state.external_session_id is None
+                assert state.cwd == "/tmp/new-cwd"
+                with pytest.raises(ValueError, match="external_session_id"):
+                    await runner.open_tui_attach("sess-reopen-ext")
+            finally:
+                runner.close()
                 await bridge.close()
     finally:
         await _shutdown_dispatcher(dispatcher)

@@ -1,0 +1,988 @@
+"""Tests for M2 v2 routing gates, BrokerPolicyEvaluator, and HarnessdV2SessionRunner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner.harness_v2_config import (
+    DSH_ACP_FLAG_ENV_VAR,
+    HARNESS_V2_ENV_VAR,
+    is_dsh_acp_flag_enabled,
+)
+from omnigent.runner.harnessd import (
+    POLICY_ACTION_ALLOW,
+    POLICY_ACTION_DENY,
+    BrokerPolicyEvaluator,
+    HarnessdClient,
+    HarnessdSessionBridge,
+    HarnessdV2SessionRunner,
+    LegacyTuiFallbackRequiredError,
+    should_route_harness_v2,
+)
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer
+
+
+async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
+    for worker in list(dispatcher._workers):
+        worker.cancel()
+    if dispatcher._workers:
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "harness_id",
+    ["opencode", "opencode-native", "deepseek", "dsh", "claude", "codex"],
+)
+def test_should_route_harness_v2_defaults_off_for_every_harness(harness_id: str) -> None:
+    assert should_route_harness_v2(harness_id, env={}) is False
+
+
+def test_should_route_harness_v2_opencode_flag_does_not_route_deepseek_or_claude() -> None:
+    env = {HARNESS_V2_ENV_VAR: "opencode"}
+    assert should_route_harness_v2("opencode", env=env) is True
+    assert should_route_harness_v2("opencode-native", env=env) is True
+    assert should_route_harness_v2("deepseek", env=env) is False
+    assert should_route_harness_v2("claude", env=env) is False
+
+
+def test_should_route_harness_v2_deepseek_requires_own_dsh_acp_opt_in_flag() -> None:
+    env_without_dsh_flag = {HARNESS_V2_ENV_VAR: "deepseek"}
+    assert should_route_harness_v2("deepseek", env=env_without_dsh_flag) is False
+    assert should_route_harness_v2("dsh", env=env_without_dsh_flag) is False
+
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        env_with_dsh_flag = {
+            HARNESS_V2_ENV_VAR: "deepseek",
+            DSH_ACP_FLAG_ENV_VAR: truthy,
+        }
+        assert is_dsh_acp_flag_enabled(env=env_with_dsh_flag) is True
+        assert should_route_harness_v2("deepseek", env=env_with_dsh_flag) is True
+        assert should_route_harness_v2("dsh", env=env_with_dsh_flag) is True
+
+    for falsy in ("", "0", "false", "no", "off", "maybe"):
+        env_with_false_flag = {
+            HARNESS_V2_ENV_VAR: "deepseek",
+            DSH_ACP_FLAG_ENV_VAR: falsy,
+        }
+        assert is_dsh_acp_flag_enabled(env=env_with_false_flag) is False
+        assert should_route_harness_v2("deepseek", env=env_with_false_flag) is False
+
+
+def test_should_route_harness_v2_all_only_routes_m2_shipped_harnesses() -> None:
+    env = {HARNESS_V2_ENV_VAR: "all"}
+    assert should_route_harness_v2("opencode", env=env) is True
+    assert should_route_harness_v2("deepseek", env=env) is False
+    assert should_route_harness_v2("claude", env=env) is False
+    assert should_route_harness_v2("codex", env=env) is False
+
+    env_with_dsh = {HARNESS_V2_ENV_VAR: "all", DSH_ACP_FLAG_ENV_VAR: "1"}
+    assert should_route_harness_v2("deepseek", env=env_with_dsh) is True
+    assert should_route_harness_v2("claude", env=env_with_dsh) is False
+
+
+async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_verdict() -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={
+                "result": POLICY_ACTION_ALLOW,
+                "reason": "ok",
+                "data": {"sanitized": True},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=transport,
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client)
+        verdict = await evaluator(
+            "sess-1",
+            "eval-1",
+            "PHASE_TOOL_CALL",
+            {"target": "shell", "command": "ls"},
+        )
+
+    assert captured == [
+        (
+            "/v1/sessions/sess-1/policies/evaluate",
+            {
+                "event": {
+                    "type": "PHASE_TOOL_CALL",
+                    "target": "shell",
+                    "data": {"target": "shell", "command": "ls"},
+                }
+            },
+        )
+    ]
+    assert verdict.action == POLICY_ACTION_ALLOW
+    assert verdict.reason == "ok"
+    assert verdict.data == {"sanitized": True}
+
+
+@pytest.mark.parametrize("phase", ["PHASE_REQUEST", "PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"])
+@pytest.mark.parametrize("failure_mode", ["http_500", "timeout", "invalid_json", "missing_result"])
+async def test_broker_policy_evaluator_fails_closed_for_m2_phases(
+    phase: str,
+    failure_mode: str,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if failure_mode == "http_500":
+            return httpx.Response(500, json={"error": "boom"})
+        if failure_mode == "timeout":
+            raise httpx.ReadTimeout("broker timed out")
+        if failure_mode == "invalid_json":
+            return httpx.Response(200, content=b"{not-json")
+        return httpx.Response(200, json={"unexpected": "shape"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=transport,
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client)
+        verdict = await evaluator("sess-fail", "eval-fail", phase, {"target": "bash"})
+
+    assert verdict.action == POLICY_ACTION_DENY
+
+
+async def test_broker_policy_evaluator_fails_open_for_advisory_llm_request() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "down"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=transport,
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client)
+        verdict = await evaluator("sess-llm", "eval-llm", "PHASE_LLM_REQUEST", {})
+
+    assert verdict.action == POLICY_ACTION_ALLOW
+
+
+async def test_runner_executes_turn_steer_cancel_and_resume_against_fake_daemon() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                open_res = await runner.open_session(
+                    "sess-oc-1",
+                    "opencode-native",
+                    "/tmp/project",
+                    env={
+                        "OPENCODE_DB": "/tmp/oc/db.sqlite",
+                        "XDG_CONFIG_HOME": "/tmp/oc/xdg",
+                        "UNRELATED": "ignore",
+                    },
+                    model="opencode/test-model",
+                    external_session_id="ext-prev-123",
+                )
+                assert open_res.external_session_id == "ext-prev-123"
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert open_call["harness"] == "opencode"
+                assert open_call["external_session_id"] == "ext-prev-123"
+
+                # Turn runs to completion on turn.done.
+                turn_task = asyncio.create_task(
+                    runner.run_turn("sess-oc-1", "turn-1", "hello world")
+                )
+                for _ in range(10):
+                    state = bridge.get_session("sess-oc-1")
+                    if state is not None and state.active_turn_id == "turn-1":
+                        break
+                    await client.ping()
+                await runner.steer_turn("sess-oc-1", "keep it short")
+                await server.emit_session_event(
+                    "sess-oc-1",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-1",
+                        "status": "completed",
+                        "turn_edge_id": "edge-1",
+                    },
+                )
+                done_env = await turn_task
+                assert done_env.event_type == "turn.done"
+                assert done_env.event["turn_id"] == "turn-1"
+
+                steer_call = next(p for m, p in server.received_calls if m == "turn.steer")
+                assert steer_call == {
+                    "session_id": "sess-oc-1",
+                    "turn_id": "turn-1",
+                    "prompt": "keep it short",
+                }
+
+                # Cancel unwinds cleanly when daemon emits turn.cancelled.
+                await bridge.start_turn("sess-oc-1", "turn-2", "long task")
+                cancel_task = asyncio.create_task(
+                    runner.cancel_turn("sess-oc-1", "turn-2", reason="user")
+                )
+                await clock.wait_until_sleeping()
+                await server.emit_session_event(
+                    "sess-oc-1",
+                    2,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "turn-2",
+                        "turn_edge_id": "edge-2",
+                        "reason": "user",
+                    },
+                )
+                await client.ping()
+                await client.flush_events()
+                cancel_res = await cancel_task
+                assert cancel_res.stage == "interrupted"
+
+                # Unsupported non-M2 harness is rejected up front.
+                with pytest.raises(ValueError, match="Unsupported M2 v2 harness"):
+                    await runner.open_session("sess-bad", "claude", "/tmp/project")
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_existing_runner_reconnects_after_daemon_restarts() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    replacement = None
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                runtime_dir = server.runtime_dir
+                await server.stop()
+                replacement = FakeHarnessdServer(runtime_dir=runtime_dir)
+                await replacement.start()
+                result = await runner.open_session("sess-reconnected", "opencode", "/tmp/project")
+                assert result.external_session_id == "ext-sess-reconnected"
+                assert any(method == "session.open" for method, _ in replacement.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        if replacement is not None:
+            await replacement.stop()
+        await server.stop()
+
+
+async def test_runner_tui_attach_opens_detached_pty_and_requires_legacy_opt_out() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-tui",
+                    "opencode",
+                    "/tmp/tui-work",
+                    env={
+                        "OPENCODE_DB": "/tmp/iso/opencode.db",
+                        "XDG_CONFIG_HOME": "/tmp/iso/xdg-config",
+                        "XDG_DATA_HOME": "/tmp/iso/xdg-data",
+                        "NOT_FORWARDED": "secret",
+                    },
+                    external_session_id="oc-ext-99",
+                )
+
+                with pytest.raises(LegacyTuiFallbackRequiredError):
+                    await runner.open_tui_attach("sess-tui", legacy_server_url_required=True)
+
+                handle = await runner.open_tui_attach("sess-tui", cols=120, rows=40)
+                assert handle.pid == 9001
+                assert handle.cols == 120
+                assert handle.rows == 40
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["command"] == "opencode"
+                assert pty_call["args"] == ["--session", "oc-ext-99"]
+                assert pty_call["cwd"] == "/tmp/tui-work"
+                assert pty_call["env"] == {
+                    "OPENCODE_DB": "/tmp/iso/opencode.db",
+                    "XDG_CONFIG_HOME": "/tmp/iso/xdg-config",
+                    "XDG_DATA_HOME": "/tmp/iso/xdg-data",
+                }
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_tui_attach_without_external_session_id_raises() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match="external_session_id"):
+                    await runner.open_tui_attach("sess-no-ext")
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_reopen_session_replaces_isolated_tui_env_instead_of_retaining_stale_db() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-reopen",
+                    "opencode",
+                    "/tmp/old-work",
+                    env={
+                        "OPENCODE_DB": "/tmp/old.db",
+                        "XDG_CONFIG_HOME": "/tmp/old-xdg",
+                    },
+                    external_session_id="ext-old",
+                )
+                await runner.open_session(
+                    "sess-reopen",
+                    "opencode",
+                    "/tmp/new-work",
+                    env={},
+                    external_session_id="ext-new",
+                )
+                await runner.open_tui_attach("sess-reopen")
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["args"] == ["--session", "ext-new"]
+                assert pty_call["cwd"] == "/tmp/new-work"
+                assert "OPENCODE_DB" not in (pty_call.get("env") or {})
+                assert "XDG_CONFIG_HOME" not in (pty_call.get("env") or {})
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_run_turn_cancellation_during_start_turn_releases_waiter_for_retry() -> None:
+    server = FakeHarnessdServer()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    attempts = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            first_started.set()
+            await release_first.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session("sess-cancel-wait", "opencode", "/tmp/work")
+                first_task = asyncio.create_task(
+                    runner.run_turn("sess-cancel-wait", "turn-retry", "first attempt")
+                )
+                await first_started.wait()
+                first_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first_task
+                assert runner._turn_waiters == {}
+
+                release_first.set()
+                await client.ping()
+
+                retry_task = asyncio.create_task(
+                    runner.run_turn("sess-cancel-wait", "turn-retry", "second attempt")
+                )
+                await client.ping()
+                await server.emit_session_event(
+                    "sess-cancel-wait",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-retry",
+                        "status": "completed",
+                        "turn_edge_id": "edge-retry",
+                    },
+                )
+                done_env = await retry_task
+                assert done_env.event_type == "turn.done"
+                assert done_env.event["turn_id"] == "turn-retry"
+                assert runner._turn_waiters == {}
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+class _NoV1ProcessManager:
+    """Stub process manager that fails loudly if v1 ``get_client`` is called."""
+
+    def __init__(self) -> None:
+        self.get_client_calls = 0
+
+    def set_respawn_hook(self, _hook: Any) -> None:
+        pass
+
+    def clear_in_flight(self, _session_id: str) -> None:
+        pass
+
+    def has_active_turn(self, _session_id: str) -> bool:
+        return False
+
+    def has_session(self, _session_id: str) -> bool:
+        return False
+
+    def registered_client(self, _session_id: str) -> None:
+        return None
+
+    async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
+        self.get_client_calls += 1
+        raise AssertionError("v1 process_manager.get_client must not be called for v2 turns")
+
+
+async def test_create_runner_app_delegates_opencode_turn_to_harnessd_v2_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.delta", "turn_id": tid, "delta": "hello from v2"},
+            writer=writer,
+        )
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": "edge-app-v2",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-app-v2/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "opencode-native",
+                            "content": [{"type": "text", "text": "say hi"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert process_manager.get_client_calls == 0
+
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert [ev["type"] for ev in sse_events] == [
+                    "response.created",
+                    "response.output_text.delta",
+                    "response.completed",
+                ]
+                assert sse_events[1]["delta"] == "hello from v2"
+                assert any(m == "session.open" for m, _ in server.received_calls)
+                turn_start = next(p for m, p in server.received_calls if m == "turn.start")
+                assert turn_start["session_id"] == "sess-app-v2"
+                assert turn_start["prompt"] == "say hi"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_create_runner_app_returns_503_when_v2_enabled_without_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app = create_runner_app(
+            process_manager=process_manager,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        asgi_transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=asgi_transport,
+        ) as http_client:
+            resp = await http_client.post(
+                "/v1/sessions/sess-app-503/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "opencode-native",
+                    "content": [{"type": "text", "text": "say hi"}],
+                },
+            )
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "harness_v2_unavailable"
+    assert process_manager.get_client_calls == 0
+
+
+async def test_create_runner_app_returns_503_when_both_managers_none_for_v2_and_501_for_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=broker_transport
+    ) as broker:
+        app = create_runner_app(
+            process_manager=None,
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        asgi_transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=asgi_transport,
+        ) as http_client:
+            v2_resp = await http_client.post(
+                "/v1/sessions/sess-both-none-v2/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "opencode-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+            v1_resp = await http_client.post(
+                "/v1/sessions/sess-both-none-v1/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            )
+    assert v2_resp.status_code == 503
+    assert v2_resp.json()["error"] == "harness_v2_unavailable"
+    assert v1_resp.status_code == 501
+    assert v1_resp.json()["error"] == "not_implemented"
+
+
+class _ConcurrentFakeHarnessdServer(FakeHarnessdServer):
+    """Fake daemon that dispatches RPCs concurrently so interrupt arrives mid-turn.start."""
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        import contextlib
+        import hmac
+
+        from omnigent.runner.harnessd.errors import RPC_ERR_UNAUTHORIZED
+        from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+        self.connections_accepted += 1
+        self.connections.append(writer)
+        authenticated = False
+        write_lock = asyncio.Lock()
+        in_flight: set[asyncio.Task[None]] = set()
+
+        async def _send(obj: dict[str, Any]) -> None:
+            async with write_lock:
+                await self._write_json(writer, obj)
+
+        async def _run_rpc(req_id: Any, method: str, params: dict[str, Any]) -> None:
+            try:
+                result = await self._dispatch_method(method, params, writer)
+            except _RpcErrorSignal as err:
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": err.code, "message": err.message, "data": err.data},
+                    }
+                )
+            else:
+                await _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+        try:
+            while True:
+                raw_line = await reader.readline()
+                if not raw_line:
+                    break
+                msg = json.loads(raw_line.decode("utf-8"))
+                req_id = msg.get("id")
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                self.received_calls.append((method, params))
+
+                if not authenticated:
+                    if method != "daemon.hello" or not hmac.compare_digest(
+                        str(params.get("token", "")),
+                        self.token,
+                    ):
+                        await _send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": RPC_ERR_UNAUTHORIZED,
+                                    "message": "unauthorized",
+                                },
+                            }
+                        )
+                        break
+                    authenticated = True
+                    result = await self._dispatch_method(method, params, writer)
+                    await _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+                    continue
+
+                rpc_task = asyncio.create_task(_run_rpc(req_id, method, params))
+                in_flight.add(rpc_task)
+                rpc_task.add_done_callback(in_flight.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            for rpc_task in list(in_flight):
+                rpc_task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+            if writer in self.connections:
+                self.connections.remove(writer)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+async def test_create_runner_app_routes_interrupt_to_v2_runner_not_v1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+    server = _ConcurrentFakeHarnessdServer()
+    turn_start_seen = asyncio.Event()
+    release_turn_start = asyncio.Event()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_start_seen.set()
+        await release_turn_start.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": "edge-int",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_turn_start.set()
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            "/v1/sessions/sess-int-v2/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "opencode-native",
+                                "content": [{"type": "text", "text": "slow turn"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    stream_task = asyncio.create_task(_stream_turn())
+                    await turn_start_seen.wait()
+
+                    int_resp = await http_client.post(
+                        "/v1/sessions/sess-int-v2/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert int_resp.status_code == 204
+                    raw_sse = await stream_task
+
+                assert process_manager.get_client_calls == 0
+                assert any(m == "turn.interrupt" for m, _ in server.received_calls)
+                sse_events = [
+                    json.loads(line.removeprefix("data: "))
+                    for line in raw_sse.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert sse_events[0]["type"] == "response.created"
+                assert sse_events[-1]["type"] == "response.cancelled"
+                assert all(ev["type"] != "response.completed" for ev in sse_events)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_extract_v2_prompt_handles_nested_history_messages() -> None:
+    from omnigent.runner.app import _extract_v2_prompt
+
+    history_body = {
+        "content": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first prompt"}],
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "prior reply"}],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "text", "text": "latest prompt"}],
+            },
+        ]
+    }
+    assert _extract_v2_prompt(history_body) == "latest prompt"
+    assert _extract_v2_prompt({"content": [{"type": "text", "text": "flat"}]}) == "flat"
+
+
+async def test_entry_bootstrap_skips_unroutable_deepseek(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from omnigent.runner._entry import create_app
+    from omnigent.runner.harnessd import SOCKET_PATH_ENV_VAR, TOKEN_FILE_ENV_VAR
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "deepseek")
+    monkeypatch.setenv(DSH_ACP_FLAG_ENV_VAR, "0")
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(tmp_path / "missing.sock"))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(tmp_path / "missing.token"))
+    app = create_app(auth_token_factory=None, auth_resolved=True)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "harnessd_v2_runner", None) is None
+
+
+async def test_entry_bootstrap_skips_v2_when_flag_off_and_attaches_when_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    from omnigent.runner._entry import create_app
+    from omnigent.runner.harnessd import (
+        SOCKET_PATH_ENV_VAR,
+        TOKEN_FILE_ENV_VAR,
+        create_and_start_harnessd_v2_runner,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir(parents=True, exist_ok=True)
+    # Point to a non-existent socket to prove OFF path performs zero daemon I/O.
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(tmp_path / "missing.sock"))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(tmp_path / "missing.token"))
+
+    dispatcher = RunnerEventDispatcher()
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:9") as http_client:
+        assert (
+            await create_and_start_harnessd_v2_runner(
+                server_client=http_client,
+                event_dispatcher=dispatcher,
+            )
+            is None
+        )
+
+    app_off = create_app(auth_token_factory=None, auth_resolved=True)
+    async with app_off.router.lifespan_context(app_off):
+        assert getattr(app_off.state, "harnessd_v2_runner", None) is None
+        assert getattr(app_off.state, "harnessd_v2_lifecycle", None) is None
+
+    server = FakeHarnessdServer()
+    await server.start()
+    try:
+        monkeypatch.setenv(HARNESS_V2_ENV_VAR, "opencode")
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(server.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(server.token_path))
+
+        app_on = create_app(auth_token_factory=None, auth_resolved=True)
+        async with app_on.router.lifespan_context(app_on):
+            runner = getattr(app_on.state, "harnessd_v2_runner", None)
+            assert isinstance(runner, HarnessdV2SessionRunner)
+            assert any(m == "daemon.hello" for m, _ in server.received_calls)
+        assert getattr(app_on.state, "harnessd_v2_runner", None) is None
+        assert getattr(app_on.state, "harnessd_v2_lifecycle", None) is None
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

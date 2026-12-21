@@ -33,8 +33,14 @@ import httpx
 from omnigent.db.compression import decode as decode_compressed
 from omnigent.runner.identity import token_bound_runner_id
 
-DEFAULT_BROKER_BIN = Path("/home/coder/personal/omnigent-rs-worktrees/.m1-target/debug/omnigentd")
+DEFAULT_BROKER_BIN = Path(
+    "/home/coder/personal/omnigent-rs-worktrees/.m2-integration-target/debug/omnigentd"
+)
+FALLBACK_BROKER_BIN = Path("/home/coder/personal/omnigent-rs-worktrees/.m1-target/debug/omnigentd")
 DEFAULT_HARNESSD_ENTRY = Path(
+    "/home/coder/personal/omnigent-rs-worktrees/m2-integration/ts/harnessd/dist/harnessd.mjs"
+)
+FALLBACK_HARNESSD_ENTRY = Path(
     "/home/coder/personal/omnigent-rs-worktrees/m1-integration/ts/harnessd/dist/harnessd.mjs"
 )
 
@@ -71,19 +77,34 @@ def _get_libc() -> ctypes.CDLL:
 def resolve_broker_bin() -> Path:
     """Resolve the real ``omnigentd`` binary path (overridable via ``OMG_BROKER_BIN``)."""
     raw = os.environ.get("OMG_BROKER_BIN")
-    path = Path(raw) if raw else DEFAULT_BROKER_BIN
-    if not path.is_file():
-        raise FileNotFoundError(f"Real omnigentd binary not found at {path}")
-    return path
+    if raw:
+        path = Path(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"Real omnigentd binary not found at {path}")
+        return path
+    for candidate in (DEFAULT_BROKER_BIN, FALLBACK_BROKER_BIN):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"Real omnigentd binary not found at {DEFAULT_BROKER_BIN} or {FALLBACK_BROKER_BIN}"
+    )
 
 
 def resolve_harnessd_entry() -> Path:
     """Resolve the real ``harnessd.mjs`` bundle path (overridable via ``OMG_HARNESSD_ENTRY``)."""
     raw = os.environ.get("OMG_HARNESSD_ENTRY")
-    path = Path(raw) if raw else DEFAULT_HARNESSD_ENTRY
-    if not path.is_file():
-        raise FileNotFoundError(f"Real omg-harnessd bundle not found at {path}")
-    return path
+    if raw:
+        path = Path(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"Real omg-harnessd bundle not found at {path}")
+        return path
+    for candidate in (DEFAULT_HARNESSD_ENTRY, FALLBACK_HARNESSD_ENTRY):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"Real omg-harnessd bundle not found at {DEFAULT_HARNESSD_ENTRY} or "
+        f"{FALLBACK_HARNESSD_ENTRY}"
+    )
 
 
 def runner_id_for_token(token: str) -> str:
@@ -743,7 +764,13 @@ class HarnessdProcess:
                     rc = exit_task.result()
                     await self._cleanup_drain_tasks()
                     self._proc = None
-                    if rc == 0 and not self._stderr_lines:
+                    non_warning_stderr = [
+                        line
+                        for line in self._stderr_lines
+                        if "ExperimentalWarning: SQLite" not in line
+                        and "node --trace-warnings" not in line
+                    ]
+                    if rc == 0 and not non_warning_stderr:
                         return True
                     raise RuntimeError(
                         f"omg-harnessd exited early with code {rc}; stderr:\n"

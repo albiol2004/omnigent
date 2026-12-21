@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -1242,6 +1243,104 @@ async def test_runner_codex_tui_attach_requires_external_session_id_and_rejects_
                         env={"CODEX_HOME": str(real_codex)},
                     )
                 assert not any(m == "pty.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "real_root",
+        "tilde_root",
+        "direct_descendant",
+        "tilde_descendant",
+        "dotdot_normalized",
+        "tilde_dotdot_normalized",
+        "symlink_to_root",
+        "symlink_to_descendant",
+        "nested_under_symlink_root",
+        "empty",
+        "whitespace",
+    ],
+)
+async def test_runner_rejects_non_isolated_or_blank_codex_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    fake_home = tmp_path / "home"
+    real_codex = fake_home / ".codex"
+    descendant = real_codex / "profiles" / "work"
+    descendant.mkdir(parents=True)
+    symlink_root = tmp_path / "codex-root-link"
+    symlink_root.symlink_to(real_codex)
+    symlink_descendant = tmp_path / "codex-desc-link"
+    symlink_descendant.symlink_to(descendant)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    cases: dict[str, str] = {
+        "real_root": str(real_codex),
+        "tilde_root": "~/.codex",
+        "direct_descendant": str(descendant),
+        "tilde_descendant": "~/.codex/profiles/work",
+        "dotdot_normalized": str(real_codex / "a" / ".." / "work"),
+        "tilde_dotdot_normalized": "~/.codex/a/../work",
+        "symlink_to_root": str(symlink_root),
+        "symlink_to_descendant": str(symlink_descendant),
+        "nested_under_symlink_root": str(symlink_root / "nested"),
+        "empty": "",
+        "whitespace": "   \t\n",
+    }
+    bad_codex_home = cases[case]
+
+    server = FakeHarnessdServer()
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_session(
+                        f"sess-cx-bad-{case}",
+                        "codex",
+                        "/tmp/project",
+                        env={"CODEX_HOME": bad_codex_home},
+                    )
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+
+                # Seed a valid isolated session, then confirm open_tui_attach rejects
+                # the invalid override without calling pty.open.
+                isolated_codex = fake_home / ".codex-isolated"
+                await runner.open_session(
+                    "sess-cx-valid",
+                    "codex",
+                    "/tmp/project",
+                    env={"CODEX_HOME": str(isolated_codex)},
+                    external_session_id="thread-ok",
+                )
+                with pytest.raises(ValueError, match="CODEX_HOME"):
+                    await runner.open_tui_attach(
+                        "sess-cx-valid",
+                        external_session_id="thread-ok",
+                        env={"CODEX_HOME": bad_codex_home},
+                    )
+                assert not any(m == "pty.open" for m, _ in server.received_calls)
+
+                # Verify cached isolated CODEX_HOME was preserved after rejected override.
+                await runner.open_tui_attach("sess-cx-valid", external_session_id="thread-ok")
+                pty_call = next(p for m, p in server.received_calls if m == "pty.open")
+                assert pty_call["env"] == {"CODEX_HOME": str(isolated_codex)}
             finally:
                 runner.close()
                 await bridge.close()

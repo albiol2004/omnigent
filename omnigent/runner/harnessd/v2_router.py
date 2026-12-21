@@ -194,11 +194,16 @@ class BrokerPolicyEvaluator:
 
 
 def _validate_isolated_codex_home(codex_home: str) -> None:
-    """Reject a ``CODEX_HOME`` that resolves to the user's real ``~/.codex``."""
+    """Reject empty ``CODEX_HOME`` or paths resolving at/inside ``~/.codex``."""
+    if not codex_home.strip():
+        raise ValueError("Refusing empty or whitespace-only CODEX_HOME")
     candidate = Path(codex_home).expanduser().resolve(strict=False)
-    real_codex = (Path.home() / ".codex").resolve(strict=False)
-    if candidate == real_codex:
-        raise ValueError(f"Refusing to use real ~/.codex ({real_codex}) as isolated CODEX_HOME")
+    real_codex = (Path.home() / ".codex").expanduser().resolve(strict=False)
+    if candidate.is_relative_to(real_codex):
+        raise ValueError(
+            f"Refusing to use real ~/.codex ({real_codex}) or its descendant "
+            f"({candidate}) as isolated CODEX_HOME"
+        )
 
 
 def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -210,9 +215,8 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
         for key, value in env.items()
         if key == "OPENCODE_DB" or key.startswith("XDG_") or key in ("DSH_HOME", "CODEX_HOME")
     }
-    codex_home = isolated.get("CODEX_HOME")
-    if codex_home is not None and codex_home.strip():
-        _validate_isolated_codex_home(codex_home)
+    if "CODEX_HOME" in isolated:
+        _validate_isolated_codex_home(isolated["CODEX_HOME"])
     return isolated
 
 
@@ -433,9 +437,8 @@ class HarnessdV2SessionRunner:
 
         merged_env = dict(self._session_envs.get(session_id, {}))
         if env is not None:
-            codex_home = env.get("CODEX_HOME")
-            if codex_home is not None and codex_home.strip():
-                _validate_isolated_codex_home(codex_home)
+            if "CODEX_HOME" in env:
+                _validate_isolated_codex_home(env["CODEX_HOME"])
             merged_env.update(env)
 
         return await self._bridge.pty_proxy.open(

@@ -728,16 +728,27 @@ def test_list_worktrees_status_reports_divergence_dirty_and_failed_tree(
     )
 
 
-def test_list_status_collapses_untracked_dir_despite_config(
-    git_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Untracked directories count as one dirty entry and never use ``--untracked-files=all``."""
+def test_list_status_counts_each_untracked_file_despite_config(git_repo: Path) -> None:
+    """Hidden untracked files and directory collapsing must not undercount changes."""
     _git(git_repo, "config", "status.showUntrackedFiles", "no")
     directory = git_repo / "new-dir"
     directory.mkdir()
-    for index in range(25):
+    (directory / "one").write_text("1")
+    (directory / "two").write_text("2")
+    assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 2
+
+
+def test_list_status_uses_normal_untracked_mode_and_caps_count(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status keeps ``--untracked-files=normal`` and caps untracked file counting."""
+    _git(git_repo, "config", "status.showUntrackedFiles", "no")
+    directory = git_repo / "new-dir"
+    directory.mkdir()
+    for index in range(10):
         (directory / f"file-{index}").write_text(str(index))
 
+    monkeypatch.setattr(git_worktree_module, "_UNTRACKED_FILE_COUNT_LIMIT", 5)
     original = git_worktree_module._run_git
     status_args: list[list[str]] = []
 
@@ -748,10 +759,51 @@ def test_list_status_collapses_untracked_dir_despite_config(
 
     monkeypatch.setattr(git_worktree_module, "_run_git", run)
     tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
-    assert tree.dirty == 1
+    assert tree.dirty == 5
     assert len(status_args) == 1
     assert "--untracked-files=normal" in status_args[0]
     assert "--untracked-files=all" not in status_args[0]
+
+
+def test_list_status_bounds_slow_fingerprint_by_deadline(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled freshness fingerprint lookup must not exceed the listing deadline."""
+    import threading
+    import time as real_time
+
+    slow = create_worktree(repo_path=str(git_repo), branch_name="slow-fp")
+    original_fp = git_worktree_module._worktree_status_fingerprint
+    release = threading.Event()
+
+    def slow_fp(
+        tree: git_worktree_module.WorktreeInfo, common_dir: str
+    ) -> tuple[object, ...] | None:
+        if tree.path == slow.worktree_path:
+            release.wait(timeout=3.0)
+            return None
+        return original_fp(tree, common_dir)
+
+    monkeypatch.setattr(git_worktree_module, "_worktree_status_fingerprint", slow_fp)
+    trees = list_worktrees(repo_path=str(git_repo))
+    for tree in trees:
+        tree.status_state = "error"
+
+    started = real_time.monotonic()
+    try:
+        git_worktree_module._add_worktree_statuses(
+            trees, repo_root=str(git_repo), deadline=started + 1.0
+        )
+        elapsed = real_time.monotonic() - started
+    finally:
+        release.set()
+
+    by_path = {tree.path: tree for tree in trees}
+    assert elapsed < 2.0
+    assert by_path[slow.worktree_path].dirty is None
+    assert by_path[slow.worktree_path].status_state == "error"
+    assert by_path[str(git_repo)].status_state == "ready"
+    assert by_path[str(git_repo)].dirty == 0
 
 
 def test_list_status_reuses_cache_within_ttl_and_invalidates_on_change(

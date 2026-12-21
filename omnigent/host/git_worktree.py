@@ -8,6 +8,7 @@ designs/SESSION_GIT_WORKTREE.md.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -35,6 +36,7 @@ _STATUS_BUDGET_S: float = 60.0
 _STATUS_CALL_TIMEOUT_S: float = 15.0
 _STATUS_CACHE_TTL_S: float = 30.0
 _MAX_CONCURRENT_STATUS_SCANS: int = 4
+_UNTRACKED_FILE_COUNT_LIMIT: int = 1000
 
 # Total time one create may spend. Fetching and populating a worktree scale
 # with repository size, so a large monorepo can legitimately take many minutes.
@@ -202,6 +204,19 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
+def _git_command_and_env(args: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Build argv and environment for a git call, honoring low-priority context."""
+    low_priority = _LOW_PRIORITY_GIT.get()
+    # Keep failure diagnostics stable for repository classification, and
+    # fail a credential prompt at once instead of holding the create budget.
+    env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+    if low_priority:
+        # Read-only status scans must not refresh or lock the index.
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    cmd = [*(_LOW_PRIORITY_PREFIX if low_priority else ()), "git", *args]
+    return cmd, env
+
+
 def _exec_git(
     args: list[str], *, cwd: str, timeout: float, lossy_utf8: bool = False
 ) -> subprocess.CompletedProcess[str]:
@@ -215,14 +230,7 @@ def _exec_git(
     :raises FileNotFoundError: If git is not installed.
     :raises subprocess.TimeoutExpired: If the command exceeds ``timeout``.
     """
-    low_priority = _LOW_PRIORITY_GIT.get()
-    # Keep failure diagnostics stable for repository classification, and
-    # fail a credential prompt at once instead of holding the create budget.
-    env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
-    if low_priority:
-        # Read-only status scans must not refresh or lock the index.
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-    cmd = [*(_LOW_PRIORITY_PREFIX if low_priority else ()), "git", *args]
+    cmd, env = _git_command_and_env(args)
     return subprocess.run(
         cmd,
         cwd=cwd,
@@ -580,24 +588,95 @@ def _store_cached_status(
         )
 
 
+def _has_untracked_directory(untracked_lines: list[str]) -> bool:
+    """Return True if any porcelain-v2 ``? `` entry is a collapsed directory."""
+    for line in untracked_lines:
+        path = line[2:]
+        if path.endswith("/") or (len(path) >= 2 and path.startswith('"') and path.endswith('/"')):
+            return True
+    return False
+
+
+def _count_untracked_files(cwd: str, *, deadline: float, limit: int | None = None) -> int | None:
+    """Count untracked, unignored files up to ``limit`` without buffering all paths."""
+    cap = _UNTRACKED_FILE_COUNT_LIMIT if limit is None else limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorktreeError("worktree status budget exhausted")
+    timeout = min(_STATUS_CALL_TIMEOUT_S, remaining)
+    cmd, env = _git_command_and_env(["ls-files", "--others", "--exclude-standard", "-z"])
+    timed_out = threading.Event()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def kill_on_timeout() -> None:
+        timed_out.set()
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+    timer = threading.Timer(timeout, kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    count = 0
+    capped = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            count += chunk.count(b"\0")
+            if count >= cap:
+                count = cap
+                capped = True
+                break
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if capped and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        proc.wait()
+    if timed_out.is_set():
+        raise WorktreeError(f"git command timed out after {timeout:.0f}s")
+    if capped:
+        return count
+    if proc.returncode != 0:
+        return None
+    return count
+
+
 def _populate_worktree_status(
     tree: WorktreeInfo, deadline: float, common_dir: str
 ) -> WorktreeInfo:
     """Collect status in a private copy, bounded by the listing deadline."""
-    cache_key = os.path.realpath(tree.path)
-    fingerprint = _worktree_status_fingerprint(tree, common_dir)
-    cached = _get_cached_status(cache_key, fingerprint)
-    if cached is not None:
-        return _apply_status_fields(tree, cached)
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return tree
-    if not _STATUS_SEMAPHORE.acquire(timeout=remaining):
-        return tree
-    token = _LOW_PRIORITY_GIT.set(True)
+    token: Token[bool] | None = None
+    acquired = False
     try:
+        cache_key = os.path.realpath(tree.path)
+        fingerprint = _worktree_status_fingerprint(tree, common_dir)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return tree
+        cached = _get_cached_status(cache_key, fingerprint)
+        if cached is not None:
+            return _apply_status_fields(tree, cached)
+
+        if not _STATUS_SEMAPHORE.acquire(timeout=remaining):
+            return tree
+        acquired = True
+        token = _LOW_PRIORITY_GIT.set(True)
         # Re-check after waiting for a slot in case another scan just filled it.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return tree
         cached = _get_cached_status(cache_key, fingerprint)
         if cached is not None:
             return _apply_status_fields(tree, cached)
@@ -624,7 +703,15 @@ def _populate_worktree_status(
         if result.returncode != 0:
             return tree
         lines = result.stdout.splitlines()
-        result_tree.dirty = sum(line.startswith(("1 ", "2 ", "u ", "? ")) for line in lines)
+        tracked_dirty = sum(line.startswith(("1 ", "2 ", "u ")) for line in lines)
+        untracked_lines = [line for line in lines if line.startswith("? ")]
+        if _has_untracked_directory(untracked_lines):
+            untracked_count = _count_untracked_files(tree.path, deadline=deadline)
+            if untracked_count is None:
+                return tree
+        else:
+            untracked_count = len(untracked_lines)
+        result_tree.dirty = tracked_dirty + untracked_count
         for line in lines:
             if line.startswith("# branch.upstream "):
                 result_tree.upstream = line[len("# branch.upstream ") :]
@@ -658,8 +745,10 @@ def _populate_worktree_status(
         _logger.debug("Could not collect worktree status for %s", tree.path, exc_info=True)
         return tree
     finally:
-        _LOW_PRIORITY_GIT.reset(token)
-        _STATUS_SEMAPHORE.release()
+        if token is not None:
+            _LOW_PRIORITY_GIT.reset(token)
+        if acquired:
+            _STATUS_SEMAPHORE.release()
 
 
 def _commit_updated_ats(
@@ -839,34 +928,17 @@ def _add_worktree_statuses(trees: list[WorktreeInfo], *, repo_root: str, deadlin
         return
 
     try:
-        uncached: list[int] = []
-        for index, tree in enumerate(trees):
-            cache_key = os.path.realpath(tree.path)
-            fingerprint = _worktree_status_fingerprint(tree, common_dir)
-            cached = _get_cached_status(cache_key, fingerprint)
-            if cached is not None:
-                updated = _apply_status_fields(tree, cached)
-                trees[index] = updated
-                flight.results[cache_key] = updated
-            else:
-                uncached.append(index)
-
-        if not uncached:
-            return
-
-        remaining_budget = min(_STATUS_BUDGET_S, deadline - time.monotonic())
-        if remaining_budget <= 0:
-            return
-        status_deadline = time.monotonic() + remaining_budget
+        # Run fingerprint lookups inside workers so a slow filesystem check stays within deadline.
+        status_deadline = time.monotonic() + budget
         executor = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_STATUS_SCANS)
         try:
             futures = {
                 executor.submit(
-                    _populate_worktree_status, trees[index], status_deadline, common_dir
+                    _populate_worktree_status, tree, status_deadline, common_dir
                 ): index
-                for index in uncached
+                for index, tree in enumerate(trees)
             }
-            done, _ = wait(futures, timeout=remaining_budget)
+            done, _ = wait(futures, timeout=budget)
             for future in done:
                 try:
                     updated = future.result()

@@ -39,12 +39,6 @@ DEFAULT_BROKER_BIN = Path(
     "/home/coder/personal/omnigent-rs-worktrees/.m2-integration-target/debug/omnigentd"
 )
 FALLBACK_BROKER_BIN = Path("/home/coder/personal/omnigent-rs-worktrees/.m1-target/debug/omnigentd")
-DEFAULT_HARNESSD_ENTRY = Path(
-    "/home/coder/personal/omnigent-rs-worktrees/m2-integration/ts/harnessd/dist/harnessd.mjs"
-)
-FALLBACK_HARNESSD_ENTRY = Path(
-    "/home/coder/personal/omnigent-rs-worktrees/m1-integration/ts/harnessd/dist/harnessd.mjs"
-)
 
 _LISTEN_RE = re.compile(r"omnigentd: listening on (127\.0\.0\.1:(\d+))")
 _LIVE_STATUS_BY_CODE: dict[int, str] = {
@@ -93,20 +87,17 @@ def resolve_broker_bin() -> Path:
 
 
 def resolve_harnessd_entry() -> Path:
-    """Resolve the real ``harnessd.mjs`` bundle path (overridable via ``OMG_HARNESSD_ENTRY``)."""
-    raw = os.environ.get("OMG_HARNESSD_ENTRY")
-    if raw:
-        path = Path(raw)
-        if not path.is_file():
-            raise FileNotFoundError(f"Real omg-harnessd bundle not found at {path}")
-        return path
-    for candidate in (DEFAULT_HARNESSD_ENTRY, FALLBACK_HARNESSD_ENTRY):
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(
-        f"Real omg-harnessd bundle not found at {DEFAULT_HARNESSD_ENTRY} or "
-        f"{FALLBACK_HARNESSD_ENTRY}"
-    )
+    """Resolve the real ``harnessd.mjs`` bundle path from ``OMG_HARNESSD_ENTRY``."""
+    raw = os.environ.get("OMG_HARNESSD_ENTRY", "").strip()
+    if not raw:
+        raise RuntimeError(
+            "OMG_HARNESSD_ENTRY must be set to the built ts/harnessd/dist/harnessd.mjs "
+            "bundle path so realproc tests never silently run against an older bundle."
+        )
+    path = Path(raw)
+    if not path.is_file():
+        raise FileNotFoundError(f"Real omg-harnessd bundle not found at OMG_HARNESSD_ENTRY={path}")
+    return path
 
 
 def runner_id_for_token(token: str) -> str:

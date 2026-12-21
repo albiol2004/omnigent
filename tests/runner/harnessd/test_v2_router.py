@@ -1644,3 +1644,116 @@ async def test_create_runner_app_leaves_codex_on_v1_path_when_flag_off(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_create_runner_app_forwards_codex_and_opencode_env_with_spawn_env_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guards against dropping OMNIGENT_CODEX_* or clobbering explicit spawn_env in v2 turns."""
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    monkeypatch.setenv("OMNIGENT_CODEX_API_URL", "https://codex.example/env")
+    monkeypatch.setenv("OMNIGENT_CODEX_OVERRIDE", "from-env")
+    monkeypatch.setenv("OMNIGENT_CODEX_EMPTY", "")
+    monkeypatch.setenv("OMNIGENT_OPENCODE_API_URL", "https://opencode.example/env")
+    monkeypatch.setenv("OMNIGENT_OPENCODE_OVERRIDE", "from-env")
+    monkeypatch.setenv("UNRELATED_ENV_VAR", "must-not-forward")
+
+    async def _fake_resolve_native_spawn_env(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        return {
+            "OMNIGENT_CODEX_OVERRIDE": "from-spawn-env",
+            "OMNIGENT_OPENCODE_OVERRIDE": "from-spawn-env",
+            "EXPLICIT_ONLY": "yes",
+        }
+
+    monkeypatch.setattr(
+        runner_app,
+        "_resolve_native_spawn_env",
+        _fake_resolve_native_spawn_env,
+    )
+
+    server = FakeHarnessdServer()
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": "edge-env-passthrough",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    captured_envs: list[dict[str, str] | None] = []
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            original_open_session = runner.open_session
+
+            async def _spy_open_session(*args: Any, **kwargs: Any) -> Any:
+                env = kwargs.get("env")
+                captured_envs.append(dict(env) if env is not None else None)
+                return await original_open_session(*args, **kwargs)
+
+            monkeypatch.setattr(runner, "open_session", _spy_open_session)
+            app = runner_app.create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-env-passthrough/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "check env"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert process_manager.get_client_calls == 0
+                assert len(captured_envs) == 1
+                captured_env = captured_envs[0]
+                assert captured_env is not None
+                assert captured_env["OMNIGENT_CODEX_API_URL"] == "https://codex.example/env"
+                assert captured_env["OMNIGENT_CODEX_OVERRIDE"] == "from-spawn-env"
+                assert captured_env["OMNIGENT_OPENCODE_API_URL"] == "https://opencode.example/env"
+                assert captured_env["OMNIGENT_OPENCODE_OVERRIDE"] == "from-spawn-env"
+                assert captured_env["EXPLICIT_ONLY"] == "yes"
+                assert "OMNIGENT_CODEX_EMPTY" not in captured_env
+                assert "UNRELATED_ENV_VAR" not in captured_env
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

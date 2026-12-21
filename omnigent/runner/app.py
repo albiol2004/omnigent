@@ -8148,13 +8148,13 @@ def create_runner_app(
             _v2_model = cast(str | None, body.get("model_override"))
             _v2_harness = cast(str, harness_name)
             _v2_spawn_env: dict[str, str] | None = dict(spawn_env) if spawn_env else None
-            _opencode_env_passthrough = {
+            _v2_env_passthrough = {
                 key: value
                 for key, value in os.environ.items()
-                if key.startswith("OMNIGENT_OPENCODE_") and value
+                if key.startswith(("OMNIGENT_OPENCODE_", "OMNIGENT_CODEX_")) and value
             }
-            if _opencode_env_passthrough:
-                merged_env = dict(_opencode_env_passthrough)
+            if _v2_env_passthrough:
+                merged_env = dict(_v2_env_passthrough)
                 if _v2_spawn_env:
                     merged_env.update(_v2_spawn_env)
                 _v2_spawn_env = merged_env

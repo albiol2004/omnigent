@@ -5984,6 +5984,7 @@ def register_core_routes(
         from omnigent.harnesses.claude_native.cswap import (
             CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
             CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+            CLAUDE_PROFILE_INVALIDATED_LABEL_KEY,
         )
 
         for _clear_key in (
@@ -5992,6 +5993,7 @@ def register_core_routes(
             muted_label_key(user_id),
             CLAUDE_ACCOUNT_EMAIL_LABEL_KEY,
             CLAUDE_ACCOUNT_ORG_LABEL_KEY,
+            CLAUDE_PROFILE_INVALIDATED_LABEL_KEY,
         ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
@@ -6526,10 +6528,10 @@ def register_core_routes(
             # pin (slot/email/org and rotation status) never carries over, so
             # the fork can pick its own account. A continuation (clear) is the
             # same conversation and keeps its account.
-            from omnigent.harnesses.claude_native.cswap import CLAUDE_ACCOUNT_LABEL_PREFIX
+            from omnigent.harnesses.claude_native.cswap import is_claude_account_label_key
 
             dropped_label_keys_set.update(
-                key for key in source.labels if key.startswith(CLAUDE_ACCOUNT_LABEL_PREFIX)
+                key for key in source.labels if is_claude_account_label_key(key)
             )
         dropped_label_keys: frozenset[str] = frozenset(dropped_label_keys_set)
 

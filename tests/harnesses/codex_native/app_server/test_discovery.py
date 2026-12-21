@@ -1051,8 +1051,74 @@ def test_allocate_loopback_port_uses_bridge_port_pool_when_configured(
 
         chosen_a = app_server._allocate_loopback_port()
         chosen_b = app_server._allocate_loopback_port()
-        assert chosen_a in {p1, p2}
-        assert chosen_b in {p1, p2}
-        assert chosen_a != chosen_b
-        assert p_busy not in {chosen_a, chosen_b}
+        try:
+            assert chosen_a in {p1, p2}
+            assert chosen_b in {p1, p2}
+            assert chosen_a != chosen_b
+            assert p_busy not in {chosen_a, chosen_b}
+        finally:
+            app_server._release_loopback_port(chosen_a)
+            app_server._release_loopback_port(chosen_b)
 
+
+def test_allocate_loopback_port_concurrent_distinct_and_exhausted_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket as _socket
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.harnesses.codex_native import app_server
+
+    with (
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as first,
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as second,
+        _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as occupied,
+    ):
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        occupied.bind(("127.0.0.1", 0))
+        p1 = first.getsockname()[1]
+        p2 = second.getsockname()[1]
+        p_busy = occupied.getsockname()[1]
+        occupied.listen(1)
+
+        # Fully occupied pool must fail instead of falling outside the pool.
+        monkeypatch.setenv("OMNIGENT_BRIDGE_PORT_POOL", str(p_busy))
+        with pytest.raises(RuntimeError, match="OMNIGENT_BRIDGE_PORT_POOL"):
+            app_server._allocate_loopback_port()
+
+        # Two concurrent allocations across a 2-port pool must return distinct in-pool ports,
+        # and a third allocation must fail because both are reserved.
+        first.close()
+        second.close()
+        monkeypatch.setenv("OMNIGENT_BRIDGE_PORT_POOL", f"{p1},{p2}")
+        barrier = threading.Barrier(2)
+
+        def _alloc() -> int:
+            barrier.wait(timeout=2.0)
+            return app_server._allocate_loopback_port()
+
+        allocated: list[int] = []
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                f1 = executor.submit(_alloc)
+                f2 = executor.submit(_alloc)
+                allocated = [f1.result(timeout=2.0), f2.result(timeout=2.0)]
+            assert set(allocated) == {p1, p2}
+            with pytest.raises(RuntimeError, match="OMNIGENT_BRIDGE_PORT_POOL"):
+                app_server._allocate_loopback_port()
+        finally:
+            for port in allocated:
+                app_server._release_loopback_port(port)
+
+        # Single-port pool: occupied returns next free port when available,
+        # and a second unreserved allocation fails instead of duplicating the port.
+        monkeypatch.setenv("OMNIGENT_BRIDGE_PORT_POOL", f"{p_busy},{p1}")
+        only = app_server._allocate_loopback_port()
+        try:
+            assert only == p1
+            with pytest.raises(RuntimeError, match="OMNIGENT_BRIDGE_PORT_POOL"):
+                app_server._allocate_loopback_port()
+        finally:
+            app_server._release_loopback_port(only)

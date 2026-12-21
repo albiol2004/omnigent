@@ -1538,3 +1538,30 @@ class TestStreamProjection:
             step["runCommand"]["exitCode"] = exit_code
             _, output = self._pair_step(step, label="literal_marker")
             assert output["output"] == "[exit code: 2]\n"
+
+
+def test_pending_interaction_normalizes_file_access_waiting_step() -> None:
+    """A WAITING step carrying ``requestedInteraction.fileAccess`` surfaces as permission."""
+    step = {
+        "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+        "status": "CORTEX_STEP_STATUS_WAITING",
+        "requestedInteraction": {
+            "fileAccess": {
+                "path": "/workspace/example-repo/.git",
+                "actionDescription": "Allow access to this file?",
+            }
+        },
+        "metadata": {
+            "sourceTrajectoryStepInfo": {
+                "trajectoryId": "traj-file-access",
+                "stepIndex": 4,
+            }
+        },
+    }
+    pending = pending_interaction(step)
+    assert pending is not None
+    assert pending["kind"] == "permission"
+    assert pending["spec"]["resource"] == {
+        "action": "file_access",
+        "target": "/workspace/example-repo/.git",
+    }

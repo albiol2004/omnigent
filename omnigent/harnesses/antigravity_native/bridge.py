@@ -748,6 +748,8 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_hooks(real_home, iso_gemini)
     _seed_isolated_agy_rules(real_home, iso_gemini)
     write_suite_project_instructions(bridge_dir, trusted_workspace, home_dir=real_home)
+    if trusted_workspace is not None:
+        _seed_isolated_agy_workspace_trust(iso_gemini, Path(trusted_workspace))
 
     return {}
 
@@ -1192,6 +1194,72 @@ def ensure_agy_feedback_survey_disabled(
             settings_path,
             exc_info=True,
         )
+
+
+def _resolve_git_toplevel(workspace: Path) -> str | None:
+    """Return the resolved git work-tree root for *workspace*, or ``None``."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.strip()
+    if not top:
+        return None
+    return os.path.realpath(top)
+
+
+def _seed_isolated_agy_workspace_trust(iso_gemini: Path, workspace: Path) -> None:
+    """Add *workspace* (and its git toplevel, if different) to isolated ``trustedWorkspaces``."""
+    settings_path = iso_gemini / "antigravity-cli" / "settings.json"
+    data: dict[str, object] = {}
+    if settings_path.is_file():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(loaded, dict):
+            return
+        data = loaded
+    workspace_real = os.path.realpath(workspace)
+    candidates = [workspace_real]
+    git_toplevel = _resolve_git_toplevel(workspace)
+    if git_toplevel is not None and git_toplevel != workspace_real:
+        candidates.append(git_toplevel)
+
+    existing = data.get("trustedWorkspaces")
+    trusted: list[object] = []
+    seen: set[str] = set()
+    if isinstance(existing, list):
+        for entry in existing:
+            if isinstance(entry, str):
+                if entry in seen:
+                    continue
+                seen.add(entry)
+            trusted.append(entry)
+
+    changed = isinstance(existing, list) and len(trusted) != len(existing)
+    for candidate in candidates:
+        if candidate not in seen:
+            trusted.append(candidate)
+            seen.add(candidate)
+            changed = True
+    if not changed:
+        return
+
+    data["trustedWorkspaces"] = trusted
+    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = settings_path.with_suffix(settings_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, settings_path)
 
 
 # Serializes bridge-state writes in this process, so a guarded conversation-id update
@@ -1850,12 +1918,14 @@ def _is_first_run_setup_pane(pane: str) -> bool:
     )
 
 
-def _pane_has_pending_user_prompt(pane: str) -> bool:
+def _pane_has_pending_user_prompt(pane: str, *, resolved_eid: str | None = None) -> bool:
     """Return whether *pane* is blocked on an agy permission or question prompt.
 
     While agy's live chat composer footer (``? for shortcuts`` or ``esc to cancel``)
     is mounted, stale prompt lines in transcript scrollback are ignored. First-run
     onboarding screens are handled separately by :func:`_is_first_run_setup_pane`.
+    A prompt matching *resolved_eid* (already answered, waiting for the pane to
+    change) is not treated as pending so messages never hold with zero cards.
     """
     if not pane:
         return False
@@ -1863,13 +1933,17 @@ def _pane_has_pending_user_prompt(pane: str) -> bool:
         return False
     if _is_first_run_setup_pane(pane):
         return False
-    tail_lines = [line.strip() for line in pane.splitlines() if line.strip()][-20:]
-    tail = "\n".join(tail_lines)
-    return (
-        "Requesting permission for:" in tail
-        or "Run this command?" in tail
-        or "↑/↓ Navigate" in tail
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
     )
+
+    pending = parse_agy_tui_prompt(pane)
+    if pending is None:
+        return False
+    if resolved_eid is not None and tui_prompt_elicitation_id(pending) == resolved_eid:
+        return False
+    return True
 
 
 def has_pending_user_prompt(bridge_dir: Path) -> bool:
@@ -1881,10 +1955,21 @@ def has_pending_user_prompt(bridge_dir: Path) -> bool:
     tmux_target = info["tmux_target"]
     if not _session_alive(socket_path, tmux_target):
         return False
-    return _pane_has_pending_user_prompt(_capture_pane(socket_path, tmux_target))
+    from omnigent.harnesses.antigravity_native.tui_prompts import read_resolved_tui_prompt_eid
+
+    return _pane_has_pending_user_prompt(
+        _capture_pane(socket_path, tmux_target),
+        resolved_eid=read_resolved_tui_prompt_eid(bridge_dir),
+    )
 
 
-def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _wait_for_agy_prompt_ready(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    bridge_dir: Path | None = None,
+) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
 
@@ -1916,7 +2001,14 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
             )
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return
-        if _pane_has_pending_user_prompt(pane):
+        resolved_eid = None
+        if bridge_dir is not None:
+            from omnigent.harnesses.antigravity_native.tui_prompts import (
+                read_resolved_tui_prompt_eid,
+            )
+
+            resolved_eid = read_resolved_tui_prompt_eid(bridge_dir)
+        if _pane_has_pending_user_prompt(pane, resolved_eid=resolved_eid):
             raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
         if time.monotonic() >= deadline:
             return
@@ -2059,8 +2151,12 @@ def _paste_and_submit(
     :raises RuntimeError: When the TUI has exited, a tmux command fails, the
         pasted draft never renders, or the submit never starts a turn.
     """
+    from omnigent.harnesses.antigravity_native.tui_prompts import read_resolved_tui_prompt_eid
+
     pre_pane = _capture_pane(socket_path, tmux_target)
-    if _pane_has_pending_user_prompt(pre_pane):
+    if _pane_has_pending_user_prompt(
+        pre_pane, resolved_eid=read_resolved_tui_prompt_eid(bridge_dir)
+    ):
         raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
@@ -2117,7 +2213,9 @@ def _paste_and_submit(
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
     if not draft_seen and not mid_turn:
-        if _pane_has_pending_user_prompt(last_commit_pane):
+        if _pane_has_pending_user_prompt(
+            last_commit_pane, resolved_eid=read_resolved_tui_prompt_eid(bridge_dir)
+        ):
             raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
@@ -2192,7 +2290,10 @@ def inject_user_message_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        tmux_target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        bridge_dir=bridge_dir,
     )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -2228,7 +2329,10 @@ def _inject_control_command(bridge_dir: Path, *, kind: str, value: str, timeout_
     if not _session_alive(socket_path, target):
         raise RuntimeError("the agy terminal is no longer running")
     _wait_for_agy_prompt_ready(
-        socket_path, target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        bridge_dir=bridge_dir,
     )
     baseline = _capture_pane(socket_path, target)
     active = _AGY_ACTIVE_MARKER in baseline
@@ -2313,6 +2417,51 @@ def send_interaction_keys_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+def send_interaction_actions_via_tui(
+    bridge_dir: Path,
+    actions: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+) -> None:
+    """Send ordered ``("key", key_name)`` and ``("text", literal_text)`` actions to agy.
+
+    Adjacent ``("key", ...)`` actions are coalesced into one ``tmux send-keys``
+    call; ``("text", ...)`` actions use ``-l`` so write-in responses containing
+    spaces or special characters are typed literally rather than parsed as key
+    names.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :param actions: Ordered ``(kind, value)`` action pairs.
+    :raises RuntimeError: When the tmux target is missing/dead or ``send-keys``
+        fails.
+    """
+    if not actions:
+        raise RuntimeError("antigravity-native TUI answer requires at least one action")
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        raise RuntimeError(
+            "antigravity-native tmux target not advertised (is the agy terminal running?)"
+        )
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        raise RuntimeError(
+            "the agy terminal is no longer running (the TUI exited); restart the session"
+        )
+    key_batch: list[str] = []
+    for action_kind, value in actions:
+        if action_kind == "key":
+            key_batch.append(value)
+        elif action_kind == "text":
+            if key_batch:
+                _run_tmux(socket_path, "send-keys", "-t", tmux_target, *key_batch)
+                key_batch.clear()
+            if value:
+                _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, "--", value)
+        else:
+            raise ValueError(f"Unsupported TUI action kind: {action_kind!r}")
+    if key_batch:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, *key_batch)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

@@ -224,7 +224,15 @@ def _claude_code_skills(
     seen_dirs: set[Path] = set()
 
     def _add(candidate: Path) -> None:
-        if candidate in seen_dirs or not candidate.is_dir():
+        if candidate in seen_dirs:
+            return
+        try:
+            is_dir = candidate.is_dir()
+        except PermissionError:
+            # The ancestor walk can cross another user's home on multi-user hosts
+            # (e.g. /home/coder/.claude from a project account): treat it as absent.
+            return
+        if not is_dir:
             return
         seen_dirs.add(candidate)
         dirs.append(candidate)

@@ -1952,6 +1952,7 @@ def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
     bridge_dir.mkdir()
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
     iso_gemini = agy_gemini_dir(bridge_dir)
     isolated_settings = iso_gemini / "antigravity-cli" / "settings.json"
     isolated_settings.parent.mkdir(parents=True)
@@ -1979,6 +1980,49 @@ def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
         "colorScheme": "dark",
         "trustedWorkspaces": ["/real/repo"],
     }
+
+
+def test_seed_isolated_agy_home_merges_workspace_and_git_toplevel_realpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeding trusts the realpath workspace and its git toplevel, de-duplicated."""
+    repo = tmp_path / "repo"
+    subdir = repo / "packages" / "app"
+    subdir.mkdir(parents=True)
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    link_to_subdir = tmp_path / "ws-link"
+    link_to_subdir.symlink_to(subdir)
+
+    fake_home = tmp_path / "real-home"
+    real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "trustedWorkspaces": ["/existing", "/existing", os.path.realpath(repo)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir, trusted_workspace=link_to_subdir)
+
+    iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
+    isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
+    assert isolated["trustedWorkspaces"] == [
+        "/existing",
+        os.path.realpath(repo),
+        os.path.realpath(subdir),
+    ]
+    assert json.loads(real_settings.read_text(encoding="utf-8"))["trustedWorkspaces"] == [
+        "/existing",
+        "/existing",
+        os.path.realpath(repo),
+    ]
 
 
 def test_seed_isolated_agy_home_copies_real_settings_as_base(
@@ -2010,15 +2054,15 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     bridge_dir.mkdir()
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    seed_isolated_agy_home(bridge_dir)
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
+    seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
 
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     # Backend config and explicit trust survive the copy.
     assert isolated["gcp"] == {"project": "acme-prod", "location": "global"}
     assert isolated["theme"] == "dark"
-    assert isolated["trustedWorkspaces"] == ["/real/repo"]
-    assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
+    assert isolated["trustedWorkspaces"] == ["/real/repo", str(workspace.resolve())]
     # The real settings file is never modified.
     assert json.loads(real_settings.read_text(encoding="utf-8"))["trustedWorkspaces"] == [
         "/real/repo"
@@ -3698,3 +3742,207 @@ def test_pending_user_prompt_ignores_stale_scrollback_when_composer_mounted() ->
     pane_with_composer = f"{_PERMISSION_PROMPT_PANE}\n{rule}\n> \n{rule}\n? for shortcuts"
     assert _mod._pane_has_pending_user_prompt(pane_with_composer) is False
     assert _mod._pane_has_pending_user_prompt(_PERMISSION_PROMPT_PANE) is True
+
+
+_MULTI_QUESTION_CHOOSER_PANE = """\
+Question 1/2
+Which deployment target should we use?
+> 1. (Recommended) Staging cluster
+  2. Production cluster
+  3. Local container
+  4. Write-in…
+↑/↓ Navigate · → Next · enter Select · esc Skip
+⚑ 1 needs you
+"""
+
+_FILE_ACCESS_PROMPT_PANE = """\
+Allow access to this file?
+/workspace/example-repo/.git
+> 1. Yes, allow access
+  2. No, deny access
+"""
+
+
+def test_parse_agy_multi_question_chooser_and_file_access_snapshots() -> None:
+    """Captured agy question chooser and file-access TUI snapshots are both detected."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+    )
+
+    assert _mod._pane_has_pending_user_prompt(_MULTI_QUESTION_CHOOSER_PANE) is True
+    q_pending = parse_agy_tui_prompt(_MULTI_QUESTION_CHOOSER_PANE)
+    assert q_pending is not None
+    assert q_pending["kind"] == "ask_question"
+    assert q_pending["spec"]["current_question"] == 1
+    assert q_pending["spec"]["total_questions"] == 2
+    questions = q_pending["spec"]["questions"]
+    assert isinstance(questions, list) and len(questions) == 1
+    assert questions[0]["question"] == "Which deployment target should we use?"
+    options = questions[0]["options"]
+    assert [opt["text"] for opt in options] == [
+        "(Recommended) Staging cluster",
+        "Production cluster",
+        "Local container",
+        "Write-in…",
+    ]
+    assert options[3].get("write_in") is True
+    assert tui_prompt_elicitation_id(q_pending).startswith("elicit_agy_tui_")
+
+    assert _mod._pane_has_pending_user_prompt(_FILE_ACCESS_PROMPT_PANE) is True
+    f_pending = parse_agy_tui_prompt(_FILE_ACCESS_PROMPT_PANE)
+    assert f_pending is not None
+    assert f_pending["kind"] == "permission"
+    assert f_pending["spec"]["resource"] == {
+        "action": "file_access",
+        "target": "/workspace/example-repo/.git",
+    }
+    assert tui_prompt_elicitation_id(f_pending).startswith("elicit_agy_tui_")
+
+
+def test_resolved_unchanged_file_prompt_does_not_hold_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """After a file prompt resolves, an unchanged pane must not hold messages."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+        write_resolved_tui_prompt_eid,
+    )
+
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    pending = parse_agy_tui_prompt(_FILE_ACCESS_PROMPT_PANE)
+    assert pending is not None
+    write_resolved_tui_prompt_eid(bridge_dir, tui_prompt_elicitation_id(pending))
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=_FILE_ACCESS_PROMPT_PANE, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    assert _mod.has_pending_user_prompt(bridge_dir) is False
+    # Must NOT raise AgyUserPromptPending on the resolved unchanged prompt.
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="follow-up", timeout_s=0.1)
+
+
+_WORKSPACE_TRUST_PROMPT_PANE = """\
+Accessing workspace: /workspace/example-repo
+
+Do you trust the contents of this project?
+
+> Yes, I trust this folder
+  No, exit
+"""
+
+
+def test_parse_agy_workspace_trust_prompt_snapshot() -> None:
+    """agy 1.6.1's unnumbered workspace trust gate parses and maps to elicitation actions."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+    )
+    from omnigent.server.routes._antigravity_elicitation import (
+        to_elicitation_params,
+        to_tui_answer_actions,
+    )
+    from omnigent.server.schemas import ElicitationResult
+
+    assert _mod._pane_has_pending_user_prompt(_WORKSPACE_TRUST_PROMPT_PANE) is True
+    pending = parse_agy_tui_prompt(_WORKSPACE_TRUST_PROMPT_PANE)
+    assert pending is not None
+    assert pending["kind"] == "permission"
+    assert pending["spec"]["resource"] == {
+        "action": "workspace_trust",
+        "target": "/workspace/example-repo",
+    }
+    options = pending["spec"]["options"]
+    assert isinstance(options, list)
+    assert [opt["text"] for opt in options] == ["Yes, I trust this folder", "No, exit"]
+    assert tui_prompt_elicitation_id(pending).startswith("elicit_agy_tui_")
+
+    params = to_elicitation_params(dict(pending))
+    assert params.message == "Antigravity asks to trust workspace: /workspace/example-repo"
+    assert params.model_extra is not None
+    assert params.model_extra.get("permission_kind") == "workspace_trust"
+
+    assert to_tui_answer_actions(
+        "permission", ElicitationResult(action="accept"), pending["spec"]
+    ) == [("key", "Enter")]
+    assert to_tui_answer_actions(
+        "permission", ElicitationResult(action="decline"), pending["spec"]
+    ) == [("key", "Down"), ("key", "Enter")]
+
+
+def test_parse_agy_command_permission_and_rejects_prose_false_positives() -> None:
+    """Command permissions extract the full command; prose lists are not flagged."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import parse_agy_tui_prompt
+
+    cmd_pending = parse_agy_tui_prompt(_PERMISSION_PROMPT_PANE)
+    assert cmd_pending is not None
+    assert cmd_pending["kind"] == "permission"
+    assert cmd_pending["spec"]["resource"] == {
+        "action": "command",
+        "target": "git -C /home/coder/ekona/notion_replacement push origin main",
+    }
+    assert cmd_pending["spec"]["suggestedPersistPattern"] == "git push"
+
+    prose_samples = [
+        "This change needs your review before merging:\n1. Run unit tests\n2. Update docs\n",
+        "When agy prints Requesting permission for: or Run this command?, answer it.\n",
+        "See Question 1/2 above for context:\n1. Alpha\n2. Beta\n",
+        "Question 1/2: What changed?\n1. Fixed the parser\n2. Added tests\nAll tests passed.\n",
+        (
+            "Question 1/2: What changed?\n> 1. Fixed the parser\n"
+            "  2. Added tests\nAll tests passed.\n"
+        ),
+        "Question 1/2: Choose one\n1. Alpha\n2. Beta\n↑/↓ Navigate · enter Select · esc Skip\n",
+    ]
+    for sample in prose_samples:
+        assert parse_agy_tui_prompt(sample) is None
+        assert _mod._pane_has_pending_user_prompt(sample) is False
+
+
+def test_send_interaction_actions_via_tui_coalesces_keys_and_uses_literal_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Write-in responses use ``tmux send-keys -l`` while keys stay non-literal."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    _mod.send_interaction_actions_via_tui(
+        bridge_dir,
+        [("key", "4"), ("key", "Enter"), ("text", "-v custom env value"), ("key", "Enter")],
+    )
+    assert calls == [
+        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "4", "Enter"],
+        [
+            "tmux",
+            "-S",
+            "/tmp/ex/tmux.sock",
+            "send-keys",
+            "-l",
+            "-t",
+            "main",
+            "--",
+            "-v custom env value",
+        ],
+        ["tmux", "-S", "/tmp/ex/tmux.sock", "send-keys", "-t", "main", "Enter"],
+    ]

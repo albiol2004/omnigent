@@ -2586,6 +2586,32 @@ def create_runner_app(
 
     resource_registry.set_session_background_publisher(_publish_session_background)
 
+    from omnigent.native.terminal_prompt_fallback import TerminalPromptFallbackRunner
+
+    async def _session_has_pending_elicitations(session_id: str) -> bool:
+        from urllib.parse import quote
+
+        resp = await server_client.get(
+            f"/v1/sessions/{quote(session_id, safe='')}",
+            params=_SESSION_METADATA_PARAMS,
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return False
+        pending = resp.json().get("pending_elicitations") or []
+        return bool(pending)
+
+    _prompt_fallback = TerminalPromptFallbackRunner(
+        server_client=server_client,
+        has_pending_elicitations=_session_has_pending_elicitations,
+    )
+    resource_registry.set_terminal_prompt_fallback(
+        on_surface=_prompt_fallback.surface,
+        on_withdraw=lambda session_id, elicitation_id: _prompt_fallback.withdraw(
+            session_id=session_id, elicitation_id=elicitation_id
+        ),
+    )
+
     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
         if event.command is None:
             return "unknown"

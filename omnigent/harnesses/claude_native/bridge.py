@@ -565,6 +565,7 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Settings Error",
     "Accessing workspace",
     "Do you trust the files in this folder",
+    "Do you trust this folder",
     "Adding a new directory",
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
@@ -2204,11 +2205,35 @@ def ensure_claude_workspace_trusted(
         changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the
-    # resolved absolute path, so match that exactly.
+    # resolved absolute path, so match that exactly. For a linked git worktree,
+    # Claude Code also checks the parent repository root before skipping
+    # "Do you trust this folder and its repository?".
+    from omnigent.suite_project_instructions import _resolve_git_worktree_common_roots
+
     projects = data.setdefault("projects", {})
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in (workspace, *added_dirs):
+    resolved_workspace = workspace.resolve()
+    extra_roots: list[Path] = []
+    # Include the real worktree / repo root when launching inside a subdirectory.
+    current = resolved_workspace
+    while True:
+        dot_git = current / ".git"
+        try:
+            if dot_git.is_file() or dot_git.is_dir():
+                extra_roots.append(current)
+                break
+        except OSError:
+            break
+        if current.parent == current:
+            break
+        current = current.parent
+    worktree_roots = [
+        root
+        for root in _resolve_git_worktree_common_roots(resolved_workspace)
+        if root.name != ".git"
+    ]
+    for directory in (resolved_workspace, *extra_roots, *worktree_roots, *added_dirs):
         project_key = str(directory.resolve())
         project = projects.setdefault(project_key, {})
         if not isinstance(project, dict):
@@ -7687,6 +7712,8 @@ def _user_prompt_visible(pane: str) -> bool:
         _auto_mode_billing_prompt_matches(pane, _AUTO_MODE_BILLING_CONSENT)
         or (plan_exit is not None and "❯" in plan_exit.group())
         or "Do you want to " in region
+        or "Do you trust this folder" in region
+        or "Do you trust the files in this folder" in region
         or "Yes, and don't ask again" in region
         or (
             any(hint in footer for hint in ("Entertoselect", "Entertosubmit"))

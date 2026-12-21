@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 
 _logger = logging.getLogger(__name__)
 
@@ -260,6 +261,8 @@ async def _call_runner(
     except (httpx.HTTPError, ConnectionError):
         _logger.warning("input fence: runner unreachable; session=%s", session_id, exc_info=True)
         return None, None
+    # A pinned-account refusal is neither an unverified close nor a failed open.
+    raise_if_pinned(resp)
     try:
         payload = resp.json()
     except ValueError:

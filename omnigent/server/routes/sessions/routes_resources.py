@@ -135,6 +135,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
+from omnigent.server.routes._sessions.runner_outcome import raise_if_pinned
 from omnigent.server.schemas import (
     CopiedFile,
     CopyFilesRequest,
@@ -620,6 +621,7 @@ def register_resources_routes(
             await resp.aread()
         finally:
             await resp.aclose()
+        raise_if_pinned(resp)
         if resp.status_code == 200:
             # A runner that predates ``download=true`` ignores it and answers
             # the capped JSON envelope; serving that would truncate silently.
@@ -686,6 +688,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -1447,6 +1450,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="POST"
         )
@@ -1486,6 +1490,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="DELETE"
         )
@@ -1525,6 +1530,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="PUT"
         )
@@ -1564,6 +1570,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        raise_if_pinned(resp)
         return resp.status_code, _runner_resource_write_payload(
             resp, session_id=session_id, method="PATCH"
         )
@@ -5076,7 +5083,7 @@ def register_resources_routes(
         if runner_client is None:
             raise HTTPException(status_code=502, detail="no runner available for resource access")
         try:
-            return await runner_client.post(
+            resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/resources/github/attachments",
                 params={**tracking, "name": name},
                 content=content,
@@ -5087,6 +5094,8 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+        raise_if_pinned(resp)
+        return resp
 
     @router.post(
         "/sessions/{session_id}/resources/terminals/{terminal_id}/files",
@@ -5182,6 +5191,7 @@ def register_resources_routes(
                     )
             except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
                 raise refused(503, "runner_unavailable") from exc
+            raise_if_pinned(probe)
             if probe.status_code != 200:
                 raise runner_refusal(probe)
             content = await read_body(request, length)
@@ -5210,6 +5220,7 @@ def register_resources_routes(
             length,
             resp.status_code,
         )
+        raise_if_pinned(resp)
         if resp.status_code != 200:
             raise runner_refusal(resp)
         try:

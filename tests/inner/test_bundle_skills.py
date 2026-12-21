@@ -502,3 +502,25 @@ def test_claude_agents_skill_args_keeps_bundle_discovery_local(
         "workspace",
         "bundled",
     }
+
+
+def test_claude_agents_skill_args_skips_unreadable_ancestor(tmp_path: Path, monkeypatch) -> None:
+    """Bug: a project account's workspace under /home/coder/people/<name> walks up to
+    /home/coder/.claude (0700); is_dir() raised PermissionError and every claude-native
+    launch failed with native_terminal_start_failed on the AWS pilot."""
+    workspace = tmp_path / "people" / "proj" / "work"
+    skill = workspace / ".agents" / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\ndescription: Demo\n---\nBody.\n")
+    blocked = tmp_path / ".agents" / "skills"
+    real_is_dir = Path.is_dir
+
+    def fake_is_dir(self: Path) -> bool:
+        if self == blocked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "home"))
+    args = claude_agents_skill_args(tmp_path / "bridge", (workspace,), "all")
+    assert args  # the workspace's own skill is still exposed

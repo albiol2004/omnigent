@@ -521,7 +521,7 @@ testpaths = ["tests"]
 # suite). Opt in via explicit pytest invocation.
 # structlog-config's pytest plugin clobbers unittest's private item._excinfo.
 # Disable it until the plugin stops writing to that attribute.
-addopts = "-p no:structlog_config --ignore=tests/e2e --ignore=tests/e2e_ui --ignore=tests/browser_ui --ignore=tests/e2e_live --ignore=tests/integration"
+addopts = "-p no:structlog_config --ignore=tests/e2e --ignore=tests/e2e_ui --ignore=tests/browser_ui --ignore=tests/e2e_live --ignore=tests/integration -m 'not realproc'"
 # Default per-test wallclock cap. Catches infinite hangs in any
 # suite (unit, inner, integration, e2e) without bothering tests
 # that actually finish. The longest legitimate integration tests
@@ -563,6 +563,7 @@ markers = [
     "live_model_flows: end-to-end model-flow CUJs (tests/e2e/omnigent/test_model_flows_live.py). Opt-in via OMNIGENT_E2E_MODEL_FLOWS=1: boots a real omnigent server + host from a checkout (OMNIGENT_E2E_MODEL_FLOWS_REPO overrides which one, enabling the red-on-main matrix) with real claude/codex logins, drives the real SPA in a browser, and asserts pane truth via tmux. Never runs in CI by accident; each landing PR runs it locally per docs/model-flows test plan.",
     "posix_only: test relies on POSIX-only behaviour (fork, PTY, tmux, Unix sockets, signals); auto-skipped on Windows by tests/conftest.py.",
     "windows_only: test relies on Windows-only behaviour (Job Objects, cmd.exe); auto-skipped on POSIX by tests/conftest.py.",
+    "realproc: tests that spawn real omnigentd/omg-harnessd/harness subprocesses (excluded by default; run at gates/CI with -m realproc)",
 ]
 # Visual snapshot baselines are committed here, keyed per-OS by the plugin
 # (e.g. test_empty_landing_matches_baseline[linux].png). Failure artifacts

@@ -201,6 +201,13 @@ class FakeOpenAiServer:
         """Replace the active request handler."""
         self._handler = handler
 
+    def reset(self, handler: FakeOpenAiHandler | None = None) -> None:
+        """Reset recorded requests and handler between tests sharing this server."""
+        self._requests.clear()
+        self._handler = handler or (
+            lambda _req: FakeOpenAiTextResponse(text="Hello from fake OpenAI backend!")
+        )
+
     async def start(self) -> str:
         """Bind ``127.0.0.1:0`` and return the ``/v1`` base URL."""
         if self._server is not None:

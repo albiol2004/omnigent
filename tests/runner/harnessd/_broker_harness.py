@@ -18,17 +18,19 @@ import ctypes.util
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import struct
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest_asyncio
 
 from omnigent.db.compression import decode as decode_compressed
 from omnigent.runner.identity import token_bound_runner_id
@@ -1089,3 +1091,31 @@ class WorkerCommandError(RuntimeError):
         self.error = error
         self.error_code = error_code
         self.reply = reply
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared_broker() -> AsyncIterator[BrokerProcess]:
+    """Module-scoped isolated ``omnigentd`` broker shared across realproc tests."""
+    root = make_short_temp_dir("omg-brk-")
+    broker = BrokerProcess(root / "broker")
+    await broker.start()
+    try:
+        yield broker
+    finally:
+        with contextlib.suppress(Exception):
+            await broker.stop()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared_fake_openai() -> AsyncIterator[Any]:
+    """Module-scoped loopback ``FakeOpenAiServer`` shared across realproc tests."""
+    from tests.runner.harnessd._fake_openai_server import FakeOpenAiServer
+
+    server = FakeOpenAiServer()
+    await server.start()
+    try:
+        yield server
+    finally:
+        with contextlib.suppress(Exception):
+            await server.stop()

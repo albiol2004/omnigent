@@ -87,6 +87,7 @@ class _DurableSessionState:
     external_session_id: str | None = None
     harness: str = "fake"
     codex_home: str | None = None
+    claude_config_dir: str | None = None
 
 
 class _DurableFakeDaemon(FakeHarnessdServer):
@@ -307,6 +308,15 @@ class _DurableFakeDaemon(FakeHarnessdServer):
             real_codex = (Path.home() / ".codex").expanduser().resolve(strict=False)
             assert not codex_home.is_relative_to(real_codex)
             state.codex_home = str(codex_home)
+        if isinstance(env, dict):
+            raw_claude_dir = env.get("CLAUDE_CONFIG_DIR") or env.get(
+                "OMNIGENT_CLAUDE_ACCOUNT_HOME"
+            )
+            if isinstance(raw_claude_dir, str):
+                claude_dir = Path(raw_claude_dir).expanduser().resolve(strict=False)
+                real_claude = (Path.home() / ".claude").expanduser().resolve(strict=False)
+                assert not claude_dir.is_relative_to(real_claude)
+                state.claude_config_dir = str(claude_dir)
         reattached = len(state.journal) > 0
         baseline = _parse_usage_param(params.get("native_usage_baseline"))
         self.reconcile_usage(sid, baseline)
@@ -441,7 +451,9 @@ class _DurableFakeDaemon(FakeHarnessdServer):
         # Emit turn.cancelled at most once per (session_id, turn_id).
         if tid not in state.cancelled_turns:
             turn_edge_id = (
-                f"turn:{tid}:cancelled" if state.harness == "codex" else f"cancel:{sid}:{tid}"
+                f"turn:{tid}:cancelled"
+                if state.harness in ("codex", "claude")
+                else f"cancel:{sid}:{tid}"
             )
             await self.append_and_emit(
                 sid,
@@ -2517,6 +2529,672 @@ async def test_inproc_codex_k4_matrix(tmp_path: Path, concern: str) -> None:
                 assert broker.usage_event_count["s"] == 1
             elif concern == "C3":
                 assert len(broker.cards_for("s", _codex_elicit_id("k4c3"))) == 1
+                assert len(broker.items_for("s")) == 1
+            elif concern == "C4":
+                assert broker.live_status["s"] == "failed"
+                assert len([e for s, e in broker.terminal_events if s == "s"]) == 1
+            else:
+                cancel_recs = [
+                    r for r in daemon.ensure_session("s").journal if r.kind == "turn.cancelled"
+                ]
+                assert len(cancel_recs) == 1
+                assert cancel_recs[0].event["turn_edge_id"] == "turn:t1:cancelled"
+                assert broker.live_status["s"] == "idle"
+                assert len([e for s, e in broker.terminal_events if s == "s"]) == 1
+        finally:
+            await _close_bridge(c2, b2, d2)
+    finally:
+        await daemon.stop()
+
+
+# =============================================================================
+# Fast in-process Claude 4x5 crash/recovery matrix (isolated CLAUDE_CONFIG_DIR)
+# =============================================================================
+
+
+def _claude_env(tmp_path: Path) -> dict[str, str]:
+    claude_dir = tmp_path / "isolated-claude-config"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "CLAUDE_CONFIG_DIR": str(claude_dir),
+        "OMNIGENT_CLAUDE_ACCOUNT_HOME": str(claude_dir),
+    }
+
+
+def _claude_elicit_id(tag: str) -> str:
+    return f"elicit_claude_{tag}"
+
+
+def _claude_text_event(source_id: str, text: str, turn_id: str = "t1") -> dict[str, Any]:
+    """Emit a ``turn.item`` matching real ``ts/harnessd`` Claude ``event-mapper.ts``."""
+    return {
+        "type": "turn.item",
+        "turn_id": turn_id,
+        "source_id": source_id,
+        "item": {
+            "type": "text",
+            "role": "assistant",
+            "text": text,
+            "item_id": source_id,
+            "message_id": f"msg_{source_id}",
+        },
+    }
+
+
+@pytest.mark.parametrize("concern", ["C1", "C2", "C3", "C4", "C5"])
+async def test_inproc_claude_k1_matrix(tmp_path: Path, concern: str) -> None:
+    """Claude K1 (Python loss, daemon survives) across C1-C5 with isolated CLAUDE_CONFIG_DIR."""
+    daemon = _DurableFakeDaemon()
+    broker = _FakeBroker(budget_usd=1.00)
+    claude_env = _claude_env(tmp_path)
+    await daemon.start()
+    try:
+        gate = asyncio.Event()
+        never = asyncio.Event()
+        proxy1 = _BrokerApprovalProxy(broker, gate=gate) if concern == "C3" else None
+
+        async def _hang(_s: str, _e: str, _p: str, _d: dict[str, Any]) -> PolicyVerdict:
+            await never.wait()
+            return PolicyVerdict(action=POLICY_ACTION_ALLOW)
+
+        c1, b1, d1, _ = await _open_bridge(
+            daemon,
+            broker,
+            approval_proxy=proxy1,
+            policy_evaluator=_hang if concern == "C4" else None,
+        )
+        await b1.open_session(
+            "s",
+            "claude",
+            str(tmp_path),
+            env=claude_env,
+            model="claude-sonnet-4-20250514",
+        )
+        assert daemon.ensure_session("s").claude_config_dir == str(
+            (tmp_path / "isolated-claude-config").resolve()
+        )
+
+        if concern == "C1":
+            await daemon.append_and_emit("s", _claude_text_event("claude:t1:cl-k1-1", "delta-1"))
+            await daemon.append_and_emit(
+                "s", {"type": "turn.done", "turn_id": "t1", "turn_edge_id": "turn:t1:done"}
+            )
+            await c1.ping()
+            await b1.flush()
+            floor_t1 = daemon.ensure_session("s").ack_floor
+            broker.hold_sends = True
+            await daemon.append_and_emit(
+                "s", _claude_text_event("claude:t2:cl-k1-2", "delta-2", turn_id="t2")
+            )
+            await daemon.append_and_emit(
+                "s", {"type": "turn.done", "turn_id": "t2", "turn_edge_id": "turn:t2:done"}
+            )
+            await c1.ping()
+            await c1.flush_events()
+        elif concern == "C2":
+            await daemon.append_and_emit(
+                "s",
+                _usage_event(
+                    1, 100, 40, 0.40, model="claude-sonnet-4-20250514", turn_edge_id="clu1"
+                ),
+            )
+            await c1.ping()
+            await b1.flush()
+            broker.hold_sends = True
+            await daemon.append_and_emit(
+                "s",
+                _usage_event(
+                    2, 260, 110, 1.30, model="claude-sonnet-4-20250514", turn_edge_id="clu2"
+                ),
+            )
+            await c1.ping()
+            await c1.flush_events()
+            floor_t1 = 1
+        elif concern == "C3":
+            elicit_id = _claude_elicit_id("k1c3")
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "approval.request",
+                    "elicitation_id": elicit_id,
+                    "request_digest": "sha256:clk1c3",
+                    "params": {
+                        "kind": "Bash",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "ls"},
+                    },
+                },
+            )
+            assert proxy1 is not None
+            await proxy1.card_created.wait()
+            floor_t1 = 0
+        elif concern == "C4":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "policy.evaluate",
+                    "evaluation_id": "eval_claude_k1_c4",
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": {"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+                },
+            )
+            await c1.ping()
+            floor_t1 = 0
+        else:
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "turn.status",
+                    "turn_id": "t1",
+                    "status": "running",
+                    "turn_edge_id": "r1",
+                },
+            )
+            await c1.ping()
+            await b1.flush()
+            floor_t1 = daemon.ensure_session("s").ack_floor
+            broker.hold_sends = True
+            await c1.turn_cancel("s", turn_id="t1", reason="claude_k1_cancel")
+            await c1.ping()
+            await c1.flush_events()
+
+        await _close_bridge(c1, b1, d1)
+        gate.set()
+        never.set()
+        broker.hold_sends = False
+
+        if concern == "C3":
+            broker.approval_verdicts[("s", _claude_elicit_id("k1c3"))] = ApprovalVerdict(
+                action="accept", verdict_seq=1
+            )
+        elif concern == "C4":
+            daemon.fail_closed_on_python_loss("s")
+
+        proxy2 = _BrokerApprovalProxy(broker) if concern == "C3" else None
+        c2, b2, d2, _ = await _open_bridge(daemon, broker, approval_proxy=proxy2)
+        try:
+            await b2.attach_session("s", ack_floor=floor_t1)
+            await c2.ping()
+            await b2.flush()
+            if concern == "C1":
+                items = broker.items_for("s")
+                assert [it["source_id"] for it in items] == [
+                    "claude:t1:cl-k1-1",
+                    "claude:t2:cl-k1-2",
+                ]
+                assert all(it["item_type"] == "message" for it in items)
+                assert [it["item_data"]["content"][0]["text"] for it in items] == [
+                    "delta-1",
+                    "delta-2",
+                ]
+                assert all(it["item_data"]["agent"] == "claude" for it in items)
+                assert daemon.ensure_session("s").ack_floor == 4
+            elif concern == "C2":
+                assert broker.usage_by_session["s"].cost_usd == pytest.approx(1.30)
+                assert broker.daily_cost_usd == pytest.approx(1.30)
+                assert broker.evaluate_budget_policy("s", "PHASE_TOOL_CALL").action == (
+                    POLICY_ACTION_DENY
+                )
+            elif concern == "C3":
+                assert len(broker.cards_for("s", _claude_elicit_id("k1c3"))) == 1
+                applied = [
+                    r
+                    for r in daemon.ensure_session("s").journal
+                    if r.kind == "approval.verdict_applied"
+                ]
+                assert len(applied) == 1 and applied[0].event["action"] == "accept"
+            elif concern == "C4":
+                verdicts = [
+                    r.event
+                    for r in daemon.ensure_session("s").journal
+                    if r.kind == "policy.verdict_applied"
+                ]
+                assert len(verdicts) == 1 and verdicts[0]["action"] == POLICY_ACTION_DENY
+                assert broker.live_status["s"] == "failed"
+            else:
+                cancel_recs = [
+                    r for r in daemon.ensure_session("s").journal if r.kind == "turn.cancelled"
+                ]
+                assert len(cancel_recs) == 1
+                assert cancel_recs[0].event["turn_edge_id"] == "turn:t1:cancelled"
+                assert broker.live_status["s"] == "idle"
+        finally:
+            await _close_bridge(c2, b2, d2)
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.parametrize("concern", ["C1", "C2", "C3", "C4", "C5"])
+async def test_inproc_claude_k2_matrix(tmp_path: Path, concern: str) -> None:
+    """Claude K2 (daemon crash + reconcile) across C1-C5 incl. JSONL usage reconciliation."""
+    daemon = _DurableFakeDaemon()
+    broker = _FakeBroker(budget_usd=1.00)
+    claude_env = _claude_env(tmp_path)
+    await daemon.start()
+    try:
+        gate = asyncio.Event()
+        proxy = _BrokerApprovalProxy(broker, gate=gate) if concern == "C3" else None
+        c1, b1, d1, _ = await _open_bridge(daemon, broker, approval_proxy=proxy)
+        await b1.open_session(
+            "s",
+            "claude",
+            str(tmp_path),
+            env=claude_env,
+            model="claude-sonnet-4-20250514",
+        )
+
+        if concern == "C1":
+            await daemon.append_and_emit("s", _claude_text_event("cl-k2-1", "before-restart"))
+        elif concern == "C2":
+            await daemon.append_and_emit(
+                "s", _usage_event(1, 100, 30, 0.30, model="claude-sonnet-4-20250514")
+            )
+            # Simulate Claude transcript JSONL having higher unreported usage.
+            daemon.ensure_session("s").vendor_usage = UsageSnapshot(
+                model="claude-sonnet-4-20250514",
+                input_tokens=420,
+                output_tokens=150,
+                cost_usd=1.40,
+                usage_seq=2,
+            )
+        elif concern == "C3":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "approval.request",
+                    "elicitation_id": _claude_elicit_id("k2c3"),
+                    "request_digest": "sha256:clk2c3",
+                    "params": {"kind": "Read", "tool_name": "Read"},
+                },
+            )
+            assert proxy is not None
+            await proxy.card_created.wait()
+        elif concern == "C4":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "policy.evaluate",
+                    "evaluation_id": "eval_claude_k2_c4",
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": {"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+                },
+            )
+        else:
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "turn.status",
+                    "turn_id": "t1",
+                    "status": "running",
+                    "turn_edge_id": "r1",
+                },
+            )
+
+        await c1.ping()
+        if concern != "C3":
+            await b1.flush()
+        await _close_bridge(c1, b1, d1)
+        gate.set()
+
+        daemon = await daemon.restart()
+        c2, b2, d2, _ = await _open_bridge(daemon, broker, approval_proxy=proxy)
+        try:
+            rec = await b2.reconcile_on_startup(
+                known_sessions=[{"session_id": "s", "status": "running"}]
+            )
+            assert rec.orphaned_sessions[0].process_loss_count == 1
+            if concern == "C1":
+                assert [it["source_id"] for it in broker.items_for("s")] == ["cl-k2-1"]
+            elif concern == "C2":
+                await b2.open_session(
+                    "s",
+                    "claude",
+                    str(tmp_path),
+                    env=claude_env,
+                    model="claude-sonnet-4-20250514",
+                    native_usage_baseline=UsageSnapshot(
+                        model="claude-sonnet-4-20250514",
+                        input_tokens=150,
+                        output_tokens=50,
+                        cost_usd=0.60,
+                        usage_seq=1,
+                    ),
+                )
+                reconciled = daemon.ensure_session("s").reconciled_usage
+                assert reconciled is not None
+                assert reconciled.input_tokens == 420
+                assert reconciled.output_tokens == 150
+                assert reconciled.cost_usd == pytest.approx(1.40)
+                await daemon.append_and_emit(
+                    "s",
+                    _usage_event(
+                        2,
+                        420,
+                        150,
+                        1.40,
+                        model="claude-sonnet-4-20250514",
+                        turn_edge_id="clu-rec",
+                    ),
+                )
+                await c2.ping()
+                await b2.flush()
+                assert broker.daily_cost_usd == pytest.approx(1.40)
+                assert broker.evaluate_budget_policy("s", "PHASE_TOOL_CALL").action == (
+                    POLICY_ACTION_DENY
+                )
+            elif concern == "C3":
+                elicit_id = _claude_elicit_id("k2c3")
+                assert elicit_id in rec.orphaned_sessions[0].cancelled_elicitation_ids
+                assert broker.approval_cards[("s", elicit_id)]["status"] == "cancelled"
+                assert broker.live_status["s"] == "failed"
+            elif concern == "C4":
+                verdicts = [
+                    r.event
+                    for r in daemon.ensure_session("s").journal
+                    if r.kind == "policy.verdict_applied"
+                ]
+                assert len(verdicts) == 1 and verdicts[0]["action"] == POLICY_ACTION_DENY
+                assert broker.live_status["s"] == "failed"
+            else:
+                assert broker.live_status["s"] == "failed"
+                await b2.open_session("s", "claude", str(tmp_path), env=claude_env)
+                await daemon.append_and_emit(
+                    "s",
+                    {"type": "turn.done", "turn_id": "t2", "turn_edge_id": "turn:t2:done"},
+                )
+                await c2.ping()
+                await b2.flush()
+                assert broker.live_status["s"] == "idle"
+        finally:
+            await _close_bridge(c2, b2, d2)
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.parametrize(
+    "concern",
+    [
+        "C1",
+        "C2",
+        "C3",
+        "C4:PHASE_REQUEST",
+        "C4:PHASE_TOOL_CALL",
+        "C4:PHASE_TOOL_RESULT",
+        "C5",
+    ],
+)
+async def test_inproc_claude_k3_matrix(tmp_path: Path, concern: str) -> None:
+    """Claude K3 (both killed post-fsync / pre-broker-Ack) across C1-C5 & all 3 policy phases."""
+    daemon = _DurableFakeDaemon()
+    broker = _FakeBroker(budget_usd=1.00)
+    claude_env = _claude_env(tmp_path)
+    await daemon.start()
+    try:
+        broker.hold_sends = True
+        proxy = _BrokerApprovalProxy(broker) if concern == "C3" else None
+
+        async def _boom(_s: str, _e: str, _p: str, _d: dict[str, Any]) -> PolicyVerdict:
+            raise RuntimeError("claude policy sidecar error")
+
+        c1, b1, d1, _ = await _open_bridge(
+            daemon,
+            broker,
+            approval_proxy=proxy,
+            policy_evaluator=_boom if concern.startswith("C4:") else None,
+        )
+        await b1.open_session(
+            "s",
+            "claude",
+            str(tmp_path),
+            env=claude_env,
+            model="claude-sonnet-4-20250514",
+        )
+
+        if concern == "C1":
+            await daemon.append_and_emit("s", _claude_text_event("cl-k3-1", "durable-claude"))
+            await daemon.append_and_emit(
+                "s", {"type": "turn.done", "turn_id": "t1", "turn_edge_id": "turn:t1:done"}
+            )
+        elif concern == "C2":
+            daemon.ensure_session("s").vendor_usage = UsageSnapshot(
+                model="claude-sonnet-4-20250514",
+                input_tokens=110,
+                output_tokens=40,
+                cost_usd=0.45,
+                usage_seq=1,
+            )
+            await daemon.append_and_emit(
+                "s",
+                _usage_event(
+                    1, 150, 60, 0.65, model="claude-sonnet-4-20250514", turn_edge_id="clk3u"
+                ),
+            )
+        elif concern == "C3":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "approval.request",
+                    "elicitation_id": _claude_elicit_id("k3c3"),
+                    "request_digest": "sha256:clk3c3",
+                    "params": {"kind": "Bash", "tool_name": "Bash"},
+                },
+            )
+            await c1.ping()
+            await b1.flush()
+            await daemon.append_and_emit("s", _claude_text_event("cl-k3-app", "approved-once"))
+        elif concern.startswith("C4:"):
+            phase = concern.split(":", 1)[1]
+            hook_name = (
+                "PreToolUse"
+                if phase == "PHASE_TOOL_CALL"
+                else "PostToolUse"
+                if phase == "PHASE_TOOL_RESULT"
+                else "query"
+            )
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "policy.evaluate",
+                    "evaluation_id": f"eval_claude_k3_{phase}",
+                    "phase": phase,
+                    "data": {"hook_event_name": hook_name, "tool_name": "Bash"},
+                },
+            )
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "turn.done",
+                    "turn_id": "t1",
+                    "status": "failed",
+                    "turn_edge_id": f"turn:t1:{phase}:failed",
+                },
+            )
+        else:
+            await c1.turn_cancel("s", turn_id="t1", reason="claude_k3_cancel")
+
+        await c1.ping()
+        await c1.flush_events()
+        await _close_bridge(c1, b1, d1)
+
+        daemon = await daemon.restart()
+        broker.hold_sends = False
+        c2, b2, d2, _ = await _open_bridge(daemon, broker, approval_proxy=proxy)
+        try:
+            baseline = (
+                UsageSnapshot(
+                    model="claude-sonnet-4-20250514",
+                    input_tokens=500,
+                    output_tokens=200,
+                    cost_usd=1.80,
+                    usage_seq=3,
+                )
+                if concern == "C2"
+                else None
+            )
+            attach = await b2.attach_session("s", ack_floor=0, native_usage_baseline=baseline)
+            await c2.ping()
+            await b2.flush()
+            if concern == "C1":
+                assert [it["source_id"] for it in broker.items_for("s")] == ["cl-k3-1"]
+                assert daemon.ensure_session("s").ack_floor == 2
+            elif concern == "C2":
+                assert attach.reconciled_usage is not None
+                assert attach.reconciled_usage.cost_usd == pytest.approx(1.80)
+                assert attach.reconciled_usage.input_tokens == 500
+            elif concern == "C3":
+                assert attach.open_approvals == ()
+                assert len(broker.cards_for("s", _claude_elicit_id("k3c3"))) == 1
+                assert [it["source_id"] for it in broker.items_for("s")] == ["cl-k3-app"]
+            elif concern.startswith("C4:"):
+                verdicts = [
+                    r.event
+                    for r in daemon.ensure_session("s").journal
+                    if r.kind == "policy.verdict_applied"
+                ]
+                assert len(verdicts) == 1 and verdicts[0]["action"] == POLICY_ACTION_DENY
+                assert broker.live_status["s"] == "failed"
+            else:
+                cancel_recs = [
+                    r for r in daemon.ensure_session("s").journal if r.kind == "turn.cancelled"
+                ]
+                assert len(cancel_recs) == 1
+                assert cancel_recs[0].event["turn_edge_id"] == "turn:t1:cancelled"
+                assert broker.live_status["s"] == "idle"
+        finally:
+            await _close_bridge(c2, b2, d2)
+    finally:
+        await daemon.stop()
+
+
+@pytest.mark.parametrize("concern", ["C1", "C2", "C3", "C4", "C5"])
+async def test_inproc_claude_k4_matrix(tmp_path: Path, concern: str) -> None:
+    """Claude K4 (both killed post-commit / pre-ackFloor) dedups items, cost, cards, cancels."""
+    daemon = _DurableFakeDaemon()
+    broker = _FakeBroker(budget_usd=1.00)
+    claude_env = _claude_env(tmp_path)
+    await daemon.start()
+    try:
+        proxy = _BrokerApprovalProxy(broker) if concern == "C3" else None
+
+        async def _boom(_s: str, _e: str, _p: str, _d: dict[str, Any]) -> PolicyVerdict:
+            raise RuntimeError("boom")
+
+        c1, b1, d1, _ = await _open_bridge(
+            daemon,
+            broker,
+            approval_proxy=proxy,
+            policy_evaluator=_boom if concern == "C4" else None,
+        )
+        await b1.open_session(
+            "s",
+            "claude",
+            str(tmp_path),
+            env=claude_env,
+            model="claude-sonnet-4-20250514",
+        )
+        stale_floor = 0
+
+        if concern == "C1":
+            ev = _claude_text_event("cl-k4-item", "deduped-claude")
+            await daemon.append_and_emit("s", ev)
+            broker.apply_batch(
+                "s",
+                (
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "claude",
+                                "content": [{"type": "output_text", "text": "deduped-claude"}],
+                            },
+                            "source_id": "cl-k4-item",
+                        },
+                    },
+                ),
+            )
+            daemon.ensure_session("s").ack_floor = 0
+        elif concern == "C2":
+            await daemon.append_and_emit(
+                "s",
+                _usage_event(
+                    1, 220, 90, 1.25, model="claude-sonnet-4-20250514", turn_edge_id="clk4u"
+                ),
+            )
+            await c1.ping()
+            await b1.flush()
+            daemon.ensure_session("s").ack_floor = 0
+        elif concern == "C3":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "approval.request",
+                    "elicitation_id": _claude_elicit_id("k4c3"),
+                    "request_digest": "sha256:clk4c3",
+                    "params": {"kind": "Bash", "tool_name": "Bash"},
+                },
+            )
+            await daemon.append_and_emit("s", _claude_text_event("cl-k4-app", "once"))
+            await c1.ping()
+            await b1.flush()
+            daemon.ensure_session("s").ack_floor = 0
+        elif concern == "C4":
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "policy.evaluate",
+                    "evaluation_id": "eval_claude_k4_c4",
+                    "phase": "PHASE_TOOL_CALL",
+                    "data": {"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+                },
+            )
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "turn.done",
+                    "turn_id": "t1",
+                    "status": "failed",
+                    "turn_edge_id": "turn:t1:failed",
+                },
+            )
+            await c1.ping()
+            await b1.flush()
+            daemon.ensure_session("s").ack_floor = 0
+        else:
+            await daemon.append_and_emit(
+                "s",
+                {
+                    "type": "turn.status",
+                    "turn_id": "t1",
+                    "status": "running",
+                    "turn_edge_id": "r1",
+                },
+            )
+            await c1.ping()
+            await b1.flush()
+            stale_floor = 1
+            await c1.turn_cancel("s", turn_id="t1", reason="claude_k4_cancel")
+            await c1.turn_cancel("s", turn_id="t1", reason="claude_k4_cancel_dup")
+            await c1.ping()
+            await b1.flush()
+            daemon.ensure_session("s").ack_floor = stale_floor
+
+        await _close_bridge(c1, b1, d1)
+        daemon = await daemon.restart()
+        c2, b2, d2, _ = await _open_bridge(daemon, broker, approval_proxy=proxy)
+        try:
+            await b2.attach_session("s", ack_floor=stale_floor)
+            await c2.ping()
+            await b2.flush()
+            if concern == "C1":
+                assert len(broker.items_for("s")) == 1
+                assert daemon.ensure_session("s").ack_floor == 1
+            elif concern == "C2":
+                assert broker.daily_cost_usd == pytest.approx(1.25)
+                assert broker.usage_event_count["s"] == 1
+            elif concern == "C3":
+                assert len(broker.cards_for("s", _claude_elicit_id("k4c3"))) == 1
                 assert len(broker.items_for("s")) == 1
             elif concern == "C4":
                 assert broker.live_status["s"] == "failed"

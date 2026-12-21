@@ -46,6 +46,7 @@ from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 _logger = logging.getLogger(__name__)
 
 _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "waiting", "failed"})
+_TERMINAL_IDLE_TURN_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "done"})
 
 POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
 POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
@@ -262,13 +263,15 @@ def _normalize_turn_item_for_broker(
     data: dict[str, Any] = dict(raw_item)
     if "item_type" not in data or not isinstance(data.get("item_data"), dict):
         canonical_harness = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
-        is_claude = canonical_harness == "claude"
+        is_claude = canonical_harness == "claude" or source_id.startswith("claude:")
         kind = data.get("kind")
         item_type_tag = data.get("type")
         response_id = data.get("response_id")
         if not isinstance(response_id, str) or not response_id.strip():
             response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
-        if kind == "assistant_message":
+        if kind == "assistant_message" or (
+            item_type_tag == "text" and data.get("role") == "assistant"
+        ):
             text = str(data.get("text", ""))
             model = data.get("model")
             raw_agent = data.get("agent")
@@ -426,7 +429,12 @@ def translate_session_event(
 
     if event_type == "turn.status":
         raw_status = str(event.get("status", "running"))
-        normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
+        if raw_status in _BROKER_SESSION_STATUS_VALUES:
+            normalized = raw_status
+        elif raw_status in _TERMINAL_IDLE_TURN_STATUSES:
+            normalized = "idle"
+        else:
+            normalized = "running"
         status_data: dict[str, Any] = {"status": normalized}
         if normalized != raw_status:
             status_data["turn_outcome"] = raw_status

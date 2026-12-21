@@ -1124,3 +1124,17 @@ async def shared_fake_responses() -> AsyncIterator[Any]:
     finally:
         with contextlib.suppress(Exception):
             await server.stop()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared_fake_anthropic() -> AsyncIterator[Any]:
+    """Module-scoped loopback ``FakeAnthropicServer`` shared across Claude realproc tests."""
+    from tests.runner.harnessd._fake_anthropic_server import FakeAnthropicServer
+
+    server = FakeAnthropicServer()
+    await server.start()
+    try:
+        yield server
+    finally:
+        with contextlib.suppress(Exception):
+            await server.stop()

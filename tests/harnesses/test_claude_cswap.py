@@ -988,8 +988,11 @@ def test_verify_config_dir_account_email_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pin_patch_failure_aborts_before_terminal_launch(tmp_path: Path) -> None:
-    """Item 3: HTTP 500 on pin PATCH must raise CswapError BEFORE launching the terminal."""
+@pytest.mark.parametrize("status", [500, 429])
+async def test_pin_patch_failure_aborts_before_terminal_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A rate-limited pin PATCH must not delay launch past its initialization deadline."""
     from types import SimpleNamespace
 
     import httpx
@@ -1036,10 +1039,22 @@ async def test_pin_patch_failure_aborts_before_terminal_launch(tmp_path: Path) -
     registry.launch_required_terminal = AsyncMock()
     publish_event = MagicMock()
 
-    req = httpx.Request("PATCH", "http://test/v1/sessions/conv_patch_500")
-    err_resp = httpx.Response(500, request=req)
-    server_client = MagicMock()
-    server_client.patch = AsyncMock(return_value=err_resp)
+    waits: list[float] = []
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+        raise RuntimeError("unexpected retry wait")
+
+    monkeypatch.setattr("omnigent.util.http_retry._sleep", record_wait)
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, headers={"Retry-After": "20"})
+
+    server_client = httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(handle)
+    )
 
     with (
         patch(
@@ -1077,6 +1092,9 @@ async def test_pin_patch_failure_aborts_before_terminal_launch(tmp_path: Path) -
             session_init=session_init,
         )
 
+    await server_client.aclose()
+    assert waits == []
+    assert len(requests) == 1
     registry.launch_required_terminal.assert_not_awaited()
     publish_event.assert_not_called()
 

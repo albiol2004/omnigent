@@ -11979,8 +11979,14 @@ async def _auto_create_claude_terminal(
         if patch_body:
             label_names = sorted(pin_labels.keys())
             try:
-                resp = await _patch_session_waiting_out_rate_limits(
-                    server_client, session_id, patch_body
+                # Launch holds a lock and has a short initialization deadline.
+                resp = await (
+                    server_client.patch(  # custom-lint: disable=server-call-retry -- Init deadline
+                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                        json=patch_body,
+                        params={"include_usage": "false"},
+                        timeout=10.0,
+                    )
                 )
                 resp.raise_for_status()
             except httpx.HTTPError as exc:

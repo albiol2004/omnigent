@@ -9233,8 +9233,18 @@ async def test_session_close_routes_native_wrappers_to_stop_session(
 
 
 @pytest.mark.asyncio
-async def test_session_close_tombstones_when_target_stop_fails() -> None:
-    """A failed target stop is best-effort and does not block the tombstone."""
+@pytest.mark.parametrize("status", [404, 429])
+async def test_session_close_tombstones_when_target_stop_fails(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    """A rate-limited best-effort stop must not delay or prevent archiving the child."""
+    waits: list[float] = []
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+        raise RuntimeError("unexpected retry wait")
+
+    monkeypatch.setattr("omnigent.util.http_retry._sleep", record_wait)
     from omnigent.runner.tool_dispatch import _execute_session_query_tool
 
     writes: list[tuple[str, str, dict[str, Any] | None]] = []
@@ -9257,7 +9267,7 @@ async def test_session_close_tombstones_when_target_stop_fails() -> None:
             )
         if request.method == "POST" and request.url.path == "/v1/sessions/conv_target/events":
             writes.append(("POST", request.url.path, json.loads(request.content)))
-            return httpx.Response(404)
+            return httpx.Response(status, headers={"Retry-After": "1"})
         if request.method == "PATCH" and request.url.path == "/v1/sessions/conv_target":
             writes.append(("PATCH", request.url.path, json.loads(request.content)))
             return httpx.Response(200, json={"id": "conv_target"})
@@ -9273,6 +9283,8 @@ async def test_session_close_tombstones_when_target_stop_fails() -> None:
             )
         )
 
+    assert waits == []
+    assert len(writes) == 2
     assert writes[0] == (
         "POST",
         "/v1/sessions/conv_target/events",

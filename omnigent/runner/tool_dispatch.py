@@ -9132,15 +9132,11 @@ async def _session_close_via_rest(
         "stop_session" if _session_wrapper_label(target_snap) in _stop_wrappers else "interrupt"
     )
     with contextlib.suppress(Exception):
-        # A rate limiter refuses before the server takes the event, so resending is safe;
-        # the stop is best effort, so the wait stays short.
-        await wait_out_rate_limits(
-            lambda: server_client.post(
-                f"/v1/sessions/{target_id}/events",
-                json={"type": event_type, "data": {}},
-                timeout=30.0,
-            ),
-            budget_s=10.0,
+        # The stop is best effort; the archive write must follow promptly.
+        await server_client.post(  # custom-lint: disable=server-call-retry -- Archive must follow.
+            f"/v1/sessions/{target_id}/events",
+            json={"type": event_type, "data": {}},
+            timeout=30.0,
         )
     new_title = f"{agent}:{title}{_CLOSED_TITLE_INFIX}{target_id}"
     try:

@@ -1765,6 +1765,48 @@ async def test_runner_agy_tui_attach_uses_conversation_and_isolated_env(
                     "AGY_APP_DATA_DIR": str(iso_app_data),
                     "OMNIGENT_AGY_PATH": "/opt/session-agy",
                 }
+
+                # Explicit args preserve pinned conversation and isolated dir flags.
+                await runner.open_tui_attach("sess-agy-iso", args=[])
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert pty_calls[-1]["args"] == [
+                    "--conversation",
+                    "conv-456",
+                    "--gemini-dir",
+                    str(iso_gemini),
+                    "--app-data-dir",
+                    str(iso_app_data),
+                ]
+
+                await runner.open_tui_attach("sess-agy-iso", args=["--theme", "dark"])
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert pty_calls[-1]["args"] == [
+                    "--conversation",
+                    "conv-456",
+                    "--gemini-dir",
+                    str(iso_gemini),
+                    "--app-data-dir",
+                    str(iso_app_data),
+                    "--theme",
+                    "dark",
+                ]
+
+                pty_count_before = len(pty_calls)
+                for override_args in (
+                    ["--conversation", "other"],
+                    ["--conversation=other"],
+                    ["--gemini-dir", str(fake_home / ".gemini")],
+                    [f"--gemini-dir={fake_home / '.gemini'}"],
+                    ["--app-data-dir", str(fake_home / ".gemini")],
+                    [f"--app-data-dir={fake_home / '.gemini'}"],
+                ):
+                    with pytest.raises(
+                        ValueError,
+                        match="Cannot override Antigravity pinned flag",
+                    ):
+                        await runner.open_tui_attach("sess-agy-iso", args=override_args)
+                pty_count_after = len([p for m, p in server.received_calls if m == "pty.open"])
+                assert pty_count_after == pty_count_before
             finally:
                 runner.close()
                 await bridge.close()
@@ -1799,7 +1841,14 @@ async def test_runner_agy_tui_attach_requires_external_id_and_rejects_real_gemin
             bridge = HarnessdSessionBridge(client, dispatcher)
             runner = HarnessdV2SessionRunner(bridge)
             try:
-                for bad_dir in (str(real_gemini), "~/.gemini", str(nested), str(symlink_gemini)):
+                for bad_dir in (
+                    str(real_gemini),
+                    "~/.gemini",
+                    str(nested),
+                    str(symlink_gemini),
+                    "",
+                    "   ",
+                ):
                     with pytest.raises(ValueError, match=env_key):
                         await runner.open_session(
                             "sess-agy-bad",
@@ -1813,11 +1862,19 @@ async def test_runner_agy_tui_attach_requires_external_id_and_rejects_real_gemin
                 state = bridge.get_session("sess-agy-no-ext")
                 assert state is not None
                 state.external_session_id = None
-                with pytest.raises(
-                    ValueError,
-                    match=r"Antigravity TUI attach.*external_session_id",
+                for kwargs in (
+                    {},
+                    {"args": []},
+                    {"command": "/opt/custom-agy"},
+                    {"command": "/opt/custom-agy", "args": []},
+                    {"external_session_id": "   ", "args": []},
+                    {"external_session_id": "   ", "command": "/opt/custom-agy"},
                 ):
-                    await runner.open_tui_attach("sess-agy-no-ext")
+                    with pytest.raises(
+                        ValueError,
+                        match=r"Antigravity TUI attach.*external_session_id",
+                    ):
+                        await runner.open_tui_attach("sess-agy-no-ext", **kwargs)
 
                 with pytest.raises(ValueError, match=env_key):
                     await runner.open_tui_attach(
@@ -1859,7 +1916,14 @@ async def test_runner_cursor_tui_attach_refuses_and_rejects_real_cursor_dir(
             bridge = HarnessdSessionBridge(client, dispatcher)
             runner = HarnessdV2SessionRunner(bridge)
             try:
-                for bad_dir in (str(real_cursor), "~/.cursor", str(nested), str(symlink_cursor)):
+                for bad_dir in (
+                    str(real_cursor),
+                    "~/.cursor",
+                    str(nested),
+                    str(symlink_cursor),
+                    "",
+                    "   ",
+                ):
                     with pytest.raises(ValueError, match="CURSOR_CONFIG_DIR"):
                         await runner.open_session(
                             "sess-cursor-bad",

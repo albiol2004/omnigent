@@ -196,6 +196,11 @@ class BrokerPolicyEvaluator:
         )
 
 
+_RESERVED_AGY_TUI_FLAGS: tuple[str, ...] = (
+    "--conversation",
+    "--gemini-dir",
+    "--app-data-dir",
+)
 _ISOLATED_TUI_ENV_KEYS: frozenset[str] = frozenset(
     {
         "OPENCODE_DB",
@@ -456,27 +461,32 @@ class HarnessdV2SessionRunner:
             else:
                 effective_args = []
         elif session_harness == "agy":
+            if not ext_id or not ext_id.strip():
+                raise ValueError(
+                    f"Cannot open Antigravity TUI attach for session {session_id!r} "
+                    "without external_session_id"
+                )
             effective_command = (
                 command
                 or merged_env.get("OMNIGENT_AGY_PATH")
                 or os.environ.get("OMNIGENT_AGY_PATH")
                 or "agy"
             )
+            effective_args = ["--conversation", ext_id]
+            if merged_env.get("AGY_GEMINI_DIR"):
+                effective_args.extend(["--gemini-dir", merged_env["AGY_GEMINI_DIR"]])
+            if merged_env.get("AGY_APP_DATA_DIR"):
+                effective_args.extend(["--app-data-dir", merged_env["AGY_APP_DATA_DIR"]])
             if args is not None:
-                effective_args = list(args)
-            elif ext_id and ext_id.strip():
-                effective_args = ["--conversation", ext_id]
-                if merged_env.get("AGY_GEMINI_DIR"):
-                    effective_args.extend(["--gemini-dir", merged_env["AGY_GEMINI_DIR"]])
-                if merged_env.get("AGY_APP_DATA_DIR"):
-                    effective_args.extend(["--app-data-dir", merged_env["AGY_APP_DATA_DIR"]])
-            elif command is None:
-                raise ValueError(
-                    f"Cannot open Antigravity TUI attach for session {session_id!r} "
-                    "without external_session_id"
-                )
-            else:
-                effective_args = []
+                for arg in args:
+                    if arg in _RESERVED_AGY_TUI_FLAGS or any(
+                        arg.startswith(f"{flag}=") for flag in _RESERVED_AGY_TUI_FLAGS
+                    ):
+                        raise ValueError(
+                            f"Cannot override Antigravity pinned flag {arg!r} "
+                            "in open_tui_attach args"
+                        )
+                effective_args.extend(args)
         elif session_harness == "cursor":
             raise RuntimeError(
                 "Cursor ACP sessions do not support TUI attach "

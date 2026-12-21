@@ -738,6 +738,254 @@ def test_list_status_counts_each_untracked_file_despite_config(git_repo: Path) -
     assert list_worktrees(repo_path=str(git_repo), with_status=True)[0].dirty == 2
 
 
+def test_list_status_uses_normal_untracked_mode_and_caps_count(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status keeps ``--untracked-files=normal`` and caps untracked file counting."""
+    _git(git_repo, "config", "status.showUntrackedFiles", "no")
+    directory = git_repo / "new-dir"
+    directory.mkdir()
+    for index in range(10):
+        (directory / f"file-{index}").write_text(str(index))
+
+    monkeypatch.setattr(git_worktree_module, "_UNTRACKED_FILE_COUNT_LIMIT", 5)
+    original = git_worktree_module._run_git
+    status_args: list[list[str]] = []
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "status" in args:
+            status_args.append(args)
+        return original(args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.dirty == 5
+    assert len(status_args) == 1
+    assert "--untracked-files=normal" in status_args[0]
+    assert "--untracked-files=all" not in status_args[0]
+
+
+def test_list_status_bounds_slow_fingerprint_by_deadline(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled freshness fingerprint lookup must not exceed the listing deadline."""
+    import threading
+    import time as real_time
+
+    slow = create_worktree(repo_path=str(git_repo), branch_name="slow-fp")
+    original_fp = git_worktree_module._worktree_status_fingerprint
+    release = threading.Event()
+
+    def slow_fp(
+        tree: git_worktree_module.WorktreeInfo, common_dir: str
+    ) -> tuple[object, ...] | None:
+        if tree.path == slow.worktree_path:
+            release.wait(timeout=3.0)
+            return None
+        return original_fp(tree, common_dir)
+
+    monkeypatch.setattr(git_worktree_module, "_worktree_status_fingerprint", slow_fp)
+    trees = list_worktrees(repo_path=str(git_repo))
+    for tree in trees:
+        tree.status_state = "error"
+
+    started = real_time.monotonic()
+    try:
+        git_worktree_module._add_worktree_statuses(
+            trees, repo_root=str(git_repo), deadline=started + 1.0
+        )
+        elapsed = real_time.monotonic() - started
+    finally:
+        release.set()
+
+    by_path = {tree.path: tree for tree in trees}
+    assert elapsed < 2.0
+    assert by_path[slow.worktree_path].dirty is None
+    assert by_path[slow.worktree_path].status_state == "error"
+    assert by_path[str(git_repo)].status_state == "ready"
+    assert by_path[str(git_repo)].dirty == 0
+
+
+def test_list_status_reuses_cache_within_ttl_and_invalidates_on_change(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated listings reuse cached status until TTL expires or freshness signals change."""
+    clock = [100.0]
+    monkeypatch.setattr(git_worktree_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    original = git_worktree_module._run_git
+    status_calls = 0
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal status_calls
+        if "status" in args:
+            status_calls += 1
+        return original(args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+
+    first = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert first.status_state == "ready"
+    assert first.dirty == 0
+    assert status_calls == 1
+
+    # Within TTL and unchanged: cache hit spawns no new git status.
+    clock[0] += 10.0
+    second = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert second.status_state == "ready"
+    assert second.dirty == 0
+    assert status_calls == 1
+
+    # Past TTL: rescans.
+    clock[0] += git_worktree_module._STATUS_CACHE_TTL_S
+    third = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert third.status_state == "ready"
+    assert status_calls == 2
+
+    # Worktree root dir change within TTL: invalidates cache and rescans.
+    (git_repo / "new.txt").write_text("dirty")
+    fourth = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert fourth.dirty == 1
+    assert status_calls == 3
+
+
+def test_list_status_bounds_concurrency_across_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent listings across repositories never exceed the global status cap."""
+    import threading
+    import time as real_time
+
+    repos: list[Path] = []
+    for repo_index in range(6):
+        repo = (tmp_path / f"repo-{repo_index}").resolve()
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("hi")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "init")
+        create_worktree(repo_path=str(repo), branch_name="wt-1")
+        repos.append(repo)
+
+    original = git_worktree_module._run_git
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal active, max_active
+        is_status = "status" in args
+        if is_status:
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                real_time.sleep(0.08)
+                return original(args, cwd=cwd, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+        return original(args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+
+    results: list[list[git_worktree_module.WorktreeInfo]] = []
+    errors: list[BaseException] = []
+
+    def worker(repo_path: Path) -> None:
+        try:
+            trees = list_worktrees(repo_path=str(repo_path), with_status=True)
+            with lock:
+                results.append(trees)
+        except BaseException as exc:  # pragma: no cover - surfaced by assert below
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(repo,)) for repo in repos]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors
+    assert len(results) == len(repos)
+    assert all(tree.status_state == "ready" for trees in results for tree in trees)
+    assert max_active <= git_worktree_module._MAX_CONCURRENT_STATUS_SCANS
+
+
+def test_list_status_coalesces_concurrent_listings_of_same_repo(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent listings of the same repository share one status scan."""
+    import threading
+    import time as real_time
+
+    (git_repo / "untracked.txt").write_text("dirty")
+    callers = 5
+    barrier = threading.Barrier(callers)
+    original = git_worktree_module._run_git
+    lock = threading.Lock()
+    status_calls = 0
+
+    def run(args: list[str], *, cwd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal status_calls
+        result = original(args, cwd=cwd, **kwargs)
+        if args == ["rev-parse", "--git-common-dir"]:
+            barrier.wait(timeout=10)
+        elif "status" in args:
+            with lock:
+                status_calls += 1
+            real_time.sleep(0.1)
+        return result
+
+    monkeypatch.setattr(git_worktree_module, "_run_git", run)
+
+    results: list[list[git_worktree_module.WorktreeInfo]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            trees = list_worktrees(repo_path=str(git_repo), with_status=True)
+            with lock:
+                results.append(trees)
+        except BaseException as exc:  # pragma: no cover - surfaced by assert below
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(callers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors
+    assert len(results) == callers
+    assert status_calls == 1
+    assert all(trees[0].status_state == "ready" and trees[0].dirty == 1 for trees in results)
+
+
+def test_list_status_uses_optional_locks_zero_and_low_priority(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status scans set GIT_OPTIONAL_LOCKS=0 and prepend low-priority wrappers when available."""
+    real_run = subprocess.run
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "status" in argv:
+            seen.append((argv, dict(kwargs.get("env", {}))))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    tree = list_worktrees(repo_path=str(git_repo), with_status=True)[0]
+    assert tree.status_state == "ready"
+    assert len(seen) == 1
+    argv, env = seen[0]
+    assert env.get("GIT_OPTIONAL_LOCKS") == "0"
+    prefix = list(git_worktree_module._LOW_PRIORITY_PREFIX)
+    assert argv[: len(prefix)] == prefix
+    assert argv[len(prefix)] == "git"
+
+
 @pytest.mark.parametrize("replacement", ["empty-dir", "unrelated-repo", "sibling-entry"])
 def test_list_status_rejects_recreated_nested_checkout(
     git_repo: Path, tmp_path: Path, replacement: str

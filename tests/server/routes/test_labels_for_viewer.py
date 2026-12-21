@@ -12,7 +12,14 @@ from __future__ import annotations
 
 from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
 from omnigent.server.routes._sessions.orchestration import _labels_for_viewer
-from omnigent.stores.conversation_store import muted_label_key, pinned_label_key
+from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
+    REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
+    muted_label_key,
+    pinned_label_key,
+)
 
 
 def test_collapses_per_repo_labels_to_the_bare_space_joined_key() -> None:
@@ -56,3 +63,15 @@ def test_collapses_the_mute_family_to_the_viewers_own_mute() -> None:
     assert _labels_for_viewer(labels, "alice@example.com") == {}
     labels[muted_label_key("alice@example.com")] = "1"
     assert _labels_for_viewer(labels, "alice@example.com") == {"omnigent.muted": "1"}
+
+
+def test_hides_model_pick_bookkeeping_labels() -> None:
+    """Broker model/effort ordering labels stay hidden from session viewers."""
+    labels = {
+        MODEL_OVERRIDE_EXPECTED_LABEL_KEY: "claude-opus-4-7",
+        MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY: "123",
+        MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY: "123",
+        REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY: "124",
+        "kept": "yes",
+    }
+    assert _labels_for_viewer(labels, "alice@example.com") == {"kept": "yes"}

@@ -35,7 +35,12 @@ from omnigent.runner.transports.ws_tunnel.serve import dispatch_via_asgi
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.runtime import session_stream
 from omnigent.server.routes.sessions import routes_core
-from omnigent.stores.conversation_store import MODEL_OVERRIDE_EXPECTED_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+    MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+    MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
+    REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.terminals.registry import TerminalRegistry
@@ -419,6 +424,60 @@ async def test_claude_model_confirmation_controls_public_patch_and_rollback(
         MODEL_OVERRIDE_EXPECTED_LABEL_KEY
     )
     assert expected == (session.requested_model if confirmed else None)
+
+
+async def test_pending_model_pick_hides_bookkeeping_labels_while_expectation_works(
+    client: httpx.AsyncClient,
+    native_session: _NativeSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET labels omits model/effort pick bookkeeping keys without breaking report filtering."""
+    session = native_session
+    assert session.claude is not None
+    session.claude.confirm = True
+    monkeypatch.setattr(claude_bridge, "inject_slash_command", session.claude.inject)
+    bookkeeping_keys = (
+        MODEL_OVERRIDE_EXPECTED_LABEL_KEY,
+        MODEL_OVERRIDE_EXPECTED_TICKET_LABEL_KEY,
+        MODEL_OVERRIDE_SETTLED_TICKET_LABEL_KEY,
+        REASONING_EFFORT_SETTLED_TICKET_LABEL_KEY,
+    )
+
+    response = await client.patch(
+        f"/v1/sessions/{session.session_id}",
+        json={"model_override": session.requested_model, "reasoning_effort": "low"},
+    )
+    assert response.status_code == 200, response.text
+
+    stored = session.store.get_conversation(session.session_id)
+    assert stored.labels[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] == session.requested_model
+    for key in bookkeeping_keys:
+        assert key in stored.labels
+
+    labels_resp = await client.get(f"/v1/sessions/{session.session_id}/labels")
+    assert labels_resp.status_code == 200, labels_resp.text
+    viewer_labels = labels_resp.json()["labels"]
+    for key in bookkeeping_keys:
+        assert key not in viewer_labels
+
+    # A stale report of a different model is still ignored while the expectation is stored.
+    stale = await client.post(
+        f"/v1/sessions/{session.session_id}/events",
+        json={"type": "external_model_change", "data": {"model": session.previous_model}},
+    )
+    assert stale.status_code == 202, stale.text
+    after_stale = session.store.get_conversation(session.session_id)
+    assert after_stale.model_override == session.requested_model
+    assert after_stale.labels[MODEL_OVERRIDE_EXPECTED_LABEL_KEY] == session.requested_model
+
+    # The expected model report clears the wait.
+    expected_report = await client.post(
+        f"/v1/sessions/{session.session_id}/events",
+        json={"type": "external_model_change", "data": {"model": session.requested_model}},
+    )
+    assert expected_report.status_code == 202, expected_report.text
+    after_expected = session.store.get_conversation(session.session_id)
+    assert MODEL_OVERRIDE_EXPECTED_LABEL_KEY not in after_expected.labels
 
 
 @pytest.mark.parametrize(

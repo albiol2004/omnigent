@@ -1325,3 +1325,100 @@ async def test_m5_k4_c5_canonical_terminal_deduplicated_across_post_commit_crash
             await _close_bridge(c2, b2, d2)
     finally:
         await daemon.stop()
+
+
+def test_m5_harnessd_env_builders_use_explicit_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import stat
+
+    from tests.runner.harnessd._broker_harness import HarnessdProcess
+    from tests.runner.harnessd.test_m5_agy_cursor_e2e import (
+        _build_host_auth_harnessd_env,
+        _build_isolated_harnessd_env,
+    )
+
+    # Clear optional allowlist keys so we verify host-auth preserves only HOME and PATH
+    # from the synthetic host environment below.
+    for key in (
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "USER",
+        "LOGNAME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "OMG_HARNESSD_ENTRY",
+        "OMG_BROKER_BIN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("HOME", "/host/home")
+    monkeypatch.setenv("PATH", "/host/bin")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/host/cache")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/host/run")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/host/cfg")
+    monkeypatch.setenv("XDG_DATA_HOME", "/host/data")
+    monkeypatch.setenv("XDG_STATE_HOME", "/host/state")
+    monkeypatch.setenv("TMPDIR", "/host/tmp")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", "/host/harnessd-state")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", "/host/omnigent-data")
+    monkeypatch.setenv("EXAMPLE_SENTINEL", "inherited")
+
+    redirected_keys = (
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "TMPDIR",
+        "OMG_HARNESSD_STATE_DIR",
+        "OMNIGENT_DATA_DIR",
+    )
+
+    iso_root = tmp_path / "iso"
+    iso_daemon = HarnessdProcess(iso_root, harnessd_entry=iso_root / "harnessd.mjs")
+    iso_env = _build_isolated_harnessd_env(
+        iso_root, iso_daemon, extra_env={"OMNIGENT_AGY_PATH": "/mock/agy"}
+    )
+    assert "EXAMPLE_SENTINEL" not in iso_env
+    assert iso_env["PATH"] == "/host/bin"
+    assert Path(iso_env["HOME"]).is_relative_to(iso_root)
+    assert iso_env["HOME"] != "/host/home"
+    assert iso_env["OMNIGENT_AGY_PATH"] == "/mock/agy"
+    for key in redirected_keys:
+        path = Path(iso_env[key])
+        assert path.is_relative_to(iso_root), f"{key}={iso_env[key]!r} not under {iso_root}"
+        assert path.is_dir(), f"{key}={iso_env[key]!r} was not created"
+        assert not iso_env[key].startswith("/host/")
+    assert stat.S_IMODE(Path(iso_env["XDG_RUNTIME_DIR"]).stat().st_mode) == 0o700
+
+    host_root = tmp_path / "host"
+    host_daemon = HarnessdProcess(host_root, harnessd_entry=host_root / "harnessd.mjs")
+    host_env = _build_host_auth_harnessd_env(
+        host_root, host_daemon, extra_env={"OMNIGENT_CURSOR_PATH": "/mock/cursor"}
+    )
+    assert "EXAMPLE_SENTINEL" not in host_env
+    assert host_env["HOME"] == "/host/home"
+    assert host_env["PATH"] == "/host/bin"
+    assert host_env["OMNIGENT_CURSOR_PATH"] == "/mock/cursor"
+    for key in redirected_keys:
+        path = Path(host_env[key])
+        assert path.is_relative_to(host_root), f"{key}={host_env[key]!r} not under {host_root}"
+        assert path.is_dir(), f"{key}={host_env[key]!r} was not created"
+        assert not host_env[key].startswith("/host/")
+    assert stat.S_IMODE(Path(host_env["XDG_RUNTIME_DIR"]).stat().st_mode) == 0o700
+    assert set(host_env) - set(redirected_keys) - {
+        "OMNIGENT_CURSOR_PATH",
+        "PYTHONDONTWRITEBYTECODE",
+    } == {"HOME", "PATH"}

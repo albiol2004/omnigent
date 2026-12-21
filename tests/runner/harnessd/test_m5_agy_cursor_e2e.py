@@ -148,6 +148,105 @@ def _extract_assistant_texts(sqlite_items: list[dict[str, Any]]) -> list[str]:
     return texts
 
 
+_HARNESSD_BASE_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "OMG_HARNESSD_ENTRY",
+    "OMG_BROKER_BIN",
+)
+
+
+def _build_harnessd_env(
+    root: Path,
+    daemon: HarnessdProcess,
+    *,
+    preserve_host_home: bool,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in _HARNESSD_BASE_ENV_ALLOWLIST:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+    if preserve_host_home:
+        home = os.environ.get("HOME")
+        if home is not None:
+            env["HOME"] = home
+
+    xdg_config = root / "xdg_config"
+    xdg_data = root / "xdg_data"
+    xdg_state = root / "xdg_state"
+    xdg_cache = root / "xdg_cache"
+    xdg_runtime = root / "xdg_runtime"
+    tmp_dir = root / "tmp"
+    data_dir = root / "data"
+    dirs_to_create = [
+        xdg_config,
+        xdg_data,
+        xdg_state,
+        xdg_cache,
+        xdg_runtime,
+        tmp_dir,
+        data_dir,
+        daemon.state_dir,
+    ]
+    if not preserve_host_home:
+        home_dir = root / "home"
+        dirs_to_create.append(home_dir)
+        env["HOME"] = str(home_dir)
+    for directory in dirs_to_create:
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_STATE_HOME"] = str(xdg_state)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["XDG_RUNTIME_DIR"] = str(xdg_runtime)
+    env["TMPDIR"] = str(tmp_dir)
+    env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
+    env["OMNIGENT_DATA_DIR"] = str(data_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _build_isolated_harnessd_env(
+    root: Path,
+    daemon: HarnessdProcess,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a minimal allowlist env for *daemon* with ``HOME``/XDG/tmp/state under *root*."""
+    return _build_harnessd_env(root, daemon, preserve_host_home=False, extra_env=extra_env)
+
+
+def _build_host_auth_harnessd_env(
+    root: Path,
+    daemon: HarnessdProcess,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a minimal allowlist env preserving host ``HOME`` with XDG/tmp/state under *root*."""
+    return _build_harnessd_env(root, daemon, preserve_host_home=True, extra_env=extra_env)
+
+
 @contextlib.asynccontextmanager
 async def _start_harnessd_with_env_fn(
     daemon: HarnessdProcess,
@@ -172,22 +271,11 @@ async def _start_harnessd_isolated(
     *,
     extra_env: dict[str, str] | None = None,
 ) -> AsyncIterator[HarnessdProcess]:
-    """Start *daemon* with fully isolated ``_isolated_env`` (temp ``HOME``/XDG/tmp/state)."""
-    orig_isolated_env = _broker_harness._isolated_env
-
-    def _build_env(root: Path) -> dict[str, str]:
-        env = orig_isolated_env(root)
-        tmp_dir = daemon.root / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(tmp_dir, 0o700)
-        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
-        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
-        env["TMPDIR"] = str(tmp_dir)
-        if extra_env:
-            env.update(extra_env)
-        return env
-
-    async with _start_harnessd_with_env_fn(daemon, _build_env):
+    """Start *daemon* with an explicit minimal allowlist env (temp ``HOME``/XDG/tmp/state)."""
+    async with _start_harnessd_with_env_fn(
+        daemon,
+        lambda root: _build_isolated_harnessd_env(root, daemon, extra_env=extra_env),
+    ):
         yield daemon
 
 
@@ -203,34 +291,10 @@ async def _start_harnessd_with_host_env(
     ``HOME`` and ``PATH`` to authenticate through their official logins without
     copying or reading tokens.
     """
-    orig_isolated_env = _broker_harness._isolated_env
-    saved_home = os.environ.get("HOME")
-    saved_path = os.environ.get("PATH")
-
-    def _build_env(root: Path) -> dict[str, str]:
-        env = orig_isolated_env(root)
-        tmp_dir = daemon.root / "tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(tmp_dir, 0o700)
-        if saved_home is not None:
-            env["HOME"] = saved_home
-        else:
-            env.pop("HOME", None)
-        if saved_path is not None:
-            env["PATH"] = saved_path
-        else:
-            env.pop("PATH", None)
-        env["XDG_CONFIG_HOME"] = str(root / "xdg_config")
-        env["XDG_DATA_HOME"] = str(root / "xdg_data")
-        env["XDG_STATE_HOME"] = str(root / "xdg_state")
-        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
-        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
-        env["TMPDIR"] = str(tmp_dir)
-        if extra_env:
-            env.update(extra_env)
-        return env
-
-    async with _start_harnessd_with_env_fn(daemon, _build_env):
+    async with _start_harnessd_with_env_fn(
+        daemon,
+        lambda root: _build_host_auth_harnessd_env(root, daemon, extra_env=extra_env),
+    ):
         yield daemon
 
 

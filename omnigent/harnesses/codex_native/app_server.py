@@ -14,6 +14,8 @@ import shlex
 import socket
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -1820,16 +1822,17 @@ async def _discovery_app_server_client(
     """
     port = _allocate_loopback_port()
     listen_url = f"ws://127.0.0.1:{port}"
-    discovery = await _start_codex_model_discovery_process(
-        codex_path=codex_path,
-        listen_url=listen_url,
-        env=env,
-        cwd=cwd,
-        config_overrides=config_overrides,
-        launch_args=launch_args,
-    )
+    discovery: _CodexModelDiscoveryProcess | None = None
     client: CodexAppServerClient | None = None
     try:
+        discovery = await _start_codex_model_discovery_process(
+            codex_path=codex_path,
+            listen_url=listen_url,
+            env=env,
+            cwd=cwd,
+            config_overrides=config_overrides,
+            launch_args=launch_args,
+        )
         await _wait_for_discovery_listener(discovery, port)
         client = CodexAppServerClient(ws_url=listen_url, client_name=client_name)
         await client.connect()
@@ -1838,7 +1841,9 @@ async def _discovery_app_server_client(
         if client is not None:
             with contextlib.suppress(Exception):
                 await client.close()
-        await _stop_codex_model_discovery_process(discovery)
+        if discovery is not None:
+            await _stop_codex_model_discovery_process(discovery)
+        _release_loopback_port(port)
 
 
 async def _start_codex_model_discovery_process(
@@ -1940,8 +1945,65 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
             discovery.owner_lock.close()
 
 
+_LOOPBACK_PORT_POOL_LOCK = threading.Lock()
+_LOOPBACK_PORT_POOL_CURSOR = 0
+_LOOPBACK_PORT_RESERVATIONS: dict[int, float] = {}
+_LOOPBACK_PORT_RESERVATION_TTL_SECONDS = 60.0
+
+
+def _release_loopback_port(port: int) -> None:
+    """Release an in-process pool reservation for ``port``."""
+    with _LOOPBACK_PORT_POOL_LOCK:
+        _LOOPBACK_PORT_RESERVATIONS.pop(port, None)
+
+
 def _allocate_loopback_port() -> int:
-    """Return an ephemeral TCP port on loopback for model discovery."""
+    """Return a loopback TCP port for a local Codex app-server.
+
+    When ``OMNIGENT_BRIDGE_PORT_POOL`` is configured (e.g. under a uid-scoped
+    loopback firewall), bind from the high end of that pool in rotating order
+    so concurrent Codex launches stay inside the allowed range without colliding
+    with Claude bridge relays (which allocate from the low end). Raises
+    ``RuntimeError`` when every port in the configured pool is occupied or
+    reserved rather than falling back outside the pool. Falls back to an
+    OS-assigned ephemeral port only when the env var is unset.
+    """
+    global _LOOPBACK_PORT_POOL_CURSOR
+    from omnigent.harnesses.claude_native.bridge import (
+        BRIDGE_PORT_POOL_ENV_VAR,
+        _bridge_port_pool,
+    )
+
+    if os.environ.get(BRIDGE_PORT_POOL_ENV_VAR, "").strip():
+        pool = tuple(dict.fromkeys(reversed(_bridge_port_pool())))
+        with _LOOPBACK_PORT_POOL_LOCK:
+            now = time.monotonic()
+            expired = [
+                reserved_port
+                for reserved_port, expires_at in _LOOPBACK_PORT_RESERVATIONS.items()
+                if expires_at <= now
+            ]
+            for reserved_port in expired:
+                _LOOPBACK_PORT_RESERVATIONS.pop(reserved_port, None)
+            start = _LOOPBACK_PORT_POOL_CURSOR % len(pool)
+            for offset in range(len(pool)):
+                idx = (start + offset) % len(pool)
+                candidate = pool[idx]
+                if candidate in _LOOPBACK_PORT_RESERVATIONS:
+                    continue
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                        listener.bind(("127.0.0.1", candidate))
+                        port = int(listener.getsockname()[1])
+                except OSError:
+                    continue
+                _LOOPBACK_PORT_RESERVATIONS[port] = now + _LOOPBACK_PORT_RESERVATION_TTL_SECONDS
+                _LOOPBACK_PORT_POOL_CURSOR = (idx + 1) % len(pool)
+                return port
+        raise RuntimeError(
+            f"All ports in {BRIDGE_PORT_POOL_ENV_VAR} are occupied or reserved "
+            f"({len(pool)} candidate(s))"
+        )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         return int(listener.getsockname()[1])

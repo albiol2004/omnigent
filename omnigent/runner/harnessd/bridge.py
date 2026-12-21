@@ -172,13 +172,29 @@ def default_policy_verdict_for_phase(
     )
 
 
+def _normalize_codex_user_content(raw_content: Any) -> list[dict[str, Any]]:
+    """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
+    if not isinstance(raw_content, list):
+        return []
+    blocks: list[dict[str, Any]] = []
+    for block in raw_content:
+        if not isinstance(block, Mapping):
+            continue
+        btype = block.get("type")
+        if btype in ("text", "input_text") and isinstance(block.get("text"), str):
+            blocks.append({"type": "input_text", "text": block["text"]})
+        elif isinstance(btype, str):
+            blocks.append(dict(block))
+    return blocks
+
+
 def _normalize_turn_item_for_broker(
     raw_item: Mapping[str, Any],
     *,
     source_id: str,
     turn_id: str | None,
 ) -> dict[str, Any]:
-    """Normalize an ACP ``turn.item`` payload to ``omg-broker``'s external item schema.
+    """Normalize an ACP or Codex ``turn.item`` payload to ``omg-broker``'s schema.
 
     Payloads that already specify ``item_type`` and ``item_data`` pass through
     unchanged so M1 ``fake-harness-child`` and existing callers stay verbatim.
@@ -186,6 +202,7 @@ def _normalize_turn_item_for_broker(
     data: dict[str, Any] = dict(raw_item)
     if "item_type" not in data or not isinstance(data.get("item_data"), dict):
         kind = data.get("kind")
+        item_type_tag = data.get("type")
         response_id = data.get("response_id")
         if not isinstance(response_id, str) or not response_id.strip():
             response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
@@ -212,6 +229,40 @@ def _normalize_turn_item_for_broker(
             if response_id is not None:
                 normalized["response_id"] = response_id
             data = normalized
+        elif item_type_tag == "agentMessage":
+            text = str(data.get("text", ""))
+            model = data.get("model")
+            agent = model if isinstance(model, str) and model else "codex"
+            normalized = {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": agent,
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif item_type_tag == "userMessage":
+            normalized = {
+                "item_type": "message",
+                "item_data": {
+                    "role": "user",
+                    "content": _normalize_codex_user_content(data.get("content")),
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif isinstance(item_type_tag, str) and "phase" in data:
+            normalized = {
+                "item_type": "native_tool",
+                "item_data": {"item": dict(raw_item)},
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
     data["source_id"] = source_id
     if isinstance(turn_id, str) and "turn_id" not in data:
         data["turn_id"] = turn_id
@@ -231,6 +282,11 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
         if not isinstance(source_id, str) or not source_id:
             return None
         raw_item = event.get("item")
+        if isinstance(raw_item, Mapping) and (
+            raw_item.get("phase") == "started"
+            and raw_item.get("type") in ("agentMessage", "userMessage")
+        ):
+            return None
         turn_id = event.get("turn_id")
         data = _normalize_turn_item_for_broker(
             raw_item if isinstance(raw_item, Mapping) else {},
@@ -1304,6 +1360,15 @@ class HarnessdSessionBridge:
 
         broker_event = translate_session_event(envelope)
         if broker_event is None:
+            raw_item = envelope.event.get("item")
+            if (
+                event_type == "turn.item"
+                and isinstance(raw_item, Mapping)
+                and raw_item.get("phase") == "started"
+                and raw_item.get("type") in ("agentMessage", "userMessage")
+            ):
+                state.ack_tracker.register(envelope.seq)
+                self._commit_local_seq(state, envelope.seq)
             return
         if state.halted or self._dispatcher.is_session_halted(session_id):
             state.halted = True

@@ -1119,3 +1119,17 @@ async def shared_fake_openai() -> AsyncIterator[Any]:
     finally:
         with contextlib.suppress(Exception):
             await server.stop()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def shared_fake_responses() -> AsyncIterator[Any]:
+    """Module-scoped loopback ``FakeResponsesServer`` shared across Codex realproc tests."""
+    from tests.runner.harnessd._fake_responses_server import FakeResponsesServer
+
+    server = FakeResponsesServer()
+    await server.start()
+    try:
+        yield server
+    finally:
+        with contextlib.suppress(Exception):
+            await server.stop()

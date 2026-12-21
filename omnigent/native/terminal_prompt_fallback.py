@@ -34,16 +34,19 @@ _NUMBERED_OPTION_RE = re.compile(r"^(\s*)([>❯●•*])?\s*(\d+)\.\s+(.+?)\s*$"
 _ARROW_OPTION_RE = re.compile(r"^(\s*)([>❯])\s+(.+?)\s*$")
 _YES_NO_SUFFIX_RE = re.compile(r"(\[[Yy]/[Nn]\]|\([Yy]/[Nn]\))\s*$")
 _WRITE_IN_OPTION_RE = re.compile(r"^(?:write-in|other|type something)(?:\b|[….])", re.IGNORECASE)
-_PROMPT_HINT_RE = re.compile(
-    r"(?:↑/↓|enter\s+to\s+select|enter\s+select|esc\s+to\s+cancel|esc\s+skip|needs\s+you|"
-    r"do\s+you\s+trust|allow\s+access|do\s+you\s+want\s+to|yes,\s*allow|no,\s*deny|"
-    r"yes,\s*i\s+trust|no,\s*continue\s+without\s+trusting)",
+_FOOTER_HINT_RE = re.compile(
+    r"(?:↑/↓|↑↓|enter\s+to\s+select|enter\s+select|enter\s+to\s+confirm|enter\s+confirm|"
+    r"esc\s+to\s+cancel|esc\s+skip|esc\s+exit|needs\s+you)",
+    re.IGNORECASE,
+)
+_SELECTION_FOOTER_RE = re.compile(
+    r"(?:↑/↓|↑↓|enter\s+(?:to\s+)?(?:select|confirm))",
     re.IGNORECASE,
 )
 _BOX_RULE_CHARS = frozenset("─━═-┌┐└┘├┤┬┴┼╭╮╰╯│ ")
-_READY_FOOTER_MARKERS = ("? for shortcuts", "esc to cancel")
 _MAX_PROMPT_LINES = 30
 _MAX_PROMPT_CHARS = 2000
+_BOTTOM_FOOTER_LINES = 4
 
 
 @dataclass(frozen=True)
@@ -99,7 +102,7 @@ def _extract_question_above(lines: list[str], opt_start: int) -> str:
         stripped = raw.strip()
         if not stripped or _is_rule_line(stripped):
             continue
-        if _PROMPT_HINT_RE.search(stripped) and "?" not in stripped:
+        if _FOOTER_HINT_RE.search(stripped) and "?" not in stripped:
             continue
         candidates.append(stripped)
     for line in reversed(candidates):
@@ -110,8 +113,11 @@ def _extract_question_above(lines: list[str], opt_start: int) -> str:
     return GENERIC_TERMINAL_PROMPT_MESSAGE
 
 
-def _parse_numbered_choices(lines: list[str]) -> tuple[int, list[TerminalPromptChoice]] | None:
+def _parse_numbered_choices(
+    lines: list[str],
+) -> tuple[int, int, list[TerminalPromptChoice]] | None:
     best_start = -1
+    best_end = -1
     best_choices: list[TerminalPromptChoice] = []
     i = 0
     while i < len(lines):
@@ -140,19 +146,14 @@ def _parse_numbered_choices(lines: list[str]) -> tuple[int, list[TerminalPromptC
             i += 1
         if len(choices) >= 2:
             best_start = start
+            best_end = i
             best_choices = choices
     if best_start < 0:
         return None
-    return best_start, best_choices
+    return best_start, best_end, best_choices
 
 
-_FOOTER_ONLY_RE = re.compile(
-    r"(?:↑/↓|enter\s+to\s+select|enter\s+select|enter\s+to\s+confirm|esc\s+to\s+cancel|esc\s+skip|needs\s+you)",
-    re.IGNORECASE,
-)
-
-
-def _parse_arrow_choices(lines: list[str]) -> tuple[int, list[TerminalPromptChoice]] | None:
+def _parse_arrow_choices(lines: list[str]) -> tuple[int, int, list[TerminalPromptChoice]] | None:
     """Parse an unnumbered menu where one line starts with ``❯``/``>``."""
     arrow_idx: int | None = None
     for i in range(len(lines) - 1, -1, -1):
@@ -172,7 +173,7 @@ def _parse_arrow_choices(lines: list[str]) -> tuple[int, list[TerminalPromptChoi
         stripped = prev.strip()
         if not stripped or _is_rule_line(stripped) or stripped.endswith("?"):
             break
-        if _FOOTER_ONLY_RE.search(stripped):
+        if _FOOTER_HINT_RE.search(stripped):
             break
         indent = len(prev) - len(prev.lstrip())
         if indent < base_indent:
@@ -184,7 +185,7 @@ def _parse_arrow_choices(lines: list[str]) -> tuple[int, list[TerminalPromptChoi
     while end < len(lines):
         nxt = lines[end]
         stripped = nxt.strip()
-        if not stripped or _is_rule_line(stripped) or _FOOTER_ONLY_RE.search(stripped):
+        if not stripped or _is_rule_line(stripped) or _FOOTER_HINT_RE.search(stripped):
             break
         indent = len(nxt) - len(nxt.lstrip())
         if indent < base_indent:
@@ -215,13 +216,29 @@ def _parse_arrow_choices(lines: list[str]) -> tuple[int, list[TerminalPromptChoi
         )
     if len(choices) < 2 or not any(c.selected for c in choices):
         return None
-    return start, choices
+    return start, end, choices
+
+
+def _find_footer_hint(lines: list[str], opt_end: int) -> str | None:
+    """Return a key-hint footer line below *opt_end* in the bottom pane region."""
+    non_empty_indices = [i for i, line in enumerate(lines) if line.strip()]
+    if not non_empty_indices:
+        return None
+    bottom_indices = set(non_empty_indices[-_BOTTOM_FOOTER_LINES:])
+    for idx in reversed(non_empty_indices):
+        if idx < opt_end or idx not in bottom_indices:
+            continue
+        if _FOOTER_HINT_RE.search(lines[idx]):
+            return lines[idx].strip()
+    return None
 
 
 def _has_mounted_ready_composer(tail: list[str]) -> bool:
-    """Return True if a normal idle composer footer appears at the very bottom."""
-    bottom = "\n".join(tail[-4:]).lower()
-    return any(marker in bottom for marker in _READY_FOOTER_MARKERS)
+    """Return True if a normal idle or active composer footer appears at the bottom."""
+    bottom = "\n".join(tail[-_BOTTOM_FOOTER_LINES:]).lower()
+    if "? for shortcuts" in bottom:
+        return True
+    return "esc to cancel" in bottom and not _SELECTION_FOOTER_RE.search(bottom)
 
 
 def parse_unclassified_terminal_prompt(pane: str) -> DetectedTerminalPrompt | None:
@@ -246,14 +263,13 @@ def parse_unclassified_terminal_prompt(pane: str) -> DetectedTerminalPrompt | No
         return None
     tail_text = "\n".join(non_empty)
     prompt_text = tail_text[-_MAX_PROMPT_CHARS:]
-    footer_match = _PROMPT_HINT_RE.search(non_empty[-1])
-    footer_hint = non_empty[-1].strip() if footer_match is not None else None
 
-    # 1. Numbered option menu (requires either a selection cursor or prompt hint).
+    # 1. Numbered option menu (cursor marker + options + bottom key-hint footer).
     numbered = _parse_numbered_choices(tail)
     if numbered is not None:
-        opt_start, choices = numbered
-        if any(c.selected for c in choices) or _PROMPT_HINT_RE.search(tail_text):
+        opt_start, opt_end, choices = numbered
+        footer_hint = _find_footer_hint(tail, opt_end)
+        if any(c.selected for c in choices) and footer_hint is not None:
             question = _extract_question_above(tail, opt_start)
             return DetectedTerminalPrompt(
                 prompt_id=_fingerprint(f"numbered:{question}:{[c.label for c in choices]}"),
@@ -264,11 +280,12 @@ def parse_unclassified_terminal_prompt(pane: str) -> DetectedTerminalPrompt | No
                 footer_hint=footer_hint,
             )
 
-    # 2. Unnumbered arrow-selected menu (e.g. Claude trust prompt).
+    # 2. Unnumbered arrow-selected menu (cursor marker + options + bottom key-hint footer).
     arrow = _parse_arrow_choices(tail)
     if arrow is not None:
-        opt_start, choices = arrow
-        if _PROMPT_HINT_RE.search(tail_text):
+        opt_start, opt_end, choices = arrow
+        footer_hint = _find_footer_hint(tail, opt_end)
+        if footer_hint is not None:
             question = _extract_question_above(tail, opt_start)
             return DetectedTerminalPrompt(
                 prompt_id=_fingerprint(f"arrow:{question}:{[c.label for c in choices]}"),
@@ -293,18 +310,6 @@ def parse_unclassified_terminal_prompt(pane: str) -> DetectedTerminalPrompt | No
             choices=choices,
             kind="yes_no",
             footer_hint=None,
-        )
-
-    # 4. Generic unclassified prompt cue with no parseable option list.
-    if _PROMPT_HINT_RE.search(tail_text):
-        question = _extract_question_above(tail, len(tail))
-        return DetectedTerminalPrompt(
-            prompt_id=_fingerprint(f"generic:{prompt_text}"),
-            question=question,
-            prompt_text=prompt_text,
-            choices=(),
-            kind="generic",
-            footer_hint=footer_hint,
         )
 
     return None
@@ -492,7 +497,7 @@ def send_tmux_actions(
                 key_batch.clear()
             if value:
                 subprocess.run(
-                    ["tmux", "-S", socket_path, "send-keys", "-l", "-t", tmux_target, value],
+                    ["tmux", "-S", socket_path, "send-keys", "-l", "-t", tmux_target, "--", value],
                     check=True,
                     capture_output=True,
                     text=True,
@@ -629,7 +634,7 @@ class TerminalPromptFallbackRunner:
                 prompt.elicitation_id,
             )
             return
-        actions = to_fallback_tui_actions(prompt, result)
+        actions = to_fallback_tui_actions(fresh_prompt, result)
         try:
             await asyncio.to_thread(self._send_actions, socket_path, tmux_target, actions)
         except Exception:

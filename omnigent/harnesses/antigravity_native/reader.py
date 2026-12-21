@@ -3704,20 +3704,29 @@ async def _watch_tui_prompts(
     from omnigent.harnesses.antigravity_native.tui_prompts import (
         parse_agy_tui_prompt,
         tui_prompt_elicitation_id,
+        write_resolved_tui_prompt_eid,
     )
     from omnigent.server.routes._antigravity_elicitation import (
         to_elicitation_params,
         to_tui_answer_actions,
     )
 
-    del bridge_dir
     should_stop: StopPredicate = stop if stop is not None else (lambda: False)
     active_eid: str | None = None
     active_session_id: str | None = None
     active_task: asyncio.Task[None] | None = None
     # Remember only the most recently completed prompt for its current
-    # uninterrupted appearance so A -> B -> A re-surfaces A.
+    # uninterrupted appearance so A -> B -> A re-surfaces A, and mirror it to
+    # bridge_dir so send-path hold checks do not stall with zero pending cards.
     last_completed_eid: str | None = None
+    write_resolved_tui_prompt_eid(bridge_dir, None)
+
+    def _set_resolved_eid(eid: str | None) -> None:
+        nonlocal last_completed_eid
+        if last_completed_eid == eid:
+            return
+        last_completed_eid = eid
+        write_resolved_tui_prompt_eid(bridge_dir, eid)
 
     async def _cancel_active(*, withdraw: bool) -> None:
         nonlocal active_eid, active_session_id, active_task
@@ -3739,7 +3748,7 @@ async def _watch_tui_prompts(
         eid: str,
         pending: PendingInteraction,
     ) -> None:
-        nonlocal active_eid, active_session_id, active_task, last_completed_eid
+        nonlocal active_eid, active_session_id, active_task
         params = to_elicitation_params(dict(pending))
         try:
             result = await request_elicitation(sid, eid, params)
@@ -3766,7 +3775,7 @@ async def _watch_tui_prompts(
                 )
             else:
                 if active_eid == eid:
-                    last_completed_eid = eid
+                    _set_resolved_eid(eid)
         finally:
             if active_eid == eid:
                 active_eid = None
@@ -3786,7 +3795,7 @@ async def _watch_tui_prompts(
                 continue
             pending = parse_agy_tui_prompt(pane)
             if pending is None:
-                last_completed_eid = None
+                _set_resolved_eid(None)
                 if active_eid is not None:
                     await _cancel_active(withdraw=True)
                 await _sleep(poll_interval_s)
@@ -3795,7 +3804,7 @@ async def _watch_tui_prompts(
             if eid == last_completed_eid:
                 await _sleep(poll_interval_s)
                 continue
-            last_completed_eid = None
+            _set_resolved_eid(None)
             if eid == active_eid:
                 await _sleep(poll_interval_s)
                 continue

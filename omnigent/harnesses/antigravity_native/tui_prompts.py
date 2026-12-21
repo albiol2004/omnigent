@@ -7,7 +7,9 @@ without emitting a corresponding ``CORTEX_STEP_STATUS_WAITING`` RPC step.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -410,6 +412,35 @@ def tui_prompt_elicitation_id(pending: PendingInteraction) -> str:
     if isinstance(fp, str) and fp:
         return f"elicit_agy_tui_{fp}"
     return f"elicit_agy_tui_{_prompt_fingerprint(pending['kind'], str(spec))}"
+
+
+_RESOLVED_TUI_PROMPT_FILE = "tui_prompt_resolved.txt"
+
+
+def read_resolved_tui_prompt_eid(bridge_dir: Path) -> str | None:
+    """Return the elicitation id of the last resolved TUI prompt, if recorded."""
+    path = bridge_dir / _RESOLVED_TUI_PROMPT_FILE
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def write_resolved_tui_prompt_eid(bridge_dir: Path, elicitation_id: str | None) -> None:
+    """Record or clear the elicitation id of the last resolved TUI prompt."""
+    path = bridge_dir / _RESOLVED_TUI_PROMPT_FILE
+    if not elicitation_id:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        return
+    try:
+        bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(elicitation_id + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
 
 
 def resolve_tui_prompt_target(bridge_dir: Path) -> tuple[str, str] | None:

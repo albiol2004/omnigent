@@ -1952,6 +1952,7 @@ def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
     bridge_dir.mkdir()
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
     iso_gemini = agy_gemini_dir(bridge_dir)
     isolated_settings = iso_gemini / "antigravity-cli" / "settings.json"
     isolated_settings.parent.mkdir(parents=True)
@@ -2052,6 +2053,7 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     bridge_dir.mkdir()
     workspace = tmp_path / "ws"
     workspace.mkdir()
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
     seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
 
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
@@ -3794,6 +3796,39 @@ def test_parse_agy_multi_question_chooser_and_file_access_snapshots() -> None:
         "target": "/workspace/example-repo/.git",
     }
     assert tui_prompt_elicitation_id(f_pending).startswith("elicit_agy_tui_")
+
+
+def test_resolved_unchanged_file_prompt_does_not_hold_bridge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """After a file prompt resolves, an unchanged pane must not hold messages."""
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+        write_resolved_tui_prompt_eid,
+    )
+
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    pending = parse_agy_tui_prompt(_FILE_ACCESS_PROMPT_PANE)
+    assert pending is not None
+    write_resolved_tui_prompt_eid(bridge_dir, tui_prompt_elicitation_id(pending))
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=_FILE_ACCESS_PROMPT_PANE, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    assert _mod.has_pending_user_prompt(bridge_dir) is False
+    # Must NOT raise AgyUserPromptPending on the resolved unchanged prompt.
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        inject_user_message_via_tui(bridge_dir, content="follow-up", timeout_s=0.1)
 
 
 _WORKSPACE_TRUST_PROMPT_PANE = """\

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ Do you trust this folder and its repository?
 
 ❯ No, continue without trusting
   Yes, I trust this folder
+Enter to confirm · Esc to cancel
 """
 
 _NUMBERED_PROMPT = """\
@@ -145,3 +147,115 @@ async def test_fallback_runner_posts_and_delivers_answer_when_no_elicitation_pen
 
 async def _false_async() -> bool:
     return False
+
+
+def test_send_tmux_actions_literal_leading_dash_with_real_tmux(tmp_path: Path) -> None:
+    """Real tmux accepts literal text starting with '-' (no 'unknown flag -d')."""
+    import shutil
+    import subprocess
+    import time
+
+    from omnigent.native.terminal_prompt_fallback import send_tmux_actions
+
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux not installed")
+    socket_path = str(tmp_path / "tmux.sock")
+    target = "dash_test"
+    subprocess.run(
+        ["tmux", "-S", socket_path, "new-session", "-d", "-s", target, "cat"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        send_tmux_actions(socket_path, target, [("text", "-draft"), ("key", "Enter")])
+        time.sleep(0.1)
+        captured = subprocess.run(
+            ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", target],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert "-draft" in captured
+    finally:
+        subprocess.run(
+            ["tmux", "-S", socket_path, "kill-server"],
+            check=False,
+            capture_output=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_fallback_runner_recomputes_moves_from_fresh_cursor() -> None:
+    """Choosing No after the cursor moved to Yes computes Down+Enter, not Enter."""
+    prompt_cursor_no = """\
+Do you trust this folder and its repository?
+
+/tmp/example-worktree
+
+  Yes, I trust this folder
+❯ No, continue without trusting
+Enter to confirm · Esc to cancel
+"""
+    prompt_cursor_yes = """\
+Do you trust this folder and its repository?
+
+/tmp/example-worktree
+
+❯ Yes, I trust this folder
+  No, continue without trusting
+Enter to confirm · Esc to cancel
+"""
+    live = {"pane": prompt_cursor_no}
+    sent_actions: list[tuple[str, str, list[tuple[str, str]]]] = []
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        # Simulate cursor moving to Yes before the verdict arrives.
+        live["pane"] = prompt_cursor_yes
+        return httpx.Response(
+            200,
+            json={"action": "accept", "content": {"0": "No, continue without trusting"}},
+        )
+
+    prompt = parse_unclassified_terminal_prompt(prompt_cursor_no)
+    assert prompt is not None
+
+    async with httpx.AsyncClient(
+        base_url="http://testserver",
+        transport=httpx.MockTransport(_handler),
+    ) as client:
+        runner = TerminalPromptFallbackRunner(
+            server_client=client,
+            has_pending_elicitations=lambda _sid: _false_async(),
+            send_actions=lambda sock, tgt, actions: sent_actions.append(
+                (sock, tgt, list(actions))
+            ),
+        )
+        await runner._run_prompt(
+            session_id="conv_123",
+            agent="claude-native",
+            prompt=prompt,
+            socket_path="/tmp/ex/tmux.sock",
+            tmux_target="main",
+            read_pane=lambda: live["pane"],
+        )
+
+    assert sent_actions == [("/tmp/ex/tmux.sock", "main", [("key", "Down"), ("key", "Enter")])]
+
+
+def test_parse_unclassified_rejects_prose_and_incomplete_shapes() -> None:
+    """Prose with prompt keywords and partial shapes without cursor/options/footer return None."""
+    watch = UnclassifiedPromptWatch(stall_seconds=DEFAULT_UNCLASSIFIED_PROMPT_STALL_SECONDS)
+    prose = "I updated the docs to allow access to the project."
+    assert parse_unclassified_terminal_prompt(prose) is None
+    assert watch.observe(prose, now=0.0) == (None, None)
+    assert watch.observe(prose, now=120.0) == (None, None)
+
+    incomplete = [
+        "Please allow access to this project?\n↑/↓ Navigate · enter Select",
+        "> 1. Option A\n  2. Option B",
+        "1. Option A\n2. Option B\n↑/↓ Navigate · enter Select",
+        "❯ Option A\n  Option B",
+    ]
+    for sample in incomplete:
+        assert parse_unclassified_terminal_prompt(sample) is None, sample

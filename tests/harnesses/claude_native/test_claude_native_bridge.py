@@ -11019,6 +11019,7 @@ def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "repo"
     workspace.mkdir()
+    (workspace / ".git").mkdir()
     existing = {
         "oauthAccount": {"emailAddress": "user@example.com"},
         "hasCompletedOnboarding": True,
@@ -11091,6 +11092,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
+    (workspace / ".git").mkdir()
     added_dir = tmp_path / "bridge" / "agent-skills"
     added_dir.mkdir(parents=True)
     already = {

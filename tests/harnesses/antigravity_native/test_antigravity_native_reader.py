@@ -6214,3 +6214,88 @@ async def test_watch_tui_prompts_resurfaces_aba_and_uses_fresh_cursor(
         [("key", "1"), ("key", "Enter")],
         [("key", "Enter")],
     ]
+
+
+@pytest.mark.asyncio
+async def test_watch_tui_prompts_resolved_unchanged_file_prompt_does_not_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a file prompt resolves with the pane unchanged, no hold stays active."""
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    file_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.git\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    other_pane = (
+        "Allow access to this file?\n"
+        "/workspace/example-repo/.env\n"
+        "> 1. Yes, allow access\n"
+        "  2. No, deny access\n"
+    )
+    bridge_dir = tmp_path / "bridge"
+    agy_bridge.write_tmux_target(
+        bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main"
+    )
+    state = {"pane": file_pane, "polls": 0, "hold_after_resolve": None, "hold_while_pending": None}
+    surfaced: list[str] = []
+    release_second = asyncio.Event()
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+    monkeypatch.setattr(agy_bridge, "_session_alive", lambda _s, _t: True)
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda _s, _t: state["pane"])
+
+    async def _request(
+        _sid: str, eid: str, _params: ElicitationRequestParams
+    ) -> ElicitationResult | None:
+        surfaced.append(eid)
+        if len(surfaced) == 2:
+            await release_second.wait()
+        return ElicitationResult(action="accept")
+
+    async def _inject(_actions: list[tuple[str, str]]) -> None:
+        # Leave the pane completely unchanged after resolution.
+        pass
+
+    async def _withdraw(_sid: str, _eid: str) -> None:
+        pass
+
+    def _stop() -> bool:
+        state["polls"] += 1
+        if state["polls"] == 4:
+            # Resolved and pane unchanged: watcher must not re-surface and bridge must not hold.
+            state["hold_after_resolve"] = agy_bridge.has_pending_user_prompt(bridge_dir)
+            state["pane"] = other_pane
+        elif state["polls"] == 6:
+            # While the new prompt's elicitation is pending, hold must be active.
+            state["hold_while_pending"] = agy_bridge.has_pending_user_prompt(bridge_dir)
+            release_second.set()
+            return True
+        return False
+
+    await asyncio.wait_for(
+        reader._watch_tui_prompts(
+            bridge_dir=bridge_dir,
+            get_session_id=lambda: _SESSION_ID,
+            rpc_active={"count": 0},
+            capture_pane=lambda: asyncio.sleep(0, result=state["pane"]),
+            request_elicitation=_request,
+            inject_actions=_inject,
+            withdraw_elicitation=_withdraw,
+            poll_interval_s=0.0,
+            stop=_stop,
+        ),
+        timeout=5.0,
+    )
+
+    assert len(surfaced) == 2
+    assert surfaced[0] != surfaced[1]
+    assert state["hold_after_resolve"] is False
+    assert state["hold_while_pending"] is True

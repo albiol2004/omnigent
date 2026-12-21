@@ -1919,12 +1919,14 @@ def _is_first_run_setup_pane(pane: str) -> bool:
     )
 
 
-def _pane_has_pending_user_prompt(pane: str) -> bool:
+def _pane_has_pending_user_prompt(pane: str, *, resolved_eid: str | None = None) -> bool:
     """Return whether *pane* is blocked on an agy permission or question prompt.
 
     While agy's live chat composer footer (``? for shortcuts`` or ``esc to cancel``)
     is mounted, stale prompt lines in transcript scrollback are ignored. First-run
     onboarding screens are handled separately by :func:`_is_first_run_setup_pane`.
+    A prompt matching *resolved_eid* (already answered, waiting for the pane to
+    change) is not treated as pending so messages never hold with zero cards.
     """
     if not pane:
         return False
@@ -1932,9 +1934,17 @@ def _pane_has_pending_user_prompt(pane: str) -> bool:
         return False
     if _is_first_run_setup_pane(pane):
         return False
-    from omnigent.harnesses.antigravity_native.tui_prompts import parse_agy_tui_prompt
+    from omnigent.harnesses.antigravity_native.tui_prompts import (
+        parse_agy_tui_prompt,
+        tui_prompt_elicitation_id,
+    )
 
-    return parse_agy_tui_prompt(pane) is not None
+    pending = parse_agy_tui_prompt(pane)
+    if pending is None:
+        return False
+    if resolved_eid is not None and tui_prompt_elicitation_id(pending) == resolved_eid:
+        return False
+    return True
 
 
 def has_pending_user_prompt(bridge_dir: Path) -> bool:
@@ -1946,10 +1956,21 @@ def has_pending_user_prompt(bridge_dir: Path) -> bool:
     tmux_target = info["tmux_target"]
     if not _session_alive(socket_path, tmux_target):
         return False
-    return _pane_has_pending_user_prompt(_capture_pane(socket_path, tmux_target))
+    from omnigent.harnesses.antigravity_native.tui_prompts import read_resolved_tui_prompt_eid
+
+    return _pane_has_pending_user_prompt(
+        _capture_pane(socket_path, tmux_target),
+        resolved_eid=read_resolved_tui_prompt_eid(bridge_dir),
+    )
 
 
-def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _wait_for_agy_prompt_ready(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    bridge_dir: Path | None = None,
+) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
 
@@ -1981,7 +2002,14 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
             )
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return
-        if _pane_has_pending_user_prompt(pane):
+        resolved_eid = None
+        if bridge_dir is not None:
+            from omnigent.harnesses.antigravity_native.tui_prompts import (
+                read_resolved_tui_prompt_eid,
+            )
+
+            resolved_eid = read_resolved_tui_prompt_eid(bridge_dir)
+        if _pane_has_pending_user_prompt(pane, resolved_eid=resolved_eid):
             raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
         if time.monotonic() >= deadline:
             return
@@ -2124,8 +2152,12 @@ def _paste_and_submit(
     :raises RuntimeError: When the TUI has exited, a tmux command fails, the
         pasted draft never renders, or the submit never starts a turn.
     """
+    from omnigent.harnesses.antigravity_native.tui_prompts import read_resolved_tui_prompt_eid
+
     pre_pane = _capture_pane(socket_path, tmux_target)
-    if _pane_has_pending_user_prompt(pre_pane):
+    if _pane_has_pending_user_prompt(
+        pre_pane, resolved_eid=read_resolved_tui_prompt_eid(bridge_dir)
+    ):
         raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
@@ -2182,7 +2214,9 @@ def _paste_and_submit(
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
     if not draft_seen and not mid_turn:
-        if _pane_has_pending_user_prompt(last_commit_pane):
+        if _pane_has_pending_user_prompt(
+            last_commit_pane, resolved_eid=read_resolved_tui_prompt_eid(bridge_dir)
+        ):
             raise AgyUserPromptPending(_AGY_PENDING_PROMPT_MESSAGE, nothing_typed=True)
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
@@ -2257,7 +2291,10 @@ def inject_user_message_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        tmux_target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        bridge_dir=bridge_dir,
     )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -2293,7 +2330,10 @@ def _inject_control_command(bridge_dir: Path, *, kind: str, value: str, timeout_
     if not _session_alive(socket_path, target):
         raise RuntimeError("the agy terminal is no longer running")
     _wait_for_agy_prompt_ready(
-        socket_path, target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        bridge_dir=bridge_dir,
     )
     baseline = _capture_pane(socket_path, target)
     active = _AGY_ACTIVE_MARKER in baseline

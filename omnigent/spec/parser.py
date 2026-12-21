@@ -2602,6 +2602,19 @@ def _parse_skills_filter(raw: object) -> str | list[str]:
     )
 
 
+def _readable_dir(path: Path) -> bool:
+    """``path.is_dir()`` that treats an unreadable ancestor as absent.
+
+    The upward walk crosses other users' homes on multi-user hosts (e.g. a
+    project account under ``/home/coder/people/<name>`` reaching ``/home/coder``),
+    where ``stat`` raises ``PermissionError`` instead of returning False.
+    """
+    try:
+        return path.is_dir()
+    except PermissionError:
+        return False
+
+
 def discover_host_skills(
     agent_root: Path,
     skills_filter: str | list[str],
@@ -2650,7 +2663,7 @@ def discover_host_skills(
     while True:
         for dotdir in (".claude", ".agents"):
             candidate = current / dotdir / "skills"
-            if candidate.is_dir():
+            if _readable_dir(candidate):
                 _scan_dir(candidate)
         parent = current.parent
         if parent == current:
@@ -2660,7 +2673,7 @@ def discover_host_skills(
     # Also scan user-global skill directories.
     for dotdir in (".claude", ".agents"):
         home_skills = Path.home() / dotdir / "skills"
-        if home_skills.is_dir():
+        if _readable_dir(home_skills):
             _scan_dir(home_skills)
 
     if skipped:

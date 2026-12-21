@@ -121,6 +121,19 @@ class McpGatewayCircuitBreaker:
         self._max_seconds = max_seconds
         self._session_config: dict[str, str] = {}
         self._routes: dict[tuple[str, str], _RouteCircuitState] = {}
+        self._generation: int = 0
+        self._route_generations: dict[tuple[str, str], int] = {}
+
+    def _current_generation(self, key: tuple[str, str]) -> int:
+        return self._route_generations.get(key, 0)
+
+    def _bump_generation(self, key: tuple[str, str]) -> int:
+        self._generation += 1
+        self._route_generations[key] = self._generation
+        return self._generation
+
+    def _is_stale_generation(self, key: tuple[str, str], generation: int | None) -> bool:
+        return generation is not None and generation != self._current_generation(key)
 
     def _now(self) -> float:
         return self._clock() if self._clock is not None else monotonic()
@@ -132,12 +145,15 @@ class McpGatewayCircuitBreaker:
         if previous is None or previous == config_fingerprint:
             return False
         keys = [key for key in self._routes if key[0] == session_id]
+        gen_keys = {key for key in self._route_generations if key[0] == session_id} | set(keys)
         had_blocked = any(
             self._routes[key].open_status is not None or self._routes[key].in_retry_state
             for key in keys
         )
         for key in keys:
             del self._routes[key]
+        for key in gen_keys:
+            self._bump_generation(key)
         if had_blocked:
             with suppress(Exception):
                 _logger.info(
@@ -152,6 +168,8 @@ class McpGatewayCircuitBreaker:
         self._session_config.pop(session_id, None)
         for key in [k for k in self._routes if k[0] == session_id]:
             del self._routes[key]
+        for key in [k for k in self._route_generations if k[0] == session_id]:
+            del self._route_generations[key]
 
     def is_circuit_open(self, session_id: str, route_key: str) -> bool:
         """Return whether *route_key* currently has an open 404/403 circuit for *session_id*."""
@@ -162,42 +180,81 @@ class McpGatewayCircuitBreaker:
             return self._now() < state.next_attempt_at or state.half_open_in_flight
         return True
 
-    def check_blocked(self, session_id: str, route_key: str) -> str | None:
-        """Return a short reason if calls for *(session_id, route_key)* are suppressed."""
-        state = self._routes.get((session_id, route_key))
+    def admit(self, session_id: str, route_key: str) -> tuple[str | None, int]:
+        """Check suppression and return ``(blocked_reason, generation)`` at admission."""
+        key = (session_id, route_key)
+        state = self._routes.get(key)
         if state is None:
-            return None
+            return None, self._current_generation(key)
         if state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
-            return f"MCP gateway circuit open (HTTP {state.open_status})"
+            return (
+                f"MCP gateway circuit open (HTTP {state.open_status})",
+                self._current_generation(key),
+            )
         timeboxed_open = state.open_status in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES
         if (timeboxed_open or state.in_retry_state or state.next_attempt_at > 0.0) and (
             self._now() < state.next_attempt_at
         ):
-            return (
+            reason = (
                 f"MCP gateway circuit open (HTTP {state.open_status})"
                 if timeboxed_open
                 else "MCP gateway retry backoff active"
             )
+            return reason, self._current_generation(key)
         if state.half_open_in_flight:
-            return (
+            reason = (
                 f"MCP gateway circuit open (HTTP {state.open_status}; probe in flight)"
                 if timeboxed_open
                 else "MCP gateway retry backoff active (probe in flight)"
             )
+            return reason, self._current_generation(key)
         # Backoff elapsed: allow exactly one in-flight probe regardless of block reason.
         state.half_open_in_flight = True
-        return None
+        return None, self._bump_generation(key)
 
-    def release_probe(self, session_id: str, route_key: str) -> None:
+    def check_blocked(self, session_id: str, route_key: str) -> str | None:
+        """Return a short reason if calls for *(session_id, route_key)* are suppressed."""
+        reason, _ = self.admit(session_id, route_key)
+        return reason
+
+    def release_probe(
+        self,
+        session_id: str,
+        route_key: str,
+        *,
+        generation: int | None = None,
+    ) -> None:
         """Release an in-flight half-open probe if its caller exited without recording."""
-        state = self._routes.get((session_id, route_key))
-        if state is not None and state.half_open_in_flight:
-            state.half_open_in_flight = False
+        key = (session_id, route_key)
+        state = self._routes.get(key)
+        if state is None or not state.half_open_in_flight:
+            return
+        if self._is_stale_generation(key, generation):
+            return
+        state.half_open_in_flight = False
+        self._bump_generation(key)
 
-    def record_success(self, session_id: str, route_key: str) -> None:
-        """Clear backoff state on success, logging recovery once."""
-        state = self._routes.pop((session_id, route_key), None)
-        if state is not None and (state.in_retry_state or state.open_status is not None):
+    def record_success(
+        self,
+        session_id: str,
+        route_key: str,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Clear backoff state on success from the current half-open probe."""
+        key = (session_id, route_key)
+        state = self._routes.get(key)
+        if state is None:
+            return
+        if state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
+            return
+        if self._is_stale_generation(key, generation):
+            return
+        if not state.half_open_in_flight:
+            return
+        self._routes.pop(key, None)
+        self._bump_generation(key)
+        if state.in_retry_state or state.open_status is not None:
             with suppress(Exception):
                 _logger.info(
                     "MCP gateway recovered for session %r route %r",
@@ -212,14 +269,16 @@ class McpGatewayCircuitBreaker:
         route_key: str,
         *,
         retry_after_s: float | None = None,
+        generation: int | None = None,
     ) -> tuple[bool, bool]:
         key = (session_id, route_key)
         state = self._routes.get(key)
+        if self._is_stale_generation(key, generation):
+            return (state is not None and state.open_status is not None), False
         if state is None:
             state = _RouteCircuitState()
             self._routes[key] = state
         elif state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
-            state.half_open_in_flight = False
             return True, False
         state.half_open_in_flight = False
         state.failures += 1
@@ -233,21 +292,34 @@ class McpGatewayCircuitBreaker:
         state.next_attempt_at = self._now() + delay_s
         state_changed = not state.in_retry_state
         state.in_retry_state = True
+        self._bump_generation(key)
         return state.open_status is not None, state_changed
 
-    def record_rpc_error(self, session_id: str, route_key: str) -> tuple[bool, bool]:
+    def record_rpc_error(
+        self,
+        session_id: str,
+        route_key: str,
+        *,
+        generation: int | None = None,
+    ) -> tuple[bool, bool]:
         """Record a JSON-RPC error response (e.g. ``-32603``) as a gateway failure."""
-        return self._record_retryable_backoff(session_id, route_key)
+        return self._record_retryable_backoff(session_id, route_key, generation=generation)
 
     def record_failure(
         self,
         session_id: str,
         route_key: str,
         exc: BaseException,
+        *,
+        generation: int | None = None,
     ) -> tuple[bool, bool]:
         """Record a gateway failure; return ``(circuit_open, state_changed)``."""
         key = (session_id, route_key)
         state = self._routes.get(key)
+        if self._is_stale_generation(key, generation):
+            return (state is not None and state.open_status is not None), False
+        if state is not None and state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
+            return True, False
         if isinstance(exc, httpx.HTTPStatusError) and (
             exc.response.status_code in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES
         ):
@@ -261,6 +333,7 @@ class McpGatewayCircuitBreaker:
             state.next_attempt_at = 0.0
             state.in_retry_state = False
             state.half_open_in_flight = False
+            self._bump_generation(key)
             if not was_open:
                 with suppress(Exception):
                     _logger.warning(
@@ -276,9 +349,6 @@ class McpGatewayCircuitBreaker:
         if isinstance(exc, httpx.HTTPStatusError) and (
             exc.response.status_code in MCP_TIMEBOXED_CIRCUIT_OPEN_STATUS_CODES
         ):
-            if state is not None and state.open_status in MCP_PERMANENT_CIRCUIT_OPEN_STATUS_CODES:
-                state.half_open_in_flight = False
-                return True, False
             status_code = exc.response.status_code
             was_open = state is not None and state.open_status == status_code
             if state is None:
@@ -295,6 +365,7 @@ class McpGatewayCircuitBreaker:
             )
             state.next_attempt_at = self._now() + delay_s
             state.in_retry_state = True
+            self._bump_generation(key)
             if not was_open:
                 with suppress(Exception):
                     _logger.warning(
@@ -315,12 +386,14 @@ class McpGatewayCircuitBreaker:
         if not retryable:
             if state is not None:
                 state.half_open_in_flight = False
+                self._bump_generation(key)
             return False, True
 
         return self._record_retryable_backoff(
             session_id,
             route_key,
             retry_after_s=_retry_after_seconds(exc),
+            generation=generation,
         )
 
 
@@ -526,7 +599,9 @@ class ProxyMcpManager:
         :param budget_s: Seconds left to wait out a rate limit; at 0 or less, sent once.
         """
         route_key = service or "proxy"
-        blocked_reason = self._circuit_breaker.check_blocked(self._session_id, route_key)
+        blocked_reason, circuit_generation = self._circuit_breaker.admit(
+            self._session_id, route_key
+        )
         if blocked_reason is not None:
             return McpSchemasResult(
                 schemas=[],
@@ -560,7 +635,7 @@ class ProxyMcpManager:
             except Exception as exc:  # noqa: BLE001 — network + HTTP errors all surface as failures
                 probe_settled = True
                 circuit_open, state_changed = self._circuit_breaker.record_failure(
-                    self._session_id, route_key, exc
+                    self._session_id, route_key, exc, generation=circuit_generation
                 )
                 if not circuit_open and state_changed:
                     _logger.warning(
@@ -576,7 +651,7 @@ class ProxyMcpManager:
             if "error" in data:
                 probe_settled = True
                 _, state_changed = self._circuit_breaker.record_rpc_error(
-                    self._session_id, route_key
+                    self._session_id, route_key, generation=circuit_generation
                 )
                 err = _json_object(data.get("error"))
                 msg = (
@@ -600,7 +675,7 @@ class ProxyMcpManager:
             if result is None:
                 probe_settled = True
                 _, state_changed = self._circuit_breaker.record_rpc_error(
-                    self._session_id, route_key
+                    self._session_id, route_key, generation=circuit_generation
                 )
                 msg = "MCP proxy returned a non-object tools/list result"
                 if state_changed:
@@ -614,10 +689,14 @@ class ProxyMcpManager:
                     failures={service or "proxy": msg},
                 )
             probe_settled = True
-            self._circuit_breaker.record_success(self._session_id, route_key)
+            self._circuit_breaker.record_success(
+                self._session_id, route_key, generation=circuit_generation
+            )
         finally:
             if not probe_settled:
-                self._circuit_breaker.release_probe(self._session_id, route_key)
+                self._circuit_breaker.release_probe(
+                    self._session_id, route_key, generation=circuit_generation
+                )
         tools_list = _json_object_list(result.get("tools"))
         schemas: list[_JsonObject] = []
         tool_names: set[str] = set()
@@ -721,7 +800,9 @@ class ProxyMcpManager:
         service, separator, upstream_name = tool_name.partition("__")
         managed = bool(separator and service in self._registry_services)
         route_key = service if managed else "proxy"
-        blocked_reason = self._circuit_breaker.check_blocked(self._session_id, route_key)
+        blocked_reason, circuit_generation = self._circuit_breaker.admit(
+            self._session_id, route_key
+        )
         if blocked_reason is not None:
             raise RuntimeError(
                 f"MCP proxy call suppressed for tool {tool_name!r} in session "
@@ -884,7 +965,7 @@ class ProxyMcpManager:
                     if managed:
                         probe_settled = True
                         circuit_open, state_changed = self._circuit_breaker.record_failure(
-                            self._session_id, route_key, exc
+                            self._session_id, route_key, exc, generation=circuit_generation
                         )
                         if not circuit_open and state_changed:
                             _record_failure(
@@ -907,7 +988,7 @@ class ProxyMcpManager:
                 except Exception as exc:
                     probe_settled = True
                     circuit_open, state_changed = self._circuit_breaker.record_failure(
-                        self._session_id, route_key, exc
+                        self._session_id, route_key, exc, generation=circuit_generation
                     )
                     if not circuit_open and state_changed:
                         _record_failure(
@@ -933,7 +1014,9 @@ class ProxyMcpManager:
                     err = _json_object(data.get("error"))
                     if err is None:
                         probe_settled = True
-                        self._circuit_breaker.record_rpc_error(self._session_id, route_key)
+                        self._circuit_breaker.record_rpc_error(
+                            self._session_id, route_key, generation=circuit_generation
+                        )
                         raise RuntimeError(
                             f"MCP proxy returned a non-object RPC error for tool {tool_name!r}"
                         )
@@ -950,7 +1033,9 @@ class ProxyMcpManager:
                     if code == -32000:
                         return json.dumps({"error": msg})
                     probe_settled = True
-                    self._circuit_breaker.record_rpc_error(self._session_id, route_key)
+                    self._circuit_breaker.record_rpc_error(
+                        self._session_id, route_key, generation=circuit_generation
+                    )
                     raise RuntimeError(
                         f"MCP proxy protocol error {code} for tool {tool_name!r}: {msg}"
                     )
@@ -958,12 +1043,16 @@ class ProxyMcpManager:
                 result = _json_object(data.get("result"))
                 if result is None:
                     probe_settled = True
-                    self._circuit_breaker.record_rpc_error(self._session_id, route_key)
+                    self._circuit_breaker.record_rpc_error(
+                        self._session_id, route_key, generation=circuit_generation
+                    )
                     raise RuntimeError(
                         f"MCP proxy returned a non-object result for tool {tool_name!r}"
                     )
                 probe_settled = True
-                self._circuit_breaker.record_success(self._session_id, route_key)
+                self._circuit_breaker.record_success(
+                    self._session_id, route_key, generation=circuit_generation
+                )
 
                 # ── ASK: Omnigent server returned InputRequiredResult ───────────────
                 # Park for user approval and retry with inputResponses per the
@@ -1048,7 +1137,9 @@ class ProxyMcpManager:
                 return json.dumps(result)
         finally:
             if not probe_settled:
-                self._circuit_breaker.release_probe(self._session_id, route_key)
+                self._circuit_breaker.release_probe(
+                    self._session_id, route_key, generation=circuit_generation
+                )
 
     async def prewarm(self, spec: AgentSpec) -> None:
         """No-op — the Omnigent server warms connections lazily via ServerMcpPool.

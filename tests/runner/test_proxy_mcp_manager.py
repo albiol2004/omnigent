@@ -1730,16 +1730,230 @@ async def test_mcp_gateway_403_probe_500_keeps_half_open_single_flight() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seed", range(25))
-async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not_closed(
-    seed: int,
-) -> None:
-    """Property check: random {403,404,500,-32603,200} sequences keep probing single-flight."""
-    outcomes = (403, 404, 500, -32603, 200)
+@pytest.mark.parametrize("path", ["schemas_for", "call_tool"])
+async def test_mcp_gateway_late_success_does_not_clear_permanent_404(path: str) -> None:
+    """Bug: a late 200 admitted before a 404 cleared the permanent circuit."""
+    now = 100.0
+    total_requests = 0
+    started = [asyncio.Event(), asyncio.Event()]
+    releases = [asyncio.Event(), asyncio.Event()]
+    statuses = [404, 200]
+    ok_payload = (
+        {"tools": [{"name": "search", "description": "Search", "inputSchema": None}]}
+        if path == "schemas_for"
+        else {"content": [{"type": "text", "text": "ok"}]}
+    )
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal total_requests
+        del request
+        idx = total_requests
+        total_requests += 1
+        if idx < 2:
+            started[idx].set()
+            await releases[idx].wait()
+            status = statuses[idx]
+            if status == 200:
+                return _json_resp({"jsonrpc": "2.0", "id": 1, "result": ok_payload})
+            return httpx.Response(status)
+        raise AssertionError(f"unexpected HTTP request #{idx + 1} after permanent 404")
+
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(29))
+    spec = _registry_spec("factory")
+
+    async def invoke(mgr: ProxyMcpManager) -> Any:
+        if path == "schemas_for":
+            return await mgr.schemas_for(spec)
+        return await mgr.call_tool(spec, "factory__search", {})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        t1 = asyncio.create_task(invoke(mgr))
+        t2 = asyncio.create_task(invoke(mgr))
+        await asyncio.wait_for(asyncio.gather(started[0].wait(), started[1].wait()), timeout=2.0)
+        assert total_requests == 2
+
+        # First response is 404 -> permanent open.
+        releases[0].set()
+        if path == "schemas_for":
+            res1 = await asyncio.wait_for(t1, timeout=2.0)
+            assert "factory" in res1.failures
+        else:
+            with pytest.raises(RuntimeError, match="404"):
+                await asyncio.wait_for(t1, timeout=2.0)
+        assert breaker.is_circuit_open("conv_test", "factory")
+        assert breaker._routes[("conv_test", "factory")].open_status == 404
+
+        # Second response is a late 200 -> must NOT clear the permanent 404 circuit.
+        releases[1].set()
+        await asyncio.wait_for(t2, timeout=2.0)
+        assert breaker.is_circuit_open("conv_test", "factory")
+        assert breaker._routes[("conv_test", "factory")].open_status == 404
+
+        # Advance well past max backoff and issue 10 concurrent calls -> zero HTTP requests.
+        now += 60.0
+        if path == "schemas_for":
+            schema_results = await asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
+            assert total_requests == 2
+            assert all("circuit open" in r.failures["factory"] for r in schema_results)
+        else:
+            call_results = await asyncio.gather(
+                *(mgr.call_tool(spec, "factory__search", {}) for _ in range(10)),
+                return_exceptions=True,
+            )
+            assert total_requests == 2
+            assert all(
+                isinstance(r, RuntimeError) and "circuit open" in str(r) for r in call_results
+            )
+
+
+@pytest.mark.asyncio
+async def test_mcp_gateway_stale_results_and_non_probe_success_ignored() -> None:
+    """Stale failures/successes do not double-count, close active probes, or reopen closed."""
+    now = 100.0
+    total_requests = 0
+    started: dict[int, asyncio.Event] = {}
+    releases: dict[int, asyncio.Event] = {}
+    outcomes: dict[int, int] = {}
     ok_body = {
         "jsonrpc": "2.0",
         "id": 1,
         "result": {"tools": [{"name": "search", "description": "Search", "inputSchema": None}]},
+    }
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal total_requests
+        del request
+        idx = total_requests
+        total_requests += 1
+        started[idx].set()
+        await releases[idx].wait()
+        status = outcomes[idx]
+        if status == 200:
+            return _json_resp(ok_body)
+        return httpx.Response(status)
+
+    def prep(idx: int, status: int) -> None:
+        started[idx] = asyncio.Event()
+        releases[idx] = asyncio.Event()
+        outcomes[idx] = status
+
+    breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(31))
+    spec = _registry_spec("factory")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker", transport=httpx.MockTransport(handle)
+    ) as client:
+        mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
+
+        # Scenario A: 403 then stale 500 -> no double counting; non-probe success ignored.
+        prep(0, 403)
+        prep(1, 500)
+        t0 = asyncio.create_task(mgr.schemas_for(spec))
+        t1 = asyncio.create_task(mgr.schemas_for(spec))
+        await asyncio.wait_for(asyncio.gather(started[0].wait(), started[1].wait()), timeout=2.0)
+        releases[0].set()
+        await asyncio.wait_for(t0, timeout=2.0)
+        state = breaker._routes[("conv_test", "factory")]
+        deadline = state.next_attempt_at
+        assert state.open_status == 403
+        assert state.failures == 1
+
+        # Calling record_success with current generation while not half-open is a no-op.
+        gen_now = breaker._current_generation(("conv_test", "factory"))
+        breaker.record_success("conv_test", "factory", generation=gen_now)
+        assert breaker.is_circuit_open("conv_test", "factory")
+
+        # Stale 500 must not bump failures or change deadline.
+        releases[1].set()
+        await asyncio.wait_for(t1, timeout=2.0)
+        assert state.open_status == 403
+        assert state.failures == 1
+        assert state.next_attempt_at == deadline
+
+        # Scenario B: stale 200 arriving while a half-open probe is in flight is ignored.
+        prep(2, 403)
+        prep(3, 200)
+        prep(4, 200)
+        now = deadline + 0.01
+        breaker.reset_session("conv_test")
+        t2 = asyncio.create_task(mgr.schemas_for(spec))
+        t3 = asyncio.create_task(mgr.schemas_for(spec))
+        await asyncio.wait_for(asyncio.gather(started[2].wait(), started[3].wait()), timeout=2.0)
+        releases[2].set()
+        await asyncio.wait_for(t2, timeout=2.0)
+        assert breaker.is_circuit_open("conv_test", "factory")
+
+        now = breaker._routes[("conv_test", "factory")].next_attempt_at + 0.01
+        t4 = asyncio.create_task(mgr.schemas_for(spec))
+        await asyncio.wait_for(started[4].wait(), timeout=2.0)
+        assert breaker._routes[("conv_test", "factory")].half_open_in_flight
+
+        # Late 200 from t3 must NOT close circuit or clear half_open_in_flight.
+        releases[3].set()
+        await asyncio.wait_for(t3, timeout=2.0)
+        assert breaker.is_circuit_open("conv_test", "factory")
+        assert breaker._routes[("conv_test", "factory")].half_open_in_flight
+
+        # Only current probe t4 can close the circuit.
+        releases[4].set()
+        await asyncio.wait_for(t4, timeout=2.0)
+        assert not breaker.is_circuit_open("conv_test", "factory")
+        assert ("conv_test", "factory") not in breaker._routes
+
+        # Scenario C: stale 500 arriving after recovery must NOT reopen backoff.
+        prep(5, 403)
+        prep(6, 500)
+        prep(7, 200)
+        t5 = asyncio.create_task(mgr.schemas_for(spec))
+        t6 = asyncio.create_task(mgr.schemas_for(spec))
+        await asyncio.wait_for(asyncio.gather(started[5].wait(), started[6].wait()), timeout=2.0)
+        releases[5].set()
+        await asyncio.wait_for(t5, timeout=2.0)
+        now = breaker._routes[("conv_test", "factory")].next_attempt_at + 0.01
+        t7 = asyncio.create_task(mgr.schemas_for(spec))
+        await asyncio.wait_for(started[7].wait(), timeout=2.0)
+        releases[7].set()
+        await asyncio.wait_for(t7, timeout=2.0)
+        assert ("conv_test", "factory") not in breaker._routes
+
+        releases[6].set()
+        await asyncio.wait_for(t6, timeout=2.0)
+        assert ("conv_test", "factory") not in breaker._routes
+
+        # Direct call cannot clear a permanent 404 even with current generation.
+        req = httpx.Request("POST", "http://broker/v1/mcp/factory")
+        exc_404 = httpx.HTTPStatusError("404", request=req, response=httpx.Response(404))
+        breaker.record_failure("conv_test", "factory", exc_404)
+        breaker.record_success(
+            "conv_test",
+            "factory",
+            generation=breaker._current_generation(("conv_test", "factory")),
+        )
+        assert breaker._routes[("conv_test", "factory")].open_status == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(25))
+async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not_closed(
+    seed: int,
+) -> None:
+    """Property check: concurrent admissions + out-of-order completions stay safe."""
+    from contextlib import suppress
+
+    outcomes = (403, 404, 500, -32603, 200)
+    ok_list_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"tools": [{"name": "search", "description": "Search", "inputSchema": None}]},
+    }
+    ok_call_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": "ok"}]},
     }
     rpc_err_body = {
         "jsonrpc": "2.0",
@@ -1749,87 +1963,186 @@ async def test_mcp_gateway_random_sequences_never_exceed_one_in_flight_while_not
 
     rng = random.Random(seed)
     now = 100.0
-    current_outcome = 200
-    burst_requests = 0
-    in_flight = 0
-    max_in_flight = 0
-    started = asyncio.Event()
-    release = asyncio.Event()
+    next_entered: asyncio.Event | None = None
+    last_req: dict[str, Any] | None = None
+    held: list[dict[str, Any]] = []
+    saw_permanent_404 = False
+    total_admitted = 0
 
     async def handle(request: httpx.Request) -> httpx.Response:
-        nonlocal burst_requests, in_flight, max_in_flight
-        del request
-        burst_requests += 1
-        in_flight += 1
-        max_in_flight = max(max_in_flight, in_flight)
+        nonlocal last_req, total_admitted
+        body = json.loads(request.content)
+        is_call = body.get("method") == "tools/call"
+        entry: dict[str, Any] = {
+            "release": asyncio.Event(),
+            "outcome": 200,
+            "is_call": is_call,
+        }
+        held.append(entry)
+        last_req = entry
+        total_admitted += 1
+        if next_entered is not None:
+            next_entered.set()
         try:
-            started.set()
-            await release.wait()
-            if current_outcome == 200:
-                return _json_resp(ok_body)
-            if current_outcome == -32603:
+            await entry["release"].wait()
+            outcome = entry["outcome"]
+            if outcome == 200:
+                return _json_resp(ok_call_body if is_call else ok_list_body)
+            if outcome == -32603:
                 return _json_resp(rpc_err_body)
-            return httpx.Response(current_outcome)
+            return httpx.Response(outcome)
         finally:
-            in_flight -= 1
+            held.remove(entry)
 
     breaker = McpGatewayCircuitBreaker(clock=lambda: now, rng=random.Random(seed + 1000))
     spec = _registry_spec("factory")
+
+    async def invoke(mgr: ProxyMcpManager, use_call: bool) -> Any:
+        if use_call:
+            return await mgr.call_tool(spec, "factory__search", {})
+        return await mgr.schemas_for(spec)
+
+    async def wait_admitted_or_done(task: asyncio.Task[Any], entered: asyncio.Event) -> bool:
+        entered_task = asyncio.create_task(entered.wait())
+        _, pending = await asyncio.wait(
+            {task, entered_task}, return_when=asyncio.FIRST_COMPLETED, timeout=2.0
+        )
+        if entered_task in pending:
+            entered_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await entered_task
+            return False
+        return True
+
+    async def settle_task(task: asyncio.Task[Any]) -> None:
+        with suppress(RuntimeError):
+            await asyncio.wait_for(task, timeout=2.0)
 
     async with httpx.AsyncClient(
         base_url="http://broker", transport=httpx.MockTransport(handle)
     ) as client:
         mgr = ProxyMcpManager("conv_test", client, circuit_breaker=breaker)
 
-        for _ in range(30):
-            state_before = breaker._routes.get(("conv_test", "factory"))
-            action = rng.choice(("burst", "burst", "advance_partial", "advance_past"))
-            if action == "advance_partial":
-                if state_before is not None and state_before.next_attempt_at > now:
-                    now += (state_before.next_attempt_at - now) * 0.5
-                else:
-                    now += 0.5
-                continue
-            if action == "advance_past":
-                if state_before is not None and state_before.next_attempt_at >= now:
-                    now = state_before.next_attempt_at + 0.01
-                else:
-                    now += 31.0
-                continue
+        try:
+            for _ in range(40):
+                state_before = breaker._routes.get(("conv_test", "factory"))
+                if saw_permanent_404:
+                    assert state_before is not None and state_before.open_status == 404, (
+                        f"seed={seed}: permanent 404 was cleared"
+                    )
 
-            not_closed = state_before is not None
-            was_permanent = state_before is not None and state_before.open_status == 404
-            was_in_backoff = (
-                state_before is not None
-                and not was_permanent
-                and now < state_before.next_attempt_at
-            )
-            current_outcome = rng.choice(outcomes)
-            burst_requests = 0
-            in_flight = 0
-            max_in_flight = 0
-            started.clear()
-            release.clear()
+                choices = [
+                    "admit_one",
+                    "admit_one",
+                    "admit_burst",
+                    "advance_partial",
+                    "advance_past",
+                ]
+                if held:
+                    choices.extend(("complete_random", "complete_random"))
+                action = rng.choice(choices)
 
-            batch = asyncio.gather(*(mgr.schemas_for(spec) for _ in range(10)))
-            if not_closed and (was_permanent or was_in_backoff):
-                await asyncio.wait_for(batch, timeout=2.0)
-                assert burst_requests == 0
-                continue
+                if action == "advance_partial":
+                    if state_before is not None and state_before.next_attempt_at > now:
+                        now += (state_before.next_attempt_at - now) * 0.5
+                    else:
+                        now += 0.5
+                    continue
+                if action == "advance_past":
+                    if state_before is not None and state_before.next_attempt_at >= now:
+                        now = state_before.next_attempt_at + 0.01
+                    else:
+                        now += 31.0
+                    continue
 
-            await asyncio.wait_for(started.wait(), timeout=2.0)
-            release.set()
-            await asyncio.wait_for(batch, timeout=2.0)
+                if action == "complete_random":
+                    entry = rng.choice(held)
+                    outcome = rng.choice(outcomes)
+                    entry["outcome"] = outcome
+                    entry["release"].set()
+                    await settle_task(entry["task"])
+                    state_after = breaker._routes.get(("conv_test", "factory"))
+                    if state_after is not None and state_after.open_status == 404:
+                        saw_permanent_404 = True
+                    if saw_permanent_404:
+                        assert state_after is not None and state_after.open_status == 404, (
+                            f"seed={seed}: permanent 404 cleared by outcome={outcome}"
+                        )
+                    continue
 
-            if not_closed:
-                assert burst_requests == 1, f"seed={seed} outcome={current_outcome}"
-                assert max_in_flight == 1, f"seed={seed} outcome={current_outcome}"
+                was_not_closed = state_before is not None
+                was_permanent = state_before is not None and state_before.open_status == 404
+                was_in_backoff = (
+                    state_before is not None
+                    and not was_permanent
+                    and now < state_before.next_attempt_at
+                )
+                was_probe_in_flight = state_before is not None and state_before.half_open_in_flight
+                use_call = rng.choice((False, True))
 
-            state_after = breaker._routes.get(("conv_test", "factory"))
-            if not_closed:
-                if current_outcome == 200:
-                    assert state_after is None
-                else:
-                    assert state_after is not None
-                    assert not state_after.half_open_in_flight
-                    assert state_after.open_status == 404 or state_after.next_attempt_at > now
+                if action == "admit_one":
+                    entered = asyncio.Event()
+                    next_entered = entered
+                    last_req = None
+                    task = asyncio.create_task(invoke(mgr, use_call))
+                    did_enter = await wait_admitted_or_done(task, entered)
+                    next_entered = None
+                    if not did_enter:
+                        await settle_task(task)
+                        continue
+                    assert last_req is not None
+                    assert not was_permanent, f"seed={seed}: admitted after permanent 404"
+                    assert not was_in_backoff, f"seed={seed}: admitted during backoff"
+                    assert not was_probe_in_flight, f"seed={seed}: admitted during probe"
+                    if was_not_closed:
+                        non_closed_in_flight = sum(
+                            1 for e in held if e.get("admitted_while_not_closed")
+                        )
+                        assert non_closed_in_flight == 0, (
+                            f"seed={seed}: >1 in-flight ({non_closed_in_flight + 1}) "
+                            "admitted while not closed"
+                        )
+                    last_req["task"] = task
+                    last_req["admitted_while_not_closed"] = was_not_closed
+                    continue
+
+                # admit_burst: fire 10 concurrent requests; complete only newly admitted if none
+                # were held or leave them held when closed to maximize interleaving.
+                before_admitted = total_admitted
+                burst_tasks: list[asyncio.Task[Any]] = []
+                for _ in range(10):
+                    entered = asyncio.Event()
+                    next_entered = entered
+                    last_req = None
+                    task = asyncio.create_task(invoke(mgr, use_call))
+                    did_enter = await wait_admitted_or_done(task, entered)
+                    next_entered = None
+                    if did_enter:
+                        assert last_req is not None
+                        last_req["task"] = task
+                        last_req["admitted_while_not_closed"] = was_not_closed
+                    else:
+                        burst_tasks.append(task)
+                for task in burst_tasks:
+                    await settle_task(task)
+
+                newly_admitted = total_admitted - before_admitted
+                if was_permanent or was_in_backoff or was_probe_in_flight:
+                    assert newly_admitted == 0, f"seed={seed}: storm admitted {newly_admitted}"
+                elif was_not_closed:
+                    assert newly_admitted == 1, (
+                        f"seed={seed}: half-open burst admitted {newly_admitted}"
+                    )
+                    non_closed_in_flight = sum(
+                        1 for e in held if e.get("admitted_while_not_closed")
+                    )
+                    assert non_closed_in_flight == 1, (
+                        f"seed={seed}: >1 in-flight ({non_closed_in_flight}) "
+                        "admitted while not closed"
+                    )
+        finally:
+            while held:
+                entry = held[0]
+                entry["outcome"] = 200
+                entry["release"].set()
+                await settle_task(entry["task"])

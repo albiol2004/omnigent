@@ -325,11 +325,13 @@ async def test_codex_k2_daemon_sigkill_c2_rollout_usage_budget(
                 on_request_seen=req_2_seen,
                 hold_before_start=req_2_release,
             )
-        return FakeResponsesFunctionCallStep(
-            call_id="call_codex_k2_c2",
-            name="exec_command",
-            arguments={"cmd": f"touch {json.dumps(str(sentinel))}"},
-        )
+        if call_idx == 3:
+            return FakeResponsesFunctionCallStep(
+                call_id="call_codex_k2_c2",
+                name="exec_command",
+                arguments={"cmd": f"touch {json.dumps(str(sentinel))}"},
+            )
+        return FakeResponsesTextStep(text="codex-k2-c2-budget-blocked-done")
 
     codex_stack.set_handler(_handler)
     w1, sid = await codex_stack.start()
@@ -363,8 +365,7 @@ async def test_codex_k2_daemon_sigkill_c2_rollout_usage_budget(
     await codex_stack.k2_kill_daemon_and_verify_reap(child_pid)
     req_2_release.set()
 
-    # Fresh worker reconnects to restarted daemon (avoids reusing stale in-memory
-    # _resolved_policies when codex-session.ts resets requestCounter on restart).
+    # Fresh worker reconnects to restarted daemon with updated cost_budget policy.
     w2 = await codex_stack.spawn_worker(connect_daemon=True)
     await w2.send_cmd(
         "configure_policy",

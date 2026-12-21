@@ -5495,7 +5495,10 @@ def create_app(
         tags=["agents"],
     )
     app.include_router(
-        create_harnesses_router(auth_provider=auth_provider),
+        create_harnesses_router(
+            auth_provider=auth_provider,
+            runner_router=runner_router,
+        ),
         prefix="/v1",
         tags=["harnesses"],
     )

@@ -3327,6 +3327,126 @@ def create_runner_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.post("/v1/claude-accounts/switch")
+    async def switch_claude_account(request: Request) -> JSONResponse:
+        from omnigent.harnesses.claude_native.cswap import parse_account_selector, parse_bool_flag
+        from omnigent.runner.native.orchestration import (
+            _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S,
+            _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+            confirm_claude_cswap_switch_fence,
+            prepare_claude_cswap_switch_fence,
+            release_claude_cswap_switch_fence,
+            switch_global_claude_cswap_slot,
+        )
+
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "invalid_claude_account",
+                    "detail": "Request body must be a JSON object with slot, email, or target.",
+                },
+            )
+        raw_phase = body.get("phase")
+        phase = raw_phase if isinstance(raw_phase, str) else None
+        raw_fence_id = body.get("fence_id")
+        fence_id = raw_fence_id if isinstance(raw_fence_id, str) and raw_fence_id else None
+        if phase == "release":
+            status_code, payload = await release_claude_cswap_switch_fence(fence_id=fence_id)
+            return JSONResponse(status_code=status_code, content=payload)
+        if phase == "confirm":
+            raw_ttl = body.get("fence_ttl_s")
+            ttl_s = (
+                float(raw_ttl)
+                if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                else _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S
+            )
+            status_code, payload = await confirm_claude_cswap_switch_fence(
+                fence_id=fence_id,
+                ttl_s=ttl_s,
+            )
+            return JSONResponse(status_code=status_code, content=payload)
+        if phase == "prepare":
+            raw_ttl = body.get("fence_ttl_s")
+            ttl_s = (
+                float(raw_ttl)
+                if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                else _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S
+            )
+            status_code, payload = await prepare_claude_cswap_switch_fence(
+                fence_id=fence_id,
+                ttl_s=ttl_s,
+            )
+            return JSONResponse(status_code=status_code, content=payload)
+        if phase is not None:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "invalid_claude_switch_phase",
+                    "detail": f"Unsupported switch phase {phase!r}.",
+                },
+            )
+        raw_selector = (
+            body.get("target")
+            if body.get("target") is not None
+            else (
+                body.get("slot")
+                if body.get("slot") is not None
+                else (body.get("index") if body.get("index") is not None else body.get("email"))
+            )
+        )
+        try:
+            selector = parse_account_selector(raw_selector)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"error": "invalid_claude_account", "detail": str(exc)},
+            )
+        force = parse_bool_flag(body.get("force"))
+        dry_run = parse_bool_flag(body.get("dry_run"))
+        skip_switch = parse_bool_flag(body.get("skip_switch"))
+        raw_commit_deadline = body.get("commit_deadline")
+        commit_deadline: float | None = None
+        if raw_commit_deadline is not None:
+            if (
+                isinstance(raw_commit_deadline, bool)
+                or not isinstance(raw_commit_deadline, (int, float))
+                or not math.isfinite(float(raw_commit_deadline))
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "claude_switch_fence_expired",
+                        "detail": "Invalid commit deadline for global Claude account switch.",
+                    },
+                )
+            commit_deadline = float(raw_commit_deadline)
+        raw_switch_timeout = body.get("switch_timeout_s")
+        switch_timeout_s: float | None = (
+            float(raw_switch_timeout)
+            if (
+                isinstance(raw_switch_timeout, (int, float))
+                and not isinstance(raw_switch_timeout, bool)
+                and math.isfinite(float(raw_switch_timeout))
+                and float(raw_switch_timeout) > 0
+            )
+            else None
+        )
+        status_code, payload = await switch_global_claude_cswap_slot(
+            selector,
+            force=force,
+            dry_run=dry_run,
+            skip_switch=skip_switch,
+            fence_id=fence_id,
+            commit_deadline=commit_deadline,
+            switch_timeout_s=switch_timeout_s,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+
     @app.post(
         "/v1/sessions/{conversation_id}/background-title",
         response_model=BackgroundSessionTitleResponse,
@@ -9937,6 +10057,7 @@ def create_runner_app(
         if body_type == "rotate_claude_account":
             if _session_harness_name(conversation_id) != "claude-native":
                 return Response(status_code=204)
+            from omnigent.harnesses.claude_native.cswap import parse_bool_flag
             from omnigent.runner.native.orchestration import (
                 _auto_create_claude_terminal,
                 request_claude_cswap_rotation,
@@ -9952,7 +10073,7 @@ def create_runner_app(
             target_email = (
                 raw_email.strip() if isinstance(raw_email, str) and raw_email.strip() else None
             )
-            force = bool(body.get("force", False)) if isinstance(body, dict) else False
+            force = parse_bool_flag(body.get("force")) if isinstance(body, dict) else False
 
             async def _relaunch_unstarted_claude(
                 override_slot: int, override_email: str | None
@@ -9983,7 +10104,7 @@ def create_runner_app(
                         resource_registry,
                         _publish_event,
                         server_client=server_client,
-                        event_dispatcher=event_dispatcher,
+                        event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                         bundle_dir=bundle_dir,
                         agent_name=agent_name,
                         agent_spec=spec,
@@ -9999,7 +10120,9 @@ def create_runner_app(
                         cswap_force_new_external_session_id=True,
                     )
                     with contextlib.suppress(Exception):
-                        await _ensure_comment_relay_started(conversation_id, harness="claude-native")
+                        await _ensure_comment_relay_started(
+                            conversation_id, harness="claude-native"
+                        )
 
             status_code, payload = await request_claude_cswap_rotation(
                 conversation_id,

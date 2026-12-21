@@ -23,6 +23,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeGuard
@@ -553,33 +554,312 @@ class _ClaudeCswapSessionHandle:
         self.pending_force = False
 
 
+@dataclasses.dataclass
+class _PendingDefaultProfileLaunch:
+    """In-flight default-profile launch registered before its live handle exists."""
+
+    session_id: str
+    slot_number: int | None
+    email: str | None
+    server_client: httpx.AsyncClient | None
+    invalidated: bool = False
+
+
+@dataclasses.dataclass
+class _ClaudeCswapSwitchFence:
+    """Bounded fence blocking new default-profile launches during a broker switch."""
+
+    fence_id: str
+    expires_at: float
+    hold_until_ttl: bool = False
+
+
 _CLAUDE_CSWAP_SESSIONS: dict[str, _ClaudeCswapSessionHandle] = {}
+_CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES: dict[str, _PendingDefaultProfileLaunch] = {}
+_CLAUDE_CSWAP_SWITCH_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = weakref.WeakKeyDictionary()
+_CLAUDE_CSWAP_SWITCH_EPOCH: int = 0
+_CLAUDE_CSWAP_SWITCH_FENCE_TTL_S: float = 60.0
+_CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S: float = 45.0
+_CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S: float = 300.0
+_CLAUDE_CSWAP_SWITCH_SAFETY_MARGIN_S: float = 10.0
+_CLAUDE_CSWAP_SWITCH_TIMEOUT_S: float = 8.0
+_CLAUDE_CSWAP_SWITCH_TERMINATE_GRACE_S: float = 0.5
+_CLAUDE_CSWAP_SWITCH_KILL_GRACE_S: float = 0.5
+_CLAUDE_CSWAP_SWITCH_FENCE: _ClaudeCswapSwitchFence | None = None
+_CLAUDE_CSWAP_USED_FENCE_IDS: set[str] = set()
+_CLAUDE_CSWAP_CLOCK: Callable[[], float] = time.monotonic
 _CLAUDE_CSWAP_ROTATION_TASKS: set[asyncio.Task[object]] = set()
 _CLAUDE_CSWAP_IDLE_RETRY_S: float = 3.0
 
 
+def _active_switch_fence() -> _ClaudeCswapSwitchFence | None:
+    """Return the active switch fence, clearing it automatically once its TTL expires."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    fence = _CLAUDE_CSWAP_SWITCH_FENCE
+    if fence is None:
+        return None
+    if _CLAUDE_CSWAP_CLOCK() >= fence.expires_at:
+        _CLAUDE_CSWAP_SWITCH_FENCE = None
+        return None
+    return fence
+
+
+def _resolve_switch_fence_ttl(ttl_s: float | None) -> float:
+    """Clamp *ttl_s* to a finite positive bound so a crashed switch cannot wedge launches."""
+    if ttl_s is None or not math.isfinite(ttl_s) or ttl_s <= 0:
+        return _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S
+    return min(float(ttl_s), _CLAUDE_CSWAP_SWITCH_FENCE_MAX_TTL_S)
+
+
+class _SwitchFenceExpiredError(Exception):
+    """Internal signal raised when the switch clock crosses ``commit_deadline``."""
+
+
+class _SwitchFenceHeldError(Exception):
+    """Internal signal raised when a switch subprocess cannot be confirmed exited."""
+
+
+def _hold_switch_fence_until_ttl(fence_id: str | None = None) -> None:
+    """Keep the switch fence active until its TTL after an unconfirmed switch exit."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    existing = _active_switch_fence()
+    if existing is not None and (fence_id is None or existing.fence_id == fence_id):
+        existing.hold_until_ttl = True
+        return
+    if existing is None:
+        held_id = fence_id if fence_id else uuid.uuid4().hex
+        _record_used_switch_fence_id(held_id)
+        _CLAUDE_CSWAP_SWITCH_FENCE = _ClaudeCswapSwitchFence(
+            fence_id=held_id,
+            expires_at=_CLAUDE_CSWAP_CLOCK() + _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+            hold_until_ttl=True,
+        )
+
+
+async def _terminate_switch_subprocess(
+    proc: Any,
+    *,
+    terminate_grace_s: float = _CLAUDE_CSWAP_SWITCH_TERMINATE_GRACE_S,
+    kill_grace_s: float = _CLAUDE_CSWAP_SWITCH_KILL_GRACE_S,
+) -> bool:
+    """Terminate, then kill, an owned cswap switch subprocess and confirm exit."""
+    if proc.returncode is not None:
+        return True
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=terminate_grace_s)
+        return proc.returncode is not None
+    except TimeoutError:
+        pass
+    if proc.returncode is not None:
+        return True
+    with contextlib.suppress(OSError):
+        proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=kill_grace_s)
+        return proc.returncode is not None
+    except TimeoutError:
+        return proc.returncode is not None
+
+
+def _record_used_switch_fence_id(fence_id: str) -> None:
+    """Retire *fence_id* permanently so a released or expired id is never accepted again."""
+    _CLAUDE_CSWAP_USED_FENCE_IDS.add(fence_id)
+
+
+async def prepare_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+    ttl_s: float = _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
+) -> tuple[int, dict[str, object]]:
+    """Phase 1 of broker-coordinated switch: set fence and report live default sessions."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    effective_fence_id = fence_id if fence_id else uuid.uuid4().hex
+    effective_ttl = _resolve_switch_fence_ttl(ttl_s)
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is not None:
+            return (
+                409,
+                {
+                    "error": "claude_switch_in_progress",
+                    "detail": (
+                        "Another global Claude account switch is already in progress. "
+                        "Please retry in a moment."
+                    ),
+                },
+            )
+        if effective_fence_id in _CLAUDE_CSWAP_USED_FENCE_IDS:
+            return (
+                409,
+                {
+                    "error": "claude_switch_fence_reused",
+                    "detail": (
+                        "Global Claude account switch fence id was already used. "
+                        "Please retry with a new fence id."
+                    ),
+                },
+            )
+        _record_used_switch_fence_id(effective_fence_id)
+        _CLAUDE_CSWAP_SWITCH_FENCE = _ClaudeCswapSwitchFence(
+            fence_id=effective_fence_id,
+            expires_at=_CLAUDE_CSWAP_CLOCK() + effective_ttl,
+        )
+        live_sessions = list_live_default_profile_claude_sessions()
+    return (
+        200,
+        {
+            "status": "prepared",
+            "fence_id": effective_fence_id,
+            "blocking_sessions": [sess.session_id for sess in live_sessions],
+            "flagged_sessions": [],
+        },
+    )
+
+
+async def confirm_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+    ttl_s: float = _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S,
+) -> tuple[int, dict[str, object]]:
+    """Phase 2 of broker-coordinated switch: verify fence, re-list sessions, and extend TTL."""
+    if not fence_id:
+        return (
+            409,
+            {
+                "error": "claude_switch_fence_expired",
+                "detail": (
+                    "Global Claude account switch fence id is missing. Please retry the switch."
+                ),
+            },
+        )
+    effective_ttl = _resolve_switch_fence_ttl(ttl_s)
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is None:
+            return (
+                409,
+                {
+                    "error": "claude_switch_fence_expired",
+                    "detail": (
+                        "Global Claude account switch fence expired before commit. "
+                        "Please retry the switch."
+                    ),
+                },
+            )
+        if existing.fence_id != fence_id:
+            return (
+                409,
+                {
+                    "error": "claude_switch_in_progress",
+                    "detail": (
+                        "Another global Claude account switch is already in progress. "
+                        "Please retry in a moment."
+                    ),
+                },
+            )
+        existing.expires_at = max(existing.expires_at, _CLAUDE_CSWAP_CLOCK() + effective_ttl)
+        fence_expires_at = existing.expires_at
+        live_sessions = list_live_default_profile_claude_sessions()
+    return (
+        200,
+        {
+            "status": "confirmed",
+            "fence_id": existing.fence_id,
+            "fence_expires_at": fence_expires_at,
+            "blocking_sessions": [sess.session_id for sess in live_sessions],
+            "flagged_sessions": [],
+        },
+    )
+
+
+async def release_claude_cswap_switch_fence(
+    *,
+    fence_id: str | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Phase 3 of broker-coordinated switch: idempotently clear the matching switch fence."""
+    global _CLAUDE_CSWAP_SWITCH_FENCE
+    async with _claude_cswap_switch_lock():
+        existing = _active_switch_fence()
+        if existing is not None and (fence_id is None or existing.fence_id == fence_id):
+            if existing.hold_until_ttl:
+                return (
+                    503,
+                    {
+                        "error": "claude_cswap_switch_failed",
+                        "fence_id": existing.fence_id,
+                        "fence_held": True,
+                        "detail": (
+                            "Global Claude account switch process could not be confirmed exited; "
+                            "holding switch fence until TTL."
+                        ),
+                    },
+                )
+            _CLAUDE_CSWAP_SWITCH_FENCE = None
+    return (200, {"status": "released", "fence_id": fence_id})
+
+
+def _claude_cswap_switch_lock() -> asyncio.Lock:
+    """Return the per-event-loop lock serializing default-profile launch and switch checks."""
+    loop = asyncio.get_running_loop()
+    lock = _CLAUDE_CSWAP_SWITCH_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CLAUDE_CSWAP_SWITCH_LOCKS[loop] = lock
+    return lock
+
+
+def _release_pending_default_launch(
+    session_id: str,
+    pending: _PendingDefaultProfileLaunch,
+) -> None:
+    """Drop *pending* only if it is still the active entry for *session_id*."""
+    if _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.get(session_id) is pending:
+        del _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES[session_id]
+
+
 def list_live_default_profile_claude_sessions() -> list[Any]:
-    """Return all live claude-native sessions currently running on the default profile."""
+    """Return all live and in-flight claude-native sessions on the default profile."""
     from omnigent.harnesses.claude_native.cswap import DefaultProfileSession
 
-    return [
-        DefaultProfileSession(
-            session_id=handle.session_id,
-            slot_number=(handle.pinned_slot.number if handle.pinned_slot is not None else None),
-            email=handle.pinned_slot.email if handle.pinned_slot is not None else None,
+    sessions: list[Any] = []
+    seen: set[str] = set()
+    for handle in _CLAUDE_CSWAP_SESSIONS.values():
+        if handle.is_default_profile:
+            seen.add(handle.session_id)
+            sessions.append(
+                DefaultProfileSession(
+                    session_id=handle.session_id,
+                    slot_number=(
+                        handle.pinned_slot.number if handle.pinned_slot is not None else None
+                    ),
+                    email=handle.pinned_slot.email if handle.pinned_slot is not None else None,
+                )
+            )
+    for pending in _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.values():
+        if pending.session_id in seen:
+            continue
+        seen.add(pending.session_id)
+        sessions.append(
+            DefaultProfileSession(
+                session_id=pending.session_id,
+                slot_number=pending.slot_number,
+                email=pending.email,
+            )
         )
-        for handle in _CLAUDE_CSWAP_SESSIONS.values()
-        if handle.is_default_profile
-    ]
+    return sessions
 
 
 async def flag_default_profile_claude_session(session_id: str) -> None:
-    """Flag a live default-profile session as invalidated so its next resume fails closed.
+    """Flag a live or in-flight default-profile session invalidated so resume fails closed.
 
-    Marks the in-memory handle and durably persists
-    ``omnigent.claude_profile_invalidated=true`` onto the session. Raises
-    :class:`CswapError` if persistence fails so a forced global switch aborts
-    rather than leaving the session unflagged across restarts.
+    Marks the in-memory handle (or pending default-profile launch) and durably
+    persists ``omnigent.claude_profile_invalidated=true`` onto the session.
+    Raises :class:`CswapError` if persistence fails so a forced global switch
+    aborts rather than leaving the session unflagged across restarts.
     """
     from omnigent.harnesses.claude_native.cswap import (
         CLAUDE_PROFILE_INVALIDATED_LABEL_KEY,
@@ -587,13 +867,18 @@ async def flag_default_profile_claude_session(session_id: str) -> None:
     )
 
     handle = _CLAUDE_CSWAP_SESSIONS.get(session_id)
-    if handle is None:
+    pending = _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES.get(session_id)
+    if handle is None and pending is None:
         raise CswapError(
             f"Cannot flag default-profile session {session_id}: session handle is not active."
         )
-    if handle.server_client is not None:
+    client = (
+        handle.server_client
+        if handle is not None and handle.server_client is not None
+        else (pending.server_client if pending is not None else None)
+    )
+    if client is not None:
         try:
-            client = handle.server_client
             # Waiting can miss sessions launched after the switch's list was captured.
             resp = await client.patch(  # custom-lint: disable=server-call-retry -- Stale list.
                 f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
@@ -613,45 +898,271 @@ async def flag_default_profile_claude_session(session_id: str) -> None:
             raise CswapError(
                 f"Failed to flag default-profile session {session_id} before global switch: {exc}"
             ) from exc
-    handle.profile_invalidated = True
+    if handle is not None:
+        handle.profile_invalidated = True
+    if pending is not None:
+        pending.invalidated = True
 
 
 async def switch_global_claude_cswap_slot(
     target: int | str,
     *,
     force: bool = False,
+    dry_run: bool = False,
+    skip_switch: bool = False,
+    fence_id: str | None = None,
+    commit_deadline: float | None = None,
+    switch_timeout_s: float | None = None,
     inventory: Any = None,
     cswap_bin: str | None = None,
     run_switch: Callable[[Any], Awaitable[None]] | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Guarded global ``cswap switch`` wired to this runner's live default-profile sessions.
 
-    Refuses with HTTP 409 listing live default-profile sessions unless *force*
-    is ``True``; on *force*, flags each affected session so its next resume
-    fails closed, then executes the switch.
+    Serializes against in-flight default-profile launch registration via
+    :func:`_claude_cswap_switch_lock`, reads live/in-flight default-profile
+    sessions after inventory loading, and refuses with HTTP 409 unless *force*
+    is ``True``. On *force*, flags each affected session so its next resume
+    fails closed, then executes the switch (unless *skip_switch* is ``True``).
 
     :param target: Destination cswap slot number or account email.
     :param force: When ``True``, flag live default-profile sessions and switch anyway.
+    :param dry_run: When ``True``, only check for blocking sessions without flagging or switching.
+    :param skip_switch: When ``True``, flag affected sessions on *force* without
+        running ``cswap switch``.
+    :param fence_id: Optional broker switch fence id; when provided, requires the
+        matching fence to still be active.
+    :param commit_deadline: Optional absolute host-clock deadline
+        (``min(all confirm expiries) - safety_margin``). Refuses with HTTP 409
+        when the clock has reached or passed this deadline before starting.
+    :param switch_timeout_s: Optional upper bound on ``cswap switch`` duration,
+        clamped to ``_CLAUDE_CSWAP_SWITCH_TIMEOUT_S`` (strictly below the
+        default safety margin).
     :param inventory: Optional pre-loaded :class:`CswapInventory` (tests).
     :param cswap_bin: Optional explicit path to ``cswap`` executable.
     :param run_switch: Optional async override for running ``cswap switch`` (tests).
     :returns: ``(http_status_code, json_payload)``.
     """
+    global _CLAUDE_CSWAP_SWITCH_EPOCH
     from omnigent.harnesses.claude_native.cswap import (
         CswapError,
         CswapSwitchBlockedError,
+        check_global_switch_allowed,
+        find_account_slot,
+        load_cswap_inventory_async,
+        resolve_cswap_binary,
         switch_global_cswap_slot_async,
     )
 
+    effective_switch_timeout = (
+        min(float(switch_timeout_s), _CLAUDE_CSWAP_SWITCH_TIMEOUT_S)
+        if switch_timeout_s is not None
+        and math.isfinite(switch_timeout_s)
+        and switch_timeout_s > 0
+        else _CLAUDE_CSWAP_SWITCH_TIMEOUT_S
+    )
+
+    def _is_past_commit_deadline() -> bool:
+        return commit_deadline is not None and (
+            not math.isfinite(commit_deadline) or _CLAUDE_CSWAP_CLOCK() >= commit_deadline
+        )
+
+    def _expired_deadline_response() -> tuple[int, dict[str, object]]:
+        return (
+            409,
+            {
+                "error": "claude_switch_fence_expired",
+                "detail": (
+                    "Global Claude account switch missed its commit deadline before starting. "
+                    "Please retry the switch."
+                ),
+            },
+        )
+
     try:
-        result = await switch_global_cswap_slot_async(
-            target,
-            live_default_sessions=list_live_default_profile_claude_sessions(),
-            flag_session=lambda sess: flag_default_profile_claude_session(sess.session_id),
-            force=force,
-            inventory=inventory,
-            cswap_bin=cswap_bin,
-            run_switch=run_switch,
+        async with _claude_cswap_switch_lock():
+            active_fence = _active_switch_fence()
+            if fence_id is not None:
+                if active_fence is None:
+                    return (
+                        409,
+                        {
+                            "error": "claude_switch_fence_expired",
+                            "detail": (
+                                "Global Claude account switch fence expired before commit. "
+                                "Please retry the switch."
+                            ),
+                        },
+                    )
+                if active_fence.fence_id != fence_id:
+                    return (
+                        409,
+                        {
+                            "error": "claude_switch_in_progress",
+                            "detail": (
+                                "Another global Claude account switch is already in progress. "
+                                "Please retry in a moment."
+                            ),
+                        },
+                    )
+            elif active_fence is not None:
+                return (
+                    409,
+                    {
+                        "error": "claude_switch_in_progress",
+                        "detail": (
+                            "Another global Claude account switch is already in progress. "
+                            "Please retry in a moment."
+                        ),
+                    },
+                )
+            if _is_past_commit_deadline():
+                return _expired_deadline_response()
+            inv = (
+                inventory
+                if inventory is not None
+                else await load_cswap_inventory_async(cswap_bin=cswap_bin)
+            )
+            if _is_past_commit_deadline():
+                return _expired_deadline_response()
+            if inv is None:
+                raise CswapError(
+                    "Cannot switch global Claude login: cswap inventory is unavailable."
+                )
+            # Snapshot live and in-flight default-profile sessions AFTER awaiting
+            # inventory load and while still holding the switch lock.
+            live_sessions = list_live_default_profile_claude_sessions()
+            if dry_run:
+                target_slot = find_account_slot(inv, target)
+                if target_slot is None:
+                    raise CswapError(
+                        f"Cannot switch global Claude login: account {target!r} "
+                        "not found in cswap inventory."
+                    )
+                if not target_slot.is_usable():
+                    raise CswapError(
+                        f"Cannot switch global Claude login: slot #{target_slot.number} "
+                        f"({target_slot.display_name}) is unavailable "
+                        f"(status={target_slot.usage_status or 'unusable'})."
+                    )
+                check_global_switch_allowed(target_slot, inv, live_sessions, force=False)
+                return (
+                    200,
+                    {
+                        "status": "allowed",
+                        "slot": target_slot.number,
+                        "email": target_slot.email,
+                        "flagged_sessions": [],
+                    },
+                )
+
+            async def _guarded_run_switch(slot: Any) -> None:
+                global _CLAUDE_CSWAP_SWITCH_EPOCH
+                if skip_switch:
+                    return
+                if _is_past_commit_deadline():
+                    raise _SwitchFenceExpiredError
+                if run_switch is not None:
+                    # Bump epoch before mutating the live login so any waiting launch
+                    # re-reads inventory even if the switch fails mid-flight.
+                    _CLAUDE_CSWAP_SWITCH_EPOCH += 1
+                    try:
+                        await asyncio.wait_for(
+                            run_switch(slot), timeout=effective_switch_timeout
+                        )
+                    except TimeoutError as exc:
+                        raise CswapError(
+                            f"cswap switch {slot.number} timed out after "
+                            f"{effective_switch_timeout:g}s"
+                        ) from exc
+                    return
+
+                binary = resolve_cswap_binary(cswap_bin)
+                if binary is None:
+                    raise CswapError("cswap executable was not found on PATH")
+                # Bump epoch before mutating the live login so any waiting launch
+                # re-reads inventory even if the subprocess fails mid-flight.
+                _CLAUDE_CSWAP_SWITCH_EPOCH += 1
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        binary,
+                        "switch",
+                        str(slot.number),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except OSError as exc:
+                    raise CswapError(f"cswap switch {slot.number} failed: {exc}") from exc
+
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=effective_switch_timeout
+                    )
+                except TimeoutError as exc:
+                    exited = False
+                    try:
+                        exited = await _terminate_switch_subprocess(proc)
+                    except BaseException:
+                        if proc.returncode is None:
+                            _hold_switch_fence_until_ttl(fence_id)
+                        raise
+                    if not exited:
+                        _hold_switch_fence_until_ttl(fence_id)
+                        raise _SwitchFenceHeldError(
+                            f"cswap switch {slot.number} timed out after "
+                            f"{effective_switch_timeout:g}s and could not be confirmed exited; "
+                            "holding switch fence until TTL."
+                        ) from exc
+                    raise CswapError(
+                        f"cswap switch {slot.number} timed out after "
+                        f"{effective_switch_timeout:g}s"
+                    ) from exc
+                except BaseException:
+                    exited = proc.returncode is not None
+                    if not exited:
+                        try:
+                            exited = await _terminate_switch_subprocess(proc)
+                        except BaseException:  # noqa: BLE001 — fail closed on double cancellation
+                            exited = proc.returncode is not None
+                    if not exited:
+                        _hold_switch_fence_until_ttl(fence_id)
+                    raise
+
+                if proc.returncode is None:
+                    _hold_switch_fence_until_ttl(fence_id)
+                    raise _SwitchFenceHeldError(
+                        f"cswap switch {slot.number} did not report an exit status; "
+                        "holding switch fence until TTL."
+                    )
+                if proc.returncode != 0:
+                    detail = (
+                        (stderr or b"").decode("utf-8", errors="replace").strip()
+                        or (stdout or b"").decode("utf-8", errors="replace").strip()
+                    )[:400]
+                    raise CswapError(
+                        f"cswap switch {slot.number} exited with code {proc.returncode}: {detail}"
+                    )
+
+            result = await switch_global_cswap_slot_async(
+                target,
+                live_default_sessions=live_sessions,
+                flag_session=lambda sess: flag_default_profile_claude_session(sess.session_id),
+                force=force,
+                inventory=inv,
+                cswap_bin=cswap_bin,
+                timeout_s=effective_switch_timeout,
+                run_switch=_guarded_run_switch,
+            )
+    except _SwitchFenceExpiredError:
+        return _expired_deadline_response()
+    except _SwitchFenceHeldError as exc:
+        return (
+            503,
+            {
+                "error": "claude_cswap_switch_failed",
+                "fence_held": True,
+                "detail": str(exc),
+            },
         )
     except CswapSwitchBlockedError as exc:
         return (
@@ -667,14 +1178,20 @@ async def switch_global_claude_cswap_slot(
             503,
             {
                 "error": "claude_cswap_switch_failed",
+                "fence_held": False,
                 "detail": str(exc),
             },
         )
 
+    status_label = (
+        ("flagged" if result.flagged_sessions else "allowed")
+        if skip_switch
+        else ("switched" if result.switched else "unchanged")
+    )
     return (
         200,
         {
-            "status": "switched" if result.switched else "unchanged",
+            "status": status_label,
             "slot": result.slot.number,
             "email": result.slot.email,
             "flagged_sessions": list(result.flagged_sessions),
@@ -11043,6 +11560,54 @@ async def _auto_create_claude_terminal(
     cswap_override_email: str | None = None,
     cswap_force_new_external_session_id: bool = False,
 ) -> SessionResourceView:
+    pending_default_holder: list[_PendingDefaultProfileLaunch] = []
+    try:
+        return await _auto_create_claude_terminal_impl(
+            session_id,
+            resource_registry,
+            publish_event,
+            server_client=server_client,
+            event_dispatcher=event_dispatcher,
+            bundle_dir=bundle_dir,
+            agent_name=agent_name,
+            agent_spec=agent_spec,
+            skills_filter=skills_filter,
+            session_init=session_init,
+            auth_token_factory=auth_token_factory,
+            resolve_launch_config=resolve_launch_config,
+            record_launch_config=record_launch_config,
+            rebind_bridge=rebind_bridge,
+            cswap_override_slot=cswap_override_slot,
+            cswap_override_email=cswap_override_email,
+            cswap_force_new_external_session_id=cswap_force_new_external_session_id,
+            _pending_default_holder=pending_default_holder,
+        )
+    finally:
+        for _pending in pending_default_holder:
+            _release_pending_default_launch(session_id, _pending)
+
+
+async def _auto_create_claude_terminal_impl(
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+    publish_event: Callable[[str, _JsonObject], None],
+    *,
+    server_client: httpx.AsyncClient,
+    event_dispatcher: RunnerEventDispatcher | None = None,
+    bundle_dir: Path | None = None,
+    agent_name: str | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
+    skills_filter: str | list[str] = "all",
+    session_init: RunnerSessionInitEnvelope | None = None,
+    auth_token_factory: Callable[[], str | None] | None = None,
+    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
+    record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
+    rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
+    cswap_override_slot: int | None = None,
+    cswap_override_email: str | None = None,
+    cswap_force_new_external_session_id: bool = False,
+    _pending_default_holder: list[_PendingDefaultProfileLaunch] | None = None,
+) -> SessionResourceView:
     """
     Auto-create a Claude Code terminal for a claude-native session.
 
@@ -11368,6 +11933,7 @@ async def _auto_create_claude_terminal(
                 "another account or start a new session."
             )
         _cswap_cfg = cswap_rotation_config()
+        cswap_switch_epoch = _CLAUDE_CSWAP_SWITCH_EPOCH
         _cswap_inventory = await load_cswap_inventory_async()
         if _cswap_inventory is None and not cswap_is_pinned and cswap_override_slot is None:
             _logger.warning(
@@ -11377,44 +11943,85 @@ async def _auto_create_claude_terminal(
                 extra={"session_id": session_id},
             )
         else:
-            _selected_slot = resolve_pinned_launch_slot(
-                _cswap_inventory,
-                pinned_slot=cswap_previous_slot,
-                pinned_email=cswap_previous_email,
-                pinned_org=cswap_previous_org,
-                explicit_slot=cswap_override_slot,
-                explicit_email=cswap_override_email,
-                # A rotation hands over the identity it resolved; the slot may have moved since.
-                verify_explicit_identity=cswap_override_slot is not None,
-                threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
-                threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
-                hysteresis_pct=_cswap_cfg.hysteresis_pct,
-                force_rotate=cswap_force_new_external_session_id,
-                session_id=session_id,
+            async def _prepare_and_verify_cswap(inv: Any) -> tuple[Any, Any, str | None]:
+                selected = resolve_pinned_launch_slot(
+                    inv,
+                    pinned_slot=cswap_previous_slot,
+                    pinned_email=cswap_previous_email,
+                    pinned_org=cswap_previous_org,
+                    explicit_slot=cswap_override_slot,
+                    explicit_email=cswap_override_email,
+                    # A rotation hands over the identity it resolved; the slot may
+                    # have moved since.
+                    verify_explicit_identity=cswap_override_slot is not None,
+                    threshold_5h_pct=_cswap_cfg.threshold_5h_pct,
+                    threshold_7d_pct=_cswap_cfg.threshold_7d_pct,
+                    hysteresis_pct=_cswap_cfg.hysteresis_pct,
+                    force_rotate=cswap_force_new_external_session_id,
+                    session_id=session_id,
+                )
+                # Use the default profile when the pinned slot is cswap's live login,
+                # and an isolated profile otherwise (including when a cleanly stopped
+                # default-profile session resumes after a clean global switch — startup
+                # verification below still fails closed on any email/org mismatch).
+                profile = await prepare_slot_config_dir_async(selected, inv)
+                expected_email = (
+                    cswap_previous_email
+                    if cswap_previous_email and not cswap_explicit_rotation
+                    else profile.slot.email
+                )
+                expected_org = (
+                    cswap_previous_org
+                    if cswap_previous_org and not cswap_explicit_rotation
+                    else profile.slot.organization_uuid
+                )
+                actual_email = verify_config_dir_account_email(
+                    profile.config_dir,
+                    expected_email,
+                    expected_org=expected_org,
+                    session_id=session_id,
+                    is_default_profile=profile.is_default_profile,
+                )
+                return selected, profile, actual_email
+
+            _selected_slot, cswap_profile, cswap_actual_email = await _prepare_and_verify_cswap(
+                _cswap_inventory
             )
-            assert _cswap_inventory is not None
-            # Use the default profile when the pinned slot is cswap's live login,
-            # and an isolated profile otherwise (including when a cleanly stopped
-            # default-profile session resumes after a clean global switch — startup
-            # verification below still fails closed on any email/org mismatch).
-            cswap_profile = await prepare_slot_config_dir_async(_selected_slot, _cswap_inventory)
-            expected_email = (
-                cswap_previous_email
-                if cswap_previous_email and not cswap_explicit_rotation
-                else cswap_profile.slot.email
-            )
-            expected_org = (
-                cswap_previous_org
-                if cswap_previous_org and not cswap_explicit_rotation
-                else cswap_profile.slot.organization_uuid
-            )
-            cswap_actual_email = verify_config_dir_account_email(
-                cswap_profile.config_dir,
-                expected_email,
-                expected_org=expected_org,
-                session_id=session_id,
-                is_default_profile=cswap_profile.is_default_profile,
-            )
+            # Serialize default-profile registration with global cswap switches.
+            # If a switch fence is active, refuse immediately (retryable); if a
+            # switch ran while inventory was loading or preparing, re-read
+            # inventory and re-verify while holding the switch lock.
+            async with _claude_cswap_switch_lock():
+                if cswap_profile.is_default_profile and _active_switch_fence() is not None:
+                    raise CswapError(
+                        f"Cannot launch session {session_id}: a global Claude account switch "
+                        "is in progress. Please retry in a moment."
+                    )
+                if cswap_switch_epoch != _CLAUDE_CSWAP_SWITCH_EPOCH:
+                    _cswap_inventory = await load_cswap_inventory_async()
+                    if _cswap_inventory is None:
+                        raise CswapPinnedAccountError(
+                            f"Cannot launch session {session_id}: cswap inventory became "
+                            "unavailable after a concurrent global account switch."
+                        )
+                    _selected_slot, cswap_profile, cswap_actual_email = (
+                        await _prepare_and_verify_cswap(_cswap_inventory)
+                    )
+                if cswap_profile.is_default_profile:
+                    if _active_switch_fence() is not None:
+                        raise CswapError(
+                            f"Cannot launch session {session_id}: a global Claude account switch "
+                            "is in progress. Please retry in a moment."
+                        )
+                    _pending_default = _PendingDefaultProfileLaunch(
+                        session_id=session_id,
+                        slot_number=cswap_profile.slot.number,
+                        email=cswap_profile.slot.email,
+                        server_client=server_client,
+                    )
+                    _CLAUDE_CSWAP_PENDING_DEFAULT_LAUNCHES[session_id] = _pending_default
+                    if _pending_default_holder is not None:
+                        _pending_default_holder.append(_pending_default)
             cswap_account_changed = cswap_force_new_external_session_id or (
                 cswap_previous_slot is not None and cswap_previous_slot != _selected_slot.number
             )
@@ -12309,6 +12916,15 @@ async def _auto_create_claude_terminal(
         if pin_labels:
             patch_body["labels"] = pin_labels
         if patch_body:
+            _pending_before_patch = (
+                _pending_default_holder[-1] if _pending_default_holder else None
+            )
+            if _pending_before_patch is not None and _pending_before_patch.invalidated:
+                release_offer()
+                raise CswapPinnedAccountError(
+                    f"Cannot launch session {session_id}: its default Claude profile was "
+                    "invalidated by a concurrent global account switch."
+                )
             label_names = sorted(pin_labels.keys())
             try:
                 # Launch holds a lock and has a short initialization deadline.
@@ -12334,6 +12950,32 @@ async def _auto_create_claude_terminal(
                     f"Failed to persist pinned Claude account labels {label_names} "
                     f"for session {session_id}: {exc}"
                 ) from exc
+            if (
+                cswap_explicit_rotation
+                and _pending_before_patch is not None
+                and _pending_before_patch.invalidated
+            ):
+                # Re-assert invalidation if our explicit-rotation patch cleared it mid-switch.
+                with contextlib.suppress(httpx.HTTPError):
+                    await server_client.patch(
+                        f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                        json={"labels": {CLAUDE_PROFILE_INVALIDATED_LABEL_KEY: "true"}},
+                        params={"include_usage": "false"},
+                        timeout=10.0,
+                    )
+                release_offer()
+                raise CswapPinnedAccountError(
+                    f"Cannot launch session {session_id}: its default Claude profile was "
+                    "invalidated by a concurrent global account switch."
+                )
+
+    _pending_before_launch = _pending_default_holder[-1] if _pending_default_holder else None
+    if _pending_before_launch is not None and _pending_before_launch.invalidated:
+        release_offer()
+        raise CswapPinnedAccountError(
+            f"Cannot launch session {session_id}: its default Claude profile was "
+            "invalidated by a concurrent global account switch."
+        )
 
     timings.mark("prepare_terminal")
     try:
@@ -12457,6 +13099,10 @@ async def _auto_create_claude_terminal(
     cswap_handle: _ClaudeCswapSessionHandle | None = None
     if cswap_profile is not None and server_client is not None:
         terminal_id_str = str(terminal_payload.get("id") or "")
+        _promoted_pending = _pending_default_holder[-1] if _pending_default_holder else None
+        _was_invalidated = (
+            _promoted_pending.invalidated if _promoted_pending is not None else False
+        )
         cswap_handle = _ClaudeCswapSessionHandle(
             session_id=session_id,
             resource_registry=resource_registry,
@@ -12478,8 +13124,14 @@ async def _auto_create_claude_terminal(
             rotation_lock=asyncio.Lock(),
             wake_event=asyncio.Event(),
             is_default_profile=cswap_profile.is_default_profile,
+            profile_invalidated=_was_invalidated,
         )
+        # Synchronously swap pending -> live handle (no await in between).
         _CLAUDE_CSWAP_SESSIONS[session_id] = cswap_handle
+        if _promoted_pending is not None:
+            _release_pending_default_launch(session_id, _promoted_pending)
+        if _pending_default_holder is not None:
+            _pending_default_holder.clear()
 
     async def _supervise_bridge() -> None:
         hook_auth_task = (

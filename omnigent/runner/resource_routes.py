@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -179,6 +180,111 @@ class _GitHubReadBudget:
         stamp = query.get("github_read_budget", [None])[-1]
         with pr_resource.github_read_budget_scope(stamp):
             await self.app(scope, receive, send)
+
+
+def _terminal_name_from_resource_id(terminal_id: str) -> str | None:
+    """Extract the terminal name prefix from ``terminal_<name>_<key>``."""
+    if not terminal_id.startswith("terminal_"):
+        return None
+    remainder = terminal_id.removeprefix("terminal_")
+    if not remainder:
+        return None
+    return remainder.split("_", 1)[0] or None
+
+
+async def _bridge_v2_tui_attach(
+    websocket: WebSocket,
+    v2_runner: Any,
+    *,
+    session_id: str,
+    read_only: bool,
+) -> None:
+    """Bridge a WebSocket attach client to ``v2_runner.open_tui_attach``."""
+    from omnigent.runner.harnessd.errors import HarnessdError
+
+    try:
+        handle = await v2_runner.open_tui_attach(session_id, cols=80, rows=24)
+    except (ValueError, RuntimeError, HarnessdError) as exc:
+        await websocket.close(
+            code=WS_CLOSE_TERMINAL_NOT_FOUND,
+            reason=str(exc)[:120],
+        )
+        return
+
+    exit_event = asyncio.Event()
+
+    async def _on_output(_sid: str, _pty_id: str, chunk: bytes) -> None:
+        try:
+            await websocket.send_bytes(chunk)
+        except (WebSocketDisconnect, RuntimeError):
+            exit_event.set()
+
+    async def _on_exit(
+        _sid: str, _pty_id: str, _exit_code: int | None, _signal: str | None
+    ) -> None:
+        exit_event.set()
+
+    unsubscribe = handle.subscribe(on_output=_on_output, on_exit=_on_exit)
+    exit_task = asyncio.create_task(exit_event.wait())
+    receive_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        while not exit_event.is_set():
+            receive_task = asyncio.create_task(websocket.receive())
+            done, _pending = await asyncio.wait(
+                {receive_task, exit_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if exit_task in done:
+                receive_task.cancel()
+                await asyncio.gather(receive_task, return_exceptions=True)
+                break
+            message = receive_task.result()
+            if message.get("type") == "websocket.disconnect":
+                break
+            raw_bytes = message.get("bytes")
+            if isinstance(raw_bytes, bytes) and not read_only:
+                await handle.write(raw_bytes)
+                continue
+            raw_text = message.get("text")
+            if isinstance(raw_text, str):
+                try:
+                    payload = json.loads(raw_text)
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                msg_type = payload.get("type")
+                if msg_type == "resize":
+                    cols = payload.get("cols")
+                    rows = payload.get("rows")
+                    if isinstance(cols, int) and isinstance(rows, int) and cols > 0 and rows > 0:
+                        await handle.resize(cols, rows)
+                elif msg_type == "input" and not read_only:
+                    data = payload.get("data")
+                    if isinstance(data, str):
+                        await handle.write(data.encode("utf-8"))
+        if exit_event.is_set():
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                await websocket.close(code=1000)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if not exit_task.done():
+            exit_task.cancel()
+            await asyncio.gather(exit_task, return_exceptions=True)
+        if receive_task is not None and not receive_task.done():
+            receive_task.cancel()
+            await asyncio.gather(receive_task, return_exceptions=True)
+        unsubscribe()
+        try:
+            await handle.close()
+        except Exception:
+            _logger.debug(
+                "Failed to close v2 attach PTY for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
 
 
 def register_resource_routes(
@@ -1465,6 +1571,21 @@ def register_resource_routes(
             else:
                 entry = None
             if entry is None:
+                v2_runner = getattr(app.state, "harnessd_v2_runner", None)
+                if v2_runner is not None:
+                    from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
+                    terminal_name = _terminal_name_from_resource_id(terminal_id)
+                    if (
+                        terminal_name is not None and should_route_harness_v2(terminal_name)
+                    ) or v2_runner.bridge.get_session(session_id) is not None:
+                        await _bridge_v2_tui_attach(
+                            websocket,
+                            v2_runner,
+                            session_id=session_id,
+                            read_only=read_only,
+                        )
+                        return
                 await websocket.close(
                     code=WS_CLOSE_TERMINAL_NOT_FOUND,
                     reason="terminal resource not found or not running",

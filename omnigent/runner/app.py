@@ -126,6 +126,13 @@ from omnigent.runner.bounded_queue import (
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.harnessd.config_resolver import (
+    extract_v2_prompt_and_input_items,
+    resolve_v2_configs,
+    resolve_v2_model,
+    resolve_v2_permission_settings,
+    resolve_v2_reasoning_effort,
+)
 from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
@@ -392,41 +399,10 @@ def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> N
     )
 
 
-def _extract_v2_content_text(items: list[object]) -> str:
-    parts: list[str] = []
-    for item in items:
-        if isinstance(item, str):
-            parts.append(item)
-        elif isinstance(item, Mapping):
-            if item.get("type") in ("text", "input_text") and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-    return "\n".join(parts)
-
-
 def _extract_v2_prompt(body: Mapping[str, object]) -> str:
     """Extract prompt text from a runner turn request body for ``omg-harnessd`` v2."""
-    raw_prompt = body.get("prompt")
-    if isinstance(raw_prompt, str):
-        return raw_prompt
-    content = body.get("content")
-    if content is None:
-        content = body.get("input")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        for item in reversed(content):
-            if (
-                isinstance(item, Mapping)
-                and item.get("type") == "message"
-                and item.get("role", "user") == "user"
-            ):
-                nested = item.get("content")
-                if isinstance(nested, str):
-                    return nested
-                if isinstance(nested, list):
-                    return _extract_v2_content_text(nested)
-        return _extract_v2_content_text(content)
-    return ""
+    prompt, _input_items = extract_v2_prompt_and_input_items(body)
+    return prompt
 
 
 def _should_delegate_harness_v2(harness_name: str | None) -> bool:
@@ -1848,6 +1824,8 @@ def create_runner_app(
     _repl_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _active_turns: dict[str, asyncio.Task[None] | None] = {}
     _v2_turn_interrupt_events: dict[str, asyncio.Event] = {}
+    _v2_session_applied_model: dict[str, str | None] = {}
+    _v2_session_applied_effort: dict[str, str | None] = {}
     app.state.active_turns = _active_turns
     # Conversations whose claude-sdk `/compact` published an up-front
     # `response.compaction.in_progress`. Used to (a) swallow the executor's own
@@ -4890,6 +4868,8 @@ def create_runner_app(
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
+        _v2_session_applied_model.pop(session_id, None)
+        _v2_session_applied_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -8143,22 +8123,55 @@ def create_runner_app(
             _v2_identity = _input_identity(body)
             _v2_turn_id = f"turn_{uuid.uuid4().hex}"
             _v2_response_id = f"resp_{uuid.uuid4().hex}"
-            _v2_prompt = _extract_v2_prompt(body)
             _v2_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
-            _v2_model = cast(str | None, body.get("model_override"))
             _v2_harness = cast(str, harness_name)
-            _v2_spawn_env: dict[str, str] | None = dict(spawn_env) if spawn_env else None
-            _v2_env_passthrough = {
-                key: value
-                for key, value in os.environ.items()
-                if key.startswith(("OMNIGENT_OPENCODE_", "OMNIGENT_CODEX_", "OMNIGENT_CLAUDE_"))
-                and value
-            }
-            if _v2_env_passthrough:
-                merged_env = dict(_v2_env_passthrough)
-                if _v2_spawn_env:
-                    merged_env.update(_v2_spawn_env)
-                _v2_spawn_env = merged_env
+            _v2_spec_entry = (
+                selected_spec_entry
+                if selected_spec_entry is not None
+                else _session_spec_cache.get(conv_id) or _session_root_spec_cache.get(conv_id)
+            )
+            _v2_skills = None
+            if _v2_spec_entry is not None:
+                with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError):
+                    _v2_skills = await _resolve_session_skills(conv_id)
+            _v2_launch_config, _v2_turn_config = await resolve_v2_configs(
+                session_id=conv_id,
+                turn_id=_v2_turn_id,
+                harness_name=_v2_harness,
+                cwd=_v2_cwd,
+                body=body,
+                spec_entry=_v2_spec_entry,
+                spawn_env=spawn_env,
+                server_client=server_client,
+                startup_envelope=startup_envelope,
+                remembered_effort=_session_reasoning_effort.get(conv_id),
+                session_skills=_v2_skills,
+            )
+
+            # Defensive steer guard when _stream_message_to_harness is invoked directly
+            # while a v2 turn is already running on conv_id.
+            if conv_id in _v2_turn_interrupt_events or v2_runner.has_active_turn(conv_id):
+                _active_state = v2_runner.bridge.get_session(conv_id)
+                _steer_turn_id = (
+                    _active_state.active_turn_id if _active_state is not None else None
+                )
+                await v2_runner.steer_turn(
+                    conv_id,
+                    _v2_turn_config.prompt,
+                    turn_id=_steer_turn_id,
+                    input_items=_v2_turn_config.input_items,
+                    model=_v2_turn_config.model,
+                    reasoning_effort=_v2_turn_config.reasoning_effort,
+                    permission_mode=_v2_turn_config.permission_mode,
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "status": "steered",
+                        "turn_id": _steer_turn_id,
+                        "detail": "Message steered into active v2 turn.",
+                    },
+                )
 
             async def _v2_turn_stream() -> AsyncIterator[bytes]:
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
@@ -8204,16 +8217,26 @@ def create_runner_app(
                     yield _encode_sse_event(created_event)
 
                     if v2_runner.bridge.get_session(conv_id) is None:
-                        await v2_runner.open_session(
-                            conv_id,
-                            _v2_harness,
-                            _v2_cwd,
-                            env=_v2_spawn_env,
-                            model=_v2_model,
-                        )
+                        await v2_runner.open_session_config(_v2_launch_config)
+                        _v2_session_applied_model[conv_id] = _v2_launch_config.model
+                        _v2_session_applied_effort[conv_id] = _v2_launch_config.reasoning_effort
+                    else:
+                        if (
+                            _v2_turn_config.model is not None
+                            and _v2_turn_config.model != _v2_session_applied_model.get(conv_id)
+                        ):
+                            await v2_runner.set_model(conv_id, _v2_turn_config.model)
+                            _v2_session_applied_model[conv_id] = _v2_turn_config.model
+                        if (
+                            _v2_turn_config.reasoning_effort is not None
+                            and _v2_turn_config.reasoning_effort
+                            != _v2_session_applied_effort.get(conv_id)
+                        ):
+                            await v2_runner.set_effort(conv_id, _v2_turn_config.reasoning_effort)
+                            _v2_session_applied_effort[conv_id] = _v2_turn_config.reasoning_effort
 
                     turn_task = asyncio.create_task(
-                        v2_runner.run_turn(conv_id, _v2_turn_id, _v2_prompt),
+                        v2_runner.run_turn_config(_v2_turn_config),
                         name=f"harnessd-v2-turn-{conv_id}-{_v2_turn_id}",
                     )
                     interrupt_task = asyncio.create_task(interrupt_event.wait())
@@ -9731,6 +9754,55 @@ def create_runner_app(
                         server_client=server_client,
                     )
 
+                _v2_steer_runner: HarnessdV2SessionRunner | None = getattr(
+                    app.state, "harnessd_v2_runner", None
+                )
+                if _v2_steer_runner is not None and (
+                    conversation_id in _v2_turn_interrupt_events
+                    or _v2_steer_runner.has_active_turn(conversation_id)
+                ):
+                    _steer_state = _v2_steer_runner.bridge.get_session(conversation_id)
+                    _steer_turn_id = (
+                        _steer_state.active_turn_id if _steer_state is not None else None
+                    )
+                    _steer_harness = (
+                        _session_harness_name(conversation_id)
+                        or cast(str | None, message_body.get("harness"))
+                        or (_steer_state.harness if _steer_state is not None else None)
+                        or ""
+                    )
+                    _steer_prompt, _steer_input_items = extract_v2_prompt_and_input_items(
+                        message_body
+                    )
+                    _steer_model = resolve_v2_model(_steer_harness, message_body, {}, None)
+                    _steer_effort = resolve_v2_reasoning_effort(
+                        _steer_harness,
+                        message_body,
+                        {},
+                        remembered_effort=_session_reasoning_effort.get(conversation_id),
+                    )
+                    _steer_perm, _, _ = resolve_v2_permission_settings(
+                        _steer_harness, message_body, {}, None
+                    )
+                    await _v2_steer_runner.steer_turn(
+                        conversation_id,
+                        _steer_prompt,
+                        turn_id=_steer_turn_id,
+                        input_items=_steer_input_items,
+                        model=_steer_model,
+                        reasoning_effort=_steer_effort,
+                        permission_mode=_steer_perm,
+                    )
+                    _remember_taken_input(conversation_id, message_body)
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "status": "steered",
+                            "turn_id": _steer_turn_id,
+                            "detail": "Message steered into active v2 turn.",
+                        },
+                    )
+
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
@@ -10208,6 +10280,21 @@ def create_runner_app(
             effort = body.get("effort") if isinstance(body, dict) else None
             if (invalid := _invalid_effort_response(effort)) is not None:
                 return invalid
+            v2_runner_effort: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            if v2_runner_effort is not None and (
+                _should_delegate_harness_v2(harness)
+                or v2_runner_effort.bridge.get_session(conversation_id) is not None
+            ):
+                if effort:
+                    _session_reasoning_effort[conversation_id] = effort
+                    await v2_runner_effort.set_effort(conversation_id, effort)
+                    _v2_session_applied_effort[conversation_id] = effort
+                else:
+                    _session_reasoning_effort.pop(conversation_id, None)
+                    _v2_session_applied_effort.pop(conversation_id, None)
+                return Response(status_code=204)
             if harness == "codex-native":
                 # The native handler remembers the applied effort only after
                 # Codex confirms it; a refused reset must retain the old value.
@@ -10252,6 +10339,38 @@ def create_runner_app(
 
         if body_type == "model_change":
             harness = _session_harness_name(conversation_id)
+            v2_runner_model: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            if v2_runner_model is not None and (
+                _should_delegate_harness_v2(harness)
+                or v2_runner_model.bridge.get_session(conversation_id) is not None
+            ):
+                model = body.get("model") if isinstance(body, dict) else None
+                if model is not None and not isinstance(model, str):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Body 'model' must be a string or null",
+                        },
+                    )
+                if model is not None and model.strip():
+                    normalized_model = model.strip()
+                    await v2_runner_model.set_model(conversation_id, normalized_model)
+                    _v2_session_applied_model[conversation_id] = normalized_model
+                if isinstance(body, dict) and "effort" in body:
+                    effort = body["effort"]
+                    if (invalid := _invalid_effort_response(effort)) is not None:
+                        return invalid
+                    if effort:
+                        _session_reasoning_effort[conversation_id] = effort
+                        await v2_runner_model.set_effort(conversation_id, effort)
+                        _v2_session_applied_effort[conversation_id] = effort
+                    else:
+                        _session_reasoning_effort.pop(conversation_id, None)
+                        _v2_session_applied_effort.pop(conversation_id, None)
+                return Response(status_code=204)
             if harness in (
                 "claude-native",
                 "codex-native",

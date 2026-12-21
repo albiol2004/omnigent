@@ -1,0 +1,784 @@
+"""Typed ``omg-harnessd`` v2 launch/turn config resolver reusing v1 resolvers.
+
+Translates Omnigent's existing session snapshots, resolved ``AgentSpec`` /
+``ResolvedSpec`` bundles, bridge MCP builders, permission-mode tables, and turn
+request bodies into :class:`SessionLaunchConfig` and :class:`TurnRequestConfig`.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import tomllib
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from omnigent.codex_approval_modes import (
+    CODEX_NATIVE_PERMISSION_VALUES,
+    codex_permission_preset_from_thread_settings,
+)
+from omnigent.errors import OmnigentError
+from omnigent.harnesses.claude_native.bridge import (
+    bridge_dir_for_bridge_id as claude_bridge_dir_for_bridge_id,
+)
+from omnigent.harnesses.claude_native.bridge import (
+    bridge_dir_for_conversation_id as claude_bridge_dir_for_conversation_id,
+)
+from omnigent.harnesses.claude_native.bridge import (
+    build_mcp_config as build_claude_mcp_config,
+)
+from omnigent.harnesses.claude_native.bridge import (
+    claude_launch_permission_mode,
+)
+from omnigent.harnesses.codex_native.bridge import (
+    CODEX_NATIVE_BRIDGE_DIR_ENV_VAR,
+    CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+    codex_mcp_config_overrides,
+)
+from omnigent.harnesses.codex_native.bridge import (
+    bridge_dir_for_bridge_id as codex_bridge_dir_for_bridge_id,
+)
+from omnigent.harnesses.codex_native.main import (
+    _codex_turn_context_policy_fields_from_launch_args,
+)
+from omnigent.harnesses.opencode_native.bridge import (
+    OPENCODE_NATIVE_BRIDGE_DIR_ENV_VAR,
+)
+from omnigent.harnesses.opencode_native.bridge import (
+    bridge_dir_for_bridge_id as opencode_bridge_dir_for_bridge_id,
+)
+from omnigent.harnesses.opencode_native.provider import (
+    _databricks_bearer_token,
+    build_opencode_mcp_block,
+    build_opencode_omnigent_mcp_server,
+)
+from omnigent.inner.claude_sdk_executor import _parse_data_uri, _resolve_skills_option
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runner.harness_v2_config import normalize_v2_harness_id
+from omnigent.runner.harnessd.protocol import (
+    PluginSpec,
+    SessionLaunchConfig,
+    SettingSource,
+    SkillSpec,
+    TurnRequestConfig,
+    UsageSnapshot,
+)
+from omnigent.runner.native.orchestration import (
+    _claude_native_model_from_spec,
+    _fetch_native_launch_snapshot,
+    _native_startup_instructions,
+    _opencode_native_mcp_servers_from_spec,
+    _opencode_native_model_from_spec,
+    _opencode_session_instructions_from_spec,
+    _resolved_spec_workdir,
+    _unwrap_resolved_spec,
+)
+from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
+from omnigent.runner.session_instructions import latest_session_instructions
+from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.util.reasoning_effort import CODEX_NATIVE_EFFORTS, validate_effort
+
+_logger = logging.getLogger(__name__)
+
+_VALID_SETTING_SOURCES: frozenset[str] = frozenset({"user", "project", "local"})
+_V2_ENV_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
+    "OMNIGENT_OPENCODE_",
+    "OMNIGENT_CODEX_",
+    "OMNIGENT_CLAUDE_",
+)
+_PI_BASELINE_FIELDS: tuple[str, ...] = (
+    "cumulative_input_tokens",
+    "cumulative_output_tokens",
+    "cumulative_cache_read_input_tokens",
+)
+_CLAUDE_BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
+_OPENCODE_BRIDGE_ID_LABEL_KEY = "omnigent.opencode_native.bridge_id"
+
+
+def _non_empty_str(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _normalize_image_item(item: Mapping[str, object]) -> dict[str, Any] | None:
+    """Normalize supported Omnigent/Responses/Anthropic image blocks to canonical shape."""
+    item_type = item.get("type")
+    if item_type == "input_image":
+        image_url = item.get("image_url")
+        if not isinstance(image_url, str) or not image_url:
+            return None
+        if image_url.startswith("data:"):
+            try:
+                mime_type, data = _parse_data_uri(image_url)
+            except ValueError:
+                return None
+            out: dict[str, Any] = {"type": "image", "data": data}
+            if mime_type:
+                out["mime_type"] = mime_type
+            return out
+        out = {"type": "image", "url": image_url}
+        mime = item.get("mime_type") or item.get("mimeType")
+        if isinstance(mime, str) and mime:
+            out["mime_type"] = mime
+        return out
+
+    if item_type == "localImage":
+        path = item.get("path")
+        if isinstance(path, str) and path:
+            out = {"type": "image", "path": path}
+            mime = item.get("mime_type") or item.get("mimeType")
+            if isinstance(mime, str) and mime:
+                out["mime_type"] = mime
+            return out
+        return None
+
+    if item_type == "image":
+        source = item.get("source")
+        if isinstance(source, Mapping):
+            source_type = source.get("type")
+            if source_type == "base64" and isinstance(source.get("data"), str):
+                out = {"type": "image", "data": source["data"]}
+                media_type = source.get("media_type") or source.get("mime_type")
+                if isinstance(media_type, str) and media_type:
+                    out["mime_type"] = media_type
+                return out
+            if source_type == "url" and isinstance(source.get("url"), str):
+                return {"type": "image", "url": source["url"]}
+        out = {"type": "image"}
+        mime = item.get("mime_type") or item.get("mimeType")
+        if isinstance(mime, str) and mime:
+            out["mime_type"] = mime
+        data = item.get("data")
+        url = item.get("url")
+        path = item.get("path")
+        if isinstance(data, str) and data:
+            out["data"] = data
+            return out
+        if isinstance(url, str) and url:
+            if url.startswith("data:"):
+                try:
+                    parsed_mime, parsed_data = _parse_data_uri(url)
+                except ValueError:
+                    return None
+                out["data"] = parsed_data
+                if parsed_mime and "mime_type" not in out:
+                    out["mime_type"] = parsed_mime
+                return out
+            out["url"] = url
+            return out
+        if isinstance(path, str) and path:
+            out["path"] = path
+            return out
+    return None
+
+
+def _extract_content_blocks(items: Sequence[object]) -> tuple[str, list[dict[str, Any]], bool]:
+    text_parts: list[str] = []
+    canonical_items: list[dict[str, Any]] = []
+    has_non_text = False
+    for item in items:
+        if isinstance(item, str):
+            text_parts.append(item)
+            canonical_items.append({"type": "text", "text": item})
+        elif isinstance(item, Mapping):
+            item_type = item.get("type")
+            if item_type in ("text", "input_text", "output_text") and isinstance(
+                item.get("text"), str
+            ):
+                text = item["text"]
+                text_parts.append(text)
+                canonical_items.append({"type": "text", "text": text})
+            else:
+                image_item = _normalize_image_item(item)
+                if image_item is not None:
+                    canonical_items.append(image_item)
+                    has_non_text = True
+    return "\n".join(text_parts), canonical_items, has_non_text
+
+
+def _select_user_content(body: Mapping[str, object]) -> object:
+    content = body.get("content")
+    if content is None:
+        content = body.get("input")
+    if isinstance(content, list):
+        for item in reversed(content):
+            if (
+                isinstance(item, Mapping)
+                and item.get("type") == "message"
+                and item.get("role", "user") == "user"
+            ):
+                return item.get("content")
+    return content
+
+
+def extract_v2_prompt_and_input_items(
+    body: Mapping[str, object],
+) -> tuple[str, tuple[dict[str, Any], ...] | None]:
+    """Extract prompt text and canonical ``input_items`` from a turn request body.
+
+    Preserves text and image blocks as canonical ``{"type": "text", ...}`` and
+    ``{"type": "image", "mime_type": ..., "data" | "url" | "path": ...}`` items.
+    Returns ``input_items=None`` for plain text-only payloads.
+    """
+    raw_prompt = body.get("prompt")
+    prompt_str = raw_prompt if isinstance(raw_prompt, str) else None
+
+    explicit_items = body.get("input_items")
+    if isinstance(explicit_items, list) and explicit_items:
+        extracted_text, normalized, has_non_text = _extract_content_blocks(explicit_items)
+        final_prompt = prompt_str if prompt_str is not None else extracted_text
+        if has_non_text or normalized:
+            return final_prompt, tuple(normalized)
+
+    selected = _select_user_content(body)
+    if isinstance(selected, str):
+        return (prompt_str if prompt_str is not None else selected), None
+    if isinstance(selected, list):
+        extracted_text, canonical_items, has_non_text = _extract_content_blocks(selected)
+        final_prompt = prompt_str if prompt_str is not None else extracted_text
+        return final_prompt, tuple(canonical_items) if has_non_text else None
+    return prompt_str or "", None
+
+
+def _spec_mcp_servers_to_standard_dict(servers: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Serialize Omnigent ``MCPServerConfig`` entries to Claude/Codex dict shape."""
+    entries: dict[str, dict[str, Any]] = {}
+    for server in servers:
+        name = getattr(server, "name", None)
+        if not name:
+            continue
+        transport = getattr(server, "transport", "http")
+        if transport == "stdio":
+            command = getattr(server, "command", None)
+            if not command:
+                continue
+            entry: dict[str, Any] = {
+                "command": command,
+                "args": list(getattr(server, "args", ()) or ()),
+            }
+            env = dict(getattr(server, "env", {}) or {})
+            if env:
+                entry["env"] = env
+        else:
+            url = getattr(server, "url", None)
+            if not url:
+                continue
+            headers = dict(getattr(server, "headers", {}) or {})
+            profile = getattr(server, "databricks_profile", None)
+            if profile and "Authorization" not in headers:
+                token = _databricks_bearer_token(profile)
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+            entry = {"url": url}
+            if headers:
+                entry["headers"] = headers
+        entries[str(name)] = entry
+    return entries
+
+
+def _parse_codex_mcp_overrides(overrides: Sequence[str]) -> dict[str, Any]:
+    """Parse ``codex_mcp_config_overrides`` TOML assignments into a nested dict."""
+    if not overrides:
+        return {}
+    try:
+        parsed = tomllib.loads("\n".join(overrides))
+    except tomllib.TOMLDecodeError:
+        _logger.warning("Failed to parse codex_mcp_config_overrides TOML", exc_info=True)
+        return {}
+    servers = parsed.get("mcp_servers")
+    return dict(servers) if isinstance(servers, Mapping) else {}
+
+
+def _resolve_bridge_dir_for_harness(
+    canonical_harness: str,
+    session_id: str,
+    *,
+    spawn_env: Mapping[str, str] | None,
+    labels: Mapping[str, str] | None,
+) -> Path | None:
+    label_map = labels or {}
+    env_map = spawn_env or {}
+    if canonical_harness == "opencode":
+        env_dir = env_map.get(OPENCODE_NATIVE_BRIDGE_DIR_ENV_VAR)
+        if env_dir:
+            return Path(env_dir)
+        bridge_id = label_map.get(_OPENCODE_BRIDGE_ID_LABEL_KEY) or session_id
+        return opencode_bridge_dir_for_bridge_id(bridge_id)
+    if canonical_harness == "codex":
+        env_dir = env_map.get(CODEX_NATIVE_BRIDGE_DIR_ENV_VAR)
+        if env_dir:
+            return Path(env_dir)
+        bridge_id = label_map.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
+        return codex_bridge_dir_for_bridge_id(bridge_id)
+    if canonical_harness == "claude":
+        bridge_id = label_map.get(_CLAUDE_BRIDGE_ID_LABEL_KEY)
+        if bridge_id:
+            return claude_bridge_dir_for_bridge_id(bridge_id)
+        return claude_bridge_dir_for_conversation_id(session_id)
+    return None
+
+
+def resolve_v2_mcp_config(
+    harness_name: str,
+    session_id: str,
+    *,
+    spec_entry: object | None = None,
+    spawn_env: Mapping[str, str] | None = None,
+    labels: Mapping[str, str] | None = None,
+    include_omnigent_mcp: bool = True,
+) -> dict[str, Any] | None:
+    """Resolve ``SessionLaunchConfig.mcp_config`` reusing v1 MCP builders."""
+    canonical = normalize_v2_harness_id(harness_name) or harness_name
+    spec_servers = _opencode_native_mcp_servers_from_spec(spec_entry)  # type: ignore[arg-type]
+    bridge_dir = _resolve_bridge_dir_for_harness(
+        canonical, session_id, spawn_env=spawn_env, labels=labels
+    )
+
+    if canonical == "opencode":
+        mcp_servers: dict[str, Any] = dict(build_opencode_mcp_block(spec_servers))
+        if include_omnigent_mcp and bridge_dir is not None:
+            mcp_servers.update(build_opencode_omnigent_mcp_server(bridge_dir))
+        return mcp_servers or None
+
+    if canonical == "claude":
+        claude_servers: dict[str, Any] = {}
+        for name, entry in _spec_mcp_servers_to_standard_dict(spec_servers).items():
+            if "url" in entry:
+                claude_servers[name] = {"type": "http", **entry}
+            else:
+                claude_servers[name] = entry
+        if include_omnigent_mcp and bridge_dir is not None:
+            omnigent_cfg = build_claude_mcp_config(bridge_dir)
+            raw_servers = omnigent_cfg.get("mcpServers")
+            if isinstance(raw_servers, Mapping):
+                for name, entry in raw_servers.items():
+                    if isinstance(entry, Mapping):
+                        claude_servers[str(name)] = dict(entry)
+        return {"mcpServers": claude_servers} if claude_servers else None
+
+    if canonical == "codex":
+        codex_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
+        if include_omnigent_mcp and bridge_dir is not None:
+            overrides = codex_mcp_config_overrides(bridge_dir)
+            codex_servers.update(_parse_codex_mcp_overrides(overrides))
+        return {"mcp_servers": codex_servers} if codex_servers else None
+
+    fallback_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
+    return {"mcpServers": fallback_servers} if fallback_servers else None
+
+
+def resolve_v2_model(
+    canonical_harness: str,
+    body: Mapping[str, object],
+    snapshot: Mapping[str, object],
+    spec_entry: object | None,
+) -> str | None:
+    """Resolve initial or per-turn model following v1 precedence."""
+    for source in (body, snapshot):
+        override = _non_empty_str(source.get("model_override"))
+        if override is not None:
+            return override
+    body_model = _non_empty_str(body.get("model"))
+    if body_model is not None:
+        return body_model
+    if canonical_harness == "claude":
+        return _claude_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
+    if canonical_harness == "opencode":
+        return _opencode_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
+    spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
+    if spec is not None:
+        executor = getattr(spec, "executor", None)
+        model = getattr(executor, "model", None)
+        if isinstance(model, str) and model:
+            return model
+    return None
+
+
+def resolve_v2_reasoning_effort(
+    canonical_harness: str,
+    body: Mapping[str, object],
+    snapshot: Mapping[str, object],
+    *,
+    remembered_effort: str | None = None,
+) -> str | None:
+    """Resolve reasoning effort from turn body, session state, or snapshot."""
+    candidate: str | None = None
+    raw_reasoning = body.get("reasoning")
+    if isinstance(raw_reasoning, Mapping):
+        candidate = _non_empty_str(raw_reasoning.get("effort"))
+    if candidate is None:
+        candidate = _non_empty_str(body.get("reasoning_effort")) or _non_empty_str(
+            body.get("effort")
+        )
+    if candidate is None:
+        candidate = _non_empty_str(remembered_effort)
+    if candidate is None:
+        candidate = _non_empty_str(snapshot.get("reasoning_effort"))
+    if candidate is not None and canonical_harness == "codex":
+        try:
+            return validate_effort(candidate, "codex", CODEX_NATIVE_EFFORTS)
+        except ValueError:
+            _logger.warning("Ignoring unsupported Codex reasoning_effort %r", candidate)
+            return None
+    return candidate
+
+
+def resolve_v2_permission_settings(
+    canonical_harness: str,
+    body: Mapping[str, object],
+    snapshot: Mapping[str, object],
+    spec_entry: object | None,
+    *,
+    labels: Mapping[str, str] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return ``(permission_mode, sandbox_mode, approval_policy)`` reusing v1 helpers.
+
+    Never selects a mode looser than the persisted v1 session launch args or
+    default policy.
+    """
+    raw_launch_args = snapshot.get("terminal_launch_args")
+    launch_args: list[str] | None = (
+        [arg for arg in raw_launch_args if isinstance(arg, str)]
+        if isinstance(raw_launch_args, list)
+        else None
+    )
+    spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
+    executor_config = (
+        getattr(getattr(spec, "executor", None), "config", None) if spec is not None else None
+    )
+    spec_mode = (
+        _non_empty_str(executor_config.get("permission_mode"))
+        if isinstance(executor_config, Mapping)
+        else None
+    )
+    explicit_mode = (
+        _non_empty_str(body.get("permission_mode"))
+        or _non_empty_str(snapshot.get("permission_mode"))
+        or spec_mode
+    )
+
+    if canonical_harness == "claude":
+        mode = claude_launch_permission_mode(launch_args)
+        if mode is None and explicit_mode in PERMISSION_LAUNCH_ARGS.get("claude-native", {}):
+            mode = explicit_mode
+        return mode, None, None
+
+    if canonical_harness == "codex":
+        label_map = labels or {}
+        if label_map.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+            return "bypass", "danger-full-access", "never"
+
+        effective_args = launch_args
+        if (
+            not effective_args
+            and explicit_mode is not None
+            and explicit_mode in CODEX_NATIVE_PERMISSION_VALUES
+        ):
+            effective_args = PERMISSION_LAUNCH_ARGS["codex-native"].get(explicit_mode)
+
+        policy_fields = _codex_turn_context_policy_fields_from_launch_args(effective_args)
+        approval_policy_raw = policy_fields.get("approval_policy")
+        approval_policy = (
+            approval_policy_raw if isinstance(approval_policy_raw, str) else "on-request"
+        )
+        sandbox_policy = policy_fields.get("sandbox_policy")
+        sandbox_mode: str | None = (
+            sandbox_policy.get("type")
+            if isinstance(sandbox_policy, Mapping) and isinstance(sandbox_policy.get("type"), str)
+            else None
+        )
+        preset = codex_permission_preset_from_thread_settings(
+            {
+                "approvalPolicy": approval_policy,
+                "sandboxPolicy": sandbox_policy,
+                "approvalsReviewer": (
+                    "auto_review" if explicit_mode == "approve-for-me" else None
+                ),
+            }
+        )
+        permission_mode = preset or (
+            explicit_mode if explicit_mode in CODEX_NATIVE_PERMISSION_VALUES else None
+        )
+        return permission_mode, sandbox_mode, approval_policy
+
+    if explicit_mode is not None:
+        return explicit_mode, None, None
+    return None, None, None
+
+
+def resolve_v2_usage_baseline(
+    snapshot: Mapping[str, object],
+    *,
+    model: str | None = None,
+) -> UsageSnapshot | None:
+    """Parse ``native_usage_baseline`` (or ``own_cost_usd``) into a :class:`UsageSnapshot`."""
+    raw = snapshot.get("native_usage_baseline")
+    if isinstance(raw, Mapping):
+        if any(k in raw for k in ("input_tokens", "output_tokens", "usage_seq")):
+            return UsageSnapshot.from_dict({**raw, "model": str(raw.get("model") or model or "")})
+        if all(type(raw.get(key)) is int and int(raw[key]) >= 0 for key in _PI_BASELINE_FIELDS):
+            raw_cost = raw.get("cumulative_cost_usd")
+            cost = (
+                float(raw_cost)
+                if isinstance(raw_cost, (int, float))
+                and not isinstance(raw_cost, bool)
+                and raw_cost >= 0
+                else 0.0
+            )
+            return UsageSnapshot(
+                model=model or "",
+                input_tokens=int(raw["cumulative_input_tokens"]),
+                output_tokens=int(raw["cumulative_output_tokens"]),
+                cache_read_tokens=int(raw["cumulative_cache_read_input_tokens"]),
+                cost_usd=cost,
+            )
+    own_cost = snapshot.get("own_cost_usd")
+    if isinstance(own_cost, (int, float)) and not isinstance(own_cost, bool) and own_cost > 0:
+        return UsageSnapshot(model=model or "", cost_usd=float(own_cost))
+    return None
+
+
+def _convert_skills(raw_skills: Sequence[Any] | None) -> tuple[SkillSpec, ...] | None:
+    if not raw_skills:
+        return None
+    converted: list[SkillSpec] = []
+    for skill in raw_skills:
+        name = getattr(skill, "name", None)
+        if not isinstance(name, str) or not name:
+            continue
+        description = getattr(skill, "description", None)
+        skill_dir = getattr(skill, "skill_dir", None)
+        content = getattr(skill, "content", None)
+        converted.append(
+            SkillSpec(
+                name=name,
+                description=description if isinstance(description, str) else None,
+                path=str(skill_dir) if skill_dir is not None else None,
+                content=content if isinstance(content, str) else None,
+            )
+        )
+    return tuple(converted) if converted else None
+
+
+def _resolve_plugins_and_setting_sources(
+    canonical_harness: str,
+    spec_entry: object | None,
+) -> tuple[tuple[PluginSpec, ...] | None, tuple[SettingSource, ...] | None]:
+    spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
+    bundle_dir = _resolved_spec_workdir(spec_entry)  # type: ignore[arg-type]
+    plugins: tuple[PluginSpec, ...] | None = None
+    if bundle_dir is not None and (bundle_dir / "skills").is_dir():
+        plugins = (PluginSpec(path=str(bundle_dir), type="local"),)
+
+    setting_sources: tuple[SettingSource, ...] | None = None
+    if canonical_harness == "claude" and spec is not None:
+        skills_filter = getattr(spec, "skills_filter", "all")
+        resolved = _resolve_skills_option(skills_filter)
+        if resolved is not None and resolved.setting_sources is not None:
+            valid: list[SettingSource] = [
+                src  # type: ignore[misc]
+                for src in resolved.setting_sources
+                if src in _VALID_SETTING_SOURCES
+            ]
+            setting_sources = tuple(valid)
+    return plugins, setting_sources
+
+
+def _merge_v2_spawn_env(spawn_env: Mapping[str, str] | None) -> dict[str, str] | None:
+    passthrough = {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith(_V2_ENV_PASSTHROUGH_PREFIXES) and value
+    }
+    if not passthrough and not spawn_env:
+        return None
+    merged = dict(passthrough)
+    if spawn_env:
+        merged.update(spawn_env)
+    return merged
+
+
+async def _load_session_snapshot(
+    session_id: str,
+    *,
+    canonical_harness: str,
+    server_client: httpx.AsyncClient | None,
+    startup_envelope: RunnerSessionInitEnvelope | None,
+) -> dict[str, Any]:
+    if startup_envelope is not None:
+        return startup_envelope.snapshot.model_dump(mode="json")
+    if server_client is None:
+        return {}
+    try:
+        return await _fetch_native_launch_snapshot(
+            server_client=server_client,
+            session_id=session_id,
+            runtime_label=canonical_harness.capitalize(),
+        )
+    except (OmnigentError, httpx.HTTPError, RuntimeError):
+        _logger.debug(
+            "Could not fetch v2 launch snapshot for session %s; proceeding with empty snapshot",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return {}
+
+
+async def _resolve_instructions(
+    canonical_harness: str,
+    session_id: str,
+    *,
+    spec_entry: object | None,
+    server_client: httpx.AsyncClient | None,
+    body: Mapping[str, object],
+    cwd: str,
+) -> tuple[str | None, str | None, tuple[str, ...] | None]:
+    explicit_system = _non_empty_str(body.get("system_prompt"))
+    per_request_instr = _non_empty_str(body.get("instructions"))
+
+    if canonical_harness == "opencode":
+        parts: list[str] = []
+        base = _opencode_session_instructions_from_spec(spec_entry)  # type: ignore[arg-type]
+        if base:
+            parts.append(base)
+        session_instr = latest_session_instructions(session_id)
+        if session_instr:
+            parts.append(session_instr)
+        if per_request_instr:
+            parts.append(per_request_instr)
+        composed = "\n\n".join(parts) if parts else None
+        return explicit_system, composed, tuple(parts) if parts else None
+
+    startup_notes = [per_request_instr] if per_request_instr else []
+    composed = await _native_startup_instructions(
+        spec_entry,  # type: ignore[arg-type]
+        server_client,
+        session_id,
+        *startup_notes,
+        workspace=cwd,
+    )
+    append_prompt = composed or None
+    instructions = (composed,) if composed else None
+    return explicit_system, append_prompt, instructions
+
+
+async def resolve_v2_configs(
+    *,
+    session_id: str,
+    turn_id: str,
+    harness_name: str,
+    cwd: str,
+    body: Mapping[str, object],
+    spec_entry: object | None = None,
+    spawn_env: Mapping[str, str] | None = None,
+    server_client: httpx.AsyncClient | None = None,
+    startup_envelope: RunnerSessionInitEnvelope | None = None,
+    remembered_effort: str | None = None,
+    session_skills: Sequence[Any] | None = None,
+    include_omnigent_mcp: bool = True,
+) -> tuple[SessionLaunchConfig, TurnRequestConfig]:
+    """Build typed ``SessionLaunchConfig`` and ``TurnRequestConfig`` using v1 resolvers."""
+    canonical = normalize_v2_harness_id(harness_name) or harness_name
+    snapshot = await _load_session_snapshot(
+        session_id,
+        canonical_harness=canonical,
+        server_client=server_client,
+        startup_envelope=startup_envelope,
+    )
+    raw_labels = snapshot.get("labels")
+    labels = (
+        {str(key): str(value) for key, value in raw_labels.items()}
+        if isinstance(raw_labels, Mapping)
+        else {}
+    )
+    prompt, input_items = extract_v2_prompt_and_input_items(body)
+    merged_env = _merge_v2_spawn_env(spawn_env)
+    model = resolve_v2_model(canonical, body, snapshot, spec_entry)
+    reasoning_effort = resolve_v2_reasoning_effort(
+        canonical,
+        body,
+        snapshot,
+        remembered_effort=remembered_effort,
+    )
+    permission_mode, sandbox_mode, approval_policy = resolve_v2_permission_settings(
+        canonical,
+        body,
+        snapshot,
+        spec_entry,
+        labels=labels,
+    )
+    mcp_config = resolve_v2_mcp_config(
+        canonical,
+        session_id,
+        spec_entry=spec_entry,
+        spawn_env=merged_env,
+        labels=labels,
+        include_omnigent_mcp=include_omnigent_mcp,
+    )
+    system_prompt, append_system_prompt, instructions = await _resolve_instructions(
+        canonical,
+        session_id,
+        spec_entry=spec_entry,
+        server_client=server_client,
+        body=body,
+        cwd=cwd,
+    )
+    spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
+    raw_skills = session_skills
+    if raw_skills is None and spec is not None:
+        raw_skills = getattr(spec, "skills", None)
+    skills = _convert_skills(raw_skills)
+    plugins, setting_sources = _resolve_plugins_and_setting_sources(canonical, spec_entry)
+    external_session_id = _non_empty_str(body.get("external_session_id")) or _non_empty_str(
+        snapshot.get("external_session_id")
+    )
+    cost_control_mode = _non_empty_str(snapshot.get("cost_control_mode_override"))
+    usage_baseline = resolve_v2_usage_baseline(snapshot, model=model)
+
+    launch_config = SessionLaunchConfig(
+        session_id=session_id,
+        harness=canonical,
+        cwd=cwd,
+        env=merged_env,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        mcp_config=mcp_config,
+        native_usage_baseline=usage_baseline,
+        cost_control_mode=cost_control_mode,
+        external_session_id=external_session_id,
+        system_prompt=system_prompt,
+        append_system_prompt=append_system_prompt,
+        instructions=instructions,
+        skills=skills,
+        plugins=plugins,
+        setting_sources=setting_sources,
+        permission_mode=permission_mode,
+        sandbox_mode=sandbox_mode,
+        approval_policy=approval_policy,
+    )
+    turn_config = TurnRequestConfig(
+        session_id=session_id,
+        turn_id=turn_id,
+        prompt=prompt,
+        input_items=input_items,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        permission_mode=permission_mode,
+    )
+    return launch_config, turn_config
+
+
+__all__ = [
+    "extract_v2_prompt_and_input_items",
+    "resolve_v2_configs",
+    "resolve_v2_mcp_config",
+    "resolve_v2_model",
+    "resolve_v2_permission_settings",
+    "resolve_v2_reasoning_effort",
+    "resolve_v2_usage_baseline",
+]

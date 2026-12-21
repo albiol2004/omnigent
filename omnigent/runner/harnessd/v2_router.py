@@ -356,6 +356,11 @@ class HarnessdV2SessionRunner:
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
 
+    def has_active_turn(self, session_id: str) -> bool:
+        """Return whether *session_id* currently has an active turn on the bridge."""
+        state = self._bridge.get_session(session_id)
+        return bool(state is not None and state.active_turn_id)
+
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or resume a routable v2 session from a typed :class:`SessionLaunchConfig`."""
         return await self.open_session(

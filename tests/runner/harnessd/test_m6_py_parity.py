@@ -1,0 +1,792 @@
+"""Targeted M6 Python v2 parity tests across claude, codex, and opencode."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner.app import _extract_v2_prompt, create_runner_app
+from omnigent.runner.harness_v2_config import HARNESS_V2_ENV_VAR
+from omnigent.runner.harnessd import (
+    HarnessdClient,
+    HarnessdSessionBridge,
+    HarnessdV2SessionRunner,
+)
+from omnigent.runner.harnessd.config_resolver import (
+    extract_v2_prompt_and_input_items,
+    resolve_v2_mcp_config,
+    resolve_v2_permission_settings,
+    resolve_v2_usage_baseline,
+)
+from omnigent.runner.native.orchestration import ResolvedSpec
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, SkillSpec
+from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer
+from tests.runner.harnessd.test_v2_router import _ConcurrentFakeHarnessdServer
+
+
+async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
+    for worker in list(dispatcher._workers):
+        worker.cancel()
+    if dispatcher._workers:
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+class _NoV1ProcessManager:
+    """Stub process manager that fails loudly if v1 ``get_client`` is called."""
+
+    def __init__(self) -> None:
+        self.get_client_calls = 0
+
+    def set_respawn_hook(self, _hook: Any) -> None:
+        pass
+
+    def clear_in_flight(self, _session_id: str) -> None:
+        pass
+
+    def has_active_turn(self, _session_id: str) -> bool:
+        return False
+
+    def has_session(self, _session_id: str) -> bool:
+        return False
+
+    def registered_client(self, _session_id: str) -> None:
+        return None
+
+    async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
+        self.get_client_calls += 1
+        raise AssertionError("v1 process_manager.get_client must not be called for v2 turns")
+
+
+class _FakeAsgiWebSocket:
+    """Minimal in-loop WebSocket fake driving FastAPI/Starlette attach handlers directly."""
+
+    def __init__(self, incoming: list[dict[str, Any]]) -> None:
+        self._incoming = list(incoming)
+        self.accepted = False
+        self.closed_code: int | None = None
+        self.closed_reason: str | None = None
+        self.sent_bytes: list[bytes] = []
+
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed_code = code
+        self.closed_reason = reason
+
+    async def send_bytes(self, data: bytes) -> None:
+        self.sent_bytes.append(data)
+
+    async def receive(self) -> dict[str, Any]:
+        if self._incoming:
+            return self._incoming.pop(0)
+        return {"type": "websocket.disconnect", "code": 1000}
+
+
+def _make_resolved_spec(
+    bundle_dir: Path,
+    *,
+    harness: str,
+    model: str = "test-model-1",
+    instructions: str = "Follow strict repository rules.",
+    skills_filter: str | list[str] = "all",
+    permission_mode: str | None = None,
+) -> ResolvedSpec:
+    skills_dir = bundle_dir / "skills" / "review"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    executor_config: dict[str, Any] = {"harness": harness}
+    if permission_mode is not None:
+        executor_config["permission_mode"] = permission_mode
+    spec = AgentSpec(
+        spec_version=1,
+        name="parity-agent",
+        description="Test parity agent",
+        instructions=instructions,
+        executor=ExecutorSpec(
+            type="omnigent",
+            model=model,
+            config=executor_config,
+        ),
+        skills=[
+            SkillSpec(
+                name="review",
+                description="Review code",
+                content="# Review skill body",
+                skill_dir=skills_dir,
+            )
+        ],
+        mcp_servers=[
+            MCPServerConfig(
+                name="docs",
+                transport="http",
+                url="https://docs.example/mcp",
+                headers={"X-Test": "1"},
+            ),
+            MCPServerConfig(
+                name="local-tools",
+                transport="stdio",
+                command="python3",
+                args=["-m", "example_mcp"],
+                env={"FOO": "bar"},
+            ),
+        ],
+        skills_filter=skills_filter,
+    )
+    return ResolvedSpec(spec=spec, workdir=bundle_dir)
+
+
+def _complete_turn_handler(server: FakeHarnessdServer) -> Any:
+    async def _handle(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.delta", "turn_id": tid, "delta": "ok"},
+            writer=writer,
+        )
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": f"edge-{tid}",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    return _handle
+
+
+@pytest.mark.parametrize(
+    ("harness_name", "canonical", "expected_mcp_key", "expected_permission", "launch_args"),
+    [
+        (
+            "claude-native",
+            "claude",
+            "mcpServers",
+            "acceptEdits",
+            ["--permission-mode", "acceptEdits"],
+        ),
+        (
+            "codex-native",
+            "codex",
+            "mcp_servers",
+            "ask-for-approval",
+            ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"],
+        ),
+        (
+            "opencode-native",
+            "opencode",
+            "omnigent",
+            None,
+            None,
+        ),
+    ],
+)
+async def test_v2_session_open_and_turn_start_full_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    harness_name: str,
+    canonical: str,
+    expected_mcp_key: str,
+    expected_permission: str | None,
+    launch_args: list[str] | None,
+) -> None:
+    """Items 1, 2, 3, 4, 5, 6, 8 arrive on session.open and turn.start for all 3 harnesses."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, canonical)
+    bundle_dir = tmp_path / f"bundle-{canonical}"
+    bundle_dir.mkdir()
+    skills_filter: str | list[str] = "none" if canonical == "claude" else "all"
+    resolved_spec = _make_resolved_spec(
+        bundle_dir,
+        harness=harness_name,
+        model=f"{canonical}-default-model",
+        skills_filter=skills_filter,
+    )
+
+    session_id = f"sess-parity-{canonical}"
+    snapshot_payload: dict[str, Any] = {
+        "id": session_id,
+        "agent_id": "agent-parity",
+        "workspace": str(tmp_path / "work"),
+        "external_session_id": f"ext-{canonical}-resume-1",
+        "model_override": f"{canonical}-override-model",
+        "reasoning_effort": "high",
+        "cost_control_mode_override": "on",
+        "terminal_launch_args": launch_args,
+        "native_usage_baseline": {
+            "cumulative_input_tokens": 120,
+            "cumulative_output_tokens": 45,
+            "cumulative_cache_read_input_tokens": 30,
+            "cumulative_cost_usd": 0.42,
+        },
+        "labels": {},
+    }
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> ResolvedSpec:
+        return resolved_spec
+
+    server = FakeHarnessdServer()
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=snapshot_payload))
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                spec_resolver=_spec_resolver,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                img_b64 = base64.b64encode(b"fake-png-bytes").decode("ascii")
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "agent_id": "agent-parity",
+                            "system_prompt": "Top-level system prompt.",
+                            "content": [
+                                {"type": "text", "text": "Inspect this image"},
+                                {
+                                    "type": "input_image",
+                                    "image_url": f"data:image/png;base64,{img_b64}",
+                                },
+                            ],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert process_manager.get_client_calls == 0
+
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                # 1. MCP config includes both declared spec servers and the Omnigent MCP server.
+                mcp_config = open_call["mcp_config"]
+                assert expected_mcp_key in mcp_config
+                if canonical == "claude":
+                    assert "omnigent" in mcp_config["mcpServers"]
+                    assert "docs" in mcp_config["mcpServers"]
+                    assert "local-tools" in mcp_config["mcpServers"]
+                    assert open_call["setting_sources"] == []
+                elif canonical == "codex":
+                    assert "omnigent" in mcp_config["mcp_servers"]
+                    assert "docs" in mcp_config["mcp_servers"]
+                    assert "local-tools" in mcp_config["mcp_servers"]
+                    assert open_call["sandbox_mode"] == "workspace-write"
+                    assert open_call["approval_policy"] == "on-request"
+                else:
+                    assert "omnigent" in mcp_config
+                    assert "docs" in mcp_config
+                    assert "local-tools" in mcp_config
+
+                # 2. Instructions / system prompt / skills / plugins.
+                assert open_call["system_prompt"] == "Top-level system prompt."
+                assert "Follow strict repository rules." in open_call["append_system_prompt"]
+                assert any(
+                    "Follow strict repository rules." in entry
+                    for entry in open_call["instructions"]
+                )
+                assert open_call["skills"][0]["name"] == "review"
+                assert open_call["plugins"] == [{"path": str(bundle_dir), "type": "local"}]
+
+                # 4. Initial model and reasoning_effort.
+                assert open_call["model"] == f"{canonical}-override-model"
+                assert open_call["reasoning_effort"] == "high"
+
+                # 5. Permission mode.
+                if expected_permission is not None:
+                    assert open_call["permission_mode"] == expected_permission
+
+                # 6. external_session_id for resume.
+                assert open_call["external_session_id"] == f"ext-{canonical}-resume-1"
+
+                # 8. Usage baseline & cost control mode.
+                assert open_call["cost_control_mode"] == "on"
+                assert open_call["native_usage_baseline"]["input_tokens"] == 120
+                assert open_call["native_usage_baseline"]["output_tokens"] == 45
+                assert open_call["native_usage_baseline"]["cache_read_tokens"] == 30
+                assert open_call["native_usage_baseline"]["cost_usd"] == pytest.approx(0.42)
+
+                # 3. Multimodal input_items arrive canonically in turn.start.
+                turn_start = next(p for m, p in server.received_calls if m == "turn.start")
+                assert turn_start["prompt"] == "Inspect this image"
+                assert turn_start["input_items"] == [
+                    {"type": "text", "text": "Inspect this image"},
+                    {"type": "image", "mime_type": "image/png", "data": img_b64},
+                ]
+                assert turn_start["model"] == f"{canonical}-override-model"
+                assert turn_start["reasoning_effort"] == "high"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_mid_session_model_and_effort_updates_and_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 4: mid-session changes propagate via turn.start, set_model, and set_effort."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer()
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-mid-update"
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # First turn opens the session with model-a / low.
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "model_override": "claude-model-a",
+                            "reasoning": {"effort": "low"},
+                            "content": [{"type": "text", "text": "turn 1"}],
+                        },
+                    )
+                    assert r1.status_code == 200
+
+                    # Second turn updates model & effort inline -> set_model/set_effort.
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "model_override": "claude-model-b",
+                            "reasoning": {"effort": "high"},
+                            "content": [{"type": "text", "text": "turn 2"}],
+                        },
+                    )
+                    assert r2.status_code == 200
+
+                    # Direct mid-session effort_change route.
+                    r_effort = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": "medium"},
+                    )
+                    assert r_effort.status_code == 204
+
+                    # Direct mid-session model_change route (with effort).
+                    r_model = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "model_change",
+                            "model": "claude-model-c",
+                            "effort": "max",
+                        },
+                    )
+                    assert r_model.status_code == 204
+
+                set_models = [p for m, p in server.received_calls if m == "session.set_model"]
+                set_efforts = [p for m, p in server.received_calls if m == "session.set_effort"]
+                assert set_models == [
+                    {"session_id": session_id, "model": "claude-model-b"},
+                    {"session_id": session_id, "model": "claude-model-c"},
+                ]
+                assert set_efforts == [
+                    {"session_id": session_id, "reasoning_effort": "high"},
+                    {"session_id": session_id, "reasoning_effort": "medium"},
+                    {"session_id": session_id, "reasoning_effort": "max"},
+                ]
+                starts = [p for m, p in server.received_calls if m == "turn.start"]
+                assert starts[0]["model"] == "claude-model-a"
+                assert starts[0]["reasoning_effort"] == "low"
+                assert starts[1]["model"] == "claude-model-b"
+                assert starts[1]["reasoning_effort"] == "high"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_second_message_during_active_v2_turn_steers_with_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 7 (+ item 3): second message during active turn calls turn.steer with input_items."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer()
+    turn_started = asyncio.Event()
+    steer_received = asyncio.Event()
+    active_writer: list[asyncio.StreamWriter] = []
+    active_turn_id: list[str] = []
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        active_writer.append(writer)
+        active_turn_id.append(params["turn_id"])
+        turn_started.set()
+        await steer_received.wait()
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": "edge-steer-1",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_steer(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        steer_received.set()
+        return {"session_id": params["session_id"], "steered": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.steer"] = handle_turn_steer
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-steer-parity"
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+
+                    async def _first_turn() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "initial task"}],
+                            },
+                        ) as stream_resp:
+                            assert stream_resp.status_code == 200
+                            async for chunk in stream_resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    first_task = asyncio.create_task(_first_turn())
+                    await turn_started.wait()
+
+                    steer_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [
+                                {"type": "text", "text": "also check screenshot"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "url",
+                                        "url": "https://cdn.example/shot.png",
+                                    },
+                                },
+                            ],
+                        },
+                    )
+                    assert steer_resp.status_code == 202
+                    assert steer_resp.json()["status"] == "steered"
+                    raw_sse = await first_task
+
+                starts = [p for m, p in server.received_calls if m == "turn.start"]
+                steers = [p for m, p in server.received_calls if m == "turn.steer"]
+                assert len(starts) == 1
+                assert len(steers) == 1
+                assert steers[0]["turn_id"] == active_turn_id[0]
+                assert steers[0]["prompt"] == "also check screenshot"
+                assert steers[0]["input_items"] == [
+                    {"type": "text", "text": "also check screenshot"},
+                    {"type": "image", "url": "https://cdn.example/shot.png"},
+                ]
+                assert '"type": "response.completed"' in raw_sse
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_tui_attach_websocket_dispatches_to_v2_runner_and_enforces_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Item 9: WS attach uses v2_runner.open_tui_attach and keeps cursor/claude guards."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "all")
+    isolated_claude_dir = tmp_path / "isolated-claude"
+    isolated_claude_dir.mkdir()
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session(
+                    "sess-tui-oc",
+                    "opencode",
+                    str(tmp_path),
+                    external_session_id="ext-oc-42",
+                )
+                await runner.open_session(
+                    "sess-tui-cursor",
+                    "cursor",
+                    str(tmp_path),
+                    external_session_id="ext-cur-42",
+                )
+                await runner.open_session(
+                    "sess-tui-claude-no-dir",
+                    "claude",
+                    str(tmp_path),
+                    external_session_id="ext-cl-42",
+                )
+                await runner.open_session(
+                    "sess-tui-claude-ok",
+                    "claude",
+                    str(tmp_path),
+                    env={"CLAUDE_CONFIG_DIR": str(isolated_claude_dir)},
+                    external_session_id="ext-cl-ok",
+                )
+                app = create_runner_app(
+                    process_manager=process_manager,  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                attach_handler = app.state.terminal_attach_handler
+
+                ws_oc = _FakeAsgiWebSocket(
+                    [
+                        {"type": "websocket.receive", "bytes": b"ls\n"},
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps({"type": "resize", "cols": 120, "rows": 40}),
+                        },
+                        {"type": "websocket.disconnect", "code": 1000},
+                    ]
+                )
+                await attach_handler(
+                    ws_oc,
+                    "sess-tui-oc",
+                    "terminal_opencode_main",
+                    read_only=False,
+                    await_launch=False,
+                )
+                assert ws_oc.accepted is True
+                assert ws_oc.closed_code is None
+
+                ws_claude_ok = _FakeAsgiWebSocket(
+                    [
+                        {
+                            "type": "websocket.receive",
+                            "text": json.dumps({"type": "input", "data": "pwd\n"}),
+                        },
+                        {"type": "websocket.disconnect", "code": 1000},
+                    ]
+                )
+                await attach_handler(
+                    ws_claude_ok,
+                    "sess-tui-claude-ok",
+                    "terminal_claude_main",
+                    read_only=False,
+                    await_launch=False,
+                )
+                assert ws_claude_ok.accepted is True
+                assert ws_claude_ok.closed_code is None
+
+                ws_cursor = _FakeAsgiWebSocket([])
+                await attach_handler(
+                    ws_cursor,
+                    "sess-tui-cursor",
+                    "terminal_cursor_main",
+                    read_only=False,
+                    await_launch=False,
+                )
+                assert ws_cursor.closed_code is not None
+                assert "Cursor ACP" in (ws_cursor.closed_reason or "")
+
+                ws_claude_bad = _FakeAsgiWebSocket([])
+                await attach_handler(
+                    ws_claude_bad,
+                    "sess-tui-claude-no-dir",
+                    "terminal_claude_main",
+                    read_only=False,
+                    await_launch=False,
+                )
+                assert ws_claude_bad.closed_code is not None
+                assert "CLAUDE_CONFIG_DIR" in (ws_claude_bad.closed_reason or "")
+
+                pty_opens = [p for m, p in server.received_calls if m == "pty.open"]
+                assert any(
+                    p["session_id"] == "sess-tui-oc"
+                    and p["command"] == "opencode"
+                    and p["args"] == ["--session", "ext-oc-42"]
+                    for p in pty_opens
+                )
+                assert any(
+                    p["session_id"] == "sess-tui-claude-ok"
+                    and p["command"] == "claude"
+                    and p["args"] == ["--resume", "ext-cl-ok"]
+                    and p["env"]["CLAUDE_CONFIG_DIR"] == str(isolated_claude_dir.resolve())
+                    for p in pty_opens
+                )
+                assert any(m == "pty.resize" for m, _ in server.received_calls)
+                assert any(m == "pty.write" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_config_resolver_unit_helpers() -> None:
+    """Direct unit checks for multimodal extraction, default permissions, usage, and MCP."""
+    body = {
+        "content": [
+            {"type": "input_text", "text": "Look"},
+            {"type": "image", "path": "/tmp/diagram.png", "mimeType": "image/png"},
+            {"type": "input_image", "image_url": "https://img.example/a.jpg"},
+        ]
+    }
+    prompt, items = extract_v2_prompt_and_input_items(body)
+    assert prompt == "Look"
+    assert _extract_v2_prompt(body) == "Look"
+    assert items == (
+        {"type": "text", "text": "Look"},
+        {"type": "image", "path": "/tmp/diagram.png", "mime_type": "image/png"},
+        {"type": "image", "url": "https://img.example/a.jpg"},
+    )
+
+    plain_prompt, plain_items = extract_v2_prompt_and_input_items(
+        {"content": [{"type": "text", "text": "plain only"}]}
+    )
+    assert plain_prompt == "plain only"
+    assert plain_items is None
+
+    # Default Codex policy never loosens beyond v1 on-request / ask-for-approval.
+    perm, sandbox, approval = resolve_v2_permission_settings("codex", {}, {}, None)
+    assert perm == "ask-for-approval"
+    assert sandbox is None
+    assert approval == "on-request"
+
+    # Codex bypass label matches v1.
+    perm_b, sandbox_b, approval_b = resolve_v2_permission_settings(
+        "codex",
+        {},
+        {},
+        None,
+        labels={"omnigent.codex_native.bypass_sandbox": "1"},
+    )
+    assert (perm_b, sandbox_b, approval_b) == ("bypass", "danger-full-access", "never")
+
+    # Usage baseline handles UsageSnapshot dict and own_cost_usd fallback.
+    snap = resolve_v2_usage_baseline(
+        {"native_usage_baseline": {"input_tokens": 5, "output_tokens": 7, "usage_seq": 2}},
+        model="m1",
+    )
+    assert snap is not None
+    assert (snap.model, snap.input_tokens, snap.output_tokens, snap.usage_seq) == ("m1", 5, 7, 2)
+
+    cost_snap = resolve_v2_usage_baseline({"own_cost_usd": 1.25}, model="m2")
+    assert cost_snap is not None
+    assert cost_snap.cost_usd == pytest.approx(1.25)
+
+    # MCP config builders reuse v1 Omnigent relay entries.
+    assert "omnigent" in (resolve_v2_mcp_config("claude", "s1") or {})["mcpServers"]
+    assert "omnigent" in (resolve_v2_mcp_config("codex", "s1") or {})["mcp_servers"]
+    assert "omnigent" in (resolve_v2_mcp_config("opencode", "s1") or {})

@@ -9060,17 +9060,24 @@ async def _post_model_change_if_new(
             return
         _record_rate_limit(rate_limit_gate, exc)
         dedupe.model_retry_failures += 1
-        retry_after_s: float | None = None
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-            raw_retry_after = exc.response.headers.get("retry-after")
-            with contextlib.suppress(ValueError):
-                retry_after_s = float(raw_retry_after) if raw_retry_after else None
-        delay = capped_jittered_backoff(
-            dedupe.model_retry_failures,
-            retry_after_s=retry_after_s,
-            rng=rng,
-        )
-        dedupe.model_retry_not_before = now_fn() + delay
+        if (
+            rate_limit_gate is not None
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code == 429
+        ):
+            delay = rate_limit_gate.remaining_s()
+        else:
+            retry_after_s: float | None = None
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                raw_retry_after = exc.response.headers.get("retry-after")
+                with contextlib.suppress(ValueError):
+                    retry_after_s = float(raw_retry_after) if raw_retry_after else None
+            delay = capped_jittered_backoff(
+                dedupe.model_retry_failures,
+                retry_after_s=retry_after_s,
+                rng=rng,
+            )
+            dedupe.model_retry_not_before = now_fn() + delay
         if not dedupe.model_retry_logged:
             dedupe.model_retry_logged = True
             _logger.warning(

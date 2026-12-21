@@ -140,6 +140,7 @@ class _M5DurableFakeDaemon(_DurableFakeDaemon):
         super().__init__(shared_sessions=shared_sessions, runtime_dir=runtime_dir)
         self.custom_handlers["session.open"] = self._handle_m5_open
         self.custom_handlers["turn.cancel"] = self._handle_m5_turn_cancel
+        self.custom_handlers["policy.verdict"] = self._handle_m5_policy_verdict
 
     async def restart(self) -> _M5DurableFakeDaemon:
         runtime_dir = self.runtime_dir
@@ -193,6 +194,42 @@ class _M5DurableFakeDaemon(_DurableFakeDaemon):
                 writer=writer,
             )
         return {"session_id": sid, "cancelled": True}
+
+    async def _handle_m5_policy_verdict(
+        self,
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        eval_id = str(params["evaluation_id"])
+        phase = str(params["phase"])
+        action = str(params["action"])
+        state = self.ensure_session(sid)
+        if eval_id not in state.applied_verdicts:
+            state.open_policies.pop(eval_id, None)
+            state.applied_verdicts.add(eval_id)
+            record: dict[str, Any] = {
+                "type": "policy.verdict",
+                "evaluation_id": eval_id,
+                "phase": phase,
+                "action": action,
+            }
+            applied: dict[str, Any] = {
+                "type": "policy.verdict_applied",
+                "evaluation_id": eval_id,
+                "phase": phase,
+                "action": action,
+                "fail_closed": (
+                    action == POLICY_ACTION_DENY and phase in HARNESSD_FAIL_CLOSED_PHASES
+                ),
+            }
+            if isinstance(params.get("reason"), str):
+                record["reason"] = params["reason"]
+                applied["reason"] = params["reason"]
+            self.append_record(sid, record, streamed=False)
+            await self.append_and_emit(sid, applied, writer=writer)
+        return {"session_id": sid, "evaluation_id": eval_id, "accepted": True}
 
 
 # =============================================================================
@@ -1177,6 +1214,7 @@ async def test_m5_k4_c4_policy_replay_keeps_single_failed_status(
     daemon = _M5DurableFakeDaemon()
     broker = _FakeBroker()
     await daemon.start()
+    eval_id = f"eval_k4_{harness}_{phase}"
     try:
 
         async def _boom(_s: str, _e: str, _p: str, _d: dict[str, Any]) -> PolicyVerdict:
@@ -1188,12 +1226,26 @@ async def test_m5_k4_c4_policy_replay_keeps_single_failed_status(
             "s",
             {
                 "type": "policy.evaluate",
-                "evaluation_id": f"eval_k4_{harness}_{phase}",
+                "evaluation_id": eval_id,
                 "phase": phase,
                 "data": {"tool": "forbidden"},
             },
         )
-        await daemon.append_and_emit("s", _done_event("t1", status="failed"))
+        await c1.ping()
+        await b1.flush()
+
+        # Derive the terminal event directly from the verdict delivered to the daemon
+        # so a fail-open fallback (POLICY_ACTION_ALLOW) cannot pass this test.
+        verdict_calls = [
+            p
+            for m, p in daemon.received_calls
+            if m == "policy.verdict" and p.get("evaluation_id") == eval_id
+        ]
+        assert len(verdict_calls) == 1
+        terminal_status = (
+            "failed" if verdict_calls[0].get("action") == POLICY_ACTION_DENY else "completed"
+        )
+        await daemon.append_and_emit("s", _done_event("t1", status=terminal_status))
         await c1.ping()
         await b1.flush()
         daemon.ensure_session("s").ack_floor = 0
@@ -1205,6 +1257,15 @@ async def test_m5_k4_c4_policy_replay_keeps_single_failed_status(
             await b2.attach_session("s", ack_floor=0)
             await c2.ping()
             await b2.flush()
+            verdicts = [
+                r.event
+                for r in daemon.ensure_session("s").journal
+                if r.kind == "policy.verdict_applied" and r.event.get("evaluation_id") == eval_id
+            ]
+            assert len(verdicts) == 1
+            assert verdicts[0]["phase"] == phase
+            assert verdicts[0]["action"] == POLICY_ACTION_DENY
+            assert verdicts[0]["fail_closed"] is True
             assert broker.live_status["s"] == "failed"
             assert len([e for sid, e in broker.terminal_events if sid == "s"]) == 1
         finally:

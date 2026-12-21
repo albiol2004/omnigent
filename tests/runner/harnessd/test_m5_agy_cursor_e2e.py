@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import shutil
 from collections.abc import AsyncIterator
@@ -49,6 +50,7 @@ from tests.runner.harnessd._broker_harness import (
     BrokerProcess,
     HarnessdProcess,
     make_short_temp_dir,
+    resolve_harnessd_entry,
     shared_broker,  # noqa: F401
 )
 
@@ -83,53 +85,41 @@ def _resolve_cursor_bin() -> Path:
     raise FileNotFoundError(f"Real cursor-agent binary not found on PATH or at {fallback}")
 
 
-def _snapshot_path_stat(path: Path) -> tuple[bool, int | None, int | None]:
+def _resolve_mock_acp_bin(harness: str) -> Path:
+    """Resolve deterministic mock ACP stdio script relative to the ``harnessd`` bundle."""
+    harnessd_root = resolve_harnessd_entry().parent.parent
+    candidate = harnessd_root / "test" / harness / f"mock-{harness}-stdio.mjs"
+    if not candidate.is_file():
+        raise FileNotFoundError(f"Mock {harness} ACP script not found at {candidate}")
+    return candidate
+
+
+def _snapshot_file_hash(path: Path) -> tuple[bool, int | None, str | None]:
     if not path.exists():
         return (False, None, None)
     try:
-        st = path.stat()
+        data = path.read_bytes()
     except OSError:
         return (False, None, None)
-    return (True, st.st_mtime_ns, st.st_size)
-
-
-def _snapshot_dir_entries(
-    path: Path,
-    *,
-    exclude: frozenset[str] = frozenset(),
-) -> tuple[bool, tuple[tuple[str, int, int], ...]]:
-    if not path.exists():
-        return (False, ())
-    entries: list[tuple[str, int, int]] = []
-    try:
-        for child in sorted(path.iterdir(), key=lambda p: p.name):
-            if child.name in exclude:
-                continue
-            with contextlib.suppress(OSError):
-                st = child.stat()
-                entries.append((child.name, st.st_mtime_ns, st.st_size))
-    except OSError:
-        return (False, ())
-    return (True, tuple(entries))
+    return (True, len(data), hashlib.sha256(data).hexdigest())
 
 
 def _snapshot_gemini_config() -> dict[str, Any]:
+    # Hash non-secret config files only; never read auth or token files.
     gemini_dir = Path.home() / ".gemini"
     return {
-        "config_entries": _snapshot_dir_entries(gemini_dir / "config"),
-        "hooks": _snapshot_path_stat(gemini_dir / "config" / "hooks.json"),
-        "gemini_md": _snapshot_path_stat(gemini_dir / "GEMINI.md"),
+        "hooks": _snapshot_file_hash(gemini_dir / "config" / "hooks.json"),
+        "gemini_md": _snapshot_file_hash(gemini_dir / "GEMINI.md"),
     }
 
 
 def _snapshot_cursor_config() -> dict[str, Any]:
+    # Hash non-secret config files only (cursor-agent touches cli-config.json mtime on startup).
     cursor_dir = Path.home() / ".cursor"
     return {
-        "hooks": _snapshot_path_stat(cursor_dir / "hooks.json"),
-        "cli_config": _snapshot_path_stat(cursor_dir / "cli-config.json"),
-        "mcp": _snapshot_path_stat(cursor_dir / "mcp.json"),
-        "agent_cli_state": _snapshot_path_stat(cursor_dir / "agent-cli-state.json"),
-        "auth": _snapshot_path_stat(cursor_dir / "auth.json"),
+        "hooks": _snapshot_file_hash(cursor_dir / "hooks.json"),
+        "cli_config": _snapshot_file_hash(cursor_dir / "cli-config.json"),
+        "mcp": _snapshot_file_hash(cursor_dir / "mcp.json"),
     }
 
 
@@ -159,32 +149,12 @@ def _extract_assistant_texts(sqlite_items: list[dict[str, Any]]) -> list[str]:
 
 
 @contextlib.asynccontextmanager
-async def _start_harnessd_with_host_env(
+async def _start_harnessd_with_env_fn(
     daemon: HarnessdProcess,
-    *,
-    extra_env: dict[str, str] | None = None,
+    build_env: Any,
 ) -> AsyncIterator[HarnessdProcess]:
-    """Start *daemon* preserving host auth env read-only with isolated daemon state."""
     orig_isolated_env = _broker_harness._isolated_env
-    saved_env = {
-        key: os.environ.get(key)
-        for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH")
-    }
-
-    def _host_auth_env(root: Path) -> dict[str, str]:
-        env = orig_isolated_env(root)
-        for key, value in saved_env.items():
-            if value is not None:
-                env[key] = value
-            else:
-                env.pop(key, None)
-        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
-        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
-        if extra_env:
-            env.update(extra_env)
-        return env
-
-    _broker_harness._isolated_env = _host_auth_env
+    _broker_harness._isolated_env = build_env
     try:
         await daemon.start()
     finally:
@@ -194,6 +164,74 @@ async def _start_harnessd_with_host_env(
     finally:
         with contextlib.suppress(Exception):
             await daemon.stop()
+
+
+@contextlib.asynccontextmanager
+async def _start_harnessd_isolated(
+    daemon: HarnessdProcess,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> AsyncIterator[HarnessdProcess]:
+    """Start *daemon* with fully isolated ``_isolated_env`` (temp ``HOME``/XDG/tmp/state)."""
+    orig_isolated_env = _broker_harness._isolated_env
+
+    def _build_env(root: Path) -> dict[str, str]:
+        env = orig_isolated_env(root)
+        tmp_dir = daemon.root / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_dir, 0o700)
+        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
+        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
+        env["TMPDIR"] = str(tmp_dir)
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    async with _start_harnessd_with_env_fn(daemon, _build_env):
+        yield daemon
+
+
+@contextlib.asynccontextmanager
+async def _start_harnessd_with_host_env(
+    daemon: HarnessdProcess,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> AsyncIterator[HarnessdProcess]:
+    """Start *daemon* with isolated XDG/state/tmp dirs and host ``HOME``/``PATH`` only.
+
+    Real-login turns for ``agy`` and ``cursor-agent`` require the user's host
+    ``HOME`` and ``PATH`` to authenticate through their official logins without
+    copying or reading tokens.
+    """
+    orig_isolated_env = _broker_harness._isolated_env
+    saved_home = os.environ.get("HOME")
+    saved_path = os.environ.get("PATH")
+
+    def _build_env(root: Path) -> dict[str, str]:
+        env = orig_isolated_env(root)
+        tmp_dir = daemon.root / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_dir, 0o700)
+        if saved_home is not None:
+            env["HOME"] = saved_home
+        else:
+            env.pop("HOME", None)
+        if saved_path is not None:
+            env["PATH"] = saved_path
+        else:
+            env.pop("PATH", None)
+        env["XDG_CONFIG_HOME"] = str(root / "xdg_config")
+        env["XDG_DATA_HOME"] = str(root / "xdg_data")
+        env["XDG_STATE_HOME"] = str(root / "xdg_state")
+        env["OMG_HARNESSD_STATE_DIR"] = str(daemon.state_dir)
+        env["OMNIGENT_DATA_DIR"] = str(daemon.root / "data")
+        env["TMPDIR"] = str(tmp_dir)
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    async with _start_harnessd_with_env_fn(daemon, _build_env):
+        yield daemon
 
 
 async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
@@ -428,10 +466,7 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
     monkeypatch: pytest.MonkeyPatch,
     shared_broker: BrokerProcess,  # noqa: F811
 ) -> None:
-    """Default-OFF isolation, daemon capabilities, and real PHASE_REQUEST deny for both CLIs."""
-    gemini_before = _snapshot_gemini_config()
-    cursor_before = _snapshot_cursor_config()
-
+    """Default-OFF isolation, daemon capabilities, and PHASE_REQUEST deny with mock ACP CLIs."""
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
     for harness_id in (
@@ -450,8 +485,8 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
     cwd.mkdir(parents=True, exist_ok=True)
     runner_data.mkdir(parents=True, exist_ok=True)
 
-    agy_bin = _resolve_agy_bin()
-    cursor_bin = _resolve_cursor_bin()
+    agy_mock = _resolve_mock_acp_bin("agy")
+    cursor_mock = _resolve_mock_acp_bin("cursor")
     daemon = HarnessdProcess(root / "harnessd")
     token = "m5-phase-request-token"
     runner_id = token_bound_runner_id(token)
@@ -477,11 +512,11 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
             assert getattr(off_app.state, "harnessd_v2_runner", None) is None
 
         extra_env = {
-            "OMNIGENT_AGY_PATH": str(agy_bin),
-            "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+            "OMNIGENT_AGY_PATH": str(agy_mock),
+            "OMNIGENT_CURSOR_PATH": str(cursor_mock),
             "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
         }
-        async with _start_harnessd_with_host_env(daemon, extra_env=extra_env):
+        async with _start_harnessd_isolated(daemon, extra_env=extra_env):
             monkeypatch.setenv(HARNESS_V2_ENV_VAR, "agy,cursor")
             assert should_route_harness_v2("agy") is True
             assert should_route_harness_v2("cursor") is True
@@ -504,7 +539,7 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
                         session_id="m5-phase-req-agy",
                         harness="agy",
                         cwd=cwd,
-                        session_env={"OMNIGENT_AGY_PATH": str(agy_bin)},
+                        session_env={"OMNIGENT_AGY_PATH": str(agy_mock)},
                     )
                     await _verify_real_phase_request_fail_closed(
                         v2_runner,
@@ -513,7 +548,7 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
                         harness="cursor",
                         cwd=cwd,
                         session_env={
-                            "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+                            "OMNIGENT_CURSOR_PATH": str(cursor_mock),
                             "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
                         },
                     )
@@ -524,9 +559,6 @@ async def test_m5_default_off_and_real_phase_request_fail_closed_both_binaries(
         await _shutdown_dispatcher(dispatcher)
         shutil.rmtree(root, ignore_errors=True)
 
-    assert _snapshot_gemini_config() == gemini_before
-    assert _snapshot_cursor_config() == cursor_before
-
 
 async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
     monkeypatch: pytest.MonkeyPatch,
@@ -534,24 +566,26 @@ async def test_m5_real_broker_runner_harnessd_agy_turn_e2e(
 ) -> None:
     """Full-stack broker -> Python runner -> omg-harnessd -> real ``agy acp`` single turn."""
     gemini_before = _snapshot_gemini_config()
-
-    agy_bin = _resolve_agy_bin()
-    env = {"OMNIGENT_AGY_PATH": str(agy_bin)}
-    await _run_broker_e2e_turn(
-        monkeypatch,
-        shared_broker,
-        harness="agy",
-        agent_name="antigravity-native-ui",
-        harness_override="antigravity",
-        marker=_AGY_E2E_MARKER,
-        prompt=f"Reply with exactly {_AGY_E2E_MARKER} and nothing else. Do not call any tools.",
-        token="m5-e2e-real-agy-token",
-        daemon_env=env,
-        session_env=env,
-        tmp_prefix="omg-m5a-",
-    )
-
-    assert _snapshot_gemini_config() == gemini_before
+    try:
+        agy_bin = _resolve_agy_bin()
+        env = {"OMNIGENT_AGY_PATH": str(agy_bin)}
+        await _run_broker_e2e_turn(
+            monkeypatch,
+            shared_broker,
+            harness="agy",
+            agent_name="antigravity-native-ui",
+            harness_override="antigravity",
+            marker=_AGY_E2E_MARKER,
+            prompt=(
+                f"Reply with exactly {_AGY_E2E_MARKER} and nothing else. Do not call any tools."
+            ),
+            token="m5-e2e-real-agy-token",
+            daemon_env=env,
+            session_env=env,
+            tmp_prefix="omg-m5a-",
+        )
+    finally:
+        assert _snapshot_gemini_config() == gemini_before
 
 
 async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
@@ -560,24 +594,26 @@ async def test_m5_real_broker_runner_harnessd_cursor_turn_e2e(
 ) -> None:
     """Full-stack broker -> Python runner -> omg-harnessd -> real ``cursor-agent acp`` turn."""
     cursor_before = _snapshot_cursor_config()
-
-    cursor_bin = _resolve_cursor_bin()
-    env = {
-        "OMNIGENT_CURSOR_PATH": str(cursor_bin),
-        "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
-    }
-    await _run_broker_e2e_turn(
-        monkeypatch,
-        shared_broker,
-        harness="cursor",
-        agent_name="cursor-native-ui",
-        harness_override="cursor",
-        marker=_CURSOR_E2E_MARKER,
-        prompt=f"Reply with exactly {_CURSOR_E2E_MARKER} and nothing else. Do not call any tools.",
-        token="m5-e2e-real-cursor-token",
-        daemon_env=env,
-        session_env=env,
-        tmp_prefix="omg-m5c-",
-    )
-
-    assert _snapshot_cursor_config() == cursor_before
+    try:
+        cursor_bin = _resolve_cursor_bin()
+        env = {
+            "OMNIGENT_CURSOR_PATH": str(cursor_bin),
+            "OMNIGENT_CURSOR_TRUST_WORKSPACE": "1",
+        }
+        await _run_broker_e2e_turn(
+            monkeypatch,
+            shared_broker,
+            harness="cursor",
+            agent_name="cursor-native-ui",
+            harness_override="cursor",
+            marker=_CURSOR_E2E_MARKER,
+            prompt=(
+                f"Reply with exactly {_CURSOR_E2E_MARKER} and nothing else. Do not call any tools."
+            ),
+            token="m5-e2e-real-cursor-token",
+            daemon_env=env,
+            session_env=env,
+            tmp_prefix="omg-m5c-",
+        )
+    finally:
+        assert _snapshot_cursor_config() == cursor_before

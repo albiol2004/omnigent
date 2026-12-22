@@ -8829,19 +8829,36 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
 
     # Exact strings from ts/harnessd/src/acp/acp-session.ts (RPC code -32602).
     assert classify_v2_settings_refusal(
-        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "nope-1".')
+        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "nope-1".'),
+        requested_model="nope-1",
     ) == ("unsupported_model", 'Model "nope-1" is not available for this harness.')
     assert classify_v2_settings_refusal(
-        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "m-new" (stayed on "m-old").')
+        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "bad model".'),
+        requested_model="bad model",
+    ) == ("unsupported_model", 'Model "bad model" is not available for this harness.')
+    weird_model = 'my "quoted"/model [v1]\n\x07 日本語 ' + "x" * 100
+    weird_code, weird_msg = classify_v2_settings_refusal(
+        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "ignored daemon text".'),
+        requested_model=weird_model,
+    ) or ("", "")
+    assert weird_code == "unsupported_model"
+    assert "ignored daemon text" not in weird_msg
+    assert "\x07" not in weird_msg and "\n" not in weird_msg
+    assert weird_msg.startswith('Model "my "quoted"/model [v1] 日本語 ')
+    assert '…" is not available for this harness.' in weird_msg
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(-32602, 'Cursor doesn\'t offer the model "m-new" (stayed on "m-old").'),
+        requested_model="m-new",
     ) == (
         "model_switch_refused",
-        'Could not switch to model "m-new"; the harness stayed on "m-old".',
+        'Could not switch to model "m-new"; the harness stayed on the previous model.',
     )
     assert classify_v2_settings_refusal(
         HarnessdRpcError(
             -32602,
             'Cursor model "composer-2.5" doesn\'t have a reasoning effort setting.',
-        )
+        ),
+        requested_model="composer-2.5",
     ) == (
         "unsupported_reasoning_effort",
         'Model "composer-2.5" does not support a reasoning effort setting.',
@@ -8851,20 +8868,24 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
             -32602,
             'Cursor model "grok-4.7" doesn\'t support reasoning effort "low" '
             "(available: high, xhigh).",
-        )
+        ),
+        requested_model="grok-4.7",
+        requested_effort="low",
     ) == (
         "unsupported_reasoning_effort",
         'Reasoning effort "low" is not supported for model "grok-4.7". '
         "Offered levels: high, xhigh.",
     )
     assert classify_v2_settings_refusal(
-        HarnessdRpcError(-32602, 'Cursor kept reasoning effort "high" instead of "low".')
+        HarnessdRpcError(-32602, 'Cursor kept reasoning effort "high" instead of "low".'),
+        requested_effort="low",
     ) == (
         "unsupported_reasoning_effort",
-        'Could not set reasoning effort to "low"; the harness kept "high".',
+        'Could not set reasoning effort to "low"; the harness kept the previous setting.',
     )
     assert classify_v2_settings_refusal(
-        HarnessdRpcError(-32602, "ENOENT: /home/secret/internal.sock")
+        HarnessdRpcError(-32602, "ENOENT: /home/secret/internal.sock"),
+        requested_model="bad model",
     ) is None
 
     workspace = tmp_path / "repo"
@@ -8918,8 +8939,11 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
     async def handle_set_model(
         _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
     ) -> dict[str, Any]:
-        if params["model"] == "bad-model":
-            raise _RpcErrorSignal(-32602, 'Cursor doesn\'t offer the model "bad-model".')
+        model_name = params["model"]
+        if model_name in ("bad model", 'quoted "bad"'):
+            raise _RpcErrorSignal(-32602, f'Cursor doesn\'t offer the model "{model_name}".')
+        if model_name == "unrecognised-boom":
+            raise _RpcErrorSignal(-32000, "ENOENT: /home/secret/internal.sock")
         return {"ok": True}
 
     async def handle_set_effort(
@@ -8979,20 +9003,21 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
                     base_url="http://runner.test",
                     transport=httpx.ASGITransport(app=app),
                 ) as http_client:
-                    # 1. Mid-chat model_change to an unknown model is refused with 400.
-                    mc = await http_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={"type": "model_change", "model": "bad-model"},
-                    )
-                    assert mc.status_code == 400
-                    assert mc.json() == {
-                        "error": "unsupported_model",
-                        "detail": 'Model "bad-model" is not available for this harness.',
-                    }
+                    # 1. Mid-chat model_change to "bad model" (space) and quoted name return 400.
+                    for bad_name in ("bad model", 'quoted "bad"'):
+                        mc = await http_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": "model_change", "model": bad_name},
+                        )
+                        assert mc.status_code == 400
+                        assert mc.json() == {
+                            "error": "unsupported_model",
+                            "detail": f'Model "{bad_name}" is not available for this harness.',
+                        }
 
-                    # 2. If broker persisted bad-model anyway, next turn refuses, saves message
+                    # 2. If broker persisted "bad model" anyway, next turn refuses, saves message
                     # once, and never answers silently with the old model.
-                    snapshot_model = "bad-model"
+                    snapshot_model = "bad model"
                     bad_turn = await http_client.post(
                         f"/v1/sessions/{session_id}/events?stream=true",
                         json={
@@ -9005,12 +9030,35 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
                     assert bad_failed["type"] == "response.failed"
                     assert bad_failed["response"]["error"] == {
                         "code": "unsupported_model",
-                        "message": 'Model "bad-model" is not available for this harness.',
+                        "message": 'Model "bad model" is not available for this harness.',
                     }
                     assert turn_starts == []
                     assert [
                         item["item_data"]["content"] for item in persisted_user_items
                     ] == [[{"type": "input_text", "text": "save me once"}]]
+
+                    # 2b. Unrecognised pre-turn set_model error still saves the user message once
+                    # without leaking internal daemon text.
+                    snapshot_model = "unrecognised-boom"
+                    unknown_turn = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "save on unknown err"}],
+                        },
+                    )
+                    unknown_failed = _sse_events(unknown_turn.text)[-1]
+                    assert unknown_failed["type"] == "response.failed"
+                    assert unknown_failed["response"]["error"]["code"] == "harness_v2_error"
+                    assert "/home/secret" not in unknown_turn.text
+                    assert turn_starts == []
+                    assert [
+                        item["item_data"]["content"] for item in persisted_user_items
+                    ] == [
+                        [{"type": "input_text", "text": "save me once"}],
+                        [{"type": "input_text", "text": "save on unknown err"}],
+                    ]
 
                     # 3. Switching to a valid model recovers cleanly.
                     snapshot_model = "composer-2.5"
@@ -9048,6 +9096,7 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
                         item["item_data"]["content"] for item in persisted_user_items
                     ] == [
                         [{"type": "input_text", "text": "save me once"}],
+                        [{"type": "input_text", "text": "save on unknown err"}],
                         [{"type": "input_text", "text": "bad effort msg"}],
                     ]
 
@@ -9061,9 +9110,7 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
                     assert ec_agy.status_code == 400
                     assert ec_agy.json() == {
                         "error": "unsupported_reasoning_effort",
-                        "detail": (
-                            'Model "composer-2.5" does not support a reasoning effort setting.'
-                        ),
+                        "detail": "This model does not support a reasoning effort setting.",
                     }
                     assert agy_sid not in ec_agy.text
             finally:

@@ -16,8 +16,8 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +75,195 @@ ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset(
 M2_V2_HARNESSES: frozenset[str] = ROUTABLE_V2_HARNESSES
 
 _DEFAULT_POLICY_EVAL_TIMEOUT_S = 30.0
+_DEFAULT_RECONNECT_INITIAL_DELAY_S = 0.1
+_DEFAULT_RECONNECT_MAX_DELAY_S = 5.0
+_DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
+_POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "tool_name",
+        "tool",
+        "target",
+        "title",
+        "kind",
+        "method",
+        "hook_event_name",
+        "event",
+        "arguments",
+        "tool_input",
+        "raw_input",
+        "input",
+        "result",
+        "tool_response",
+        "tool_output",
+        "output",
+        "raw_output",
+        "content",
+        "context",
+        "request_data",
+        "turn_id",
+        "turnId",
+        "item_id",
+        "itemId",
+        "thread_id",
+        "threadId",
+        "tool_use_id",
+        "tool_call_id",
+        "vendor_session_id",
+        "cwd",
+        "options",
+        "status",
+        "exit_code",
+        "is_error",
+        "omnigent_tool_failed",
+        "mcp_server",
+    }
+)
+
+
+def _first_non_empty_str(*values: object) -> str | None:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _extract_policy_tool_name(raw_data: Mapping[str, Any]) -> str | None:
+    existing_request = raw_data.get("request_data")
+    existing_name = existing_request.get("name") if isinstance(existing_request, Mapping) else None
+    return _first_non_empty_str(
+        raw_data.get("name"),
+        raw_data.get("tool_name"),
+        raw_data.get("tool"),
+        existing_name,
+        raw_data.get("target"),
+        raw_data.get("title"),
+    )
+
+
+def _extract_policy_tool_arguments(raw_data: Mapping[str, Any]) -> dict[str, Any]:
+    existing_request = raw_data.get("request_data")
+    existing_args = (
+        existing_request.get("arguments") if isinstance(existing_request, Mapping) else None
+    )
+    for candidate in (
+        raw_data.get("arguments"),
+        raw_data.get("tool_input"),
+        raw_data.get("raw_input"),
+        raw_data.get("input"),
+        existing_args,
+    ):
+        if isinstance(candidate, Mapping):
+            return dict(candidate)
+    return {
+        key: value
+        for key, value in raw_data.items()
+        if key not in _POLICY_TOOL_ENVELOPE_KEYS and value is not None
+    }
+
+
+def _extract_policy_tool_result(raw_data: Mapping[str, Any]) -> Any:
+    if raw_data.get("hook_event_name") == "PostToolUseFailure" and "result" not in raw_data:
+        return {"error": raw_data.get("error", "")}
+    for key in ("result", "tool_response", "tool_output", "output", "raw_output", "content"):
+        if key in raw_data and raw_data[key] is not None:
+            return raw_data[key]
+    return ""
+
+
+def _is_policy_tool_error(raw_data: Mapping[str, Any]) -> bool:
+    if raw_data.get("hook_event_name") == "PostToolUseFailure":
+        return True
+    if raw_data.get("is_error") is True or raw_data.get("omnigent_tool_failed") is True:
+        return True
+    exit_code = raw_data.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+        return True
+    return raw_data.get("status") == "failed"
+
+
+def build_broker_policy_event(
+    phase: str,
+    data: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Build the canonical ``event`` object for ``POST /v1/sessions/{id}/policies/evaluate``.
+
+    Normalizes harness-specific ``policy.evaluate`` payloads (Claude SDK, Codex
+    hooks and server-request approvals, OpenCode, Cursor, Antigravity, DeepSeek)
+    onto the ``omg-broker`` / ``routes_hooks.py`` contract:
+
+    - ``PHASE_TOOL_CALL``: ``data.name`` + ``data.arguments`` (plus ``target``).
+    - ``PHASE_TOOL_RESULT``: ``data.result`` (+ optional ``is_error``) and
+      ``request_data.name`` + ``request_data.arguments`` (plus ``target``).
+    - ``PHASE_REQUEST``: ``data.text``.
+    - ``PHASE_LLM_REQUEST`` / ``PHASE_LLM_RESPONSE``: object ``data``.
+    """
+    raw_data: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
+    raw_context = raw_data.get("context")
+    context = dict(raw_context) if isinstance(raw_context, Mapping) else {}
+
+    if phase == "PHASE_TOOL_CALL":
+        tool_name = _extract_policy_tool_name(raw_data)
+        arguments = _extract_policy_tool_arguments(raw_data)
+        event_data: dict[str, Any] = {"arguments": arguments}
+        if tool_name is not None:
+            event_data["name"] = tool_name
+        event: dict[str, Any] = {
+            "type": phase,
+            "data": event_data,
+            "context": context,
+        }
+        if tool_name is not None:
+            event["target"] = tool_name
+        return event
+
+    if phase == "PHASE_TOOL_RESULT":
+        tool_name = _extract_policy_tool_name(raw_data)
+        arguments = _extract_policy_tool_arguments(raw_data)
+        result_data: dict[str, Any] = {"result": _extract_policy_tool_result(raw_data)}
+        if _is_policy_tool_error(raw_data):
+            result_data["is_error"] = True
+        event = {
+            "type": phase,
+            "data": result_data,
+            "context": context,
+        }
+        if tool_name is not None:
+            event["target"] = tool_name
+            event["request_data"] = {"name": tool_name, "arguments": arguments}
+        return event
+
+    if phase == "PHASE_REQUEST":
+        raw_text = raw_data.get("text")
+        raw_prompt = raw_data.get("prompt")
+        if isinstance(raw_text, str):
+            text = raw_text
+        elif isinstance(raw_prompt, str):
+            text = raw_prompt
+        elif raw_prompt is not None:
+            text = json.dumps(raw_prompt)
+        else:
+            text = ""
+        event = {
+            "type": phase,
+            "data": {"text": text},
+            "context": context,
+        }
+        target = _first_non_empty_str(raw_data.get("target"))
+        if target is not None:
+            event["target"] = target
+        return event
+
+    event = {
+        "type": phase,
+        "data": dict(raw_data),
+        "context": context,
+    }
+    target = _first_non_empty_str(raw_data.get("target"))
+    if target is not None:
+        event["target"] = target
+    return event
 
 
 class LegacyTuiFallbackRequiredError(HarnessdError):
@@ -133,12 +321,7 @@ class BrokerPolicyEvaluator:
         phase: str,
         data: dict[str, Any],
     ) -> PolicyVerdict:
-        raw_target = data.get("target") if isinstance(data, Mapping) else None
-        event_payload: dict[str, Any] = {
-            "type": phase,
-            "target": raw_target,
-            "data": dict(data) if isinstance(data, Mapping) else {},
-        }
+        event_payload = build_broker_policy_event(phase, data)
         try:
             response = await self._server_client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate",
@@ -368,12 +551,24 @@ class HarnessdV2SessionRunner:
         bridge: HarnessdSessionBridge,
         *,
         client: HarnessdClient | None = None,
+        reconnect_initial_delay_s: float = _DEFAULT_RECONNECT_INITIAL_DELAY_S,
+        reconnect_max_delay_s: float = _DEFAULT_RECONNECT_MAX_DELAY_S,
+        reconnect_backoff_factor: float = _DEFAULT_RECONNECT_BACKOFF_FACTOR,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._bridge = bridge
         self._client = client if client is not None else bridge.client
         self._session_envs: dict[str, dict[str, str]] = {}
         self._session_harnesses: dict[str, str] = {}
+        self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
+        self._session_open_generations: dict[str, int] = {}
         self._turn_waiters: dict[tuple[str, str], asyncio.Future[SessionEventEnvelope]] = {}
+        self._reconnect_initial_delay_s = reconnect_initial_delay_s
+        self._reconnect_max_delay_s = reconnect_max_delay_s
+        self._reconnect_backoff_factor = reconnect_backoff_factor
+        self._sleep = sleep
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._closed = False
         self._unregister_event = self._client.register_event_listener(self._on_session_event)
         self._unregister_disconnect = self._client.register_disconnect_listener(
             self._on_client_disconnected
@@ -390,10 +585,90 @@ class HarnessdV2SessionRunner:
         return self._client
 
     def close(self) -> None:
-        """Unregister client listeners and fail any pending turn waiters."""
+        """Unregister client listeners, stop reconnect, and fail any pending turn waiters."""
+        self._closed = True
+        reconnect_task = self._reconnect_task
+        self._reconnect_task = None
+        if reconnect_task is not None and not reconnect_task.done():
+            reconnect_task.cancel()
         self._unregister_event()
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
+
+    def needs_session_open(self, session_id: str) -> bool:
+        """Return whether *session_id* must be opened or reopened on the current connection."""
+        if self._bridge.get_session(session_id) is None:
+            return True
+        if not self._client.connected:
+            return True
+        return self._session_open_generations.get(session_id) != self._client.connection_generation
+
+    async def ensure_connected(self) -> bool:
+        """Ensure the ``omg-harnessd`` client is connected, returning ``True`` on success."""
+        if self._client.connected:
+            return True
+        if self._closed:
+            return False
+        try:
+            await self._client.connect()
+        except (
+            FileNotFoundError,
+            OSError,
+            HarnessdDisconnectedError,
+            HarnessdProtocolError,
+            TimeoutError,
+        ) as exc:
+            _logger.warning("Failed to reconnect to omg-harnessd: %s", exc)
+            return False
+        except HarnessdSocketSecurityError as exc:
+            if not isinstance(exc.__cause__, FileNotFoundError):
+                raise
+            _logger.warning("Failed to reconnect to omg-harnessd: %s", exc)
+            return False
+        reconnect_task = self._reconnect_task
+        self._reconnect_task = None
+        if reconnect_task is not None and not reconnect_task.done():
+            current = asyncio.current_task()
+            if reconnect_task is not current:
+                reconnect_task.cancel()
+        return True
+
+    def _schedule_reconnect(self) -> None:
+        if self._closed:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._reconnect_task = loop.create_task(
+            self._reconnect_loop(),
+            name="harnessd-v2-reconnect",
+        )
+
+    async def _reconnect_loop(self) -> None:
+        delay = max(0.0, self._reconnect_initial_delay_s)
+        max_delay = max(delay, self._reconnect_max_delay_s)
+        factor = max(1.0, self._reconnect_backoff_factor)
+        try:
+            while not self._closed and not self._client.connected:
+                if delay > 0:
+                    await self._sleep(delay)
+                if self._closed or self._client.connected:
+                    return
+                if await self.ensure_connected():
+                    _logger.info(
+                        "Reconnected to omg-harnessd (generation=%d)",
+                        self._client.connection_generation,
+                    )
+                    return
+                delay = min(delay * factor, max_delay)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._reconnect_task is asyncio.current_task():
+                self._reconnect_task = None
 
     def has_active_turn(self, session_id: str) -> bool:
         """Return whether *session_id* currently has an active turn on the bridge."""
@@ -533,6 +808,32 @@ class HarnessdV2SessionRunner:
             self._session_envs[session_id] = isolated
         else:
             self._session_envs.pop(session_id, None)
+        saved_ext_id = result.external_session_id or external_session_id
+        self._session_launch_configs[session_id] = SessionLaunchConfig(
+            session_id=session_id,
+            harness=canonical,
+            cwd=cwd,
+            env=dict(forward_env) if forward_env is not None else None,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            account_key=account_key,
+            tools_key=tools_key,
+            mcp_config=dict(mcp_config) if mcp_config is not None else None,
+            native_usage_baseline=native_usage_baseline,
+            cost_control_mode=cost_control_mode,
+            external_session_id=saved_ext_id,
+            system_prompt=system_prompt,
+            append_system_prompt=append_system_prompt,
+            instructions=tuple(instructions) if instructions is not None else None,
+            skills=tuple(skills) if skills is not None else None,
+            plugins=tuple(plugins) if plugins is not None else None,
+            setting_sources=tuple(setting_sources) if setting_sources is not None else None,
+            permission_mode=permission_mode,
+            sandbox_mode=sandbox_mode,
+            approval_policy=approval_policy,
+            additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
+        )
+        self._session_open_generations[session_id] = self._client.connection_generation
         return result
 
     async def run_turn_config(self, config: TurnRequestConfig) -> SessionEventEnvelope:
@@ -563,6 +864,23 @@ class HarnessdV2SessionRunner:
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
+        if not self._client.connected:
+            await self._client.connect()
+        if self._session_open_generations.get(session_id) != self._client.connection_generation:
+            saved_config = self._session_launch_configs.get(session_id)
+            if saved_config is not None:
+                state = self._bridge.get_session(session_id)
+                ext_id = (
+                    state.external_session_id
+                    if state is not None and state.external_session_id
+                    else saved_config.external_session_id
+                )
+                resume_config = (
+                    replace(saved_config, external_session_id=ext_id)
+                    if ext_id != saved_config.external_session_id
+                    else saved_config
+                )
+                await self.open_session_config(resume_config)
         key = (session_id, turn_id)
         if key in self._turn_waiters:
             raise ValueError(f"Turn {turn_id!r} for session {session_id!r} is already awaited")
@@ -935,6 +1253,7 @@ class HarnessdV2SessionRunner:
     def _on_client_disconnected(self, error: BaseException | None) -> None:
         reason = str(error) if error is not None else "omg-harnessd disconnected"
         self._fail_all_waiters(HarnessdDisconnectedError(reason))
+        self._schedule_reconnect()
 
     def _fail_all_waiters(self, error: BaseException) -> None:
         for waiter in list(self._turn_waiters.values()):
@@ -1109,6 +1428,7 @@ __all__ = [
     "HarnessdV2Lifecycle",
     "HarnessdV2SessionRunner",
     "LegacyTuiFallbackRequiredError",
+    "build_broker_policy_event",
     "create_and_start_harnessd_v2_runner",
     "has_routable_v2_harnesses",
     "should_route_harness_v2",

@@ -527,6 +527,12 @@ def translate_session_event(
         if cumulative:
             usage_data["cumulative_input_tokens"] = input_tokens
             usage_data["cumulative_output_tokens"] = output_tokens
+            usage_data["cumulative_cache_read_input_tokens"] = int(
+                event.get("cache_read_tokens", 0)
+            )
+            usage_data["cumulative_cache_creation_input_tokens"] = int(
+                event.get("cache_write_tokens", 0)
+            )
             usage_data["cumulative_cost_usd"] = cost_usd
         if isinstance(event.get("turn_edge_id"), str):
             usage_data["turn_edge_id"] = event["turn_edge_id"]
@@ -942,8 +948,27 @@ class HarnessdSessionBridge:
 
             if not result.reattached or result.external_session_id is not None:
                 state.external_session_id = result.external_session_id
-            state.ack_tracker.seed_floor(result.ack_floor)
-            state.latest_seq = max(state.latest_seq, result.latest_seq)
+            if not result.reattached:
+                state.submitted_by_id.clear()
+                state.submitted_fifo.clear()
+                state.pending_forward_seqs.clear()
+                state.active_turn_id = None
+                if result.latest_seq < state.ack_tracker.floor:
+                    # Fresh/ephemeral daemon journal restarted below our previous floor;
+                    # reset tracking so new events are not dropped as already-committed.
+                    state.ack_tracker = AckFloorTracker(result.ack_floor)
+                    state.last_broker_committed_seq = 0
+                    state.unreplayed_tail_until = 0
+                    state.highest_stream_seq_seen = result.latest_seq
+                    state.latest_seq = result.latest_seq
+                    state.last_stream_seq = result.ack_floor
+                else:
+                    state.ack_tracker.seed_floor(result.ack_floor)
+                    state.latest_seq = max(state.latest_seq, result.latest_seq)
+                    state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
+            else:
+                state.ack_tracker.seed_floor(result.ack_floor)
+                state.latest_seq = max(state.latest_seq, result.latest_seq)
             state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
 
             needs_tail_replay = result.reattached and result.latest_seq > result.ack_floor
@@ -952,7 +977,7 @@ class HarnessdSessionBridge:
                 # events (> latest_seq) cannot bridge (ack_floor, latest_seq] as gaps.
                 state.unreplayed_tail_until = max(state.unreplayed_tail_until, result.latest_seq)
                 state.last_stream_seq = result.ack_floor
-            else:
+            elif result.reattached:
                 state.last_stream_seq = max(state.last_stream_seq, result.ack_floor)
         except Exception:
             state.open_in_flight = max(0, state.open_in_flight - 1)

@@ -131,6 +131,7 @@ from omnigent.runner.harnessd.config_resolver import (
     _merge_v2_spawn_env,
     _resolve_plugins_and_setting_sources,
     extract_v2_prompt_and_input_items,
+    resolve_v2_bridge_dir,
     resolve_v2_configs,
     resolve_v2_model,
     resolve_v2_permission_settings,
@@ -2320,6 +2321,12 @@ def create_runner_app(
                     ),
                 )
 
+        if (
+            v2_runner is not None
+            and not v2_runner.client.connected
+            and _should_delegate_harness_v2(harness_name)
+        ):
+            await v2_runner.ensure_connected()
         v2_reason: str | None = (
             "no HarnessdV2SessionRunner is configured"
             if v2_runner is None
@@ -8554,6 +8561,146 @@ def create_runner_app(
                 },
             )
 
+    async def _prepare_v2_mcp_bridge_and_relay(
+        conv_id: str,
+        *,
+        harness_name: str,
+        cwd: str,
+        launch_config: Any,
+        spec_entry: Any,
+        labels: Mapping[str, str] | None,
+    ) -> None:
+        mcp_config = getattr(launch_config, "mcp_config", None)
+        if not isinstance(mcp_config, Mapping):
+            return
+        canonical = normalize_v2_harness_id(harness_name) or harness_name
+        omnigent_entry: Mapping[str, Any] | None = None
+        for key in ("mcpServers", "mcp_servers"):
+            servers = mcp_config.get(key)
+            if isinstance(servers, Mapping) and isinstance(servers.get("omnigent"), Mapping):
+                omnigent_entry = servers["omnigent"]
+                break
+        if omnigent_entry is None and isinstance(mcp_config.get("omnigent"), Mapping):
+            omnigent_entry = mcp_config["omnigent"]
+        if omnigent_entry is None:
+            return
+        bridge_dir: Path | None = None
+        raw_args = omnigent_entry.get("args")
+        if not isinstance(raw_args, (list, tuple)):
+            raw_args = omnigent_entry.get("command")
+        if isinstance(raw_args, (list, tuple)):
+            for idx, arg in enumerate(raw_args):
+                if arg == "--bridge-dir" and idx + 1 < len(raw_args):
+                    candidate = raw_args[idx + 1]
+                    if isinstance(candidate, str) and candidate:
+                        bridge_dir = Path(candidate)
+                        break
+        if bridge_dir is None:
+            bridge_dir = resolve_v2_bridge_dir(
+                canonical,
+                conv_id,
+                spawn_env=launch_config.env,
+                labels=labels,
+            )
+        if bridge_dir is None:
+            return
+        if _has_live_v1_client(conv_id):
+            _logger.warning(
+                "Skipping v2 bridge dir preparation for %s: live v1 client owns %s",
+                conv_id,
+                bridge_dir,
+                extra={"session_id": conv_id},
+            )
+            return
+
+        label_map = dict(labels) if isinstance(labels, Mapping) else {}
+        existing_config: dict[str, Any] | None = None
+        config_path = bridge_dir / "bridge.json"
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing_config = parsed
+        has_valid_token = bool(
+            existing_config is not None
+            and isinstance(existing_config.get("token"), str)
+            and existing_config["token"]
+        )
+        existing_owner = (
+            existing_config.get("active_session_id") or existing_config.get("conversation_id")
+            if existing_config is not None
+            else None
+        )
+        if isinstance(existing_owner, str) and existing_owner and existing_owner != conv_id:
+            _logger.warning(
+                "Skipping v2 bridge dir preparation for %s: %s belongs to live session %s",
+                conv_id,
+                bridge_dir,
+                existing_owner,
+                extra={"session_id": conv_id},
+            )
+            return
+
+        if canonical == "claude":
+            current_relay = _session_comment_relays.get(conv_id)
+            has_existing_live_files = any(
+                (bridge_dir / fname).exists()
+                for fname in ("state.json", "server.json", "tmux.json")
+            )
+            if (
+                not has_valid_token
+                and not (current_relay is not None and current_relay.bridge_dir == bridge_dir)
+                and not has_existing_live_files
+            ):
+                from omnigent.harnesses.claude_native.bridge import (
+                    BRIDGE_ID_LABEL_KEY,
+                )
+                from omnigent.harnesses.claude_native.bridge import (
+                    prepare_bridge_dir as prepare_claude_bridge_dir,
+                )
+
+                claude_bridge_id = label_map.get(BRIDGE_ID_LABEL_KEY) or conv_id
+                await asyncio.to_thread(
+                    prepare_claude_bridge_dir,
+                    conv_id,
+                    bridge_id=claude_bridge_id,
+                    workspace=Path(cwd),
+                    launch_model=launch_config.model,
+                    launch_env=launch_config.env,
+                )
+        elif canonical == "codex":
+            from omnigent.harnesses.codex_native.bridge import (
+                CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+            )
+            from omnigent.harnesses.codex_native.bridge import (
+                prepare_bridge_dir as prepare_codex_bridge_dir,
+            )
+            from omnigent.harnesses.codex_native.bridge import (
+                write_mcp_bridge_config as write_codex_mcp_bridge_config,
+            )
+
+            codex_bridge_id = label_map.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+            await asyncio.to_thread(prepare_codex_bridge_dir, codex_bridge_id)
+            await asyncio.to_thread(write_codex_mcp_bridge_config, bridge_dir)
+        elif canonical == "opencode":
+            from omnigent.harnesses.opencode_native.bridge import (
+                prepare_bridge_dir as prepare_opencode_bridge_dir,
+            )
+            from omnigent.harnesses.opencode_native.bridge import (
+                write_relay_bridge_config as write_opencode_relay_bridge_config,
+            )
+
+            opencode_bridge_id = label_map.get("omnigent.opencode_native.bridge_id") or conv_id
+            await asyncio.to_thread(prepare_opencode_bridge_dir, opencode_bridge_id)
+            await asyncio.to_thread(write_opencode_relay_bridge_config, bridge_dir)
+
+        await _ensure_comment_relay_started(
+            conv_id,
+            explicit_bridge_dir=bridge_dir,
+            await_notify=False,
+            session_labels=label_map or None,
+            effective_spec_entry=spec_entry,
+        )
+
     async def _stream_message_to_harness(
         body: _JsonObject,
         conv_id: str,
@@ -8990,9 +9137,35 @@ def create_runner_app(
                         conv_id not in _v2_turn_started_sessions
                         and v2_runner.bridge.get_session(conv_id) is None
                     )
-                    if v2_runner.bridge.get_session(conv_id) is None:
+                    if v2_runner.needs_session_open(conv_id):
+                        _existing_v2_state = v2_runner.bridge.get_session(conv_id)
+                        _effective_launch_config = _v2_launch_config
+                        if (
+                            _existing_v2_state is not None
+                            and _existing_v2_state.external_session_id
+                            and not _effective_launch_config.external_session_id
+                        ):
+                            import dataclasses
+
+                            _effective_launch_config = dataclasses.replace(
+                                _effective_launch_config,
+                                external_session_id=_existing_v2_state.external_session_id,
+                            )
+                        _v2_labels = (
+                            startup_envelope.snapshot.labels
+                            if startup_envelope is not None
+                            else None
+                        )
+                        await _prepare_v2_mcp_bridge_and_relay(
+                            conv_id,
+                            harness_name=_v2_harness,
+                            cwd=_v2_cwd,
+                            launch_config=_effective_launch_config,
+                            spec_entry=_v2_spec_entry,
+                            labels=_v2_labels,
+                        )
                         try:
-                            await v2_runner.open_session_config(_v2_launch_config)
+                            await v2_runner.open_session_config(_effective_launch_config)
                         except Exception as exc:
                             if (
                                 _can_fallback_on_open

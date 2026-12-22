@@ -342,6 +342,20 @@ def _resolve_bridge_dir_for_harness(
     return None
 
 
+def resolve_v2_bridge_dir(
+    harness_name: str,
+    session_id: str,
+    *,
+    spawn_env: Mapping[str, str] | None = None,
+    labels: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the native bridge directory path for *harness_name* if it uses one."""
+    canonical = normalize_v2_harness_id(harness_name) or harness_name
+    return _resolve_bridge_dir_for_harness(
+        canonical, session_id, spawn_env=spawn_env, labels=labels
+    )
+
+
 def resolve_v2_mcp_config(
     harness_name: str,
     session_id: str,
@@ -1095,6 +1109,7 @@ __all__ = [
     "ALLOWED_CODEX_SANDBOX_MODES",
     "_merge_v2_spawn_env",
     "extract_v2_prompt_and_input_items",
+    "resolve_v2_bridge_dir",
     "resolve_v2_configs",
     "resolve_v2_mcp_config",
     "resolve_v2_model",

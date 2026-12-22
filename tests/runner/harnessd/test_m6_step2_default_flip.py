@@ -865,3 +865,435 @@ async def test_open_session_unavailable_error_falls_back_to_v1_before_first_turn
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+# Regression 1a: Restarted previously-active v2 session (broker adapter="v2" + POST returns 409)
+# with offline daemon fails closed with 503 harness_v2_unavailable and never migrates to v1.
+async def test_restarted_v2_session_409_with_offline_daemon_fails_closed_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT MIGRATE TO V1")
+    pin_calls: list[dict[str, Any]] = []
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(409, json={"error": "session already has committed output"})
+        return httpx.Response(200, json={"labels": {"omnigent.runner.adapter": "v2"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            resp = await http_client.post(
+                "/v1/sessions/sess-restarted-v2-offline/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "continue"}],
+                },
+            )
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "harness_v2_unavailable"
+    assert pin_calls == [{"adapter": "v1", "expected": "v2"}]
+    assert pm.get_client_calls == []
+
+
+# Regression 1b: Restarted previously-active v2 session (broker adapter="v2" + POST returns 409)
+# with online daemon and OMNIGENT_HARNESS_V2=off continues on v2.
+async def test_restarted_v2_session_409_with_env_off_continues_on_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
+    server = FakeHarnessdServer(capabilities=_ALL_DEFAULT_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server, text="continued on v2")
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT MIGRATE TO V1")
+    pin_calls: list[dict[str, Any]] = []
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(409, json={"error": "session already has committed output"})
+        return httpx.Response(200, json={"labels": {"omnigent.runner.adapter": "v2"}})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=pm,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-restarted-v2-env-off/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "continue"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert any(
+                    e.get("delta") == "continued on v2" for e in _parse_sse_events(resp.text)
+                )
+                assert pin_calls == [{"adapter": "v1", "expected": "v2"}]
+                assert pm.get_client_calls == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+# Regression 1c: Legacy broker returning 404/405 for /runner-adapter only allows v2 -> v1
+# fallback when snapshot explicitly proves zero prior output.
+@pytest.mark.parametrize(
+    ("snapshot_extra", "status_code", "expect_v1_fallback"),
+    [
+        ({"last_event_seq": 5}, 404, False),
+        ({"message_count": 2}, 405, False),
+        ({"has_prior_turns": True}, 404, False),
+        ({}, 404, False),
+        ({"last_event_seq": 0}, 404, True),
+        ({"message_count": 0}, 405, True),
+        ({"has_prior_turns": False}, 404, True),
+    ],
+)
+async def test_legacy_broker_404_405_fallback_checks_snapshot_history(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_extra: dict[str, Any],
+    status_code: int,
+    expect_v1_fallback: bool,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="legacy v1 ok")
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            return httpx.Response(status_code)
+        return httpx.Response(
+            200,
+            json={"labels": {"omnigent.runner.adapter": "v2"}, **snapshot_extra},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            resp = await http_client.post(
+                "/v1/sessions/sess-legacy-broker/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            )
+    if expect_v1_fallback:
+        assert resp.status_code == 200
+        assert any(e.get("delta") == "legacy v1 ok" for e in _parse_sse_events(resp.text))
+        assert len(pm.get_client_calls) == 1
+    else:
+        assert resp.status_code == 503
+        assert resp.json()["error"] == "harness_v2_unavailable"
+        assert pm.get_client_calls == []
+
+
+# Regression 2: Live v1 client already held by process_manager takes precedence over
+# a readable broker "v2" snapshot (never migrates a live v1 process to v2).
+async def test_live_v1_client_precedence_over_readable_v2_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = FakeHarnessdServer(capabilities=_ALL_DEFAULT_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server, text="WRONG V2")
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pm = _RecordingV1ProcessManager(reply="stays on live v1")
+    pm._live_sessions.add("sess-live-v1")
+    pin_calls: list[dict[str, Any]] = []
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"labels": {"omnigent.runner.adapter": "v2"}})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=pm,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        "/v1/sessions/sess-live-v1/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert any(
+                    e.get("delta") == "stays on live v1" for e in _parse_sse_events(resp.text)
+                )
+                assert len(pm.client.stream_calls) == 1
+                assert pin_calls == []
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+# Regression 3: Failed broker POST /runner-adapter (500 / network error / 409) fails closed
+# and never executes on v2 without durable confirmation.
+@pytest.mark.parametrize(
+    ("pin_mode", "expected_status", "expected_error"),
+    [
+        ("http_500", 503, "runner_adapter_pin_failed"),
+        ("network_error", 503, "runner_adapter_pin_failed"),
+        ("http_409", 409, "runner_adapter_conflict"),
+    ],
+)
+async def test_failed_broker_v2_pin_fails_closed_without_executing_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    pin_mode: str,
+    expected_status: int,
+    expected_error: str,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = FakeHarnessdServer(capabilities=_ALL_DEFAULT_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server, text="MUST NOT RUN V2")
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT FALL BACK")
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            if pin_mode == "http_500":
+                return httpx.Response(500, json={"error": "db write failed"})
+            if pin_mode == "network_error":
+                raise httpx.ConnectError("broker unreachable", request=req)
+            return httpx.Response(409, json={"error": "already pinned v1"})
+        return httpx.Response(200, json={"labels": {"omnigent.runner.adapter": "v2"}})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=pm,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/sess-pin-fail-{pin_mode}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                assert resp.status_code == expected_status
+                assert resp.json()["error"] == expected_error
+                assert not any(m == "session.open" for m, _ in server.received_calls)
+                assert pm.get_client_calls == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+# Regression 4: Session init caches "v2", then first open_session_config fails with
+# HarnessdDisconnectedError -> runner preserves broker snapshot adapter and CAS-checks
+# POST /runner-adapter {"adapter": "v1", "expected": "v2"} (falls back on 200, fails on 409).
+@pytest.mark.parametrize(
+    ("downgrade_status", "expect_v1_fallback"),
+    [
+        (200, True),
+        (409, False),
+        (500, False),
+    ],
+)
+async def test_init_cached_v2_preserves_snapshot_adapter_for_open_fallback_cas(
+    monkeypatch: pytest.MonkeyPatch,
+    downgrade_status: int,
+    expect_v1_fallback: bool,
+) -> None:
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = FakeHarnessdServer(capabilities=_ALL_DEFAULT_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pm = _RecordingV1ProcessManager(reply="v1 after init-to-open cas")
+    pin_calls: list[dict[str, Any]] = []
+    session_id = f"sess-init-open-{downgrade_status}"
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="init-cas-agent",
+        description="Test agent",
+        instructions="Test.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            payload = json.loads(req.content.decode("utf-8"))
+            pin_calls.append(payload)
+            if payload["adapter"] == "v2":
+                return httpx.Response(200, json={"adapter": "v2"})
+            return httpx.Response(downgrade_status, json={"adapter": payload["adapter"]})
+        if req.url.path == "/v1/server/version":
+            return httpx.Response(200, json={"version": "0.1.0"})
+        return httpx.Response(
+            200,
+            json={
+                "id": session_id,
+                "agent_id": "agent-cas",
+                "labels": {"omnigent.runner.adapter": "v2"},
+            },
+        )
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+
+            async def _fail_open(_config: Any) -> Any:
+                raise HarnessdDisconnectedError("daemon vanished during first open")
+
+            monkeypatch.setattr(runner, "open_session_config", _fail_open)
+            app = create_runner_app(
+                process_manager=pm,  # type: ignore[arg-type]
+                server_client=broker,
+                spec_resolver=_spec_resolver,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_init = await http_client.post(
+                        "/v1/sessions",
+                        json={"session_id": session_id, "agent_id": "agent-cas"},
+                    )
+                    assert r_init.status_code == 201
+                    assert pm.get_client_calls == []
+
+                    r_turn = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                assert {"adapter": "v2", "expected": "v2"} in pin_calls
+                assert {"adapter": "v1", "expected": "v2"} in pin_calls
+                events = _parse_sse_events(r_turn.text)
+                if expect_v1_fallback:
+                    assert any(e.get("delta") == "v1 after init-to-open cas" for e in events)
+                    assert len(pm.get_client_calls) == 1
+                else:
+                    assert any(e["type"] == "response.failed" for e in events)
+                    assert pm.get_client_calls == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

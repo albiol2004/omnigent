@@ -438,6 +438,42 @@ def _runner_adapter_from_labels(labels: object) -> Literal["v1", "v2"] | None:
     return None
 
 
+def _session_has_prior_turns_from_body(body: object) -> bool | None:
+    """Inspect optional durable history signals from ``GET /v1/sessions/{id}``.
+
+    Returns ``True`` when prior output exists, ``False`` when an explicit
+    counter/flag reports zero, or ``None`` when all signals are absent.
+    """
+    if not isinstance(body, Mapping):
+        return None
+    saw_explicit_zero = False
+    raw_has_prior = body.get("has_prior_turns")
+    if isinstance(raw_has_prior, bool):
+        if raw_has_prior:
+            return True
+        saw_explicit_zero = True
+    for key in ("message_count", "last_event_seq", "turn_count"):
+        raw_val = body.get(key)
+        if isinstance(raw_val, bool):
+            continue
+        if isinstance(raw_val, (int, float)):
+            if raw_val > 0:
+                return True
+            if raw_val == 0:
+                saw_explicit_zero = True
+    raw_items = body.get("items")
+    if isinstance(raw_items, list) and raw_items:
+        return True
+    return False if saw_explicit_zero else None
+
+
+@dataclasses.dataclass(frozen=True)
+class _AdapterResolutionError:
+    status_code: int
+    error_code: str
+    detail: str
+
+
 def _is_daemon_unavailable_or_unsupported_harness_error(exc: BaseException) -> bool:
     """Return True only when ``open_session`` failed due to missing daemon or harness.
 
@@ -931,6 +967,7 @@ class _SessionSnapshot:
     wrapper_label: str | None = None
     harness: str | None = None
     runner_adapter: str | None = None
+    has_prior_turns: bool | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1951,6 +1988,8 @@ def create_runner_app(
     _v2_turn_started_sessions: set[str] = set()
     _session_adapter_pins: dict[str, Literal["v1", "v2"]] = {}
     _session_adapter_broker_pinned: set[str] = set()
+    _session_broker_adapters: dict[str, Literal["v1", "v2"]] = {}
+    _session_broker_has_prior_turns: dict[str, bool | None] = {}
 
     def _has_live_v1_client(conv_id: str) -> bool:
         if process_manager is None:
@@ -1958,6 +1997,9 @@ def create_runner_app(
         registered = getattr(process_manager, "registered_client", None)
         if callable(registered):
             return registered(conv_id) is not None
+        has_client = getattr(process_manager, "has_client", None)
+        if callable(has_client):
+            return bool(has_client(conv_id))
         has_session = getattr(process_manager, "has_session", None)
         if callable(has_session):
             return bool(has_session(conv_id))
@@ -2043,23 +2085,60 @@ def create_runner_app(
         )
         return "error"
 
+    async def _confirm_v2_to_v1_fallback(
+        conv_id: str,
+    ) -> Literal["allow", "stay_v2", "error"]:
+        """CAS ``v2 -> v1`` on the broker before allowing a fallback to v1."""
+        if server_client is None:
+            return "stay_v2" if conv_id in _v2_turn_started_sessions else "allow"
+        pin_status = await _pin_runner_adapter(conv_id, "v1", expected="v2")
+        if pin_status == "ok":
+            _session_adapter_broker_pinned.add(conv_id)
+            _session_broker_adapters[conv_id] = "v1"
+            _session_adapter_pins[conv_id] = "v1"
+            return "allow"
+        if pin_status == "conflict":
+            _session_adapter_pins[conv_id] = "v2"
+            _session_broker_adapters[conv_id] = "v2"
+            _session_adapter_broker_pinned.add(conv_id)
+            _v2_turn_started_sessions.add(conv_id)
+            return "stay_v2"
+        if pin_status == "unsupported":
+            has_prior = _session_broker_has_prior_turns.get(conv_id)
+            if has_prior is False and conv_id not in _v2_turn_started_sessions:
+                _session_adapter_broker_pinned.add(conv_id)
+                _session_broker_adapters[conv_id] = "v1"
+                _session_adapter_pins[conv_id] = "v1"
+                return "allow"
+            _session_adapter_pins[conv_id] = "v2"
+            _session_broker_adapters[conv_id] = "v2"
+            if has_prior is True:
+                _v2_turn_started_sessions.add(conv_id)
+            return "stay_v2"
+        return "error"
+
     async def _resolve_session_use_v2(
         conv_id: str,
         harness_name: str | None,
         *,
         pin_before_v2_turn: bool = False,
-    ) -> tuple[bool, str | None, str | None]:
+    ) -> tuple[bool, str | None, _AdapterResolutionError | None]:
         """Resolve whether *conv_id* routes to v2 or v1.
 
-        Returns ``(use_v2, snapshot_adapter, conflict_detail)``. When
-        ``conflict_detail`` is non-None, the caller must fail closed with 409
-        and never run the session on v2.
+        Returns ``(use_v2, snapshot_adapter, error)``. When ``error`` is
+        non-None, the caller must fail closed with its status code and error
+        body and never execute the session on the conflicting adapter.
         """
         v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
+        known_broker_adapter = _session_broker_adapters.get(conv_id)
         # 1. Existing in-memory v1 pin -> stay on v1.
         if _session_adapter_pins.get(conv_id) == "v1":
-            return False, None, None
-        # 2. Existing in-memory v2 pin or live bridge session -> stay on v2.
+            return False, known_broker_adapter, None
+        # 2. Live v1 client already exists -> never migrate to v2 even if broker says v2.
+        if _has_live_v1_client(conv_id):
+            _session_adapter_pins[conv_id] = "v1"
+            return False, known_broker_adapter, None
+        # 3. Existing in-memory v2 pin or live bridge session -> stay on v2.
         if _session_adapter_pins.get(conv_id) == "v2" or (
             v2_runner is not None and v2_runner.bridge.get_session(conv_id) is not None
         ):
@@ -2069,63 +2148,106 @@ def create_runner_app(
                 and conv_id not in _session_adapter_broker_pinned
                 and v2_runner is not None
             ):
-                pin_status = await _pin_runner_adapter(conv_id, "v2")
+                expected_pin: Literal["v1", "v2"] | None = (
+                    "v2" if known_broker_adapter == "v2" else None
+                )
+                pin_status = await _pin_runner_adapter(conv_id, "v2", expected=expected_pin)
                 if pin_status == "conflict":
-                    _session_adapter_pins[conv_id] = "v1"
+                    if conv_id not in _v2_turn_started_sessions:
+                        _session_adapter_pins[conv_id] = "v1"
                     return (
                         False,
-                        None,
-                        f"Broker refused v2 route pin for session {conv_id}: already pinned to v1",
+                        known_broker_adapter,
+                        _AdapterResolutionError(
+                            status_code=409,
+                            error_code="runner_adapter_conflict",
+                            detail=(
+                                f"Broker refused v2 route pin for session {conv_id}: "
+                                "already pinned to v1"
+                            ),
+                        ),
                     )
-                if pin_status in ("ok", "unsupported"):
-                    _session_adapter_broker_pinned.add(conv_id)
-            return True, None, None
+                if pin_status == "error":
+                    return (
+                        False,
+                        known_broker_adapter,
+                        _AdapterResolutionError(
+                            status_code=503,
+                            error_code="runner_adapter_pin_failed",
+                            detail=(
+                                f"Could not durably confirm v2 route pin for session {conv_id} "
+                                "with the broker"
+                            ),
+                        ),
+                    )
+                _session_adapter_broker_pinned.add(conv_id)
+            return True, known_broker_adapter, None
 
-        # 3. Broker snapshot check.
-        snapshot_adapter: str | None = None
-        snapshot_ok = False
+        # 4. Broker snapshot check.
+        snapshot_adapter: str | None = known_broker_adapter
         if server_client is not None:
             snapshot = await _session_snapshot(conv_id)
-            snapshot_ok = snapshot.ok
             if snapshot.ok:
                 snapshot_adapter = snapshot.runner_adapter
-                if snapshot_adapter == "v1" or snapshot_adapter is None:
+                _session_broker_has_prior_turns[conv_id] = snapshot.has_prior_turns
+                if snapshot_adapter == "v1":
+                    _session_broker_adapters[conv_id] = "v1"
+                    _session_adapter_pins[conv_id] = "v1"
+                    return False, snapshot_adapter, None
+                if snapshot_adapter == "v2":
+                    _session_broker_adapters[conv_id] = "v2"
+                else:
                     # Missing label on a broker snapshot = pre-M1 v1 session.
                     _session_adapter_pins[conv_id] = "v1"
                     return False, snapshot_adapter, None
 
-        # 4. Brokerless or unreadable snapshot: never migrate a live v1 client.
-        if not snapshot_ok and _has_live_v1_client(conv_id):
-            _session_adapter_pins[conv_id] = "v1"
-            return False, snapshot_adapter, None
-
+        v2_reason: str | None = (
+            "no HarnessdV2SessionRunner is configured"
+            if v2_runner is None
+            else v2_runner.v2_availability_reason(harness_name or "")
+        )
+        fallback_reason: str | None = None
         if not _should_delegate_harness_v2(harness_name):
-            if snapshot_adapter == "v2":
-                pin_status = await _pin_runner_adapter(conv_id, "v1", expected="v2")
-                if pin_status in ("ok", "unsupported"):
-                    _session_adapter_broker_pinned.add(conv_id)
-            _session_adapter_pins[conv_id] = "v1"
-            return False, snapshot_adapter, None
+            fallback_reason = "harness v2 routing disabled"
+        elif v2_reason is not None:
+            fallback_reason = v2_reason
 
-        if v2_runner is None:
-            reason: str | None = "no HarnessdV2SessionRunner is configured"
-        else:
-            reason = v2_runner.v2_availability_reason(harness_name or "")
-        if reason is not None:
-            _log_v2_fallback(conv_id, harness_name, reason)
+        if fallback_reason is not None:
             if snapshot_adapter == "v2":
-                pin_status = await _pin_runner_adapter(conv_id, "v1", expected="v2")
-                if pin_status == "conflict":
+                decision = await _confirm_v2_to_v1_fallback(conv_id)
+                if decision == "allow":
+                    _log_v2_fallback(conv_id, harness_name, fallback_reason)
+                    return False, "v1", None
+                if decision == "error":
                     return (
                         False,
                         snapshot_adapter,
-                        (
-                            f"omg-harnessd v2 unavailable ({reason}) and broker refused "
-                            f"fallback to v1 for session {conv_id}"
+                        _AdapterResolutionError(
+                            status_code=503,
+                            error_code="runner_adapter_pin_failed",
+                            detail=(
+                                f"Could not durably confirm v1 fallback for session {conv_id} "
+                                "with the broker"
+                            ),
                         ),
                     )
-                if pin_status in ("ok", "unsupported"):
-                    _session_adapter_broker_pinned.add(conv_id)
+                # Prior committed output exists (or legacy broker lacks CAS): stay on v2.
+                if v2_reason is None:
+                    return True, snapshot_adapter, None
+                return (
+                    False,
+                    snapshot_adapter,
+                    _AdapterResolutionError(
+                        status_code=503,
+                        error_code="harness_v2_unavailable",
+                        detail=(
+                            f"omg-harnessd v2 unavailable ({v2_reason}) and session {conv_id} "
+                            "must stay on v2"
+                        ),
+                    ),
+                )
+            if v2_reason is not None and _should_delegate_harness_v2(harness_name):
+                _log_v2_fallback(conv_id, harness_name, v2_reason)
             _session_adapter_pins[conv_id] = "v1"
             return False, snapshot_adapter, None
 
@@ -2137,10 +2259,29 @@ def create_runner_app(
                 return (
                     False,
                     snapshot_adapter,
-                    f"Broker refused v2 route pin for session {conv_id}: already pinned to v1",
+                    _AdapterResolutionError(
+                        status_code=409,
+                        error_code="runner_adapter_conflict",
+                        detail=(
+                            f"Broker refused v2 route pin for session {conv_id}: "
+                            "already pinned to v1"
+                        ),
+                    ),
                 )
-            if pin_status in ("ok", "unsupported"):
-                _session_adapter_broker_pinned.add(conv_id)
+            if pin_status == "error":
+                return (
+                    False,
+                    snapshot_adapter,
+                    _AdapterResolutionError(
+                        status_code=503,
+                        error_code="runner_adapter_pin_failed",
+                        detail=(
+                            f"Could not durably confirm v2 route pin for session {conv_id} "
+                            "with the broker"
+                        ),
+                    ),
+                )
+            _session_adapter_broker_pinned.add(conv_id)
         _session_adapter_pins[conv_id] = "v2"
         return True, snapshot_adapter, None
 
@@ -3408,6 +3549,7 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             runner_adapter: str | None = None
+            has_prior_turns: bool | None = None
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
@@ -3433,6 +3575,7 @@ def create_runner_app(
                         agent_name = raw_agent_name
                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
                     runner_adapter = _runner_adapter_from_labels(body.get("labels"))
+                    has_prior_turns = _session_has_prior_turns_from_body(body)
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
@@ -3450,6 +3593,7 @@ def create_runner_app(
                 wrapper_label=wrapper_label,
                 harness=harness,
                 runner_adapter=runner_adapter,
+                has_prior_turns=has_prior_turns,
             )
             if snapshot.ok and snapshot.agent_id is not None:
                 if _session_cache_generation_is_current(session_id, generation):
@@ -4257,16 +4401,16 @@ def create_runner_app(
             harness_name = "runner-test-default"
             spawn_env = None
 
-        _init_use_v2, _, _init_pin_conflict = await _resolve_session_use_v2(
+        _init_use_v2, _, _init_pin_error = await _resolve_session_use_v2(
             session_id,
             harness_name,
         )
-        if _init_pin_conflict is not None:
+        if _init_pin_error is not None:
             return JSONResponse(
-                status_code=409,
+                status_code=_init_pin_error.status_code,
                 content={
-                    "error": "runner_adapter_conflict",
-                    "detail": _init_pin_conflict,
+                    "error": _init_pin_error.error_code,
+                    "detail": _init_pin_error.detail,
                 },
             )
         if not _init_use_v2:
@@ -5238,6 +5382,8 @@ def create_runner_app(
         _v2_turn_started_sessions.discard(session_id)
         _session_adapter_pins.pop(session_id, None)
         _session_adapter_broker_pinned.discard(session_id)
+        _session_broker_adapters.pop(session_id, None)
+        _session_broker_has_prior_turns.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -8475,23 +8621,23 @@ def create_runner_app(
         if _force_v1:
             _turn_use_v2 = False
             _turn_snapshot_adapter: str | None = None
-            _turn_pin_conflict: str | None = None
+            _turn_pin_error: _AdapterResolutionError | None = None
         else:
             (
                 _turn_use_v2,
                 _turn_snapshot_adapter,
-                _turn_pin_conflict,
+                _turn_pin_error,
             ) = await _resolve_session_use_v2(
                 conv_id,
                 harness_name,
                 pin_before_v2_turn=True,
             )
-        if _turn_pin_conflict is not None:
+        if _turn_pin_error is not None:
             return JSONResponse(
-                status_code=409,
+                status_code=_turn_pin_error.status_code,
                 content={
-                    "error": "runner_adapter_conflict",
-                    "detail": _turn_pin_conflict,
+                    "error": _turn_pin_error.error_code,
+                    "detail": _turn_pin_error.detail,
                 },
             )
         if _turn_use_v2:
@@ -8650,19 +8796,17 @@ def create_runner_app(
                                 _can_fallback_on_open
                                 and _is_daemon_unavailable_or_unsupported_harness_error(exc)
                             ):
-                                _log_v2_fallback(conv_id, harness_name, str(exc))
                                 if _turn_snapshot_adapter == "v2":
-                                    pin_status = await _pin_runner_adapter(
-                                        conv_id, "v1", expected="v2"
-                                    )
-                                    if pin_status == "conflict":
+                                    decision = await _confirm_v2_to_v1_fallback(conv_id)
+                                    if decision != "allow":
                                         raise RuntimeError(
                                             f"omg-harnessd v2 unavailable ({exc}) and broker "
-                                            f"refused fallback to v1 for session {conv_id}"
+                                            f"did not allow fallback to v1 for session {conv_id} "
+                                            f"({decision})"
                                         ) from exc
-                                    if pin_status in ("ok", "unsupported"):
-                                        _session_adapter_broker_pinned.add(conv_id)
-                                _session_adapter_pins[conv_id] = "v1"
+                                else:
+                                    _session_adapter_pins[conv_id] = "v1"
+                                _log_v2_fallback(conv_id, harness_name, str(exc))
                                 _fell_back_to_v1 = True
                             else:
                                 raise

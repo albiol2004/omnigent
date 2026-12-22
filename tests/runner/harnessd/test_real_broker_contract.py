@@ -1146,6 +1146,28 @@ async def test_real_broker_v2_transcript_parity_contract(
                 for it in items_with_slash
             ), items_with_slash
 
+            # Parity2 item 7: against current broker binary (without external_model_change in
+            # tunnel allowlist), tunnel rejects with 422 and bridge falls back cleanly to HTTP
+            # POST without losing the report.
+            mc_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-parity2", "switched": True},
+                    }
+                ],
+            )
+            assert mc_ack.outcome == "rejected" and mc_ack.status == 422, mc_ack
+            mc_http = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_model_change",
+                    "data": {"model": "claude-opus-parity2", "switched": True},
+                },
+            )
+            assert mc_http.status_code in (200, 201, 202), mc_http.text
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

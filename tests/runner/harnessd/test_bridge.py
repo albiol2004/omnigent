@@ -3829,3 +3829,108 @@ async def test_model_options_commands_and_slash_command_items() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_external_model_change_fallback_ordering_and_retry() -> None:
+    """Bug caught: external_model_change POST failures were dropped with no retry,
+    and older brokers (0.4.1) reject external_model_change on event.batch."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[tuple[str, dict[str, Any]]] = []
+    fail_first_post = True
+
+    async def _post_model(sid: str, payload: dict[str, Any]) -> None:
+        nonlocal fail_first_post
+        if fail_first_post:
+            fail_first_post = False
+            raise RuntimeError("broker HTTP 503")
+        posted_models.append((sid, payload))
+
+    tunnel_calls = 0
+
+    async def send(text: str) -> None:
+        nonlocal tunnel_calls
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_calls += 1
+        for idx, ev in enumerate(frame.events):
+            if ev.get("type") == "external_model_change":
+                # Simulate released broker 0.4.1 rejecting on tunnel allowlist.
+                dispatcher.acknowledge(
+                    EventAckFrame(
+                        id=frame.id,
+                        applied=idx,
+                        outcome="rejected",
+                        status=422,
+                        error="event type is not allowed on runner tunnel",
+                    )
+                )
+                return
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-mc", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-mc",
+                    1,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-mc")
+                # Tunnel rejected once (falling back to HTTP), first HTTP POST failed -> retained,
+                # then bridge.flush() retried it in order and committed seq 1!
+                assert tunnel_calls == 1
+                assert len(posted_models) == 1
+                assert posted_models[0] == (
+                    "sess-mc",
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-5", "switched": True},
+                    },
+                )
+                assert state.ack_tracker.is_committed(1) is True
+                assert not state.pending_model_reports
+
+                # Subsequent model report skips tunnel probe and goes directly over HTTP.
+                await server.emit_session_event(
+                    "sess-mc",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-sonnet-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert tunnel_calls == 1
+                assert len(posted_models) == 2
+                assert posted_models[1][1]["data"]["model"] == "claude-sonnet-5"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

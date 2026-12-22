@@ -1132,6 +1132,7 @@ class SessionBridgeState:
     last_item_id: str | None = None
     model_options: list[dict[str, Any]] = field(default_factory=list)
     slash_commands: list[dict[str, Any]] = field(default_factory=list)
+    pending_model_reports: deque[tuple[int, dict[str, Any]]] = field(default_factory=deque)
 
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
@@ -1274,6 +1275,7 @@ class HarnessdSessionBridge:
         self._resolved_policies: set[tuple[str, str]] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._child_to_parent_session: dict[str, str] = {}
+        self._tunnel_supports_model_change: bool | None = None
 
         self._unregister_event = client.register_event_listener(self._on_session_event)
         self._unregister_applied = dispatcher.register_applied_listener(self._on_ack_applied)
@@ -1974,6 +1976,8 @@ class HarnessdSessionBridge:
             if state.open_in_flight == 0:
                 await self._drain_buffered_open_events(state)
             await state.forward_queue.join()
+            if state.pending_model_reports:
+                await self._flush_pending_model_reports(state)
         while self._background_tasks:
             pending = [task for task in self._background_tasks if not task.done()]
             if not pending:
@@ -2044,6 +2048,9 @@ class HarnessdSessionBridge:
 
         if state.ack_tracker.is_committed(envelope.seq):
             return
+
+        if state.pending_model_reports and self._model_report_poster is not None:
+            await self._flush_pending_model_reports(state)
 
         self._update_session_state_from_envelope(state, envelope)
 
@@ -2334,17 +2341,17 @@ class HarnessdSessionBridge:
                 state.last_item_id = raw_source_id
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
-            try:
-                await self._model_report_poster(session_id, broker_events[0])
-            except Exception:
-                _logger.warning(
-                    "Failed to post external_model_change for session %s",
-                    session_id,
-                    exc_info=True,
+            use_http = (
+                self._tunnel_supports_model_change is False
+                or (
+                    self._tunnel_supports_model_change is None
+                    and not self._dispatcher.is_ready
                 )
-            else:
-                self._commit_local_seq(state, envelope.seq)
-            return
+            )
+            if use_http:
+                self._enqueue_pending_model_report(state, envelope.seq, broker_events[0])
+                await self._flush_pending_model_reports(state)
+                return
         if state.halted or self._dispatcher.is_session_halted(session_id):
             state.halted = True
             return
@@ -2625,6 +2632,39 @@ class HarnessdSessionBridge:
             finally:
                 state.forward_queue.task_done()
 
+    def _enqueue_pending_model_report(
+        self,
+        state: SessionBridgeState,
+        seq: int,
+        payload: dict[str, Any],
+    ) -> None:
+        if any(existing_seq == seq for existing_seq, _ in state.pending_model_reports):
+            return
+        state.pending_model_reports.append((seq, payload))
+
+    async def _flush_pending_model_reports(self, state: SessionBridgeState) -> bool:
+        if self._model_report_poster is None:
+            return True
+        previous_floor = state.ack_tracker.floor
+        while state.pending_model_reports:
+            seq, payload = state.pending_model_reports[0]
+            try:
+                await self._model_report_poster(state.session_id, payload)
+            except Exception:
+                _logger.warning(
+                    "Failed to post external_model_change for session=%s seq=%d; "
+                    "retaining for retry",
+                    state.session_id,
+                    seq,
+                    exc_info=True,
+                )
+                return False
+            state.pending_model_reports.popleft()
+            self._commit_local_seq(state, seq)
+        if state.ack_tracker.floor > previous_floor:
+            await self._send_ack_floor_if_advanced(state)
+        return True
+
     async def _submit_tracked_batch(
         self,
         state: SessionBridgeState,
@@ -2654,8 +2694,35 @@ class HarnessdSessionBridge:
 
         if dispatch_session_id == state.session_id:
             self._check_terminal_ack(state, ack)
-        if ack.outcome != "applied":
-            self._discard_uncommitted_entries(state, payloads)
+        if ack.outcome == "applied":
+            if any(ev.get("type") == "external_model_change" for ev in payloads[: ack.applied]):
+                self._tunnel_supports_model_change = True
+            return ack
+
+        if (
+            ack.outcome == "rejected"
+            and ack.status == 422
+            and ack.error is not None
+            and "not allowed on runner tunnel" in ack.error
+            and ack.applied < len(entries)
+            and entries[ack.applied][1].get("type") == "external_model_change"
+            and self._model_report_poster is not None
+        ):
+            self._tunnel_supports_model_change = False
+            self._discard_uncommitted_entries(state, payloads[ack.applied :])
+            model_seq, model_payload = entries[ack.applied]
+            self._enqueue_pending_model_report(state, model_seq, model_payload)
+            await self._flush_pending_model_reports(state)
+            remainder = entries[ack.applied + 1 :]
+            if remainder:
+                return await self._submit_tracked_batch(
+                    state,
+                    remainder,
+                    target_session_id=dispatch_session_id,
+                )
+            return ack
+
+        self._discard_uncommitted_entries(state, payloads)
         return ack
 
     def _discard_uncommitted_entries(

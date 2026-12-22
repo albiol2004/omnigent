@@ -128,15 +128,33 @@ def is_dead_session_or_turn_error(exc: BaseException) -> bool:
     return False
 
 
-_EFFORT_REFUSAL_RE = re.compile(
-    r'Unsupported reasoning_effort "([A-Za-z0-9._+-]{1,64})"'
-    r'(?: for model "([A-Za-z0-9._:/@+-]{1,128})")?'
-    r"(?: \(offered: ([A-Za-z0-9._+,\s-]{1,128})\))?"
+_SAFE_MODEL_TOKEN = r"[A-Za-z0-9._:/@+-]{1,128}"
+_SAFE_EFFORT_TOKEN = r"[A-Za-z0-9._+-]{1,64}"
+_SAFE_OFFERED_TOKEN = r"[A-Za-z0-9._+,\s-]{1,128}"
+
+_MODEL_NOT_OFFERED_RE = re.compile(
+    rf'doesn\'t offer the model "({_SAFE_MODEL_TOKEN})"'
+    rf'(?: \(stayed on "({_SAFE_MODEL_TOKEN})"\))?\.'
 )
-_MODEL_UNAVAILABLE_RE = re.compile(r'Model "([A-Za-z0-9._:/@+-]{1,128})" is not available')
+_NO_EFFORT_SETTING_RE = re.compile(
+    rf'model "({_SAFE_MODEL_TOKEN})" doesn\'t have a reasoning effort setting\.'
+)
+_EFFORT_NOT_SUPPORTED_RE = re.compile(
+    rf'model "({_SAFE_MODEL_TOKEN})" doesn\'t support reasoning effort '
+    rf'"({_SAFE_EFFORT_TOKEN})" \(available: ({_SAFE_OFFERED_TOKEN})\)\.'
+)
+_EFFORT_KEPT_RE = re.compile(
+    rf'kept reasoning effort "({_SAFE_EFFORT_TOKEN})" instead of "({_SAFE_EFFORT_TOKEN})"\.'
+)
+_EFFORT_REFUSAL_RE = re.compile(
+    rf'Unsupported reasoning_effort "({_SAFE_EFFORT_TOKEN})"'
+    rf'(?: for model "({_SAFE_MODEL_TOKEN})")?'
+    rf"(?: \(offered: ({_SAFE_OFFERED_TOKEN})\))?"
+)
+_MODEL_UNAVAILABLE_RE = re.compile(rf'Model "({_SAFE_MODEL_TOKEN})" is not available')
 _MODEL_REMAINED_RE = re.compile(
-    r'Requested model "([A-Za-z0-9._:/@+-]{1,128})" could not be applied; '
-    r'[^"]{0,64}remained on "([A-Za-z0-9._:/@+-]{1,128})"'
+    rf'Requested model "({_SAFE_MODEL_TOKEN})" could not be applied; '
+    rf'[^"]{{0,64}}remained on "({_SAFE_MODEL_TOKEN})"'
 )
 
 
@@ -145,6 +163,45 @@ def classify_v2_settings_refusal(exc: BaseException) -> tuple[str, str] | None:
     if not isinstance(exc, HarnessdRpcError):
         return None
     msg = exc.message
+    not_offered = _MODEL_NOT_OFFERED_RE.search(msg)
+    if not_offered:
+        requested, stayed_on = not_offered.groups()
+        if stayed_on:
+            return (
+                "model_switch_refused",
+                f'Could not switch to model "{requested}"; the harness stayed on "{stayed_on}".',
+            )
+        return (
+            "unsupported_model",
+            f'Model "{requested}" is not available for this harness.',
+        )
+    no_effort = _NO_EFFORT_SETTING_RE.search(msg)
+    if no_effort:
+        return (
+            "unsupported_reasoning_effort",
+            f'Model "{no_effort.group(1)}" does not support a reasoning effort setting.',
+        )
+    not_supported = _EFFORT_NOT_SUPPORTED_RE.search(msg)
+    if not_supported:
+        model, effort, offered = not_supported.groups()
+        offered_clean = offered.strip()
+        if offered_clean == "none":
+            return (
+                "unsupported_reasoning_effort",
+                f'Model "{model}" does not support reasoning effort "{effort}".',
+            )
+        return (
+            "unsupported_reasoning_effort",
+            f'Reasoning effort "{effort}" is not supported for model "{model}". '
+            f"Offered levels: {offered_clean}.",
+        )
+    kept_match = _EFFORT_KEPT_RE.search(msg)
+    if kept_match:
+        kept, requested = kept_match.groups()
+        return (
+            "unsupported_reasoning_effort",
+            f'Could not set reasoning effort to "{requested}"; the harness kept "{kept}".',
+        )
     if "does not advertise a reasoning/effort config option" in msg:
         return (
             "unsupported_reasoning_effort",

@@ -2434,3 +2434,233 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
         await fake_daemon.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_four_signal_bugs_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assert what the real omnigentd broker stores for all four signal bugs."""
+    from tests.runner.harnessd._fake_daemon import FakeHarnessdServer
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-sig2-")
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    fake_daemon = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await fake_daemon.start()
+    tunnel_connected = asyncio.Event()
+    idle_event = asyncio.Event()
+
+    class _SignalDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _SignalDispatcher()
+
+    async def _on_ack(
+        _sid: str,
+        _batch_id: str,
+        events: list[dict[str, Any]],
+        ack: Any,
+    ) -> None:
+        if ack.outcome == "applied" and any(
+            ev.get("type") == "external_session_status"
+            and isinstance(ev.get("data"), dict)
+            and ev["data"].get("status") == "idle"
+            for ev in events
+        ):
+            idle_event.set()
+
+    dispatcher.register_applied_listener(_on_ack)
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    try:
+        runner_token = "signals2-contract-token"
+        runner_id = token_bound_runner_id(runner_token)
+        monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(fake_daemon.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(fake_daemon.token_path))
+
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        runner_app.state.runner_event_dispatcher = dispatcher
+        lifespan_cm = runner_app.router.lifespan_context(runner_app)
+        await lifespan_cm.__aenter__()
+        tunnel_task = asyncio.create_task(
+            serve_tunnel(
+                runner_app,
+                server_url=base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=runner_token,
+                event_dispatcher=dispatcher,
+                shutdown_event=shutdown_event,
+            )
+        )
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=15.0)
+            agents = (await http.get("/v1/agents")).json()["data"]
+            claude_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "claude-native-ui")
+            )
+            codex_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "codex-native-ui")
+            )
+            codex_resp = await http.post("/v1/sessions", json={"agent_id": codex_agent_id})
+            assert codex_resp.status_code in (200, 201), codex_resp.text
+            codex_sid = str(codex_resp.json()["id"])
+            claude_resp = await http.post("/v1/sessions", json={"agent_id": claude_agent_id})
+            assert claude_resp.status_code in (200, 201), claude_resp.text
+            claude_sid = str(claude_resp.json()["id"])
+            for sid in (codex_sid, claude_sid):
+                bind = await http.patch(f"/v1/sessions/{sid}", json={"runner_id": runner_id})
+                assert bind.status_code == 200, bind.text
+
+            bridge = runner_app.state.harnessd_v2_runner.bridge
+            await bridge.open_session(codex_sid, "codex", str(work_dir))
+            await bridge.open_session(claude_sid, "claude", str(work_dir))
+
+            # Bug 1: Codex-initiated compaction turn starts and settles in real broker.
+            cmp_turn = "01a29d6b-0000-7000-8000-000000000099"
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                1,
+                {"type": "compaction.status", "status": "in_progress", "model": "gpt-test"},
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                2,
+                {"type": "turn.status", "turn_id": cmp_turn, "status": "running"},
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                3,
+                {"type": "compaction.status", "status": "completed", "model": "gpt-test"},
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                4,
+                {
+                    "type": "turn.done",
+                    "turn_id": cmp_turn,
+                    "status": "completed",
+                    "turn_edge_id": f"turn:{cmp_turn}:done",
+                },
+            )
+            # Bug 2: Codex sub-agent starts (v1 collabAgentToolCall + v2 subAgentActivity).
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                5,
+                {
+                    "type": "subagent.started",
+                    "harness": "codex",
+                    "subagent_id": "01a29d72-0000-7000-8000-000000000011",
+                    "parent_thread_id": "thr_parent_sig2",
+                    "tool_call_id": "call_spawn_v1",
+                    "prompt": "v1 child task",
+                    "turn_id": "t_sig2",
+                },
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                6,
+                {
+                    "type": "subagent.started",
+                    "harness": "codex",
+                    "subagent_id": "01a29d73-0000-7000-8000-000000000022",
+                    "parent_thread_id": "thr_parent_sig2",
+                    "tool_call_id": "call_spawn_v2",
+                    "agent_nickname": "scout",
+                    "turn_id": "t_sig2",
+                },
+            )
+            # Bug 3: Claude single completed compaction item carries summary and token_count.
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                1,
+                {"type": "compaction.status", "status": "in_progress", "trigger": "manual"},
+            )
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                2,
+                {
+                    "type": "compaction.status",
+                    "status": "completed",
+                    "summary": "<summary>One real summary</summary>",
+                    "token_count": 1800,
+                    "trigger": "manual",
+                    "model": "claude-sonnet-4-5",
+                },
+            )
+            # Bug 4: Claude TaskCreated/TaskUpdate/TaskCompleted session.todos with task ids.
+            claude_todos = [
+                {"id": "1", "content": "alpha", "status": "completed", "activeForm": "alpha"},
+                {"id": "2", "content": "beta", "status": "pending", "activeForm": "beta"},
+            ]
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                3,
+                {"type": "session.todos", "todos": claude_todos},
+            )
+
+            await bridge._client.ping()
+            await bridge.flush()
+            await asyncio.wait_for(idle_event.wait(), timeout=15.0)
+
+            codex_snap = (await http.get(f"/v1/sessions/{codex_sid}")).json()
+            assert codex_snap["status"] == "idle", codex_snap
+            children = (await http.get(f"/v1/sessions/{codex_sid}/child_sessions")).json()["data"]
+            assert len(children) == 2, children
+
+            claude_items = (await http.get(f"/v1/sessions/{claude_sid}/items")).json()["data"]
+            cmp_items = [it for it in claude_items if it.get("type") == "compaction"]
+            assert len(cmp_items) == 1, cmp_items
+            assert cmp_items[0]["summary"] == "<summary>One real summary</summary>"
+            assert cmp_items[0]["token_count"] == 1800
+
+            claude_snap = (await http.get(f"/v1/sessions/{claude_sid}")).json()
+            assert claude_snap.get("todos") == [
+                {"content": "alpha", "status": "completed", "activeForm": "alpha"},
+                {"content": "beta", "status": "pending", "activeForm": "beta"},
+            ], claude_snap
+    finally:
+        shutdown_event.set()
+        if tunnel_task is not None:
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        for worker in list(dispatcher._workers):
+            worker.cancel()
+        if dispatcher._workers:
+            await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+        await fake_daemon.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

@@ -143,6 +143,7 @@ from omnigent.runner.harnessd.errors import (
     RPC_ERR_POLICY_EVALUATION_NOT_FOUND,
     RPC_ERR_PROCESS_LOSS_LIMIT_EXCEEDED,
     RPC_ERR_RESEND_LIMIT_EXCEEDED,
+    RPC_ERR_TURN_STATE,
     RPC_ERR_UNAUTHORIZED,
     RPC_ERR_UNSUPPORTED_PLATFORM,
     HarnessdDisconnectedError,
@@ -2434,6 +2435,14 @@ def create_runner_app(
                 snapshot_adapter = "v2"
         _session_adapter_pins[conv_id] = "v2"
         return True, snapshot_adapter, None
+
+    def _is_turn_not_active_error(exc: BaseException) -> bool:
+        """Return True when harnessd refused a turn steer with RPC -32008 turn_not_active."""
+        return (
+            isinstance(exc, HarnessdTurnStateError)
+            and exc.code == RPC_ERR_TURN_STATE
+            and "turn_not_active" in exc.message.lower()
+        )
 
     def _steerable_v2_turn_id(
         runner: HarnessdV2SessionRunner | None,
@@ -9208,31 +9217,41 @@ def create_runner_app(
                     HarnessdSessionNotFoundError,
                     HarnessdDisconnectedError,
                 ) as exc:
-                    _logger.warning(
-                        "Rejected v2 steer for session=%s turn_id=%s: %s",
-                        conv_id,
-                        _steer_turn_id,
-                        exc,
-                        extra={"session_id": conv_id},
-                    )
+                    if _is_turn_not_active_error(exc):
+                        _logger.warning(
+                            "v2 steer refused with turn_not_active for session=%s turn_id=%s; "
+                            "starting a normal turn instead",
+                            conv_id,
+                            _steer_turn_id,
+                            extra={"session_id": conv_id},
+                        )
+                    else:
+                        _logger.warning(
+                            "Rejected v2 steer for session=%s turn_id=%s: %s",
+                            conv_id,
+                            _steer_turn_id,
+                            exc,
+                            extra={"session_id": conv_id},
+                        )
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "error": "turn_not_steerable",
+                                "turn_id": _steer_turn_id,
+                                "detail": _client_safe_error_detail(
+                                    exc, context="omg-harnessd v2 steer"
+                                ),
+                            },
+                        )
+                else:
                     return JSONResponse(
-                        status_code=409,
+                        status_code=202,
                         content={
-                            "error": "turn_not_steerable",
+                            "status": "steered",
                             "turn_id": _steer_turn_id,
-                            "detail": _client_safe_error_detail(
-                                exc, context="omg-harnessd v2 steer"
-                            ),
+                            "detail": "Message steered into active v2 turn.",
                         },
                     )
-                return JSONResponse(
-                    status_code=202,
-                    content={
-                        "status": "steered",
-                        "turn_id": _steer_turn_id,
-                        "detail": "Message steered into active v2 turn.",
-                    },
-                )
 
             async def _v2_turn_stream() -> AsyncIterator[bytes]:
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
@@ -10987,32 +11006,42 @@ def create_runner_app(
                         HarnessdSessionNotFoundError,
                         HarnessdDisconnectedError,
                     ) as exc:
-                        _logger.warning(
-                            "Rejected v2 steer for session=%s turn_id=%s: %s",
-                            conversation_id,
-                            _steer_turn_id,
-                            exc,
-                            extra={"session_id": conversation_id},
-                        )
+                        if _is_turn_not_active_error(exc):
+                            _logger.warning(
+                                "v2 steer refused with turn_not_active for session=%s turn_id=%s; "
+                                "starting a normal turn instead",
+                                conversation_id,
+                                _steer_turn_id,
+                                extra={"session_id": conversation_id},
+                            )
+                        else:
+                            _logger.warning(
+                                "Rejected v2 steer for session=%s turn_id=%s: %s",
+                                conversation_id,
+                                _steer_turn_id,
+                                exc,
+                                extra={"session_id": conversation_id},
+                            )
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "turn_not_steerable",
+                                    "turn_id": _steer_turn_id,
+                                    "detail": _client_safe_error_detail(
+                                        exc, context="omg-harnessd v2 steer"
+                                    ),
+                                },
+                            )
+                    else:
+                        _remember_taken_input(conversation_id, message_body)
                         return JSONResponse(
-                            status_code=409,
+                            status_code=202,
                             content={
-                                "error": "turn_not_steerable",
+                                "status": "steered",
                                 "turn_id": _steer_turn_id,
-                                "detail": _client_safe_error_detail(
-                                    exc, context="omg-harnessd v2 steer"
-                                ),
+                                "detail": "Message steered into active v2 turn.",
                             },
                         )
-                    _remember_taken_input(conversation_id, message_body)
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "status": "steered",
-                            "turn_id": _steer_turn_id,
-                            "detail": "Message steered into active v2 turn.",
-                        },
-                    )
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)

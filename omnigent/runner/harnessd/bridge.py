@@ -3294,6 +3294,14 @@ class HarnessdSessionBridge:
                     for sid, bucket in state.pending_child_events.items()
                     if bucket and not self._has_pending_subagent_start(state, sid)
                 ]
+                if unresolved and not (
+                    state.http_queue_overflowed or state.child_events_overflowed
+                ):
+                    # The broker answered and no start is waiting, so no child will appear.
+                    # Retrying would hold up every later event of this session.
+                    for sid in unresolved:
+                        self._drop_pending_child_events(state, sid, reason="no such child session")
+                    unresolved = []
                 if unresolved:
                     raise RuntimeError(
                         f"Child sessions still unresolved for session={state.session_id}: "

@@ -4416,6 +4416,18 @@ async def test_finding4_subagent_events_held_and_rebuilt_after_restart() -> None
                 assert state.ack_tracker.is_committed(2) is True
                 assert state.subagent_child_ids["sub-retry"] == "child-retry-1"
                 assert any(sid == "child-retry-1" for sid, _ in forwarded)
+
+                # (c) A status for an agent the broker never heard of must not hold up the
+                # session: real Claude compaction ended a helper agent and delayed the rest.
+                await server.emit_session_event(
+                    "sess-f4",
+                    4,
+                    {"type": "subagent.status", "subagent_id": "sub-unknown", "status": "idle"},
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(4) is True
+                assert not state.http_queue
             finally:
                 await bridge.close()
     finally:

@@ -5101,3 +5101,179 @@ async def test_v2_queued_message_waits_bounded_and_cancel_approval_closes_card()
         if server2 is not None:
             await server2.stop()
         await _shutdown_dispatcher(dispatcher)
+
+
+async def test_gating_defects_1_5_6_9_proxy_evaluator_and_pending_mode() -> None:
+    """Defects 1, 5, 6, 9: approval retry, verdict match, ask_approved, pending mode."""
+    from omnigent.runner.harnessd.v2_router import (
+        BrokerApprovalProxy,
+        BrokerPolicyEvaluator,
+    )
+
+    # Defect 1: transient 500 + HTTPError + 429 retry with SAME elicitation_id and backoff;
+    # succeed on 4th attempt without declining.
+    seen_elicit_ids: list[str] = []
+    sleeps: list[float] = []
+    now = 0.0
+
+    def _clock() -> float:
+        return now
+
+    async def _sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    attempts = 0
+
+    def _retry_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        body = json.loads(req.content.decode("utf-8"))
+        seen_elicit_ids.append(body["elicitation_id"])
+        if attempts == 1:
+            raise httpx.ConnectError("broker restarting", request=req)
+        if attempts == 2:
+            return httpx.Response(503, text="restarting-body")
+        if attempts == 3:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="rate-limited")
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_retry_handler),
+    ) as client:
+        proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+        verdict = await proxy.request_approval("s1", "elicit_same", "digest", {"tool": "Bash"})
+    assert verdict.action == "accept"
+    assert seen_elicit_ids == ["elicit_same"] * 4
+    assert sleeps == [1.0, 2.0, 4.0]
+
+    # Defect 1 & 3: permanent 403 declines immediately with status-only reason (no raw body).
+    def _perm_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="SENSITIVE_RAW_BROKER_BODY")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_perm_handler),
+    ) as client:
+        proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+        verdict = await proxy.request_approval("s1", "elicit_403", "digest", {"tool": "Bash"})
+    assert verdict.action == "decline"
+    assert verdict.content is not None
+    assert "403" in verdict.content["reason"]
+    assert "SENSITIVE_RAW_BROKER_BODY" not in verdict.content["reason"]
+
+    # Defect 1: malformed JSON / non-object / invalid action decline with clear reason.
+    for resp in (
+        httpx.Response(200, content=b"{bad json"),
+        httpx.Response(200, json=["not", "a", "dict"]),
+        httpx.Response(200, json={"action": "maybe"}),
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(lambda _r, resp=resp: resp),
+        ) as client:
+            proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+            verdict = await proxy.request_approval("s1", "elicit_bad", "digest", {"tool": "Bash"})
+        assert verdict.action == "decline"
+        assert verdict.content and verdict.content.get("reason")
+
+    # Defect 1: retry budget exhaustion declines with clear reason at limit.
+    now = 0.0
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(502, text="down")),
+    ) as client:
+        proxy = BrokerApprovalProxy(
+            client,
+            timeout_s=5.0,
+            initial_backoff_s=2.0,
+            max_backoff_s=2.0,
+            clock=_clock,
+            sleep=_sleep,
+        )
+        verdict = await proxy.request_approval("s1", "elicit_to", "digest", {"tool": "Bash"})
+    assert verdict.action == "decline"
+    assert verdict.content and "limit" in verdict.content["reason"]
+
+    # Defect 5: BrokerPolicyEvaluator fails closed when result/action disagree or are invalid.
+    for bad_body in (
+        {"result": "POLICY_ACTION_ALLOW", "action": "POLICY_ACTION_DENY"},
+        {"result": "BOGUS_ACTION"},
+        {"result": "POLICY_ACTION_ALLOW", "action": 123},
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(lambda _r, b=bad_body: httpx.Response(200, json=b)),
+        ) as client:
+            evaluator = BrokerPolicyEvaluator(client)
+            res = await evaluator("s1", "e1", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert res.action == "POLICY_ACTION_DENY"
+
+    # Defect 6: x-omnigent-policy-ask-approved header sets ask_approved on ALLOW.
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"result": "POLICY_ACTION_ALLOW"},
+                headers={"x-omnigent-policy-ask-approved": "true"},
+            )
+        ),
+    ) as client:
+        evaluator = BrokerPolicyEvaluator(client)
+        res = await evaluator("s1", "e2", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+    assert res.action == "POLICY_ACTION_ALLOW"
+    assert res.data == {"ask_approved": True}
+
+    # Defect 9: pending permission_mode is forwarded on next turn.start.
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    seen_turn_modes: list[str | None] = []
+
+    async def _handle_turn(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        seen_turn_modes.append(params.get("permission_mode"))
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"turn:{params['turn_id']}:done",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = _handle_turn
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                await runner.open_session("sess-pm", "claude", "/tmp/work")
+                runner.set_pending_permission_mode("sess-pm", "acceptEdits")
+                await runner.run_turn("sess-pm", "t1", "hello")
+                await runner.run_turn("sess-pm", "t2", "again")
+                assert seen_turn_modes == ["acceptEdits", None]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

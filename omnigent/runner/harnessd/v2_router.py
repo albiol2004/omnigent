@@ -303,6 +303,33 @@ def has_routable_v2_harnesses(env: Mapping[str, str] | None = None) -> bool:
     return any(should_route_harness_v2(h, env=env) for h in ROUTABLE_V2_HARNESSES)
 
 
+_ALLOWED_POLICY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "POLICY_ACTION_ALLOW",
+        "POLICY_ACTION_DENY",
+        "POLICY_ACTION_ASK",
+        "POLICY_ACTION_UNSPECIFIED",
+    }
+)
+_APPROVAL_REQUEST_TIMEOUT_S = 86405.0
+_APPROVAL_CONNECT_TIMEOUT_S = 30.0
+_APPROVAL_RETRY_INITIAL_BACKOFF_S = 1.0
+_APPROVAL_RETRY_MAX_BACKOFF_S = 30.0
+_APPROVAL_HELD_POLL_FLOOR_S = 10.0
+
+
+def _parse_retry_after_seconds(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    try:
+        delay = float(header_value.strip())
+    except ValueError:
+        return None
+    if delay < 0 or delay != delay:
+        return None
+    return delay
+
+
 class BrokerPolicyEvaluator:
     """Evaluates ``omg-harnessd`` policy requests via broker ``/policies/evaluate``.
 
@@ -391,21 +418,58 @@ class BrokerPolicyEvaluator:
                 reason=f"Broker policy evaluation returned non-object payload for {phase}.",
             )
 
-        action = body.get("result")
-        if not isinstance(action, str) or not action:
-            action = body.get("action")
-        if not isinstance(action, str) or not action:
+        raw_result = body.get("result")
+        raw_action = body.get("action")
+        has_result = "result" in body and raw_result is not None
+        has_action = "action" in body and raw_action is not None
+
+        if has_result and (not isinstance(raw_result, str) or not raw_result):
             return default_policy_verdict_for_phase(
                 phase,
-                reason=f"Broker policy evaluation response missing verdict action for {phase}.",
+                reason=(
+                    f"Broker policy evaluation returned invalid verdict result for {phase}."
+                ),
+            )
+        if has_action and (not isinstance(raw_action, str) or not raw_action):
+            return default_policy_verdict_for_phase(
+                phase,
+                reason=(
+                    f"Broker policy evaluation returned invalid verdict action for {phase}."
+                ),
+            )
+        if has_result and has_action and raw_result != raw_action:
+            return default_policy_verdict_for_phase(
+                phase,
+                reason=(
+                    f"Broker policy evaluation returned conflicting result/action for {phase}."
+                ),
+            )
+
+        action = raw_result if has_result else raw_action
+        if not isinstance(action, str) or action not in _ALLOWED_POLICY_ACTIONS:
+            return default_policy_verdict_for_phase(
+                phase,
+                reason=(
+                    f"Broker policy evaluation response missing valid verdict action for {phase}."
+                ),
             )
 
         reason = body.get("reason")
-        verdict_data = body.get("data")
+        raw_data = body.get("data")
+        verdict_data: dict[str, Any] | None = (
+            dict(raw_data) if isinstance(raw_data, Mapping) else None
+        )
+        if (
+            action == "POLICY_ACTION_ALLOW"
+            and response.headers.get("x-omnigent-policy-ask-approved", "").strip().lower()
+            == "true"
+        ):
+            verdict_data = dict(verdict_data) if verdict_data is not None else {}
+            verdict_data["ask_approved"] = True
         return PolicyVerdict(
             action=action,
             reason=str(reason) if isinstance(reason, str) else None,
-            data=dict(verdict_data) if isinstance(verdict_data, Mapping) else None,
+            data=verdict_data,
         )
 
 
@@ -575,6 +639,7 @@ class HarnessdV2SessionRunner:
         self._session_harnesses: dict[str, str] = {}
         self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
         self._session_open_generations: dict[str, int] = {}
+        self._pending_permission_modes: dict[str, str] = {}
         self._turn_waiters: dict[tuple[str, str], asyncio.Future[SessionEventEnvelope]] = {}
         self._reconnect_initial_delay_s = reconnect_initial_delay_s
         self._reconnect_max_delay_s = reconnect_max_delay_s
@@ -621,6 +686,17 @@ class HarnessdV2SessionRunner:
     def mark_session_closed(self, session_id: str) -> None:
         """Record that *session_id* is no longer open in the daemon."""
         self._session_open_generations.pop(session_id, None)
+
+    def set_pending_permission_mode(self, session_id: str, mode: str) -> None:
+        """Queue an accepted permission/approval mode to be applied on the next turn."""
+        self._pending_permission_modes[session_id] = mode
+        saved = self._session_launch_configs.get(session_id)
+        if saved is not None:
+            self._session_launch_configs[session_id] = replace(saved, permission_mode=mode)
+
+    def get_pending_permission_mode(self, session_id: str) -> str | None:
+        """Return the queued permission/approval mode for *session_id*, if any."""
+        return self._pending_permission_modes.get(session_id)
 
     async def ensure_connected(self) -> bool:
         """Ensure the ``omg-harnessd`` client is connected, returning ``True`` on success."""
@@ -965,8 +1041,15 @@ class HarnessdV2SessionRunner:
                     else saved_config
                 )
                 await self.open_session_config(resume_config)
+        effective_permission_mode = permission_mode
+        consumed_pending_mode: str | None = None
+        if effective_permission_mode is None:
+            consumed_pending_mode = self._pending_permission_modes.pop(session_id, None)
+            effective_permission_mode = consumed_pending_mode
         key = (session_id, turn_id)
         if key in self._turn_waiters:
+            if consumed_pending_mode is not None:
+                self._pending_permission_modes.setdefault(session_id, consumed_pending_mode)
             raise ValueError(f"Turn {turn_id!r} for session {session_id!r} is already awaited")
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[SessionEventEnvelope] = loop.create_future()
@@ -979,11 +1062,15 @@ class HarnessdV2SessionRunner:
                 input_items=input_items,
                 model=model,
                 reasoning_effort=reasoning_effort,
-                permission_mode=permission_mode,
+                permission_mode=effective_permission_mode,
                 idempotency_key=idempotency_key,
                 resend=resend,
             )
             return await waiter
+        except BaseException:
+            if consumed_pending_mode is not None:
+                self._pending_permission_modes.setdefault(session_id, consumed_pending_mode)
+            raise
         finally:
             if self._turn_waiters.get(key) is waiter:
                 self._turn_waiters.pop(key, None)
@@ -1374,10 +1461,35 @@ class HarnessdV2SessionRunner:
 
 
 class BrokerApprovalProxy:
-    """Broker-backed approval proxy calling ``/hooks/native-permission-request``."""
+    """Broker-backed approval proxy calling ``/hooks/native-permission-request``.
 
-    def __init__(self, server_client: httpx.AsyncClient) -> None:
+    Retries transient network errors, 5xx responses, and 429 rate limits using
+    the same ``elicitation_id`` (so the broker re-parks the same approval card
+    instead of creating a second one) with exponential backoff up to the 24h
+    limit. Declines with a clear reason only on permanent 4xx refusal, a
+    malformed answer, or retry budget exhaustion.
+    """
+
+    def __init__(
+        self,
+        server_client: httpx.AsyncClient,
+        *,
+        timeout_s: float = _APPROVAL_REQUEST_TIMEOUT_S,
+        connect_timeout_s: float = _APPROVAL_CONNECT_TIMEOUT_S,
+        initial_backoff_s: float = _APPROVAL_RETRY_INITIAL_BACKOFF_S,
+        max_backoff_s: float = _APPROVAL_RETRY_MAX_BACKOFF_S,
+        held_poll_floor_s: float = _APPROVAL_HELD_POLL_FLOOR_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._server_client = server_client
+        self._timeout_s = timeout_s
+        self._connect_timeout_s = connect_timeout_s
+        self._initial_backoff_s = initial_backoff_s
+        self._max_backoff_s = max_backoff_s
+        self._held_poll_floor_s = held_poll_floor_s
+        self._clock = clock
+        self._sleep = sleep
 
     async def request_approval(
         self,
@@ -1401,24 +1513,129 @@ class BrokerApprovalProxy:
                 separators=(",", ":"),
             ),
         }
-        response = await self._server_client.post(
-            f"/v1/sessions/{session_id}/hooks/native-permission-request",
-            json=body,
-            timeout=None,
+        url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
+        req_timeout = httpx.Timeout(
+            self._timeout_s,
+            connect=min(self._connect_timeout_s, self._timeout_s),
         )
-        if response.status_code != 200:
-            raise RuntimeError(
-                f"Broker approval hook returned HTTP {response.status_code}: {response.text}"
-            )
+        deadline = self._clock() + max(0.0, self._timeout_s)
+        backoff_s = max(0.0, self._initial_backoff_s)
+        response: httpx.Response | None = None
+
+        while True:
+            attempt_started = self._clock()
+            retry_after_s: float | None = None
+            try:
+                response = await self._server_client.post(
+                    url,
+                    json=body,
+                    timeout=req_timeout,
+                )
+            except asyncio.CancelledError:
+                raise
+            except httpx.HTTPError as exc:
+                _logger.warning(
+                    "Broker approval request failed transiently for session=%s "
+                    "elicitation=%s (%s); retrying with same elicitation_id",
+                    session_id,
+                    elicitation_id,
+                    type(exc).__name__,
+                )
+                response = None
+            held_s = self._clock() - attempt_started
+
+            if response is not None:
+                if response.status_code == 200:
+                    break
+                if response.status_code == 429:
+                    retry_after_s = _parse_retry_after_seconds(
+                        response.headers.get("retry-after")
+                    )
+                    _logger.warning(
+                        "Broker approval request rate limited (HTTP 429) for "
+                        "session=%s elicitation=%s; retrying",
+                        session_id,
+                        elicitation_id,
+                    )
+                elif response.status_code >= 500:
+                    _logger.warning(
+                        "Broker approval request returned HTTP %d for "
+                        "session=%s elicitation=%s; retrying with same elicitation_id",
+                        response.status_code,
+                        session_id,
+                        elicitation_id,
+                    )
+                else:
+                    # Permanent 4xx refusal — never log raw response body.
+                    reason = f"Approval request rejected by broker (HTTP {response.status_code})"
+                    _logger.warning(
+                        "Broker approval request permanently refused for "
+                        "session=%s elicitation=%s status=%d",
+                        session_id,
+                        elicitation_id,
+                        response.status_code,
+                    )
+                    return ApprovalVerdict(action="decline", content={"reason": reason})
+
+            delay_s = max(backoff_s, retry_after_s or 0.0)
+            now = self._clock()
+            if now >= deadline or now + delay_s > deadline:
+                reason = (
+                    "Approval request timed out after retrying transient broker "
+                    "errors up to the 24h limit"
+                )
+                _logger.warning(
+                    "Broker approval request retry budget exhausted for "
+                    "session=%s elicitation=%s",
+                    session_id,
+                    elicitation_id,
+                )
+                return ApprovalVerdict(action="decline", content={"reason": reason})
+
+            await self._sleep(delay_s)
+            if held_s >= self._held_poll_floor_s:
+                backoff_s = max(0.0, self._initial_backoff_s)
+            else:
+                backoff_s = min(
+                    max(backoff_s * 2.0, self._initial_backoff_s),
+                    max(self._max_backoff_s, self._initial_backoff_s),
+                )
+
         if not response.content:
-            return ApprovalVerdict(action="cancel")
-        parsed = response.json()
-        action = str(parsed.get("action", "decline"))
-        if action not in ("accept", "decline", "cancel"):
-            action = "decline"
+            return ApprovalVerdict(
+                action="cancel",
+                content={"reason": "Approval request expired or went unanswered"},
+            )
+        try:
+            parsed = response.json()
+        except ValueError:
+            reason = "Approval broker returned malformed JSON response"
+            _logger.warning(
+                "Broker approval request returned invalid JSON for session=%s elicitation=%s",
+                session_id,
+                elicitation_id,
+            )
+            return ApprovalVerdict(action="decline", content={"reason": reason})
+        if not isinstance(parsed, Mapping):
+            reason = "Approval broker returned non-object response"
+            _logger.warning(
+                "Broker approval request returned non-object JSON for session=%s elicitation=%s",
+                session_id,
+                elicitation_id,
+            )
+            return ApprovalVerdict(action="decline", content={"reason": reason})
+        raw_action = parsed.get("action")
+        if raw_action not in ("accept", "decline", "cancel"):
+            reason = "Approval broker returned invalid approval action"
+            _logger.warning(
+                "Broker approval request returned invalid action for session=%s elicitation=%s",
+                session_id,
+                elicitation_id,
+            )
+            return ApprovalVerdict(action="decline", content={"reason": reason})
         raw_content = parsed.get("content")
         return ApprovalVerdict(
-            action=action,  # type: ignore[arg-type]
+            action=raw_action,
             content=dict(raw_content) if isinstance(raw_content, Mapping) else None,
         )
 

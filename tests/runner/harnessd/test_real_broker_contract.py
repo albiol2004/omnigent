@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -1644,5 +1645,300 @@ async def test_real_broker_claude_resume_with_broker_baseline_and_sigkill_mid_to
             await _stop_runner(cm1, t_task1)
         with contextlib.suppress(Exception):
             await harnessd.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_multi_model_usage_exact_and_property() -> None:
+    """Verify real omnigentd stores exact per-model and session-wide usage totals.
+
+    Covers:
+    1. Exact real-run Claude numbers (Haiku helper + Opus main where Opus uncached
+       input=8 < cache_read=97780) stored accurately in real broker ``usage_by_model``
+       and ``native_usage_baseline`` (no ``cache_read=8`` clamp, no lost Opus tokens).
+    2. Codex/ACP session-scope model switch never double-counts or goes backwards.
+    3. Bounded deterministic property test over random sequences of models, turns,
+       replays/retries, and runner restarts seeded from broker ``usage_by_model``:
+       broker ``usage_by_model`` matches exact harness totals per model and in sum.
+    """
+    from omnigent.runner.harnessd.bridge import (
+        SessionUsageAccumulator,
+        translate_session_events,
+    )
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-usg-")
+    broker_proc, base_url, _logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            agents_data = (await http.get("/v1/agents")).json()["data"]
+            agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if a.get("name") == "claude-native-ui"),
+                    agents_data[0]["id"],
+                )
+            )
+
+            async def _new_session() -> str:
+                resp = await http.post("/v1/sessions", json={"agent_id": agent_id})
+                assert resp.status_code in (200, 201), resp.text
+                return str(resp.json()["id"])
+
+            async def _post_usage(sid: str, payload: dict[str, Any]) -> None:
+                resp = await http.post(f"/v1/sessions/{sid}/events", json=payload)
+                assert resp.status_code in (200, 201, 202), resp.text
+
+            # 1. Exact Claude real-run reproduction (Haiku helper + Opus main).
+            claude_sid = await _new_session()
+            acc = SessionUsageAccumulator()
+            claude_events = [
+                {
+                    "type": "usage.report",
+                    "usage_seq": 1,
+                    "model": "claude-haiku-test",
+                    "input_tokens": 1266,
+                    "output_tokens": 220,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "cost_usd": 0.0002366,
+                    "cumulative": True,
+                    "input_includes_cache_read": False,
+                    "usage_scope": "per_model",
+                    "turn_edge_id": "turn:t1:done",
+                },
+                {
+                    "type": "usage.report",
+                    "usage_seq": 1,
+                    "model": "claude-opus-test",
+                    "input_tokens": 8,
+                    "output_tokens": 197,
+                    "cache_read_tokens": 97780,
+                    "cache_write_tokens": 20684,
+                    "cost_usd": 0.189,
+                    "cumulative": True,
+                    "input_includes_cache_read": False,
+                    "usage_scope": "per_model",
+                    "turn_edge_id": "turn:t1:done",
+                },
+            ]
+            for seq, ev in enumerate(claude_events, start=1):
+                for out in translate_session_events(
+                    SessionEventEnvelope(claude_sid, seq, 1000 + seq, ev),
+                    harness="claude",
+                    usage_accumulator=acc,
+                ):
+                    await _post_usage(claude_sid, out)
+            # Duplicate replay must emit nothing / change nothing.
+            for seq, ev in enumerate(claude_events, start=10):
+                replayed = translate_session_events(
+                    SessionEventEnvelope(claude_sid, seq, 2000 + seq, ev),
+                    harness="claude",
+                    usage_accumulator=acc,
+                )
+                assert replayed == [], replayed
+
+            claude_snap = (await http.get(f"/v1/sessions/{claude_sid}")).json()
+            by_model = claude_snap["usage_by_model"]
+            assert by_model["claude-haiku-test"]["input_tokens"] == 1266
+            assert by_model["claude-haiku-test"]["output_tokens"] == 220
+            assert by_model["claude-haiku-test"]["cache_read_input_tokens"] == 0
+            assert by_model["claude-haiku-test"]["cache_creation_input_tokens"] == 0
+            assert by_model["claude-haiku-test"]["total_cost_usd"] == pytest.approx(0.0002366)
+
+            assert by_model["claude-opus-test"]["input_tokens"] == 8
+            assert by_model["claude-opus-test"]["output_tokens"] == 197
+            assert by_model["claude-opus-test"]["cache_read_input_tokens"] == 97780
+            assert by_model["claude-opus-test"]["cache_creation_input_tokens"] == 20684
+            assert by_model["claude-opus-test"]["total_cost_usd"] == pytest.approx(0.189)
+
+            baseline = claude_snap["native_usage_baseline"]
+            assert baseline["cumulative_input_tokens"] == 1266 + 8 + 97780
+            assert baseline["cumulative_cache_read_input_tokens"] == 97780
+            assert baseline["cumulative_output_tokens"] == 417
+            assert baseline["cumulative_cost_usd"] == pytest.approx(0.1892366)
+
+            # 2. Codex/ACP session-scope model switch never double-counts.
+            codex_sid = await _new_session()
+            codex_acc = SessionUsageAccumulator()
+            codex_events = [
+                {
+                    "type": "usage.report",
+                    "usage_seq": 1,
+                    "model": "gpt-alpha",
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 30,
+                    "cache_write_tokens": 0,
+                    "cost_usd": 0.0,
+                    "cumulative": True,
+                    "input_includes_cache_read": True,
+                    "usage_scope": "session",
+                },
+                {
+                    "type": "usage.report",
+                    "usage_seq": 2,
+                    "model": "gpt-beta",
+                    "input_tokens": 260,
+                    "output_tokens": 55,
+                    "cache_read_tokens": 110,
+                    "cache_write_tokens": 0,
+                    "cost_usd": 0.0,
+                    "cumulative": True,
+                    "input_includes_cache_read": True,
+                    "usage_scope": "session",
+                },
+                # Regressive replay from turn 1 must be ignored.
+                {
+                    "type": "usage.report",
+                    "usage_seq": 1,
+                    "model": "gpt-alpha",
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 30,
+                    "cache_write_tokens": 0,
+                    "cost_usd": 0.0,
+                    "cumulative": True,
+                    "input_includes_cache_read": True,
+                    "usage_scope": "session",
+                },
+            ]
+            for seq, ev in enumerate(codex_events, start=1):
+                for out in translate_session_events(
+                    SessionEventEnvelope(codex_sid, seq, 3000 + seq, ev),
+                    harness="codex",
+                    usage_accumulator=codex_acc,
+                ):
+                    await _post_usage(codex_sid, out)
+
+            codex_by_model = (await http.get(f"/v1/sessions/{codex_sid}")).json()["usage_by_model"]
+            assert codex_by_model["gpt-alpha"]["input_tokens"] == 70
+            assert codex_by_model["gpt-alpha"]["cache_read_input_tokens"] == 30
+            assert codex_by_model["gpt-alpha"]["output_tokens"] == 20
+            assert codex_by_model["gpt-beta"]["input_tokens"] == 80
+            assert codex_by_model["gpt-beta"]["cache_read_input_tokens"] == 80
+            assert codex_by_model["gpt-beta"]["output_tokens"] == 35
+            assert (
+                sum(
+                    b["input_tokens"] + b["cache_read_input_tokens"]
+                    for b in codex_by_model.values()
+                )
+                == 260
+            )
+            assert sum(b["output_tokens"] for b in codex_by_model.values()) == 55
+
+            # 3. Bounded deterministic property test through real omnigentd.
+            rng = random.Random(20261222)
+            models = ("claude-haiku-p", "claude-sonnet-p", "claude-opus-p")
+            for case_idx in range(4):
+                sid = await _new_session()
+                truth: dict[str, dict[str, Any]] = {
+                    m: {"in": 0, "out": 0, "cr": 0, "cc": 0, "cost": 0.0} for m in models
+                }
+                history: list[dict[str, Any]] = []
+                prop_acc = SessionUsageAccumulator()
+                seq = 0
+                for step_idx in range(18):
+                    roll = rng.random()
+                    if history and roll < 0.25:
+                        # Retry/replay a prior report verbatim (must never double-count).
+                        ev = dict(rng.choice(history))
+                    elif roll < 0.40:
+                        # Restart runner accumulator seeded from real broker usage_by_model.
+                        snap = (await http.get(f"/v1/sessions/{sid}")).json()
+                        prop_acc = SessionUsageAccumulator()
+                        prop_acc.seed_model_usage(snap.get("usage_by_model") or {})
+                        continue
+                    else:
+                        model = rng.choice(models)
+                        d_in = rng.randint(0, 200)
+                        d_out = rng.randint(0, 300)
+                        d_cr = rng.randint(0, 5000)
+                        d_cc = rng.randint(0, 1500)
+                        d_cost = round(rng.uniform(0.0001, 0.05), 6)
+                        bucket = truth[model]
+                        bucket["in"] += d_in
+                        bucket["out"] += d_out
+                        bucket["cr"] += d_cr
+                        bucket["cc"] += d_cc
+                        bucket["cost"] += d_cost
+                        ev = {
+                            "type": "usage.report",
+                            "usage_seq": step_idx + 1,
+                            "model": model,
+                            "input_tokens": bucket["in"],
+                            "output_tokens": bucket["out"],
+                            "cache_read_tokens": bucket["cr"],
+                            "cache_write_tokens": bucket["cc"],
+                            "cost_usd": bucket["cost"],
+                            "cumulative": True,
+                            "input_includes_cache_read": False,
+                            "usage_scope": "per_model",
+                            "turn_edge_id": f"turn:case{case_idx}-t{step_idx}:done",
+                        }
+                        history.append(ev)
+                    seq += 1
+                    for out in translate_session_events(
+                        SessionEventEnvelope(sid, seq, 4000 + seq, ev),
+                        harness="claude",
+                        usage_accumulator=prop_acc,
+                    ):
+                        await _post_usage(sid, out)
+
+                stored = (await http.get(f"/v1/sessions/{sid}")).json()["usage_by_model"] or {}
+                for model, expected in truth.items():
+                    if expected["in"] == 0 and expected["out"] == 0 and expected["cost"] == 0.0:
+                        continue
+                    got = stored[model]
+                    assert got["input_tokens"] == expected["in"], (case_idx, model, got, expected)
+                    assert got["output_tokens"] == expected["out"], (
+                        case_idx,
+                        model,
+                        got,
+                        expected,
+                    )
+                    assert got["cache_read_input_tokens"] == expected["cr"], (
+                        case_idx,
+                        model,
+                        got,
+                        expected,
+                    )
+                    assert got["cache_creation_input_tokens"] == expected["cc"], (
+                        case_idx,
+                        model,
+                        got,
+                        expected,
+                    )
+                    assert got["total_cost_usd"] == pytest.approx(expected["cost"], abs=1e-9), (
+                        case_idx,
+                        model,
+                        got,
+                        expected,
+                    )
+                assert sum(b["input_tokens"] for b in stored.values()) == sum(
+                    v["in"] for v in truth.values()
+                )
+                assert sum(b["output_tokens"] for b in stored.values()) == sum(
+                    v["out"] for v in truth.values()
+                )
+                assert sum(b["cache_read_input_tokens"] for b in stored.values()) == sum(
+                    v["cr"] for v in truth.values()
+                )
+                assert sum(b["cache_creation_input_tokens"] for b in stored.values()) == sum(
+                    v["cc"] for v in truth.values()
+                )
+                assert sum(b["total_cost_usd"] for b in stored.values()) == pytest.approx(
+                    sum(v["cost"] for v in truth.values()),
+                    abs=1e-8,
+                )
+    finally:
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)

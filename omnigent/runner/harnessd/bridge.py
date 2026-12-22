@@ -772,10 +772,245 @@ def _normalize_turn_items_for_broker(
     return [data]
 
 
+@dataclass
+class _UsageVector:
+    uncached_input: int = 0
+    output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    cost: float = 0.0
+
+
+def _non_neg_int_value(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return default
+
+
+def _non_neg_float_value(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if val == val and val not in (float("inf"), float("-inf")) and val >= 0.0:
+            return val
+    return default
+
+
+def _infer_input_includes_cache_read(
+    event: Mapping[str, Any],
+    raw_input: int,
+    raw_cache_read: int,
+    harness: str | None,
+) -> bool:
+    explicit = event.get("input_includes_cache_read")
+    if isinstance(explicit, bool):
+        return explicit
+    if raw_input < raw_cache_read:
+        return False
+    canonical = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
+    if canonical == "claude":
+        return False
+    return True
+
+
+def _infer_usage_scope(
+    event: Mapping[str, Any], harness: str | None
+) -> Literal["per_model", "session"]:
+    explicit = event.get("usage_scope")
+    if explicit in ("per_model", "session"):
+        return explicit
+    canonical = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
+    if canonical in ("codex", "opencode", "acp", "agy", "cursor", "deepseek"):
+        return "session"
+    return "per_model"
+
+
+def _normalize_usage_vector(
+    raw_input: int,
+    raw_output: int,
+    raw_cache_read: int,
+    raw_cache_write: int,
+    raw_cost: float,
+    *,
+    input_includes_cache_read: bool,
+) -> _UsageVector:
+    if input_includes_cache_read:
+        cache_read = min(raw_cache_read, raw_input)
+        return _UsageVector(
+            uncached_input=raw_input - cache_read,
+            output=raw_output,
+            cache_read=cache_read,
+            cache_write=raw_cache_write,
+            cost=raw_cost,
+        )
+    return _UsageVector(
+        uncached_input=raw_input,
+        output=raw_output,
+        cache_read=raw_cache_read,
+        cache_write=raw_cache_write,
+        cost=raw_cost,
+    )
+
+
+class SessionUsageAccumulator:
+    """Tracks monotonic session-wide cumulative usage across models.
+
+    The broker treats ``cumulative_*`` fields on ``external_session_usage`` as
+    session-wide running totals and attributes the positive step from its
+    stored baseline to ``event.model``. This accumulator converts per-model
+    cumulative reports (Claude) and session-wide reports (Codex/ACP) into a
+    single monotonic session-wide running total with ``cumulative_input_tokens``
+    always inclusive of ``cumulative_cache_read_input_tokens``.
+    """
+
+    def __init__(self) -> None:
+        self._by_model: dict[str, _UsageVector] = {}
+        self._session_total = _UsageVector()
+
+    def seed_model_usage(self, usage_by_model: Mapping[str, Mapping[str, Any]]) -> None:
+        """Seed per-model high-water marks from a broker ``usage_by_model`` snapshot."""
+        rebuilt = _UsageVector()
+        for model, raw in usage_by_model.items():
+            if not isinstance(model, str) or not model or not isinstance(raw, Mapping):
+                continue
+            raw_in = _non_neg_int_value(raw.get("input_tokens"))
+            raw_out = _non_neg_int_value(raw.get("output_tokens"))
+            raw_cr = _non_neg_int_value(
+                raw.get("cache_read_input_tokens", raw.get("cache_read_tokens"))
+            )
+            raw_cc = _non_neg_int_value(
+                raw.get("cache_creation_input_tokens", raw.get("cache_write_tokens"))
+            )
+            raw_cost = _non_neg_float_value(raw.get("total_cost_usd", raw.get("cost_usd")))
+            vec = _normalize_usage_vector(
+                raw_in,
+                raw_out,
+                raw_cr,
+                raw_cc,
+                raw_cost,
+                input_includes_cache_read=bool(raw.get("input_includes_cache_read", False)),
+            )
+            prev = self._by_model.get(model, _UsageVector())
+            merged = _UsageVector(
+                uncached_input=max(prev.uncached_input, vec.uncached_input),
+                output=max(prev.output, vec.output),
+                cache_read=max(prev.cache_read, vec.cache_read),
+                cache_write=max(prev.cache_write, vec.cache_write),
+                cost=max(prev.cost, vec.cost),
+            )
+            self._by_model[model] = merged
+            rebuilt.uncached_input += merged.uncached_input
+            rebuilt.output += merged.output
+            rebuilt.cache_read += merged.cache_read
+            rebuilt.cache_write += merged.cache_write
+            rebuilt.cost += merged.cost
+        self._session_total = _UsageVector(
+            uncached_input=max(self._session_total.uncached_input, rebuilt.uncached_input),
+            output=max(self._session_total.output, rebuilt.output),
+            cache_read=max(self._session_total.cache_read, rebuilt.cache_read),
+            cache_write=max(self._session_total.cache_write, rebuilt.cache_write),
+            cost=max(self._session_total.cost, rebuilt.cost),
+        )
+
+    def apply(
+        self,
+        event: Mapping[str, Any],
+        *,
+        harness: str | None = None,
+    ) -> tuple[bool, dict[str, int | float]]:
+        """Fold one ``usage.report`` event and return ``(advanced, cumulative_fields)``."""
+        raw_in = _non_neg_int_value(
+            event.get("cumulative_input_tokens", event.get("input_tokens"))
+        )
+        raw_out = _non_neg_int_value(
+            event.get("cumulative_output_tokens", event.get("output_tokens"))
+        )
+        raw_cr = _non_neg_int_value(
+            event.get("cumulative_cache_read_input_tokens", event.get("cache_read_tokens"))
+        )
+        raw_cc = _non_neg_int_value(
+            event.get(
+                "cumulative_cache_creation_input_tokens",
+                event.get("cache_write_tokens"),
+            )
+        )
+        raw_cost = _non_neg_float_value(event.get("cumulative_cost_usd", event.get("cost_usd")))
+        input_includes_cr = _infer_input_includes_cache_read(event, raw_in, raw_cr, harness)
+        scope = _infer_usage_scope(event, harness)
+        incoming = _normalize_usage_vector(
+            raw_in,
+            raw_out,
+            raw_cr,
+            raw_cc,
+            raw_cost,
+            input_includes_cache_read=input_includes_cr,
+        )
+
+        advanced = False
+        if scope == "session":
+            next_total = _UsageVector(
+                uncached_input=max(self._session_total.uncached_input, incoming.uncached_input),
+                output=max(self._session_total.output, incoming.output),
+                cache_read=max(self._session_total.cache_read, incoming.cache_read),
+                cache_write=max(self._session_total.cache_write, incoming.cache_write),
+                cost=max(self._session_total.cost, incoming.cost),
+            )
+            advanced = (
+                next_total.uncached_input > self._session_total.uncached_input
+                or next_total.output > self._session_total.output
+                or next_total.cache_read > self._session_total.cache_read
+                or next_total.cache_write > self._session_total.cache_write
+                or next_total.cost > self._session_total.cost
+            )
+            self._session_total = next_total
+        else:
+            raw_model = event.get("model")
+            model = raw_model if isinstance(raw_model, str) else ""
+            prev = self._by_model.get(model, _UsageVector())
+            next_model = _UsageVector(
+                uncached_input=max(prev.uncached_input, incoming.uncached_input),
+                output=max(prev.output, incoming.output),
+                cache_read=max(prev.cache_read, incoming.cache_read),
+                cache_write=max(prev.cache_write, incoming.cache_write),
+                cost=max(prev.cost, incoming.cost),
+            )
+            d_in = max(0, next_model.uncached_input - prev.uncached_input)
+            d_out = max(0, next_model.output - prev.output)
+            d_cr = max(0, next_model.cache_read - prev.cache_read)
+            d_cc = max(0, next_model.cache_write - prev.cache_write)
+            d_cost = max(0.0, next_model.cost - prev.cost)
+            advanced = d_in > 0 or d_out > 0 or d_cr > 0 or d_cc > 0 or d_cost > 0
+            if advanced:
+                self._by_model[model] = next_model
+                self._session_total = _UsageVector(
+                    uncached_input=self._session_total.uncached_input + d_in,
+                    output=self._session_total.output + d_out,
+                    cache_read=self._session_total.cache_read + d_cr,
+                    cache_write=self._session_total.cache_write + d_cc,
+                    cost=self._session_total.cost + d_cost,
+                )
+
+        return advanced, {
+            "cumulative_input_tokens": (
+                self._session_total.uncached_input + self._session_total.cache_read
+            ),
+            "cumulative_output_tokens": self._session_total.output,
+            "cumulative_cache_read_input_tokens": self._session_total.cache_read,
+            "cumulative_cache_creation_input_tokens": self._session_total.cache_write,
+            "cumulative_cost_usd": self._session_total.cost,
+        }
+
+
 def translate_session_events(
     envelope: SessionEventEnvelope,
     *,
     harness: str | None = None,
+    usage_accumulator: SessionUsageAccumulator | None = None,
 ) -> list[dict[str, Any]]:
     """Translate a daemon ``session.event`` into zero or more broker ``event.batch`` payloads."""
     event = envelope.event
@@ -888,44 +1123,60 @@ def translate_session_events(
 
     if event_type == "usage.report":
         cumulative = bool(event.get("cumulative", True))
-        input_tokens = int(event.get("input_tokens", 0))
-        output_tokens = int(event.get("output_tokens", 0))
-        cost_usd = float(event.get("cost_usd", 0.0))
-        usage_seq = int(event.get("usage_seq", 0))
+        input_tokens = _non_neg_int_value(event.get("input_tokens"))
+        output_tokens = _non_neg_int_value(event.get("output_tokens"))
+        cache_read_tokens = _non_neg_int_value(event.get("cache_read_tokens"))
+        cache_write_tokens = _non_neg_int_value(event.get("cache_write_tokens"))
+        cost_usd = _non_neg_float_value(event.get("cost_usd"))
+        usage_seq = _non_neg_int_value(event.get("usage_seq"))
         model = str(event.get("model", ""))
+        context_tokens = event.get("context_tokens")
+        has_context_tokens = (
+            isinstance(context_tokens, int)
+            and not isinstance(context_tokens, bool)
+            and context_tokens >= 0
+        )
+        context_window = event.get("context_window")
+        has_context_window = (
+            isinstance(context_window, int)
+            and not isinstance(context_window, bool)
+            and context_window > 0
+        )
         usage_data: dict[str, Any] = {
             "usage_seq": usage_seq,
             "model": model,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "cache_read_tokens": int(event.get("cache_read_tokens", 0)),
-            "cache_write_tokens": int(event.get("cache_write_tokens", 0)),
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
             "cost_usd": cost_usd,
             "cumulative": cumulative,
         }
         if cumulative:
-            usage_data["cumulative_input_tokens"] = input_tokens
-            usage_data["cumulative_output_tokens"] = output_tokens
-            usage_data["cumulative_cache_read_input_tokens"] = int(
-                event.get("cache_read_tokens", 0)
-            )
-            usage_data["cumulative_cache_creation_input_tokens"] = int(
-                event.get("cache_write_tokens", 0)
-            )
-            usage_data["cumulative_cost_usd"] = cost_usd
-        context_tokens = event.get("context_tokens")
-        if (
-            isinstance(context_tokens, int)
-            and not isinstance(context_tokens, bool)
-            and context_tokens >= 0
-        ):
+            if usage_accumulator is not None:
+                advanced, totals = usage_accumulator.apply(event, harness=harness)
+                if not advanced and not has_context_tokens and not has_context_window:
+                    return []
+                if advanced:
+                    usage_data.update(totals)
+            else:
+                includes_cr = _infer_input_includes_cache_read(
+                    event, input_tokens, cache_read_tokens, harness
+                )
+                effective_input = (
+                    input_tokens if includes_cr else input_tokens + cache_read_tokens
+                )
+                effective_cache_read = (
+                    min(cache_read_tokens, input_tokens) if includes_cr else cache_read_tokens
+                )
+                usage_data["cumulative_input_tokens"] = effective_input
+                usage_data["cumulative_output_tokens"] = output_tokens
+                usage_data["cumulative_cache_read_input_tokens"] = effective_cache_read
+                usage_data["cumulative_cache_creation_input_tokens"] = cache_write_tokens
+                usage_data["cumulative_cost_usd"] = cost_usd
+        if has_context_tokens:
             usage_data["context_tokens"] = context_tokens
-        context_window = event.get("context_window")
-        if (
-            isinstance(context_window, int)
-            and not isinstance(context_window, bool)
-            and context_window > 0
-        ):
+        if has_context_window:
             usage_data["context_window"] = context_window
         raw_edge_id = event.get("turn_edge_id")
         if isinstance(raw_edge_id, str) and raw_edge_id.strip():
@@ -1074,6 +1325,7 @@ class SessionBridgeState:
     open_in_flight: int = 0
     buffered_open_events: list[SessionEventEnvelope] = field(default_factory=list)
     last_usage: UsageSnapshot | None = None
+    usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
     halted: bool = False
     halted_reason: str | None = None
     ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
@@ -2039,9 +2291,13 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
-        broker_events = translate_session_events(envelope, harness=state.harness)
+        broker_events = translate_session_events(
+            envelope,
+            harness=state.harness,
+            usage_accumulator=state.usage_accumulator,
+        )
         if not broker_events:
-            if event_type in ("turn.item", "turn.delta", "session.model_reported"):
+            if event_type in ("turn.item", "turn.delta", "session.model_reported", "usage.report"):
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
             return
@@ -2566,6 +2822,7 @@ __all__ = [
     "RecoveryAdmissionResult",
     "RecoveryAdmitter",
     "SessionBridgeState",
+    "SessionUsageAccumulator",
     "SettingsAppliedHandler",
     "default_policy_verdict_for_phase",
     "translate_session_event",

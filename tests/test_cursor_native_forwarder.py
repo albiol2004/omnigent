@@ -656,7 +656,10 @@ class TestPostModelChangeIfNew:
         )
         url, body = client.posts[0]
         assert url == "/v1/sessions/conv_1/events"
-        assert body == {"type": "external_model_change", "data": {"model": "claude-sonnet-4-5"}}
+        assert body == {
+            "type": "external_model_change",
+            "data": {"model": "claude-sonnet-4-5", "switched": False},
+        }
         assert state.posted == "claude-sonnet-4-5"
 
     @pytest.mark.asyncio
@@ -671,7 +674,10 @@ class TestPostModelChangeIfNew:
         )
         url, body = client.posts[0]
         assert url == "/v1/sessions/conv_1/events"
-        assert body == {"type": "external_model_change", "data": {"model": "gpt-5.2"}}
+        assert body == {
+            "type": "external_model_change",
+            "data": {"model": "gpt-5.2", "switched": True},
+        }
         assert state.posted == "gpt-5.2"
 
     @pytest.mark.asyncio
@@ -704,9 +710,11 @@ class TestPostModelChangeIfNew:
         class _FailingThenOkClient:
             def __init__(self) -> None:
                 self.calls = 0
+                self.bodies: list[dict] = []
 
             async def post(self, url: str, *, json: dict) -> httpx.Response:
                 self.calls += 1
+                self.bodies.append(json)
                 if self.calls == 1:
                     raise httpx.ConnectError("boom")
                 return httpx.Response(200, request=httpx.Request("POST", url))
@@ -721,7 +729,7 @@ class TestPostModelChangeIfNew:
             model="gpt-5.2",
         )
         assert state.posted == "composer-2.5" and state.observed == "gpt-5.2"
-        # Next poll retries (model=None means "no fresh read") and succeeds.
+        # Next poll retries (model=None means "no fresh read") and succeeds, keeping switched=True.
         await fwd._post_model_change_if_new(
             client,  # type: ignore[arg-type]
             session_id="conv_1",
@@ -730,6 +738,7 @@ class TestPostModelChangeIfNew:
         )
         assert state.posted == "gpt-5.2"
         assert client.calls == 2
+        assert [b["data"]["switched"] for b in client.bodies] == [True, True]
 
 
 @pytest.mark.asyncio

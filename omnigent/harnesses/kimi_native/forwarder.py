@@ -1289,7 +1289,12 @@ class _KimiUsageSync:
             # delta since the last successful write.
             self._persist()
         if self._model and self._model != self._posted_model:
-            if await self._post(client, "external_model_change", {"model": self._model}):
+            switched = self._posted_model is not None
+            if await self._post(
+                client,
+                "external_model_change",
+                {"model": self._model, "switched": switched},
+            ):
                 self._posted_model = self._model
                 self._persist()
         await self._flush(client)

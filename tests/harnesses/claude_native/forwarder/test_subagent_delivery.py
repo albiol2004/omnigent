@@ -698,7 +698,7 @@ async def test_subagent_reports_its_own_model_to_its_child_session(tmp_path: Pat
             )
         }
     )
-    model_posts: list[tuple[str, str]] = []
+    model_posts: list[tuple[str, str, bool]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -710,7 +710,7 @@ async def test_subagent_reports_its_own_model_to_its_child_session(tmp_path: Pat
                 ],
             )
         if body.get("type") == "external_model_change":
-            model_posts.append((request.url.path, body["data"]["model"]))
+            model_posts.append((request.url.path, body["data"]["model"], body["data"]["switched"]))
             if len(model_posts) == 1:
                 return httpx.Response(503, json={"error": "retry"})
         return httpx.Response(202, json={})
@@ -737,7 +737,7 @@ async def test_subagent_reports_its_own_model_to_its_child_session(tmp_path: Pat
         transport=httpx.MockTransport(handler), base_url="http://ap"
     ) as client:
         await poll(client, state)
-        assert model_posts == [(child_path, "claude-haiku-4-5")]
+        assert model_posts == [(child_path, "claude-haiku-4-5", False)]
 
         # The checkpoint keeps the unposted model past the transcript cursor,
         # so a restarted forwarder retries it without reading the record again.
@@ -747,7 +747,7 @@ async def test_subagent_reports_its_own_model_to_its_child_session(tmp_path: Pat
         state = await poll(
             client, forwarder.SubagentForwardState(subagents={"modelchild": reloaded})
         )
-        assert model_posts[-1] == (child_path, "claude-haiku-4-5")
+        assert model_posts[-1] == (child_path, "claude-haiku-4-5", False)
         assert len(model_posts) == 2
 
         # A restarted forwarder that re-reads the whole transcript does not re-post.
@@ -765,9 +765,9 @@ async def test_subagent_reports_its_own_model_to_its_child_session(tmp_path: Pat
         state = await poll(client, state)
 
     assert model_posts == [
-        (child_path, "claude-haiku-4-5"),
-        (child_path, "claude-haiku-4-5"),
-        (child_path, "claude-sonnet-4-5"),
+        (child_path, "claude-haiku-4-5", False),
+        (child_path, "claude-haiku-4-5", False),
+        (child_path, "claude-sonnet-4-5", True),
     ]
     assert state.subagents["modelchild"].posted_model == "claude-sonnet-4-5"
 

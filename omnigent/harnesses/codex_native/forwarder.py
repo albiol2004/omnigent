@@ -4948,11 +4948,12 @@ async def _sync_model_change(
     model = forwarder_state.model
     if not model or model == forwarder_state.posted_model:
         return
+    switched = forwarder_state.posted_model is not None
     response = await _post_session_event(
         client,
         session_id,
         event_type="external_model_change",
-        data={"model": model},
+        data={"model": model, "switched": switched},
     )
     _log_failed_session_event_post("external_model_change", response)
     if response is not None and response.status_code < 400:

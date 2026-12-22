@@ -61,7 +61,7 @@ async def test_sync_model_change_posts_on_change() -> None:
     assert client.posts == [
         (
             "/v1/sessions/conv_x/events",
-            {"type": "external_model_change", "data": {"model": "gpt-5.4"}},
+            {"type": "external_model_change", "data": {"model": "gpt-5.4", "switched": True}},
         )
     ]
     # Baseline advanced → the same model won't re-post on the next update.
@@ -329,7 +329,10 @@ async def test_sync_after_resume_posts_spawn_model() -> None:
     assert client.posts == [
         (
             "/v1/sessions/conv_x/events",
-            {"type": "external_model_change", "data": {"model": "gpt-5.4-mini"}},
+            {
+                "type": "external_model_change",
+                "data": {"model": "gpt-5.4-mini", "switched": False},
+            },
         )
     ]
     assert state.posted_model == "gpt-5.4-mini"
@@ -688,6 +691,9 @@ async def test_object_approval_policy_preserves_settings_and_model_forwarding(so
     assert client.posts == [
         (
             "/v1/sessions/conv_x/events",
-            {"type": "external_model_change", "data": {"model": "synthetic-model"}},
+            {
+                "type": "external_model_change",
+                "data": {"model": "synthetic-model", "switched": False},
+            },
         )
     ]

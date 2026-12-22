@@ -154,6 +154,7 @@ RecoveryAdmitter = Callable[
 ColdResumeHandler = Callable[[str, str | None], Awaitable[None]]
 SettingsAppliedHandler = Callable[[str, str | None, str | None], Awaitable[None] | None]
 ModelReportPoster = Callable[[str, dict[str, Any]], Awaitable[None]]
+SessionEventPoster = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
 
 @dataclass(frozen=True)
@@ -1082,11 +1083,12 @@ class SessionBridgeState:
     submitted_by_id: dict[int, int] = field(default_factory=dict)
     submitted_fifo: deque[_TrackedBrokerEvent] = field(default_factory=deque)
     remaining_events_by_seq: dict[int, int] = field(default_factory=dict)
-    forward_queue: asyncio.Queue[list[tuple[int, dict[str, Any]]] | None] = field(
+    forward_queue: asyncio.Queue[list[tuple[int, dict[str, Any], str | None]] | None] = field(
         default_factory=asyncio.Queue
     )
     forward_task: asyncio.Task[None] | None = None
     turn_unwind_events: dict[str | None, asyncio.Event] = field(default_factory=dict)
+    subagent_child_ids: dict[str, str] = field(default_factory=dict)
 
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
@@ -1188,6 +1190,7 @@ class HarnessdSessionBridge:
         cold_resume_handler: ColdResumeHandler | None = None,
         on_settings_applied: SettingsAppliedHandler | None = None,
         model_report_poster: ModelReportPoster | None = None,
+        session_event_poster: SessionEventPoster | None = None,
         pty_proxy: HarnessdPtyProxy | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -1207,6 +1210,7 @@ class HarnessdSessionBridge:
         self._cold_resume_handler = cold_resume_handler
         self._on_settings_applied = on_settings_applied
         self._model_report_poster = model_report_poster
+        self._session_event_poster = session_event_poster
         self._pty_proxy = (
             pty_proxy
             if pty_proxy is not None
@@ -1226,6 +1230,7 @@ class HarnessdSessionBridge:
         self._open_policies: dict[tuple[str, str], _OpenPolicy] = {}
         self._resolved_policies: set[tuple[str, str]] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._child_to_parent_session: dict[str, str] = {}
 
         self._unregister_event = client.register_event_listener(self._on_session_event)
         self._unregister_applied = dispatcher.register_applied_listener(self._on_ack_applied)
@@ -2029,10 +2034,35 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
+        if event_type == "subagent.started":
+            state.ack_tracker.register(envelope.seq)
+            await self._handle_subagent_started(state, envelope)
+            return
+
+        if event_type == "subagent.status":
+            state.ack_tracker.register(envelope.seq)
+            await self._handle_subagent_status(state, envelope)
+            return
+
         if event_type == "mcp.status":
             state.ack_tracker.register(envelope.seq)
             self._commit_local_seq(state, envelope.seq)
             return
+
+        raw_subagent_id = envelope.event.get("subagent_id")
+        target_session_id: str | None = None
+        if isinstance(raw_subagent_id, str) and raw_subagent_id:
+            target_session_id = state.subagent_child_ids.get(raw_subagent_id)
+            if target_session_id is None:
+                _logger.warning(
+                    "Skipping child event %s for unknown subagent_id=%s in session=%s",
+                    event_type,
+                    raw_subagent_id,
+                    session_id,
+                )
+                state.ack_tracker.register(envelope.seq)
+                self._commit_local_seq(state, envelope.seq)
+                return
 
         broker_events = translate_session_events(envelope, harness=state.harness)
         if not broker_events:
@@ -2062,11 +2092,133 @@ class HarnessdSessionBridge:
         state.ack_tracker.register(envelope.seq)
         state.pending_forward_seqs.add(envelope.seq)
         state.remaining_events_by_seq[envelope.seq] = len(broker_events)
-        state.forward_queue.put_nowait([(envelope.seq, ev) for ev in broker_events])
+        state.forward_queue.put_nowait(
+            [(envelope.seq, ev, target_session_id) for ev in broker_events]
+        )
         if state.forward_task is None or state.forward_task.done():
             state.forward_task = asyncio.create_task(
                 self._session_forward_loop(state),
                 name=f"harnessd-forward-{session_id}",
+            )
+
+    def _build_subagent_start_payload(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
+        harness = str(event.get("harness") or "")
+        subagent_id = event.get("subagent_id")
+        if not isinstance(subagent_id, str) or not subagent_id:
+            return None
+        if harness == "claude":
+            agent_type = event.get("agent_type")
+            data: dict[str, Any] = {
+                "subagent_id": subagent_id,
+                "agent_type": (
+                    agent_type if isinstance(agent_type, str) and agent_type else "subagent"
+                ),
+                "description": (
+                    str(event["description"]) if isinstance(event.get("description"), str) else ""
+                ),
+            }
+            tool_use_id = event.get("tool_use_id")
+            if isinstance(tool_use_id, str) and tool_use_id:
+                data["tool_use_id"] = tool_use_id
+            return {"type": "external_subagent_start", "data": data}
+        if harness == "codex":
+            data = {"thread_id": subagent_id}
+            for field_name in (
+                "parent_thread_id",
+                "tool_call_id",
+                "agent_nickname",
+                "agent_role",
+                "prompt",
+            ):
+                val = event.get(field_name)
+                if isinstance(val, str) and val:
+                    data[field_name] = val
+            return {"type": "external_codex_subagent_start", "data": data}
+        return None
+
+    async def _handle_subagent_started(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
+        payload = self._build_subagent_start_payload(envelope.event)
+        subagent_id = envelope.event.get("subagent_id")
+        if payload is None or not isinstance(subagent_id, str) or not subagent_id:
+            self._commit_local_seq(state, envelope.seq)
+            return
+        if self._session_event_poster is None:
+            self._commit_local_seq(state, envelope.seq)
+            return
+        try:
+            body = await self._session_event_poster(state.session_id, payload)
+        except Exception:
+            _logger.warning(
+                "Failed to post %s for session=%s subagent=%s",
+                payload["type"],
+                state.session_id,
+                subagent_id,
+                exc_info=True,
+            )
+            return
+        child_session_id = body.get("child_session_id") if isinstance(body, Mapping) else None
+        if isinstance(child_session_id, str) and child_session_id:
+            state.subagent_child_ids[subagent_id] = child_session_id
+            self._child_to_parent_session[child_session_id] = state.session_id
+            self._commit_local_seq(state, envelope.seq)
+        else:
+            _logger.warning(
+                "%s response missing child_session_id for session=%s subagent=%s",
+                payload["type"],
+                state.session_id,
+                subagent_id,
+            )
+
+    async def _handle_subagent_status(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
+        subagent_id = envelope.event.get("subagent_id")
+        if not isinstance(subagent_id, str) or not subagent_id:
+            self._commit_local_seq(state, envelope.seq)
+            return
+        child_session_id = state.subagent_child_ids.get(subagent_id)
+        if child_session_id is None:
+            _logger.warning(
+                "Skipping subagent.status for unknown subagent_id=%s in session=%s",
+                subagent_id,
+                state.session_id,
+            )
+            self._commit_local_seq(state, envelope.seq)
+            return
+        if envelope.event.get("idle") is True and self._session_event_poster is not None:
+            try:
+                await self._session_event_poster(
+                    child_session_id,
+                    {"type": "subagent.status", "data": {"idle": True}},
+                )
+            except Exception:
+                _logger.warning(
+                    "Failed to post subagent.status for child=%s (parent=%s)",
+                    child_session_id,
+                    state.session_id,
+                    exc_info=True,
+                )
+                return
+            self._commit_local_seq(state, envelope.seq)
+            return
+        raw_status = str(envelope.event.get("status") or "idle")
+        normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
+        if state.halted or self._dispatcher.is_session_halted(child_session_id):
+            return
+        payload = {"type": "external_session_status", "data": {"status": normalized}}
+        state.pending_forward_seqs.add(envelope.seq)
+        state.remaining_events_by_seq[envelope.seq] = 1
+        state.forward_queue.put_nowait([(envelope.seq, payload, child_session_id)])
+        if state.forward_task is None or state.forward_task.done():
+            state.forward_task = asyncio.create_task(
+                self._session_forward_loop(state),
+                name=f"harnessd-forward-{state.session_id}",
             )
 
     def _update_session_state_from_envelope(
@@ -2137,7 +2289,19 @@ class HarnessdSessionBridge:
                 if state.halted or self._dispatcher.is_session_halted(state.session_id):
                     state.halted = True
                     continue
-                await self._submit_tracked_batch(state, items)
+                grouped: list[tuple[str, list[tuple[int, dict[str, Any]]]]] = []
+                for seq, payload, target_override in items:
+                    target = target_override or state.session_id
+                    if grouped and grouped[-1][0] == target:
+                        grouped[-1][1].append((seq, payload))
+                    else:
+                        grouped.append((target, [(seq, payload)]))
+                for target_sid, group_entries in grouped:
+                    await self._submit_tracked_batch(
+                        state,
+                        group_entries,
+                        target_session_id=target_sid,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2149,7 +2313,10 @@ class HarnessdSessionBridge:
         self,
         state: SessionBridgeState,
         entries: Sequence[tuple[int, dict[str, Any]]],
+        *,
+        target_session_id: str | None = None,
     ) -> EventAckFrame | None:
+        dispatch_session_id = target_session_id or state.session_id
         payloads: list[dict[str, Any]] = []
         for seq, payload in entries:
             payloads.append(payload)
@@ -2157,7 +2324,7 @@ class HarnessdSessionBridge:
             state.submitted_fifo.append(_TrackedBrokerEvent(seq=seq, payload=payload))
 
         try:
-            ack = await self._dispatcher.submit(state.session_id, payloads)
+            ack = await self._dispatcher.submit(dispatch_session_id, payloads)
         except ConnectionError:
             # Best-effort preview delta dropped while tunnel was disconnected.
             self._discard_uncommitted_entries(state, payloads)
@@ -2169,7 +2336,8 @@ class HarnessdSessionBridge:
             for seq, _ in entries:
                 state.pending_forward_seqs.discard(seq)
 
-        self._check_terminal_ack(state, ack)
+        if dispatch_session_id == state.session_id:
+            self._check_terminal_ack(state, ack)
         if ack.outcome != "applied":
             self._discard_uncommitted_entries(state, payloads)
         return ack
@@ -2220,6 +2388,10 @@ class HarnessdSessionBridge:
             return
 
         state = self._sessions.get(session_id)
+        if state is None:
+            parent_id = self._child_to_parent_session.get(session_id)
+            if parent_id is not None:
+                state = self._sessions.get(parent_id)
         if state is None or state.halted:
             return
 
@@ -2560,6 +2732,7 @@ __all__ = [
     "RecoveryAdmissionResult",
     "RecoveryAdmitter",
     "SessionBridgeState",
+    "SessionEventPoster",
     "SettingsAppliedHandler",
     "default_policy_verdict_for_phase",
     "translate_session_event",

@@ -939,6 +939,64 @@ async def test_real_broker_v2_transcript_parity_contract(
             assert "claude-haiku-test" in usage_by_model, session_snap
             assert "claude-opus-test" in usage_by_model, session_snap
 
+            # Parity2 item 1: sub-agent start (Claude & Codex), child item stored in real broker,
+            # and subagent.status idle accepted cleanly.
+            sub_start = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_subagent_start",
+                    "data": {
+                        "subagent_id": "agent-contract-1",
+                        "agent_type": "Explore",
+                        "description": "Search contract repo",
+                        "tool_use_id": "toolu_contract_spawn_1",
+                    },
+                },
+            )
+            assert sub_start.status_code in (200, 201, 202), sub_start.text
+            child_claude_id = sub_start.json()["child_session_id"]
+            assert child_claude_id and child_claude_id != session_id
+            codex_sub_start = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_codex_subagent_start",
+                    "data": {
+                        "thread_id": "thread-contract-sub-1",
+                        "parent_thread_id": "thread-contract-parent",
+                        "agent_nickname": "Scout",
+                        "agent_role": "default",
+                    },
+                },
+            )
+            assert codex_sub_start.status_code in (200, 201, 202), codex_sub_start.text
+            child_codex_id = codex_sub_start.json()["child_session_id"]
+            assert child_codex_id and child_codex_id != session_id
+            sub_ack = await dispatcher.submit(
+                child_claude_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "claude",
+                                "content": [{"type": "output_text", "text": "Subagent stored"}],
+                            },
+                            "source_id": "claude:sub-1:msg:0",
+                        },
+                    }
+                ],
+            )
+            assert sub_ack.outcome == "applied", sub_ack
+            sub_items = (await http.get(f"/v1/sessions/{child_claude_id}/items")).json()["data"]
+            assert any("Subagent stored" in json.dumps(it) for it in sub_items), sub_items
+            sub_idle = await http.post(
+                f"/v1/sessions/{child_claude_id}/events",
+                json={"type": "subagent.status", "data": {"idle": True}},
+            )
+            assert sub_idle.status_code in (200, 201, 202), sub_idle.text
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

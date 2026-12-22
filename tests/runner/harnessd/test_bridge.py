@@ -3291,3 +3291,154 @@ async def test_v2_transcript_parity_tools_deltas_fresh_replay_and_context_usage(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_subagent_lifecycle_routes_child_transcript_and_status() -> None:
+    """Bug caught: V2 dropped sub-agent starts, child transcripts, and end statuses."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    tunnel_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        if payload["type"] in ("external_subagent_start", "external_codex_subagent_start"):
+            return {"queued": False, "child_session_id": f"child-{sid}"}
+        return {"queued": False}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            tunnel_events.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("parent-claude", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-claude",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "claude",
+                        "subagent_id": "agent-1",
+                        "agent_type": "Explore",
+                        "description": "Search repo",
+                        "tool_use_id": "toolu_spawn_1",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-claude",
+                    2,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "source_id": "claude:t-1:assistant:m1:text:0",
+                        "subagent_id": "agent-1",
+                        "item": {"type": "text", "role": "assistant", "text": "Child answer"},
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-claude",
+                    3,
+                    {
+                        "type": "subagent.status",
+                        "subagent_id": "agent-1",
+                        "status": "idle",
+                        "idle": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "parent-claude",
+                        {
+                            "type": "external_subagent_start",
+                            "data": {
+                                "subagent_id": "agent-1",
+                                "agent_type": "Explore",
+                                "description": "Search repo",
+                                "tool_use_id": "toolu_spawn_1",
+                            },
+                        },
+                    ),
+                    (
+                        "child-parent-claude",
+                        {"type": "subagent.status", "data": {"idle": True}},
+                    ),
+                ]
+                assert len(tunnel_events) == 1
+                assert tunnel_events[0][0] == "child-parent-claude"
+                assert tunnel_events[0][1]["type"] == "external_conversation_item"
+                assert (
+                    tunnel_events[0][1]["data"]["item_data"]["content"][0]["text"]
+                    == "Child answer"
+                )
+                # Ack floor must advance through seq 3 after child event committed.
+                assert bridge.get_session("parent-claude").ack_tracker.acked_floor == 3
+
+                await bridge.open_session("parent-codex", "codex", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-codex",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "codex",
+                        "subagent_id": "thread-sub-1",
+                        "parent_thread_id": "thread-parent",
+                        "agent_nickname": "Scout",
+                        "agent_role": "default",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-codex",
+                    2,
+                    {
+                        "type": "subagent.status",
+                        "subagent_id": "thread-sub-1",
+                        "status": "running",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts[-1] == (
+                    "parent-codex",
+                    {
+                        "type": "external_codex_subagent_start",
+                        "data": {
+                            "thread_id": "thread-sub-1",
+                            "parent_thread_id": "thread-parent",
+                            "agent_nickname": "Scout",
+                            "agent_role": "default",
+                        },
+                    },
+                )
+                assert tunnel_events[-1] == (
+                    "child-parent-codex",
+                    {"type": "external_session_status", "data": {"status": "running"}},
+                )
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

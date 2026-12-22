@@ -3050,3 +3050,114 @@ async def test_runner_cursor_tui_attach_refuses_and_rejects_real_cursor_dir(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_config_resolver_and_tui_env_support_user_login_while_keeping_account_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: resolver passes user-login folders (set/unset, symlink) and TUI accepts them."""
+    from omnigent.runner.harnessd.config_resolver import resolve_v2_configs
+
+    fake_home = tmp_path / "home"
+    real_claude = tmp_path / "real-claude-target"
+    real_codex = tmp_path / "real-codex-target"
+    real_claude.mkdir()
+    real_codex.mkdir()
+    (fake_home / ".claude").parent.mkdir(parents=True, exist_ok=True)
+    (fake_home / ".claude").symlink_to(real_claude)
+    (fake_home / ".codex").symlink_to(real_codex)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    # 1. CLAUDE_CONFIG_DIR unset -> passes ~/.claude symlink + _UNSET=1.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    claude_unset_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cl-unset",
+        turn_id="t1",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert claude_unset_cfg.env is not None
+    assert claude_unset_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(fake_home / ".claude")
+    assert claude_unset_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"] == "1"
+    assert "CLAUDE_CONFIG_DIR" not in claude_unset_cfg.env
+
+    # 2. CLAUDE_CONFIG_DIR set -> passes target without _UNSET.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(real_claude))
+    claude_set_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cl-set",
+        turn_id="t2",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert claude_set_cfg.env is not None
+    assert claude_set_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(real_claude)
+    assert "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET" not in claude_set_cfg.env
+
+    # 3. CODEX_HOME unset -> passes ~/.codex symlink; explicit account home omits user var.
+    codex_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cx",
+        turn_id="t3",
+        harness_name="codex",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert codex_cfg.env is not None
+    assert codex_cfg.env["OMNIGENT_CODEX_USER_HOME"] == str(fake_home / ".codex")
+
+    acct_home = tmp_path / "acct-claude"
+    acct_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-acct",
+        turn_id="t4",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+        spawn_env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": str(acct_home)},
+    )
+    assert acct_cfg.env is not None
+    assert "OMNIGENT_CLAUDE_USER_CONFIG_DIR" not in acct_cfg.env
+
+    # 4. TUI attach/fallback accepts user-login env (unset omits CLAUDE_CONFIG_DIR; set passes it)
+    #    while still refusing real ~/.claude as isolated CLAUDE_CONFIG_DIR.
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session_config(claude_unset_cfg)
+                await runner.open_tui_fallback("sess-ul-cl-unset", cwd=str(tmp_path))
+                await runner.open_session_config(claude_set_cfg)
+                await runner.open_tui_fallback("sess-ul-cl-set", cwd=str(tmp_path))
+
+                with pytest.raises(ValueError, match="CLAUDE_CONFIG_DIR"):
+                    await runner.open_tui_fallback(
+                        "sess-ul-cl-unset",
+                        cwd=str(tmp_path),
+                        env={"CLAUDE_CONFIG_DIR": str(fake_home / ".claude")},
+                    )
+
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert len(pty_calls) == 2
+                assert "CLAUDE_CONFIG_DIR" not in pty_calls[0]["env"]
+                assert pty_calls[0]["env"]["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(
+                    fake_home / ".claude"
+                )
+                assert pty_calls[0]["env"]["OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"] == "1"
+                assert pty_calls[1]["env"]["CLAUDE_CONFIG_DIR"] == str(real_claude)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

@@ -36,7 +36,7 @@ from omnigent.runner.harnessd.bridge import (
     PolicyVerdict,
     default_policy_verdict_for_phase,
 )
-from omnigent.runner.harnessd.client import HarnessdClient
+from omnigent.runner.harnessd.client import DEFAULT_HELLO_TIMEOUT_S, HarnessdClient
 from omnigent.runner.harnessd.errors import (
     ClaudeAccountSwitchDisabledError,
     ClaudeAccountSwitchForbiddenError,
@@ -234,6 +234,9 @@ _ISOLATED_TUI_ENV_KEYS: frozenset[str] = frozenset(
         "CODEX_HOME",
         "CLAUDE_CONFIG_DIR",
         "OMNIGENT_CLAUDE_ACCOUNT_HOME",
+        "OMNIGENT_CLAUDE_USER_CONFIG_DIR",
+        "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET",
+        "OMNIGENT_CODEX_USER_HOME",
         "AGY_APP_DATA_DIR",
         "AGY_GEMINI_DIR",
         "OMNIGENT_AGY_PATH",
@@ -241,6 +244,24 @@ _ISOLATED_TUI_ENV_KEYS: frozenset[str] = frozenset(
         "OMNIGENT_CURSOR_PATH",
     }
 )
+
+
+def _validate_user_login_dir(env_var: str, value: str) -> str:
+    """Validate and normalize an opt-in user-login directory path.
+
+    Preserves symlink spelling (uses ``os.path.abspath`` rather than
+    ``Path.resolve()``) and allows the user's real ``~/.claude`` or ``~/.codex``.
+    """
+    if not value.strip():
+        raise ValueError(f"Refusing empty or whitespace-only {env_var}")
+    if "\x00" in value:
+        raise ValueError(f"Refusing null byte in {env_var}")
+    expanded = Path(value.strip()).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError(
+            f"Refusing relative path {value!r} as {env_var}; an absolute path is required"
+        )
+    return os.path.abspath(expanded)
 
 
 def _validate_isolated_config_dir(env_var: str, value: str, real_subdir: str) -> None:
@@ -299,6 +320,16 @@ def _validate_isolated_env(env: Mapping[str, str]) -> dict[str, str]:
     if "CURSOR_CONFIG_DIR" in normalized:
         _validate_isolated_config_dir(
             "CURSOR_CONFIG_DIR", normalized["CURSOR_CONFIG_DIR"], ".cursor"
+        )
+    if "OMNIGENT_CLAUDE_USER_CONFIG_DIR" in normalized:
+        normalized["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] = _validate_user_login_dir(
+            "OMNIGENT_CLAUDE_USER_CONFIG_DIR",
+            normalized["OMNIGENT_CLAUDE_USER_CONFIG_DIR"],
+        )
+    if "OMNIGENT_CODEX_USER_HOME" in normalized:
+        normalized["OMNIGENT_CODEX_USER_HOME"] = _validate_user_login_dir(
+            "OMNIGENT_CODEX_USER_HOME",
+            normalized["OMNIGENT_CODEX_USER_HOME"],
         )
     canonical_account_home: str | None = None
     if "CLAUDE_CONFIG_DIR" in normalized:
@@ -623,9 +654,33 @@ class HarnessdV2SessionRunner:
     ) -> dict[str, str]:
         merged_env = _validate_isolated_env(self._session_envs.get(session_id, {}))
         if env is not None:
-            merged_env.update(_validate_isolated_env(env))
-        if require_claude_config_dir and not merged_env.get("CLAUDE_CONFIG_DIR"):
+            override_env = _validate_isolated_env(env)
+            if (
+                "CLAUDE_CONFIG_DIR" in override_env
+                or "OMNIGENT_CLAUDE_ACCOUNT_HOME" in override_env
+            ):
+                merged_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR", None)
+                merged_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET", None)
+            elif (
+                "OMNIGENT_CLAUDE_USER_CONFIG_DIR" in override_env
+                and "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET" not in override_env
+            ):
+                merged_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET", None)
+            merged_env.update(override_env)
+        has_claude_config = bool(
+            merged_env.get("CLAUDE_CONFIG_DIR")
+            or merged_env.get("OMNIGENT_CLAUDE_USER_CONFIG_DIR")
+        )
+        if require_claude_config_dir and not has_claude_config:
             raise ValueError("Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR")
+        if (
+            not merged_env.get("CLAUDE_CONFIG_DIR")
+            and merged_env.get("OMNIGENT_CLAUDE_USER_CONFIG_DIR")
+        ):
+            if merged_env.get("OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET") == "1":
+                merged_env.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                merged_env["CLAUDE_CONFIG_DIR"] = merged_env["OMNIGENT_CLAUDE_USER_CONFIG_DIR"]
         return merged_env
 
     async def open_tui_attach(
@@ -740,7 +795,10 @@ class HarnessdV2SessionRunner:
 
         if (
             session_harness == "claude" or Path(effective_command).name == "claude"
-        ) and not merged_env.get("CLAUDE_CONFIG_DIR"):
+        ) and not (
+            merged_env.get("CLAUDE_CONFIG_DIR")
+            or merged_env.get("OMNIGENT_CLAUDE_USER_CONFIG_DIR")
+        ):
             raise ValueError("Claude TUI attach/fallback requires an isolated CLAUDE_CONFIG_DIR")
 
         return await self._bridge.pty_proxy.open(
@@ -783,13 +841,13 @@ class HarnessdV2SessionRunner:
                 effective_args = ["--resume", ext_id]
             else:
                 effective_args = []
-            merged_env = self._build_tui_env(session_id, env, require_claude_config_dir=True)
+            self._build_tui_env(session_id, env, require_claude_config_dir=True)
             return await self.open_tui_attach(
                 session_id,
                 command=effective_command,
                 args=effective_args,
                 cwd=cwd,
-                env=merged_env,
+                env=env,
                 cols=cols,
                 rows=rows,
                 external_session_id=ext_id,
@@ -857,6 +915,8 @@ class HarnessdV2SessionRunner:
         )
         if result.switched and not result.rolled_back:
             session_env = self._session_envs.setdefault(session_id, {})
+            session_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR", None)
+            session_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET", None)
             session_env["CLAUDE_CONFIG_DIR"] = canonical_target_dir
             if state is not None and result.external_session_id:
                 state.external_session_id = result.external_session_id
@@ -974,6 +1034,7 @@ async def create_and_start_harnessd_v2_runner(
     socket_path: Path | str | None = None,
     token_path: Path | str | None = None,
     policy_eval_timeout_s: float | None = _DEFAULT_POLICY_EVAL_TIMEOUT_S,
+    hello_timeout_s: float | None = DEFAULT_HELLO_TIMEOUT_S,
 ) -> HarnessdV2Lifecycle | None:
     """Start and return the runner's v2 lifecycle, or ``None`` when v2 is OFF.
 
@@ -987,7 +1048,11 @@ async def create_and_start_harnessd_v2_runner(
         Path(socket_path) if socket_path is not None else resolve_socket_path(env=env)
     )
     resolved_token = Path(token_path) if token_path is not None else resolve_token_path(env=env)
-    client = HarnessdClient(socket_path=resolved_socket, token_path=resolved_token)
+    client = HarnessdClient(
+        socket_path=resolved_socket,
+        token_path=resolved_token,
+        hello_timeout_s=hello_timeout_s,
+    )
     try:
         await client.connect()
     except (

@@ -49,6 +49,7 @@ from omnigent.runner.harnessd.protocol import (
 _logger = logging.getLogger(__name__)
 
 _READ_CHUNK_BYTES = 65536
+DEFAULT_HELLO_TIMEOUT_S = 10.0
 
 SessionEventListener = Callable[[SessionEventEnvelope], Awaitable[None] | None]
 DisconnectListener = Callable[[BaseException | None], Awaitable[None] | None]
@@ -80,6 +81,7 @@ class HarnessdClient:
         uid: int | None = None,
         env: Mapping[str, str] | None = None,
         max_line_bytes: int = MAX_NDJSON_LINE_BYTES,
+        hello_timeout_s: float | None = DEFAULT_HELLO_TIMEOUT_S,
         on_disconnect: DisconnectListener | None = None,
     ) -> None:
         if socket_path is None:
@@ -98,6 +100,7 @@ class HarnessdClient:
         self._client_pid = os.getpid() if client_pid is None else client_pid
         self._uid = uid
         self._max_line_bytes = max_line_bytes
+        self._hello_timeout_s = hello_timeout_s
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -213,7 +216,13 @@ class HarnessdClient:
         self._event_queue = asyncio.Queue()
 
         try:
-            reader, writer = await asyncio.open_unix_connection(str(self._socket_path))
+            connect_coro = asyncio.open_unix_connection(str(self._socket_path))
+            if self._hello_timeout_s is not None:
+                reader, writer = await asyncio.wait_for(
+                    connect_coro, timeout=self._hello_timeout_s
+                )
+            else:
+                reader, writer = await connect_coro
         except OSError as exc:
             raise HarnessdDisconnectedError(
                 f"Failed to connect to omg-harnessd socket {self._socket_path}: {exc}"
@@ -232,12 +241,18 @@ class HarnessdClient:
         )
 
         try:
-            hello_result = await self.hello(
+            hello_coro = self.hello(
                 token=token,
                 client_id=self._client_id,
                 client_pid=self._client_pid,
                 protocol_version=PROTOCOL_VERSION,
             )
+            if self._hello_timeout_s is not None:
+                hello_result = await asyncio.wait_for(
+                    hello_coro, timeout=self._hello_timeout_s
+                )
+            else:
+                hello_result = await hello_coro
         except Exception:
             await self.close()
             raise
@@ -946,6 +961,7 @@ class HarnessdClient:
 
 
 __all__ = [
+    "DEFAULT_HELLO_TIMEOUT_S",
     "DisconnectListener",
     "HarnessdClient",
     "SessionEventListener",

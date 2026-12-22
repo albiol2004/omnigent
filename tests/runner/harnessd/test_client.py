@@ -319,3 +319,56 @@ async def test_client_enforces_max_ndjson_line_size_inbound_and_outbound() -> No
             stalled.set()
     finally:
         await server.stop()
+
+
+async def test_client_hello_timeout_falls_back_in_runner_startup() -> None:
+    """Bug caught: wedged daemon hanging daemon.hello must time out into v1 fallback."""
+    import httpx
+
+    from omnigent.runner.harnessd.v2_router import create_and_start_harnessd_v2_runner
+    from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+
+    server = FakeHarnessdServer()
+    hang_hello = asyncio.Event()
+
+    async def wedge_hello(
+        _m: str,
+        _p: dict[str, object],
+        _w: asyncio.StreamWriter,
+    ) -> dict[str, object]:
+        await hang_hello.wait()
+        return {"protocol_version": 1, "daemon_pid": 1, "daemon_version": "0.1.0"}
+
+    server.custom_handlers["daemon.hello"] = wedge_hello
+    await server.start()
+    dispatcher = RunnerEventDispatcher()
+    try:
+        client = HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+            hello_timeout_s=0.05,
+        )
+        with pytest.raises(TimeoutError):
+            await client.connect()
+        assert not client.connected
+
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={})),
+        ) as http_client:
+            lifecycle = await create_and_start_harnessd_v2_runner(
+                server_client=http_client,
+                event_dispatcher=dispatcher,
+                env={"OMNIGENT_HARNESS_V2": "claude"},
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+                hello_timeout_s=0.05,
+            )
+            assert lifecycle is None
+    finally:
+        hang_hello.set()
+        for worker in list(dispatcher._workers):
+            worker.cancel()
+        if dispatcher._workers:
+            await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+        await server.stop()

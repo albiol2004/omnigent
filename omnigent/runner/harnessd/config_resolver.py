@@ -98,6 +98,9 @@ _V2_ENV_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
     "OMNIGENT_CODEX_",
     "OMNIGENT_CLAUDE_",
 )
+CLAUDE_USER_CONFIG_DIR_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR"
+CLAUDE_USER_CONFIG_DIR_UNSET_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"
+CODEX_USER_HOME_ENV_VAR = "OMNIGENT_CODEX_USER_HOME"
 _PI_BASELINE_FIELDS: tuple[str, ...] = (
     "cumulative_input_tokens",
     "cumulative_output_tokens",
@@ -640,18 +643,59 @@ def _resolve_plugins_and_setting_sources(
     return plugins, setting_sources
 
 
-def _merge_v2_spawn_env(spawn_env: Mapping[str, str] | None) -> dict[str, str] | None:
+def _merge_v2_spawn_env(
+    spawn_env: Mapping[str, str] | None,
+    *,
+    canonical_harness: str | None = None,
+) -> dict[str, str] | None:
     passthrough = {
         key: value
         for key, value in os.environ.items()
         if key.startswith(_V2_ENV_PASSTHROUGH_PREFIXES) and value
     }
-    if not passthrough and not spawn_env:
-        return None
     merged = dict(passthrough)
     if spawn_env:
         merged.update(spawn_env)
-    return merged
+
+    if canonical_harness == "claude":
+        has_explicit_isolated = bool(
+            _non_empty_str(merged.get("OMNIGENT_CLAUDE_ACCOUNT_HOME"))
+            or _non_empty_str(merged.get("CLAUDE_CONFIG_DIR"))
+        )
+        has_explicit_user_dir = bool(
+            spawn_env and _non_empty_str(spawn_env.get(CLAUDE_USER_CONFIG_DIR_ENV_VAR))
+        )
+        if not has_explicit_isolated and not has_explicit_user_dir:
+            raw_claude_dir = _non_empty_str(os.environ.get("CLAUDE_CONFIG_DIR"))
+            if raw_claude_dir is not None:
+                merged[CLAUDE_USER_CONFIG_DIR_ENV_VAR] = os.path.abspath(
+                    os.path.expanduser(raw_claude_dir)
+                )
+                merged.pop(CLAUDE_USER_CONFIG_DIR_UNSET_ENV_VAR, None)
+            else:
+                merged[CLAUDE_USER_CONFIG_DIR_ENV_VAR] = os.path.abspath(
+                    Path.home() / ".claude"
+                )
+                merged[CLAUDE_USER_CONFIG_DIR_UNSET_ENV_VAR] = "1"
+    elif canonical_harness == "codex":
+        has_explicit_isolated = bool(
+            _non_empty_str(merged.get("OMNIGENT_CODEX_ACCOUNT_HOME"))
+        )
+        has_explicit_user_home = bool(
+            spawn_env and _non_empty_str(spawn_env.get(CODEX_USER_HOME_ENV_VAR))
+        )
+        if not has_explicit_isolated and not has_explicit_user_home:
+            raw_codex_home = _non_empty_str(os.environ.get("CODEX_HOME"))
+            if raw_codex_home is not None:
+                merged[CODEX_USER_HOME_ENV_VAR] = os.path.abspath(
+                    os.path.expanduser(raw_codex_home)
+                )
+            else:
+                merged[CODEX_USER_HOME_ENV_VAR] = os.path.abspath(
+                    Path.home() / ".codex"
+                )
+
+    return merged or None
 
 
 async def _load_session_snapshot(
@@ -764,7 +808,7 @@ async def resolve_v2_configs(
         else {}
     )
     prompt, input_items = extract_v2_prompt_and_input_items(body)
-    merged_env = _merge_v2_spawn_env(spawn_env)
+    merged_env = _merge_v2_spawn_env(spawn_env, canonical_harness=canonical)
     model_override = _non_empty_str(body.get("model_override")) or _non_empty_str(
         snapshot.get("model_override")
     )

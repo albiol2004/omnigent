@@ -1031,6 +1031,21 @@ class SessionUsageAccumulator:
         }
 
 
+def _failure_fields(error: dict[str, Any]) -> dict[str, Any]:
+    """Return the status fields that carry a failed turn's reason.
+
+    The broker shows the user ``output``, as the v1 forwarders send it. Without it the
+    reason is lost, or replaced with the assistant's last message for Codex.
+    """
+    fields: dict[str, Any] = {"error": dict(error)}
+    message = error.get("message")
+    if isinstance(message, str) and message.strip():
+        fields["output"] = message
+    if error.get("code") == "authentication_required":
+        fields["reauth_required"] = True
+    return fields
+
+
 def translate_session_events(
     envelope: SessionEventEnvelope,
     *,
@@ -1117,7 +1132,7 @@ def translate_session_events(
         if raw_status == "completed":
             done_data["turn_completed"] = True
         if isinstance(event.get("error"), dict):
-            done_data["error"] = dict(event["error"])
+            done_data.update(_failure_fields(event["error"]))
         return [{"type": "external_session_status", "data": done_data}]
 
     if event_type == "turn.cancelled":
@@ -2090,7 +2105,9 @@ class HarnessdSessionBridge:
                         "status": "failed",
                         "turn_edge_id": f"reconcile-orphan:{orphan.session_id}",
                         "reason": orphan.reason,
-                        "error": {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE},
+                        **_failure_fields(
+                            {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE}
+                        ),
                     },
                 }
                 ack = await self._dispatcher.submit(orphan.session_id, [status_payload])
@@ -2195,10 +2212,9 @@ class HarnessdSessionBridge:
                                 f"{state.process_loss_count}"
                             ),
                             "reason": reason,
-                            "error": {
-                                "code": "daemon_lost",
-                                "message": DAEMON_RESTARTED_MESSAGE,
-                            },
+                            **_failure_fields(
+                                {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE}
+                            ),
                         },
                     }
                     ack = await self._dispatcher.submit(session_id, [fail_payload])

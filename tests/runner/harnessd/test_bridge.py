@@ -2895,6 +2895,26 @@ def test_turn_status_explicit_and_terminal_outcomes(
         assert "turn_outcome" not in out["data"]
 
 
+def test_failed_turn_carries_the_reason_the_broker_shows() -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.done",
+                "turn_id": "t1",
+                "status": "failed",
+                "error": {"code": "authentication_required", "message": "Sign in again"},
+            },
+        )
+    )
+    assert out is not None
+    assert out["data"]["status"] == "failed"
+    assert out["data"]["output"] == "Sign in again"
+    assert out["data"]["reauth_required"] is True
+
+
 async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> None:
     server = FakeHarnessdServer()
     await server.start()

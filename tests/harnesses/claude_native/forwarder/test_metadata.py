@@ -68,7 +68,10 @@ async def test_forward_model_from_status_posts_the_status_model_verbatim(
 
     model_posts = [r for r in requests if r["type"] == "external_model_change"]
     assert model_posts == [
-        {"type": "external_model_change", "data": {"model": "databricks-claude-opus-4-9"}}
+        {
+            "type": "external_model_change",
+            "data": {"model": "databricks-claude-opus-4-9", "switched": False},
+        }
     ]
     assert dedupe.posted_model == "databricks-claude-opus-4-9"
 
@@ -226,7 +229,7 @@ async def test_forwarder_reports_the_launch_model_then_a_switch(
         # The first observation IS the launch report — posted verbatim.
         launch_posts = [r for r in requests if r["type"] == "external_model_change"]
         expected_model = status_model or "claude-opus-4-8"
-        assert [p["data"] for p in launch_posts] == [{"model": expected_model}]
+        assert [p["data"] for p in launch_posts] == [{"model": expected_model, "switched": False}]
         assert dedupe.posted_model == expected_model
 
         # User switches model inside the terminal.
@@ -246,7 +249,7 @@ async def test_forwarder_reports_the_launch_model_then_a_switch(
 
     model_posts = [r for r in requests if r["type"] == "external_model_change"]
     assert len(model_posts) == 1
-    assert model_posts[0]["data"] == {"model": "claude-sonnet-5"}
+    assert model_posts[0]["data"] == {"model": "claude-sonnet-5", "switched": True}
     assert dedupe.posted_model == "claude-sonnet-5"
 
 
@@ -493,7 +496,7 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
 
         # Poll 1: the launch report is attempted and fails transiently.
         await _poll()
-        assert model_posts == [{"model": "claude-opus-4-8"}]
+        assert model_posts == [{"model": "claude-opus-4-8", "switched": False}]
         assert dedupe.posted_model is None  # NOT advanced — POST failed
         assert dedupe.observed_model == "claude-opus-4-8"  # but remembered
 
@@ -502,14 +505,17 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
         with transcript_path.open("a", encoding="utf-8") as fh:
             fh.write(_user("u1") + "\n")
         await _poll()
-        assert model_posts == [{"model": "claude-opus-4-8"}, {"model": "claude-opus-4-8"}]
+        assert model_posts == [
+            {"model": "claude-opus-4-8", "switched": False},
+            {"model": "claude-opus-4-8", "switched": False},
+        ]
         assert dedupe.posted_model == "claude-opus-4-8"  # now committed
 
         # Poll 3: a TUI switch posts the new model verbatim.
         with transcript_path.open("a", encoding="utf-8") as fh:
             fh.write(_assistant("a2", "claude-sonnet-5") + "\n")
         await _poll()
-        assert model_posts[-1] == {"model": "claude-sonnet-5"}
+        assert model_posts[-1] == {"model": "claude-sonnet-5", "switched": True}
         assert dedupe.posted_model == "claude-sonnet-5"
 
 

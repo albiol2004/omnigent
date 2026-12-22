@@ -3367,7 +3367,10 @@ async def _post_subagent_model_if_new(
         return entry
     try:
         await _post_external_model_change(
-            client, session_id=entry.child_conversation_id, model=model
+            client,
+            session_id=entry.child_conversation_id,
+            model=model,
+            switched=entry.posted_model is not None,
         )
     except httpx.HTTPError as exc:
         unconfirmed_session_gone = False
@@ -8807,6 +8810,7 @@ async def _post_external_model_change(
     *,
     session_id: str,
     model: str,
+    switched: bool = False,
 ) -> None:
     """
     Post one ``external_model_change`` event to the Sessions API.
@@ -8820,11 +8824,13 @@ async def _post_external_model_change(
     :param model: The harness's VERBATIM model, e.g.
         ``"claude-opus-4-8[1m]"`` — never collapsed to a picker alias
         (a family word claims a generation the pane may not be on).
+    :param switched: ``True`` only when a model had already been successfully
+        reported earlier in this launch.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
-        json={"type": "external_model_change", "data": {"model": model}},
+        json={"type": "external_model_change", "data": {"model": model, "switched": switched}},
     )
     resp.raise_for_status()
 
@@ -9024,6 +9030,7 @@ async def _post_model_change_if_new(
             client,
             session_id=session_id,
             model=dedupe.observed_model,
+            switched=dedupe.posted_model is not None,
         )
         dedupe.posted_model = dedupe.observed_model
         _note_confirmed_delivery()

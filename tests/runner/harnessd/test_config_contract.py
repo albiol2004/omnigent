@@ -201,6 +201,25 @@ def test_session_launch_config_wire_params_minimal_full_and_empty_tuples() -> No
         "additional_dirs": [],
     }
 
+    # Real broker baseline has no model and uses cumulative_* names; never emit model: "".
+    broker_baseline = SessionLaunchConfig(
+        session_id="s-broker-base",
+        harness="claude",
+        cwd="/tmp/w",
+        native_usage_baseline={
+            "cumulative_input_tokens": 1328,
+            "cumulative_output_tokens": 21,
+            "cumulative_cache_read_input_tokens": 0,
+            "cumulative_cost_usd": 0.0001433,
+        },
+    )
+    base_wire = broker_baseline.to_wire_params()["native_usage_baseline"]
+    assert "model" not in base_wire
+    assert base_wire["input_tokens"] == 1328
+    assert base_wire["output_tokens"] == 21
+    assert base_wire["cache_read_tokens"] == 0
+    assert base_wire["cost_usd"] == pytest.approx(0.0001433)
+
 
 def test_turn_request_config_wire_params_minimal_and_full() -> None:
     minimal = TurnRequestConfig(session_id="s1", turn_id="t1", prompt="hi")

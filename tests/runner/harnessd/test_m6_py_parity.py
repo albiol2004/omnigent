@@ -28,8 +28,12 @@ from omnigent.runner.harnessd.config_resolver import (
     resolve_v2_usage_baseline,
 )
 from omnigent.runner.harnessd.errors import (
+    DAEMON_RESTARTED_MESSAGE,
+    RPC_ERR_SESSION_NOT_FOUND,
     RPC_ERR_TURN_STATE,
+    HarnessdDisconnectedError,
     HarnessdRpcError,
+    HarnessdSessionNotFoundError,
     HarnessdTurnStateError,
 )
 from omnigent.runner.native.orchestration import ResolvedSpec
@@ -1232,6 +1236,134 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
         await server.stop()
 
 
+async def test_bug1_turn_not_active_steer_falls_back_to_normal_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug 1 general rule: a v2 steer refused with turn_not_active starts a normal turn."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
+    turn_started = asyncio.Event()
+    release_turn = asyncio.Event()
+    started_prompts: list[str] = []
+
+    async def handle_session_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "reattached": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        tid = str(params["turn_id"])
+        started_prompts.append(str(params.get("prompt") or ""))
+        if len(started_prompts) == 1:
+            turn_started.set()
+            await release_turn.wait()
+        await server.emit_session_event(
+            sid,
+            len(started_prompts),
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": f"e-{tid}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": sid,
+            "turn_id": tid,
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_session_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-steer-fallback-1"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    first_task = asyncio.create_task(
+                        http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "first"}],
+                            },
+                        )
+                    )
+                    await turn_started.wait()
+                    release_turn.set()
+                    first_resp = await first_task
+                    assert first_resp.status_code == 200
+
+                    async def _reject_not_active(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                        raise HarnessdTurnStateError(RPC_ERR_TURN_STATE, "turn_not_active")
+
+                    runner.steer_turn = _reject_not_active  # type: ignore[method-assign]
+                    # Force stale active_turn_id (like Codex's internal compaction turn).
+                    state = bridge.get_session(session_id)
+                    assert state is not None
+                    state.status = "running"
+                    state.active_turn_id = "01a29d6b-0000-7000-8000-000000000001"
+
+                    fallback_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "after compact"}],
+                        },
+                    )
+                    assert fallback_resp.status_code == 200, fallback_resp.text
+                    assert '"type": "response.completed"' in fallback_resp.text
+                    assert started_prompts == ["first", "after compact"]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
 async def test_atomic_model_and_effort_updates_and_effort_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1887,3 +2019,212 @@ async def test_v2_request_ignores_agent_name_in_body_model(
     )
     assert launch_cfg.model == f"{canonical}-spec-model"
     assert turn_cfg.model is None
+
+
+@pytest.mark.parametrize(
+    ("harness_name", "steer_exc_factory", "expect_fallback_new_turn"),
+    [
+        (
+            "claude-native",
+            lambda: HarnessdSessionNotFoundError(RPC_ERR_SESSION_NOT_FOUND, "Session not found"),
+            True,
+        ),
+        (
+            "codex-native",
+            lambda: HarnessdDisconnectedError("omg-harnessd closed UDS connection (EOF)"),
+            True,
+        ),
+        (
+            "claude-native",
+            lambda: HarnessdTurnStateError(RPC_ERR_TURN_STATE, "session not reattached"),
+            True,
+        ),
+        (
+            "claude-native",
+            lambda: HarnessdTurnStateError(RPC_ERR_TURN_STATE, "turn already finished"),
+            False,
+        ),
+    ],
+)
+async def test_dead_v2_steer_falls_back_once_and_generation_change_recovers_stuck_session(
+    monkeypatch: pytest.MonkeyPatch,
+    harness_name: str,
+    steer_exc_factory: Any,
+    expect_fallback_new_turn: bool,
+) -> None:
+    """Dead session/turn on steer falls back to a new turn exactly once; stale gen skips steer.
+
+    Covers:
+    - Both entry points (``post_session_events`` and ``_stream_message_to_harness``)
+      when ``turn.steer`` races with a dead daemon or missing/unreattached session.
+    - Old active turn is cleared and settled once with ``DAEMON_RESTARTED_MESSAGE``.
+    - Normal ``turn already finished`` ``HarnessdTurnStateError`` stays ``409``.
+    - A session already stuck with ``active_turn_id`` from an older connection generation
+      never steers into the dead turn and opens/runs cleanly as a new turn.
+    """
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        EventAckFrame,
+        EventBatchFrame,
+        decode_frame,
+    )
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    started_turns: list[dict[str, Any]] = []
+    steered_turns: list[dict[str, Any]] = []
+
+    async def _handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        started_turns.append(dict(params))
+        await server.emit_session_event(
+            params["session_id"],
+            len(started_turns),
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-{params['turn_id']}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def _handle_turn_steer(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        steered_turns.append(dict(params))
+        return {"accepted": True}
+
+    server.custom_handlers["turn.start"] = _handle_turn_start
+    server.custom_handlers["turn.steer"] = _handle_turn_steer
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def _send(raw: str) -> None:
+        frame = decode_frame(raw)
+        if isinstance(frame, EventBatchFrame):
+            sent_events.extend(frame.events)
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(_send)
+    process_manager = _NoV1ProcessManager()
+    session_id = f"sess-dead-steer-{harness_name}"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        json=(
+                            {"id": session_id, "labels": {}, "status": "idle"}
+                            if req.method == "GET"
+                            else {"adapter": "v2"}
+                        ),
+                    )
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                canonical = "claude" if "claude" in harness_name else "codex"
+                await runner.open_session(session_id, canonical, "/tmp/work")
+                state = bridge.get_session(session_id)
+                assert state is not None
+                state.active_turn_id = "turn-dead-1"
+                state.status = "running"
+
+                orig_steer = runner.steer_turn
+                steer_calls = 0
+
+                async def _failing_steer(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                    nonlocal steer_calls
+                    steer_calls += 1
+                    raise steer_exc_factory()
+
+                runner.steer_turn = _failing_steer  # type: ignore[method-assign]
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "content": [{"type": "text", "text": "follow-up-once"}],
+                        },
+                    )
+                    if not expect_fallback_new_turn:
+                        assert resp.status_code == 409
+                        assert resp.json()["error"] == "turn_not_steerable"
+                        assert steer_calls == 1
+                        assert started_turns == []
+                        return
+
+                    assert resp.status_code == 200
+                    assert '"type": "response.completed"' in resp.text
+                    assert steer_calls == 1
+                    assert len(started_turns) == 1
+                    assert started_turns[0]["prompt"] == "follow-up-once"
+                    assert state.active_turn_id is None
+
+                    failed_edges = [
+                        ev
+                        for ev in sent_events
+                        if ev.get("type") == "external_session_status"
+                        and ev.get("data", {}).get("status") == "failed"
+                        and ev.get("data", {}).get("turn_id") == "turn-dead-1"
+                    ]
+                    assert len(failed_edges) == 1
+                    assert failed_edges[0]["data"]["error"]["message"] == DAEMON_RESTARTED_MESSAGE
+
+                    # Already-stuck session with stale active_turn_id from an older generation
+                    # must skip turn.steer entirely and start a new turn immediately.
+                    runner.steer_turn = orig_steer  # type: ignore[method-assign]
+                    state.active_turn_id = "turn-stuck-old-gen"
+                    state.status = "running"
+                    runner._session_open_generations[session_id] = client.connection_generation - 1
+                    resp2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "content": [{"type": "text", "text": "recover-stuck-gen"}],
+                        },
+                    )
+                    assert resp2.status_code == 200
+                    assert '"type": "response.completed"' in resp2.text
+                    assert steered_turns == []
+                    assert len(started_turns) == 2
+                    assert started_turns[1]["prompt"] == "recover-stuck-gen"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

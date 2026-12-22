@@ -543,8 +543,10 @@ class OpenCodeNativeForwarder:
         # Authoritative session totals from ``session.usage.updated``.
         self._session_totals: _UsageTotals | None = None
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
-        # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
+        # Last model observed (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
+        # Last model successfully posted to Omnigent (sets ``switched``).
+        self._posted_model: str | None = None
         # inboxID -> user prompt payload, posted when the prompt is delivered.
         self._inbox_items: dict[str, _JsonObject] = {}
         # Child session id -> subagent start details until its conversation exists.
@@ -1228,10 +1230,16 @@ class OpenCodeNativeForwarder:
         if model is None or model == self._last_model:
             return
         previous = self._last_model
-        self._last_model = model
         if previous is None and not explicit:
+            self._last_model = model
             return
-        await self._post_event(_EXTERNAL_MODEL_CHANGE, {"model": model})
+        switched = self._posted_model is not None
+        response = await self._post_event(
+            _EXTERNAL_MODEL_CHANGE, {"model": model, "switched": switched}
+        )
+        if response is not None and response.is_success:
+            self._last_model = model
+            self._posted_model = model
 
     async def _on_model_selected(self, event: OpenCodeEvent) -> None:
         """Handle ``session.model.selected`` — a TUI ``/model`` or API switch."""

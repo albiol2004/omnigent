@@ -53,11 +53,31 @@ class PluginSpec:
         return payload
 
 
+def _non_neg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return default
+
+
+def _non_neg_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, (int, float)):
+        result = float(value)
+        if result == result and result not in (float("inf"), float("-inf")) and result >= 0.0:
+            return result
+    return default
+
+
 @dataclass(frozen=True)
 class UsageSnapshot:
     """Cumulative session usage snapshot exchanged on open/attach/usage reconciliation."""
 
-    model: str
+    model: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -66,9 +86,8 @@ class UsageSnapshot:
     usage_seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to the wire JSON object shape."""
-        return {
-            "model": self.model,
+        """Serialize to the wire JSON object shape, omitting empty ``model``."""
+        payload: dict[str, Any] = {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
@@ -76,19 +95,53 @@ class UsageSnapshot:
             "cost_usd": self.cost_usd,
             "usage_seq": self.usage_seq,
         }
+        if self.model:
+            payload["model"] = self.model
+        return payload
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> UsageSnapshot:
-        """Deserialize a ``UsageSnapshot`` wire object."""
-        return cls(
-            model=str(raw.get("model", "")),
-            input_tokens=int(raw.get("input_tokens", 0)),
-            output_tokens=int(raw.get("output_tokens", 0)),
-            cache_read_tokens=int(raw.get("cache_read_tokens", 0)),
-            cache_write_tokens=int(raw.get("cache_write_tokens", 0)),
-            cost_usd=float(raw.get("cost_usd", 0.0)),
-            usage_seq=int(raw.get("usage_seq", 0)),
+    def from_dict(cls, raw: Mapping[str, Any]) -> UsageSnapshot:
+        """Deserialize either a wire ``UsageSnapshot`` or a broker ``native_usage_baseline``."""
+        raw_model = raw.get("model")
+        model = raw_model if isinstance(raw_model, str) and raw_model else ""
+        input_tokens = _non_neg_int(raw.get("input_tokens", raw.get("cumulative_input_tokens")))
+        output_tokens = _non_neg_int(raw.get("output_tokens", raw.get("cumulative_output_tokens")))
+        cache_read_tokens = _non_neg_int(
+            raw.get("cache_read_tokens", raw.get("cumulative_cache_read_input_tokens"))
         )
+        cache_write_raw = raw.get("cache_write_tokens")
+        if cache_write_raw is None:
+            cache_write_raw = raw.get("cumulative_cache_creation_input_tokens")
+        if cache_write_raw is None:
+            cache_write_raw = raw.get("cumulative_cache_write_tokens")
+        cache_write_tokens = _non_neg_int(cache_write_raw)
+        cost_usd = _non_neg_float(raw.get("cost_usd", raw.get("cumulative_cost_usd")))
+        usage_seq = _non_neg_int(raw.get("usage_seq"))
+        return cls(
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cost_usd=cost_usd,
+            usage_seq=usage_seq,
+        )
+
+
+def parse_usage_baseline(
+    raw: UsageSnapshot | Mapping[str, Any] | None,
+) -> UsageSnapshot | None:
+    """Safely parse a usage baseline without inventing a model or raising on bad data."""
+    if raw is None:
+        return None
+    if isinstance(raw, UsageSnapshot):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        return UsageSnapshot.from_dict(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def monotonic_merge_usage(*snapshots: UsageSnapshot | None) -> UsageSnapshot | None:
@@ -443,11 +496,29 @@ class SessionLaunchConfig:
         if self.mcp_config is not None:
             params["mcp_config"] = dict(self.mcp_config)
         if self.native_usage_baseline is not None:
-            params["native_usage_baseline"] = (
-                self.native_usage_baseline.to_dict()
-                if isinstance(self.native_usage_baseline, UsageSnapshot)
-                else dict(self.native_usage_baseline)
-            )
+            if isinstance(self.native_usage_baseline, UsageSnapshot):
+                params["native_usage_baseline"] = self.native_usage_baseline.to_dict()
+            elif isinstance(self.native_usage_baseline, Mapping):
+                raw_baseline = dict(self.native_usage_baseline)
+                if any(
+                    key in raw_baseline
+                    for key in (
+                        "cumulative_input_tokens",
+                        "cumulative_output_tokens",
+                        "cumulative_cache_read_input_tokens",
+                        "cumulative_cache_creation_input_tokens",
+                        "cumulative_cache_write_tokens",
+                        "cumulative_cost_usd",
+                    )
+                ):
+                    parsed_baseline = parse_usage_baseline(raw_baseline)
+                    if parsed_baseline is not None:
+                        params["native_usage_baseline"] = parsed_baseline.to_dict()
+                else:
+                    raw_model = raw_baseline.get("model")
+                    if not isinstance(raw_model, str) or not raw_model:
+                        raw_baseline.pop("model", None)
+                    params["native_usage_baseline"] = raw_baseline
         if self.cost_control_mode is not None:
             params["cost_control_mode"] = self.cost_control_mode
         if self.external_session_id is not None:
@@ -538,4 +609,5 @@ __all__ = [
     "TurnRequestConfig",
     "UsageSnapshot",
     "monotonic_merge_usage",
+    "parse_usage_baseline",
 ]

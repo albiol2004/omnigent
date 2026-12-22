@@ -930,20 +930,18 @@ async def _post_event(
     client: httpx.AsyncClient,
     session_id: str,
     event: OutboundEvent,
-) -> None:
+) -> httpx.Response | None:
     """
     POST one mapped event with the shared bounded-retry delivery loop.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: The mapped event to deliver.
-    :returns: None. Delivery failures are logged inside the retry loop; an
-        ambiguous conversation-item failure is intentionally not retried (a
-        re-post would duplicate the item).
+    :returns: Final HTTP response, or ``None`` on exhausted transport errors.
     """
     url = f"/v1/sessions/{url_component(session_id)}/events"
     payload: dict[str, object] = {"type": event.event_type, "data": event.data}
-    await post_session_event_with_retry(
+    return await post_session_event_with_retry(
         client=client,
         url=url,
         payload=payload,
@@ -3150,12 +3148,13 @@ async def _maybe_emit_model_change(
     display_name = _resolve_display_name(model_enum, catalog)
     reported_model, effort = await asyncio.to_thread(_resolve_reported_model, display_name)
     step_idx = _step_index(step) or 0
-    await _post_event(
+    switched = state.posted_model_enum is not None
+    response = await _post_event(
         client,
         session_id,
         OutboundEvent(
             event_type=_EXTERNAL_MODEL_CHANGE,
-            data={"model": reported_model},
+            data={"model": reported_model, "switched": switched},
             step_index=step_idx,
         ),
     )
@@ -3169,7 +3168,8 @@ async def _maybe_emit_model_change(
                 step_index=step_idx,
             ),
         )
-    state.posted_model_enum = model_enum
+    if response is not None and response.status_code < 400:
+        state.posted_model_enum = model_enum
 
 
 async def _ensure_catalog(state: _ReaderState) -> dict[str, object]:

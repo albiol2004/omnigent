@@ -319,7 +319,7 @@ async def test_m5_k1_c1_stream_replays_text_and_tool_items_above_ack_floor(
         await daemon.append_and_emit("s", _done_event("t2"))
         await c1.ping()
         await c1.flush_events()
-        assert len(broker.items_for("s")) == 2
+        assert len(broker.items_for("s")) == 3
         assert daemon.ensure_session("s").ack_floor == floor_t1
         await _close_bridge(c1, b1, d1)
 
@@ -332,14 +332,18 @@ async def test_m5_k1_c1_stream_replays_text_and_tool_items_above_ack_floor(
             items = broker.items_for("s")
             assert [it["source_id"] for it in items] == [
                 "src-txt-1",
-                "src-tool-1",
+                "src-tool-1:call",
+                "src-tool-1:output",
                 "src-txt-2",
-                "src-tool-2",
+                "src-tool-2:call",
+                "src-tool-2:output",
             ]
             assert items[0]["item_type"] == "message"
             assert items[0]["item_data"]["agent"] == harness
-            assert items[1]["item_type"] == "native_tool"
-            assert items[3]["item_type"] == "native_tool"
+            assert items[1]["item_type"] == "function_call"
+            assert items[2]["item_type"] == "function_call_output"
+            assert items[4]["item_type"] == "function_call"
+            assert items[5]["item_type"] == "function_call_output"
             assert daemon.ensure_session("s").ack_floor == 6
         finally:
             await _close_bridge(c2, b2, d2)
@@ -611,7 +615,8 @@ async def test_m5_k2_c1_stream_survives_restart_and_enforces_process_loss_limit(
             assert getattr(exc_info.value, "code", None) == RPC_ERR_PROCESS_LOSS_LIMIT_EXCEEDED
             assert [it["source_id"] for it in broker.items_for("s")] == [
                 "src-txt-1",
-                "src-tool-1",
+                "src-tool-1:call",
+                "src-tool-1:output",
             ]
         finally:
             await _close_bridge(c_last, b_last, d_last)
@@ -862,7 +867,8 @@ async def test_m5_k3_c1_stream_replays_text_and_tool_items_from_journal(
             await b2.flush()
             assert [it["source_id"] for it in broker.items_for("s")] == [
                 "src-txt-1",
-                "src-tool-1",
+                "src-tool-1:call",
+                "src-tool-1:output",
             ]
             assert daemon.ensure_session("s").ack_floor == 3
         finally:
@@ -1119,7 +1125,8 @@ async def test_m5_k4_c1_stream_dedups_replayed_text_and_tool_items(harness: str)
             await b2.flush()
             assert [it["source_id"] for it in broker.items_for("s")] == [
                 "c1-k4-txt",
-                "c1-k4-tool",
+                "c1-k4-tool:call",
+                "c1-k4-tool:output",
             ]
             assert daemon.ensure_session("s").ack_floor == 2
         finally:

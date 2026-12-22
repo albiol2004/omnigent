@@ -405,7 +405,16 @@ def write_relay_bridge_config(bridge_dir: Path) -> None:
     """
     config_path = bridge_dir / _MCP_BRIDGE_CONFIG_FILE
     if config_path.exists():
-        return
+        try:
+            existing = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        if (
+            isinstance(existing, dict)
+            and isinstance(existing.get("token"), str)
+            and existing["token"]
+        ):
+            return
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = {"token": secrets.token_urlsafe(32)}
     fd, tmp_name = tempfile.mkstemp(prefix=f"{_MCP_BRIDGE_CONFIG_FILE}.", dir=str(bridge_dir))

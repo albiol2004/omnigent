@@ -1549,6 +1549,61 @@ class ClaudeNativeToolRelay:
         self._closed = closed
         self._managed_memory_tools = managed_memory_tools
 
+    def write_advertisement(self) -> None:
+        """Rewrite ``tool_relay.json`` and ``tool_relay.env`` for this live relay."""
+        _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, self._relay_info)
+        url = self._relay_info.get("url")
+        relay_token = self._relay_info.get("token")
+        if isinstance(url, str) and isinstance(relay_token, str):
+            _write_private_file(
+                self._bridge_dir / _TOOL_RELAY_ENV_FILE,
+                f"OMNIGENT_RELAY_URL='{url}'\nOMNIGENT_RELAY_TOKEN='{relay_token}'\n",
+            )
+
+    def is_reachable(self, timeout_s: float = 1.0) -> bool:
+        """Return whether this relay is still open and accepting loopback connections."""
+        if self._closed.is_set():
+            return False
+        addr = self._httpd.server_address
+        if not isinstance(addr, tuple) or len(addr) < 2:
+            return False
+        host = str(addr[0])
+        if host in ("0.0.0.0", ""):
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        try:
+            with socket.create_connection((host, int(addr[1])), timeout=timeout_s):
+                return True
+        except OSError:
+            return False
+
+    def matches_advertisement(self, *, session_id: str | None = None) -> bool:
+        """Return whether ``tool_relay.json`` and ``tool_relay.env`` match this live relay."""
+        relay_info = _read_json_file(self._bridge_dir / _TOOL_RELAY_FILE)
+        url = self._relay_info.get("url")
+        relay_token = self._relay_info.get("token")
+        if not (
+            isinstance(relay_info, dict)
+            and relay_info.get("url") == url
+            and relay_info.get("token") == relay_token
+            and isinstance(relay_info.get("tools"), list)
+        ):
+            return False
+        if session_id is not None and relay_info.get("session_id") != session_id:
+            return False
+        env_path = self._bridge_dir / _TOOL_RELAY_ENV_FILE
+        try:
+            env_text = env_path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return (
+            isinstance(url, str)
+            and isinstance(relay_token, str)
+            and f"OMNIGENT_RELAY_URL='{url}'" in env_text
+            and f"OMNIGENT_RELAY_TOKEN='{relay_token}'" in env_text
+        )
+
     def update_tools(
         self,
         tools: list[_JsonObject],
@@ -2525,10 +2580,15 @@ def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) 
         :data:`sys.executable`.
     :returns: JSON-serializable Claude MCP config.
     """
+    from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+
     return {
         "mcpServers": {
             _MCP_SERVER_NAME: _serve_mcp_entry(
-                python_executable or sys.executable, str(bridge_dir), str(_TRUSTED_PARENT)
+                python_executable or sys.executable,
+                str(bridge_dir),
+                str(_TRUSTED_PARENT),
+                socket_dir=os.environ.get(HARNESS_TMP_PARENT_ENV_VAR) or None,
             )
         }
     }

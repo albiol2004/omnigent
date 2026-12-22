@@ -948,7 +948,13 @@ async def test_step_model_change_is_mirrored() -> None:
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
     await fwd.handle_event(_step_started("msg_2", model={"id": "gpt-5", "providerID": "openai"}))
-    assert _datas(server.posts, "external_model_change") == [{"model": "openai/gpt-5"}]
+    await fwd.handle_event(
+        _step_started("msg_3", model={"id": "claude-opus-4", "providerID": "anthropic"})
+    )
+    assert _datas(server.posts, "external_model_change") == [
+        {"model": "openai/gpt-5", "switched": False},
+        {"model": "anthropic/claude-opus-4", "switched": True},
+    ]
 
 
 async def test_model_selected_mirrors_and_dedupes() -> None:
@@ -959,7 +965,9 @@ async def test_model_selected_mirrors_and_dedupes() -> None:
     )
     await fwd.handle_event(selected)
     await fwd.handle_event(selected)
-    assert _datas(server.posts, "external_model_change") == [{"model": "anthropic/claude-opus-4"}]
+    assert _datas(server.posts, "external_model_change") == [
+        {"model": "anthropic/claude-opus-4", "switched": False}
+    ]
 
 
 # --- execution failure ------------------------------------------------------

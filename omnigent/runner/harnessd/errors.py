@@ -15,6 +15,13 @@ RPC_ERR_POLICY_EVALUATION_NOT_FOUND = -32007
 RPC_ERR_TURN_STATE = -32008
 RPC_ERR_UNSUPPORTED_PLATFORM = -32009
 
+DAEMON_RESTARTED_MESSAGE = (
+    "The runner service restarted. The last step may be incomplete; send a message to continue."
+)
+DAEMON_UNAVAILABLE_MESSAGE = (
+    "The runner service restarted and is still unavailable. Please try sending your message again."
+)
+
 
 class HarnessdError(Exception):
     """Base error for all ``omg-harnessd`` client, transport, and bridge failures."""
@@ -106,7 +113,23 @@ def rpc_error_from_payload(code: int, message: str, data: Any = None) -> Harness
     return error_cls(code, message, data)
 
 
+def is_dead_session_or_turn_error(exc: BaseException) -> bool:
+    """Return whether *exc* means the daemon session or connection is gone."""
+    if isinstance(exc, (HarnessdDisconnectedError, HarnessdSessionNotFoundError)):
+        return True
+    if isinstance(exc, HarnessdTurnStateError):
+        msg = exc.message.casefold()
+        return (
+            "not reattached" in msg
+            or "session not found" in msg
+            or "child process has exited" in msg
+        )
+    return False
+
+
 __all__ = [
+    "DAEMON_RESTARTED_MESSAGE",
+    "DAEMON_UNAVAILABLE_MESSAGE",
     "RPC_ERR_ELICITATION",
     "RPC_ERR_ENDPOINT_LOST",
     "RPC_ERR_POLICY_EVALUATION_NOT_FOUND",
@@ -132,5 +155,6 @@ __all__ = [
     "HarnessdTurnStateError",
     "HarnessdUnauthorizedError",
     "HarnessdUnsupportedPlatformError",
+    "is_dead_session_or_turn_error",
     "rpc_error_from_payload",
 ]

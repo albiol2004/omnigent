@@ -309,6 +309,11 @@ class RunnerEventDispatcher:
         task.add_done_callback(_cleanup)
 
     @property
+    def is_ready(self) -> bool:
+        """Return whether the tunnel transport is currently ready to send batches."""
+        return self._state == "ready"
+
+    @property
     def has_pending(self) -> bool:
         """Keep the runner alive while durable source events await an ACK."""
         return self._outstanding > 0

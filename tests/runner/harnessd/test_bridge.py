@@ -18,6 +18,7 @@ from omnigent.runner.harnessd.bridge import (
     RecoveryAdmissionResult,
     default_policy_verdict_for_phase,
     translate_session_event,
+    translate_session_events,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdRpcError
@@ -184,7 +185,7 @@ async def test_stream_events_translate_and_advance_ack_floor_on_broker_applied()
                 assert events[3]["data"]["input_tokens"] == 120
                 assert events[3]["data"]["output_tokens"] == 45
                 assert events[3]["data"]["cost_usd"] == 0.02
-                assert events[3]["data"]["turn_edge_id"] == "edge-end-1"
+                assert events[3]["data"]["turn_edge_id"] == "edge-end-1:fake-model:seq1"
                 assert events[4]["data"]["status"] == "idle"
                 assert events[4]["data"]["turn_edge_id"] == "edge-end-1"
             finally:
@@ -2600,29 +2601,27 @@ async def test_non_empty_started_user_message_emits_with_stable_source_id() -> N
         pytest.param(
             {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"path": "a.py"}},
             "claude",
-            "native_tool",
+            "function_call",
             {
-                "item": {
-                    "type": "tool_use",
-                    "id": "tu-1",
-                    "name": "Read",
-                    "input": {"path": "a.py"},
-                }
+                "agent": "claude",
+                "name": "Read",
+                "arguments": '{"path":"a.py"}',
+                "call_id": "tu-1",
             },
             id="claude-tool-use",
         ),
         pytest.param(
             {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"},
             "claude",
-            "native_tool",
-            {"item": {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}},
+            "function_call_output",
+            {"call_id": "tu-1", "output": "ok"},
             id="claude-tool-result-type",
         ),
         pytest.param(
             {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"},
             "claude",
-            "native_tool",
-            {"item": {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"}},
+            "function_call_output",
+            {"call_id": "tu-2", "output": "done"},
             id="claude-tool-result-kind",
         ),
     ],
@@ -2734,9 +2733,10 @@ async def test_bridge_normalizes_agy_and_cursor_items_with_harness_attribution(
         harness=harness,
     )
     assert tool_out is not None
-    assert tool_out["data"]["item_type"] == "native_tool"
-    assert tool_out["data"]["item_data"]["item"]["name"] == "read_file"
-    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1"
+    assert tool_out["data"]["item_type"] == "function_call"
+    assert tool_out["data"]["item_data"]["name"] == "read_file"
+    assert tool_out["data"]["item_data"]["call_id"] == f"{harness}:t-1:tool-1"
+    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1:call"
 
     usage_out = translate_session_event(
         SessionEventEnvelope(
@@ -2895,6 +2895,26 @@ def test_turn_status_explicit_and_terminal_outcomes(
         assert "turn_outcome" not in out["data"]
 
 
+def test_failed_turn_carries_the_reason_the_broker_shows() -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.done",
+                "turn_id": "t1",
+                "status": "failed",
+                "error": {"code": "authentication_required", "message": "Sign in again"},
+            },
+        )
+    )
+    assert out is not None
+    assert out["data"]["status"] == "failed"
+    assert out["data"]["output"] == "Sign in again"
+    assert out["data"]["reauth_required"] is True
+
+
 async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> None:
     server = FakeHarnessdServer()
     await server.start()
@@ -2959,6 +2979,2085 @@ async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> 
                 assert sent_events[1]["data"]["turn_outcome"] == "session_info"
                 assert sent_events[2]["data"]["turn_outcome"] == "mode_updated"
                 assert sent_events[3]["data"]["turn_outcome"] == "models_discovered"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_session_model_reported_forwards_verbatim_external_model_change() -> None:
+    """Bug caught: Python bridge dropped harness model reports and never posted
+    ``external_model_change`` with verbatim ``model`` and ``switched``."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-model", "claude", "/tmp/work")
+                # Control ack must NOT produce external_model_change.
+                await server.emit_session_event(
+                    "sess-model",
+                    1,
+                    {"type": "session.settings_applied", "model": "requested-alias"},
+                )
+                await server.emit_session_event(
+                    "sess-model",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-4-6[1m]",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert sent_events == [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-4-6[1m]", "switched": True},
+                    }
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_transcript_parity_tools_deltas_fresh_replay_and_context_usage() -> None:
+    """Focused regression checks for V2 transcript parity bugs 1-5."""
+    # Bug 1: Codex started skipped; completed emits paired function_call + function_call_output.
+    for tool_item, expected_name in (
+        (
+            {
+                "type": "commandExecution",
+                "id": "exec-1",
+                "command": "/bin/bash -lc 'echo ok'",
+                "cwd": "/tmp/ws",
+                "aggregatedOutput": "ok\n",
+                "exitCode": 0,
+                "phase": "completed",
+            },
+            "shell",
+        ),
+        (
+            {
+                "type": "fileChange",
+                "id": "fc-1",
+                "changes": [{"path": "/tmp/ws/a.txt", "kind": {"type": "add"}, "diff": "+hi"}],
+                "status": "completed",
+                "phase": "completed",
+            },
+            "apply_patch",
+        ),
+        (
+            {
+                "type": "mcpToolCall",
+                "id": "mcp-1",
+                "server": "omnigent",
+                "tool": "sys_session_get_info",
+                "arguments": {},
+                "result": {"content": [{"type": "text", "text": '{"title":"demo"}'}]},
+                "error": None,
+                "status": "completed",
+                "phase": "completed",
+            },
+            "omnigent__sys_session_get_info",
+        ),
+    ):
+        started_ev = SessionEventEnvelope(
+            session_id="s-tx",
+            seq=1,
+            ts_ms=1,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"codex:t-1:item:{tool_item['id']}:started",
+                "item": {**tool_item, "phase": "started"},
+            },
+        )
+        assert translate_session_events(started_ev, harness="codex") == []
+        done_ev = SessionEventEnvelope(
+            session_id="s-tx",
+            seq=2,
+            ts_ms=2,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"codex:t-1:item:{tool_item['id']}:completed",
+                "item": tool_item,
+            },
+        )
+        out = translate_session_events(done_ev, harness="codex")
+        assert [ev["data"]["item_type"] for ev in out] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert out[0]["data"]["item_data"]["name"] == expected_name
+        assert out[0]["data"]["item_data"]["call_id"] == tool_item["id"]
+        assert out[1]["data"]["item_data"]["call_id"] == tool_item["id"]
+
+    # Bug 2: tool_input deltas are never forwarded as text; text deltas carry message_id.
+    assert (
+        translate_session_events(
+            SessionEventEnvelope(
+                session_id="s-tx",
+                seq=3,
+                ts_ms=3,
+                event={
+                    "type": "turn.delta",
+                    "turn_id": "t-1",
+                    "item_id": "toolu_1",
+                    "delta": '{"command":"ls"}',
+                    "channel": "tool_input",
+                },
+            ),
+            harness="claude",
+        )
+        == []
+    )
+    text_ev = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=4,
+            ts_ms=4,
+            event={
+                "type": "turn.delta",
+                "turn_id": "t-1",
+                "item_id": "block_0",
+                "delta": "hi",
+                "channel": "text",
+            },
+        ),
+        harness="claude",
+    )
+    assert text_ev == [
+        {
+            "type": "external_output_text_delta",
+            "data": {
+                "delta": "hi",
+                "turn_id": "t-1",
+                "message_id": "block_0",
+                "item_id": "block_0",
+                "channel": "text",
+            },
+        }
+    ]
+
+    # Bug 3: Claude user text item maps to user message with input_text.
+    user_out = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=5,
+            ts_ms=5,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": "claude:t-1:user:u1:text:0",
+                "item": {"type": "text", "role": "user", "text": "hello"},
+            },
+        ),
+        harness="claude",
+    )
+    assert user_out[0]["data"]["item_type"] == "message"
+    assert user_out[0]["data"]["item_data"] == {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    # Bug 5: distinct turn_edge_id per model + context_tokens/context_window forwarded.
+    u_haiku = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=6,
+            ts_ms=6,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": "claude-haiku-test",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cost_usd": 0.001,
+                "turn_edge_id": "turn:t-1:done",
+            },
+        )
+    )[0]
+    u_opus = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=7,
+            ts_ms=7,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": "claude-opus-test",
+                "input_tokens": 20,
+                "output_tokens": 5,
+                "context_tokens": 1500,
+                "context_window": 200000,
+                "cost_usd": 0.05,
+                "turn_edge_id": "turn:t-1:done",
+            },
+        )
+    )[0]
+    assert u_haiku["data"]["turn_edge_id"] != u_opus["data"]["turn_edge_id"]
+    assert u_opus["data"]["context_tokens"] == 1500
+    assert u_opus["data"]["context_window"] == 200000
+
+    # Bug 4: fresh open with reattached=False & latest_seq > ack_floor replays
+    # session.model_reported via model_report_poster without duplicates.
+    server = FakeHarnessdServer()
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{params['session_id']}",
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 4,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            4,
+            {
+                "type": "session.model_reported",
+                "model": "claude-opus-test",
+                "switched": True,
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 4,
+            "exited": False,
+            "child_start_time": 0,
+            "open_approvals": [],
+            "open_policies": [],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_model(sid: str, payload: dict[str, Any]) -> None:
+        posted_models.append((sid, payload))
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-fresh-replay", "claude", "/tmp/work")
+                await client.ping()
+                await bridge.flush()
+                assert posted_models == [
+                    (
+                        "sess-fresh-replay",
+                        {
+                            "type": "external_model_change",
+                            "data": {"model": "claude-opus-test", "switched": True},
+                        },
+                    )
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_subagent_lifecycle_routes_child_transcript_and_status() -> None:
+    """Bug caught: V2 dropped sub-agent starts, child transcripts, and end statuses."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    tunnel_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        if payload["type"].endswith("subagent_start"):
+            return {"queued": False, "child_session_id": f"child-{sid}"}
+        return {"queued": False}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            tunnel_events.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("parent-claude", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-claude",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "claude",
+                        "subagent_id": "agent-1",
+                        "agent_type": "Explore",
+                        "description": "Search repo",
+                        "tool_use_id": "toolu_spawn_1",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-claude",
+                    2,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "source_id": "claude:t-1:assistant:m1:text:0",
+                        "subagent_id": "agent-1",
+                        "item": {"type": "text", "role": "assistant", "text": "Child answer"},
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-claude",
+                    3,
+                    {
+                        "type": "subagent.status",
+                        "subagent_id": "agent-1",
+                        "status": "idle",
+                        "idle": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "parent-claude",
+                        {
+                            "type": "external_subagent_start",
+                            "data": {
+                                "subagent_id": "agent-1",
+                                "agent_type": "Explore",
+                                "description": "Search repo",
+                                "tool_use_id": "toolu_spawn_1",
+                            },
+                        },
+                    ),
+                    (
+                        "child-parent-claude",
+                        {"type": "subagent.status", "data": {"idle": True}},
+                    ),
+                ]
+                assert len(tunnel_events) == 1
+                assert tunnel_events[0][0] == "child-parent-claude"
+                assert tunnel_events[0][1]["type"] == "external_conversation_item"
+                assert (
+                    tunnel_events[0][1]["data"]["item_data"]["content"][0]["text"]
+                    == "Child answer"
+                )
+                # Ack floor must advance through seq 3 after child event committed.
+                assert bridge.get_session("parent-claude").ack_tracker.acked_floor == 3
+
+                await bridge.open_session("parent-codex", "codex", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-codex",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "codex",
+                        "subagent_id": "thread-sub-1",
+                        "parent_thread_id": "thread-parent",
+                        "agent_nickname": "Scout",
+                        "agent_role": "default",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-codex",
+                    2,
+                    {
+                        "type": "subagent.status",
+                        "subagent_id": "thread-sub-1",
+                        "status": "running",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts[-1] == (
+                    "parent-codex",
+                    {
+                        "type": "external_codex_subagent_start",
+                        "data": {
+                            "thread_id": "thread-sub-1",
+                            "parent_thread_id": "thread-parent",
+                            "agent_nickname": "Scout",
+                            "agent_role": "default",
+                        },
+                    },
+                )
+                assert tunnel_events[-1] == (
+                    "child-parent-codex",
+                    {"type": "external_session_status", "data": {"status": "running"}},
+                )
+
+                # Real Antigravity sub-agents were dropped: no start payload for "agy".
+                await bridge.open_session("parent-agy", "agy", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-agy",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "agy",
+                        "subagent_id": "cascade-1",
+                        "tool_call_id": "call-1",
+                        "agent_role": "Scout",
+                        "agent_type": "explorer",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert http_posts[-1] == (
+                    "parent-agy",
+                    {
+                        "type": "external_antigravity_subagent_start",
+                        "data": {
+                            "cascade_id": "cascade-1",
+                            "tool_call_id": "call-1",
+                            "role": "Scout",
+                            "agent_type": "explorer",
+                        },
+                    },
+                )
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_turn_cancelled_emits_interrupted_signal_and_marker_item() -> None:
+    """Bug caught: V2 turn.cancelled never posted external_session_interrupted or a marker item."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    tunnel_events: list[dict[str, Any]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-int", "claude", "/tmp/work")
+                await bridge.start_turn("sess-int", "t-int-1", "long task")
+                await server.emit_session_event(
+                    "sess-int",
+                    1,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "t-int-1",
+                        "turn_edge_id": "turn:t-int-1:cancelled",
+                        "reason": "interrupted",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-int",
+                        {
+                            "type": "external_session_interrupted",
+                            "data": {"response_id": "resp_t-int-1"},
+                        },
+                    )
+                ]
+                assert [ev["type"] for ev in tunnel_events] == [
+                    "external_conversation_item",
+                    "external_session_status",
+                ]
+                assert (
+                    tunnel_events[0]["data"]["item_data"]["content"][0]["text"]
+                    == "[Request interrupted by user]"
+                )
+                assert tunnel_events[1]["data"]["status"] == "idle"
+                assert tunnel_events[1]["data"]["cancelled"] is True
+                # Session must be usable right after interrupt.
+                assert bridge.get_session("sess-int").active_turn_id is None
+                assert bridge.get_session("sess-int").status == "idle"
+                await bridge.start_turn("sess-int", "t-int-2", "follow up")
+                assert bridge.get_session("sess-int").active_turn_id == "t-int-2"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_session_todos_posts_external_session_todos_before_ack() -> None:
+    """Bug caught: V2 dropped session.todos instead of posting external_session_todos."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    should_fail = True
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if should_fail:
+            raise RuntimeError("transient broker error")
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-todos", "codex", "/tmp/work")
+                todos = [{"content": "Step 1", "status": "in_progress", "activeForm": "Step 1"}]
+                await server.emit_session_event(
+                    "sess-todos", 1, {"type": "session.todos", "todos": todos}
+                )
+                await client.ping()
+                await bridge.flush()
+                # Must NOT mark seq 1 committed while POST failed.
+                assert bridge.get_session("sess-todos").ack_tracker.is_committed(1) is False
+
+                should_fail = False
+                await server.emit_session_event(
+                    "sess-todos", 1, {"type": "session.todos", "todos": todos}
+                )
+                await client.ping()
+                await bridge.flush()
+                assert http_posts == [
+                    ("sess-todos", {"type": "external_session_todos", "data": {"todos": todos}})
+                ]
+                assert bridge.get_session("sess-todos").ack_tracker.is_committed(1) is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_compaction_status_posts_status_and_durable_compaction_item() -> None:
+    """Bug caught: V2 dropped compaction status and durable compaction items."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": True}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-cmp", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-cmp", 1, {"type": "compaction.status", "status": "in_progress"}
+                )
+                await server.emit_session_event(
+                    "sess-cmp",
+                    2,
+                    {
+                        "type": "compaction.status",
+                        "status": "completed",
+                        "summary": "Trimmed summary",
+                        "token_count": 2048,
+                        "model": "claude-opus-test",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-cmp",
+                        {"type": "external_compaction_status", "data": {"status": "in_progress"}},
+                    ),
+                    (
+                        "sess-cmp",
+                        {"type": "external_compaction_status", "data": {"status": "completed"}},
+                    ),
+                    (
+                        "sess-cmp",
+                        {
+                            "type": "compaction",
+                            "data": {
+                                "summary": "Trimmed summary",
+                                "last_item_id": "compact",
+                                "token_count": 2048,
+                                "model": "claude-opus-test",
+                            },
+                        },
+                    ),
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_title_settings_and_background_work_post_to_broker() -> None:
+    """Bug caught: V2 dropped title, mode, effort, and background-work signals."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-meta", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-meta", 1, {"type": "session.title", "title": "My Session"}
+                )
+                await server.emit_session_event(
+                    "sess-meta",
+                    2,
+                    {
+                        "type": "session.settings_applied",
+                        "permission_mode": "auto",
+                        "initial_observation": True,
+                        "reasoning_effort": "high",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-meta",
+                    3,
+                    {
+                        "type": "session.background_work",
+                        "running": True,
+                        "background_task_count": 1,
+                        "background_tasks": [{"id": "bg1", "status": "running"}],
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-meta",
+                        {"type": "external_session_title", "data": {"title": "My Session"}},
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_permission_mode_change",
+                            "data": {"permission_mode": "auto", "initial_observation": True},
+                        },
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_reasoning_effort_change",
+                            "data": {"reasoning_effort": "high"},
+                        },
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_background_work",
+                            "data": {
+                                "running": True,
+                                "background_task_count": 1,
+                                "background_tasks": [{"id": "bg1", "status": "running"}],
+                            },
+                        },
+                    ),
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_model_options_commands_and_slash_command_items() -> None:
+    """Bug caught: V2 dropped model_options, slash command list, and slash_command items."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    tunnel_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-cat", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-cat",
+                    1,
+                    {
+                        "type": "session.model_options",
+                        "models": [{"id": "claude-opus-test", "displayName": "Opus"}],
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-cat",
+                    2,
+                    {
+                        "type": "session.commands",
+                        "commands": [{"name": "compact", "description": "Compact"}],
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-cat",
+                    3,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-s",
+                        "source_id": "claude:t-s:slash_command:u1",
+                        "item": {
+                            "type": "slash_command",
+                            "agent": "claude",
+                            "kind": "command",
+                            "name": "help",
+                            "arguments": "topic",
+                            "output": "ok",
+                        },
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-cat")
+                assert state.model_options == [{"id": "claude-opus-test", "displayName": "Opus"}]
+                assert state.slash_commands == [{"name": "compact", "description": "Compact"}]
+                assert tunnel_events == [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "slash_command",
+                            "item_data": {
+                                "agent": "claude",
+                                "kind": "command",
+                                "name": "help",
+                                "arguments": "topic",
+                                "output": "ok",
+                            },
+                            "source_id": "claude:t-s:slash_command:u1",
+                            "response_id": "resp_t-s",
+                            "turn_id": "t-s",
+                        },
+                    }
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_external_model_change_fallback_ordering_and_retry() -> None:
+    """Bug caught: external_model_change POST failures were dropped with no retry,
+    and older brokers (0.4.1) reject external_model_change on event.batch."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[tuple[str, dict[str, Any]]] = []
+    fail_first_post = True
+
+    async def _post_model(sid: str, payload: dict[str, Any]) -> None:
+        nonlocal fail_first_post
+        if fail_first_post:
+            fail_first_post = False
+            raise RuntimeError("broker HTTP 503")
+        posted_models.append((sid, payload))
+
+    tunnel_calls = 0
+
+    async def send(text: str) -> None:
+        nonlocal tunnel_calls
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_calls += 1
+        for idx, ev in enumerate(frame.events):
+            if ev.get("type") == "external_model_change":
+                # Simulate released broker 0.4.1 rejecting on tunnel allowlist.
+                dispatcher.acknowledge(
+                    EventAckFrame(
+                        id=frame.id,
+                        applied=idx,
+                        outcome="rejected",
+                        status=422,
+                        error="event type is not allowed on runner tunnel",
+                    )
+                )
+                return
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-mc", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-mc",
+                    1,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-mc")
+                # Tunnel rejected once (falling back to HTTP), first HTTP POST failed -> retained,
+                # then bridge.flush() retried it in order and committed seq 1!
+                assert tunnel_calls == 1
+                assert len(posted_models) == 1
+                assert posted_models[0] == (
+                    "sess-mc",
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-5", "switched": True},
+                    },
+                )
+                assert state.ack_tracker.is_committed(1) is True
+                assert not state.pending_model_reports
+
+                # Subsequent model report skips tunnel probe and goes directly over HTTP.
+                await server.emit_session_event(
+                    "sess-mc",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-sonnet-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert tunnel_calls == 1
+                assert len(posted_models) == 2
+                assert posted_models[1][1]["data"]["model"] == "claude-sonnet-5"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_external_session_id_reported_once_retried_and_child_ignored() -> None:
+    """Bug: V2 never reports external_session_id to the broker on open or first turn."""
+    server = FakeHarnessdServer()
+    open_ids: dict[str, str | None] = {
+        "sess-parent": "00000000-0000-4000-8000-00000000c1a0",
+        "sess-late": None,
+    }
+
+    async def _handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        return {
+            "session_id": sid,
+            "external_session_id": open_ids.get(sid),
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 1,
+        }
+
+    server.custom_handlers["session.open"] = _handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    calls: list[tuple[str, str]] = []
+    fail_first_parent = True
+
+    async def _post_external_id(session_id: str, external_session_id: str) -> bool:
+        nonlocal fail_first_parent
+        calls.append((session_id, external_session_id))
+        if (
+            session_id == "sess-parent"
+            and external_session_id.endswith("c1a0")
+            and fail_first_parent
+        ):
+            fail_first_parent = False
+            raise RuntimeError("transient broker error")
+        # Simulate broker 400 conflict rejecting overwrite of a different id.
+        if session_id == "sess-parent" and external_session_id.endswith("c222"):
+            return False
+        return True
+
+    async def _noop_send(text: str) -> None:
+        frame = decode_frame(text)
+        if isinstance(frame, EventBatchFrame):
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(_noop_send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                external_session_id_poster=_post_external_id,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                # 1. open_session returns without waiting on transient PATCH failure,
+                #    then retry persists the id once.
+                await bridge.open_session("sess-parent", "claude", "/tmp/work")
+                await clock.wait_until_sleeping()
+                await bridge.flush()
+                assert calls == [("sess-parent", "00000000-0000-4000-8000-00000000c1a0")]
+
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert calls == [
+                    ("sess-parent", "00000000-0000-4000-8000-00000000c1a0"),
+                    ("sess-parent", "00000000-0000-4000-8000-00000000c1a0"),
+                ]
+                parent_state = bridge.get_session("sess-parent")
+                assert parent_state is not None
+                assert (
+                    parent_state.reported_external_session_id
+                    == "00000000-0000-4000-8000-00000000c1a0"
+                )
+
+                # 2. Re-emitting the same id or reopening does not write again.
+                await server.emit_session_event(
+                    "sess-parent",
+                    1,
+                    {
+                        "type": "session.external_session_id",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c1a0",
+                    },
+                )
+                await bridge.open_session("sess-parent", "claude", "/tmp/work")
+                await client.ping()
+                await bridge.flush()
+                assert len(calls) == 2
+
+                # 3. Sub-agent events must never overwrite parent's external_session_id.
+                await server.emit_session_event(
+                    "sess-parent",
+                    2,
+                    {
+                        "type": "session.external_session_id",
+                        "subagent_id": "sub-1",
+                        "external_session_id": "00000000-0000-4000-8000-00000000f999",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-parent",
+                    3,
+                    {
+                        "type": "subagent.started",
+                        "harness": "codex",
+                        "subagent_id": "sub-1",
+                        "external_session_id": "00000000-0000-4000-8000-00000000f888",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert parent_state.external_session_id == "00000000-0000-4000-8000-00000000c1a0"
+                assert len(calls) == 2
+
+                # 4. A different id rejected by the broker (400 conflict -> False) is latched off.
+                await server.emit_session_event(
+                    "sess-parent",
+                    4,
+                    {
+                        "type": "session.external_session_id",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c222",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                await clock.advance(60.0)
+                await bridge.flush()
+                assert calls[-1] == ("sess-parent", "00000000-0000-4000-8000-00000000c222")
+                assert len(calls) == 3
+                assert (
+                    parent_state.reported_external_session_id
+                    == "00000000-0000-4000-8000-00000000c1a0"
+                )
+
+                # 5. Session whose id arrives on the first turn reports it when observed.
+                await bridge.open_session("sess-late", "codex", "/tmp/work")
+                await bridge.flush()
+                assert len(calls) == 3
+                await server.emit_session_event(
+                    "sess-late",
+                    1,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "turn-1",
+                        "status": "running",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c0d3",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert calls[-1] == ("sess-late", "00000000-0000-4000-8000-00000000c0d3")
+                assert len(calls) == 4
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, status_code: int) -> None:
+        self.response = type("_Resp", (), {"status_code": status_code})()
+        super().__init__(f"HTTP {status_code}")
+
+
+async def test_finding2_concurrent_model_report_flush_sends_each_once() -> None:
+    """Finding 2: concurrent model-report flushes duplicated POSTs and raised IndexError."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted: list[str] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _post_model(_sid: str, payload: dict[str, Any]) -> None:
+        model = str(payload["data"]["model"])
+        posted.append(model)
+        if model == "model-A":
+            first_started.set()
+            await release_first.wait()
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f2", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-f2",
+                    1,
+                    {"type": "session.model_reported", "model": "model-A", "switched": True},
+                )
+                await client.ping()
+                await asyncio.wait_for(first_started.wait(), timeout=5.0)
+                await server.emit_session_event(
+                    "sess-f2",
+                    2,
+                    {"type": "session.model_reported", "model": "model-B", "switched": True},
+                )
+                await client.ping()
+                flushes = [
+                    asyncio.create_task(bridge.flush()),
+                    asyncio.create_task(bridge.flush()),
+                ]
+                release_first.set()
+                await asyncio.gather(*flushes)
+
+                state = bridge.get_session("sess-f2")
+                assert state is not None
+                assert posted == ["model-A", "model-B"]
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+                assert not state.pending_model_reports
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Finding 1/3: ordered HTTP queue retries transient errors forever with capped backoff,
+    drops permanent 4xx immediately and other 5xx after bounded attempts, keeps replay
+    idempotent, isolates sessions, and bounds bookkeeping while the broker is away."""
+    import logging
+
+    from omnigent.runner.harnessd.bridge import ChildSessionsListing
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    attempts: dict[str, int] = {}
+    delivered: list[tuple[str, str]] = []
+    fail_503_remaining = 4
+    fail_500_always = True
+    fail_child_start_500 = True
+    fail_compaction_once = True
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal fail_compaction_once, fail_503_remaining
+        kind = str(payload["type"])
+        key = f"{sid}:{kind}"
+        attempts[key] = attempts.get(key, 0) + 1
+        if kind == "external_compaction_status" and fail_compaction_once:
+            fail_compaction_once = False
+            raise _FakeHttpError(503)
+        if kind == "external_session_todos":
+            raise _FakeHttpError(422)
+        if kind == "external_session_title" and payload["data"]["title"] == "retry-503":
+            if fail_503_remaining > 0:
+                fail_503_remaining -= 1
+                raise _FakeHttpError(503)
+        if kind == "external_session_title" and payload["data"]["title"] == "always-500":
+            if fail_500_always:
+                raise _FakeHttpError(500)
+        if kind == "external_subagent_start" and fail_child_start_500:
+            raise _FakeHttpError(500)
+        delivered.append(
+            (sid, f"{kind}:{payload['data'].get('title', payload['data'].get('status', ''))}")
+        )
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=2,
+                max_pending_http_events=4,
+            )
+            try:
+                await bridge.open_session("sess-f3", "claude", "/tmp/work")
+                await bridge.open_session("sess-other", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f3")
+                other = bridge.get_session("sess-other")
+                assert state is not None
+                assert other is not None
+                assert not hasattr(state, "parked_http_events")
+
+                # (a) Transient 503 retries autonomously on injected clock with no new event.
+                await server.emit_session_event(
+                    "sess-f3", 1, {"type": "compaction.status", "status": "in_progress"}
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                assert state.ack_tracker.is_committed(1) is False
+                assert state.ack_tracker.floor == 0
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.floor == 1
+
+                # (b) Permanent 422 drops immediately with one warning and advances floor.
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    await server.emit_session_event(
+                        "sess-f3",
+                        2,
+                        {
+                            "type": "session.todos",
+                            "todos": [{"content": "x", "status": "pending"}],
+                        },
+                    )
+                    await client.ping()
+                    await bridge.flush()
+                drop_warnings = [r for r in caplog.records if "session.todos" in r.getMessage()]
+                assert len(drop_warnings) == 1
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.ack_tracker.floor == 2
+
+                # (c) 503 stays at head past http_max_retries=2 with capped backoff (max 4s),
+                # preserves order (seq 4 waits behind seq 3), replay is a no-op, and another
+                # session is never delayed.
+                await server.emit_session_event(
+                    "sess-f3", 3, {"type": "session.title", "title": "retry-503"}
+                )
+                await server.emit_session_event(
+                    "sess-f3", 4, {"type": "session.title", "title": "after-503"}
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                # Replay of queued seq 3 is a no-op and does not enqueue a duplicate.
+                assert (
+                    bridge._enqueue_http_event(
+                        state,
+                        3,
+                        "session.title",
+                        lambda: _post_event(
+                            "sess-f3",
+                            {"type": "session.title", "data": {"title": "retry-503"}},
+                        ),
+                    )
+                    is False
+                )
+                assert len(state.http_queue) == 2
+                # Other session delivers immediately while sess-f3 is backed off.
+                await server.emit_session_event(
+                    "sess-other", 1, {"type": "session.title", "title": "independent"}
+                )
+                await client.ping()
+                await bridge._flush_http_queue(other)
+                assert ("sess-other", "external_session_title:independent") in delivered
+                assert state.ack_tracker.is_committed(3) is False
+                assert state.ack_tracker.is_committed(4) is False
+
+                # Advance through 4 failed attempts (backoff: 1, 2, 4, 4 -> capped at 4s).
+                for expected_delay in (1.0, 2.0, 4.0, 4.0):
+                    await clock.wait_until_sleeping()
+                    await clock.advance(expected_delay)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(3) is True
+                assert state.ack_tracker.is_committed(4) is True
+                assert state.ack_tracker.floor == 4
+                f3_titles = [
+                    entry for sid, entry in delivered if sid == "sess-f3" and "title:" in entry
+                ]
+                assert f3_titles == [
+                    "external_session_title:retry-503",
+                    "external_session_title:after-503",
+                ]
+
+                # (d) Other 5xx (500) drops after bounded attempts with one warning, runs
+                # on_permanent_drop, drops waiting child output, and advances ack floor.
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    await server.emit_session_event(
+                        "sess-f3",
+                        5,
+                        {
+                            "type": "subagent.started",
+                            "harness": "claude",
+                            "subagent_id": "sub-drop-500",
+                            "agent_type": "Explore",
+                            "description": "fail 500",
+                        },
+                    )
+                    await server.emit_session_event(
+                        "sess-f3",
+                        6,
+                        {
+                            "type": "turn.item",
+                            "turn_id": "t-1",
+                            "subagent_id": "sub-drop-500",
+                            "source_id": "claude:sub-drop-500:1",
+                            "item": {"type": "text", "role": "assistant", "text": "waiting"},
+                        },
+                    )
+                    await client.ping()
+                    await clock.wait_until_sleeping()
+                    await clock.advance(1.0)
+                    await bridge.flush()
+                exhaust_warnings = [
+                    r
+                    for r in caplog.records
+                    if "Exhausted 2 retries" in r.getMessage()
+                    and "subagent.started" in r.getMessage()
+                ]
+                assert len(exhaust_warnings) == 1
+                assert state.ack_tracker.is_committed(5) is True
+                assert state.ack_tracker.is_committed(6) is True
+                assert "sub-drop-500" not in state.pending_child_events
+                assert state.ack_tracker.floor == 6
+
+                # (e) Bookkeeping stays bounded while broker is away (both queue overflow and
+                # 1000 out-of-order commits behind a blocked head).
+                for seq in range(7, 20):
+                    state.ack_tracker.register(seq)
+                    bridge._enqueue_http_event(
+                        state,
+                        seq,
+                        "session.title",
+                        lambda: _post_event(
+                            "sess-f3",
+                            {"type": "session.title", "data": {"title": "always-500"}},
+                        ),
+                    )
+                assert len(state.http_queue) <= 4
+                assert len(state.http_queued_seqs) <= 4
+                assert state.http_queue_overflowed is True
+                assert state.ack_tracker.is_committed(19) is False
+                # Out-of-order commits past seq 7 coalesce into O(1) range storage.
+                for committed_seq in range(20, 1020):
+                    state.ack_tracker.register(committed_seq)
+                    state.ack_tracker.mark_committed(committed_seq)
+                assert len(state.ack_tracker._committed_ranges) == 1
+                # Many gaps at once: no delivered event may be forgotten.
+                gappy = AckFloorTracker()
+                for committed_seq in (*range(2, 6001, 2), *range(1, 6001, 2)):
+                    gappy.register(committed_seq)
+                    gappy.mark_committed(committed_seq)
+                assert gappy.floor == 6000
+                # A reopen closes journal gaps; events refused by the full queue are not gaps.
+                state.ack_tracker.mark_internal_gap(7, 1020)
+                assert state.ack_tracker.floor == 6
+                assert state.ack_tracker.is_committed(19) is False
+                # Sanity check default retry cap is 30s and error classification matrix.
+                import httpx
+
+                from omnigent.runner.harnessd.bridge import (
+                    _HTTP_RETRY_MAX_S,
+                    _is_indefinite_retry_http_error,
+                    _is_permanent_http_error,
+                )
+
+                assert _HTTP_RETRY_MAX_S == 30.0
+                for status in (408, 429, 502, 503, 504):
+                    assert _is_indefinite_retry_http_error(_FakeHttpError(status)) is True
+                    assert _is_permanent_http_error(_FakeHttpError(status)) is False
+                for exc in (
+                    ConnectionError("reset"),
+                    TimeoutError("timed out"),
+                    httpx.ConnectTimeout("connect timeout"),
+                    httpx.ConnectError("connect error"),
+                ):
+                    assert _is_indefinite_retry_http_error(exc) is True
+                assert _is_indefinite_retry_http_error(_FakeHttpError(500)) is False
+                assert _is_permanent_http_error(_FakeHttpError(500)) is False
+                assert _is_permanent_http_error(_FakeHttpError(422)) is True
+                assert ChildSessionsListing([], complete=True).complete is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding2_incomplete_child_listing_retries_without_discarding() -> None:
+    """Finding 2: incomplete child listing must never discard pending child output."""
+    from omnigent.runner.harnessd.bridge import ChildSessionsListing
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    forwarded: list[tuple[str, dict[str, Any]]] = []
+    list_calls = 0
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            forwarded.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    async def _list_children(_sid: str) -> ChildSessionsListing:
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 1:
+            # Cut short / hit safety cap without oldest child present.
+            return ChildSessionsListing(
+                children=[
+                    {
+                        "id": "child-newer",
+                        "labels": {"omnigent.claude_native.subagent_id": "sub-newer"},
+                    }
+                ],
+                complete=False,
+            )
+        return ChildSessionsListing(
+            children=[
+                {
+                    "id": "child-oldest",
+                    "labels": {"omnigent.claude_native.subagent_id": "sub-oldest"},
+                }
+            ],
+            complete=True,
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                child_sessions_lister=_list_children,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=1,
+            )
+            try:
+                await bridge.open_session("sess-f2-child", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f2-child")
+                assert state is not None
+                await server.emit_session_event(
+                    "sess-f2-child",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-oldest",
+                        "source_id": "claude:oldest:1",
+                        "item": {"type": "text", "role": "assistant", "text": "oldest output"},
+                    },
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                # First listing was incomplete: output MUST stay held, uncommitted, and single
+                # resolve remains inflight even if another child event arrives.
+                assert list_calls == 1
+                assert state.ack_tracker.is_committed(1) is False
+                assert "sub-oldest" in state.pending_child_events
+                assert state.http_resolve_inflight is True
+                await server.emit_session_event(
+                    "sess-f2-child",
+                    2,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-oldest",
+                        "source_id": "claude:oldest:2",
+                        "item": {"type": "text", "role": "assistant", "text": "second output"},
+                    },
+                )
+                await client.ping()
+                assert len(state.http_queue) == 1
+
+                await clock.advance(1.0)
+                await bridge.flush()
+                await bridge.flush()
+                assert list_calls == 2
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.http_resolve_inflight is False
+                child_texts = [
+                    ev["data"]["item_data"]["content"][0]["text"]
+                    for sid, ev in forwarded
+                    if sid == "child-oldest"
+                ]
+                assert child_texts == ["oldest output", "second output"]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding3_agy_child_turn_status_ignored_on_parent() -> None:
+    """Finding 3: child turn.status must not flip parent running or overwrite turn_id."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            sent_events.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("parent-agy", "agy", "/tmp/work")
+                state = bridge.get_session("parent-agy")
+                assert state is not None
+                child_uuid = "11111111-2222-3333-4444-555555555555"
+
+                # (a) Direct translation ignores legacy untagged child turn.status.
+                legacy_child_done = SessionEventEnvelope(
+                    session_id="parent-agy",
+                    seq=1,
+                    ts_ms=1_700_000_000_000,
+                    event={
+                        "type": "turn.status",
+                        "turn_id": child_uuid,
+                        "status": "child_completed",
+                        "detail": {
+                            "child_session_id": child_uuid,
+                            "root_session_id": "parent-agy",
+                        },
+                    },
+                )
+                assert translate_session_events(legacy_child_done) == []
+
+                # (b) Late child completion after parent finished leaves parent idle.
+                await server.emit_session_event("parent-agy", 1, legacy_child_done.event)
+                await client.ping()
+                await bridge.flush()
+                assert state.status == "idle"
+                assert state.active_turn_id is None
+                assert state.ack_tracker.is_committed(1) is True
+                assert sent_events == []
+
+                # (c) While parent turn is active, child turn.status cannot hijack turn_id.
+                await server.emit_session_event(
+                    "parent-agy",
+                    2,
+                    {"type": "turn.status", "turn_id": "t-parent", "status": "running"},
+                )
+                await server.emit_session_event(
+                    "parent-agy",
+                    3,
+                    {
+                        "type": "turn.status",
+                        "turn_id": child_uuid,
+                        "status": "child_working",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-agy",
+                    4,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "t-parent",
+                        "subagent_id": child_uuid,
+                        "status": "idle",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.status == "running"
+                assert state.active_turn_id == "t-parent"
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.ack_tracker.is_committed(3) is True
+                assert len(sent_events) == 1
+                assert sent_events[0][1]["data"]["turn_id"] == "t-parent"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding4_subagent_events_held_and_rebuilt_after_restart() -> None:
+    """Finding 4: child events after restart or failed subagent.started were dropped."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    forwarded: list[tuple[str, dict[str, Any]]] = []
+    list_calls = 0
+    fail_start_once = True
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            forwarded.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal fail_start_once
+        if payload["type"] == "external_subagent_start" and fail_start_once:
+            fail_start_once = False
+            raise _FakeHttpError(503)
+        if payload["type"] == "external_subagent_start":
+            return {"queued": False, "child_session_id": "child-retry-1"}
+        return {"queued": False}
+
+    async def _list_children(_sid: str) -> list[dict[str, Any]]:
+        nonlocal list_calls
+        list_calls += 1
+        return [
+            {
+                "id": "child-restarted-claude",
+                "labels": {"omnigent.claude_native.subagent_id": "sub-after-restart"},
+            }
+        ]
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                child_sessions_lister=_list_children,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f4", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f4")
+                assert state is not None
+
+                # (a) Restarted runner sees child event without in-memory mapping.
+                await server.emit_session_event(
+                    "sess-f4",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-after-restart",
+                        "source_id": "claude:sub:1",
+                        "item": {"type": "text", "role": "assistant", "text": "hello child"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert list_calls == 1
+                assert ("child-restarted-claude", forwarded[0][1]) in forwarded
+                assert state.subagent_child_ids["sub-after-restart"] == "child-restarted-claude"
+
+                # (b) Failing subagent.started holds subsequent child event until retry succeeds.
+                await server.emit_session_event(
+                    "sess-f4",
+                    2,
+                    {
+                        "type": "subagent.started",
+                        "harness": "claude",
+                        "subagent_id": "sub-retry",
+                        "agent_type": "Explore",
+                        "description": "delayed",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-f4",
+                    3,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-2",
+                        "subagent_id": "sub-retry",
+                        "source_id": "claude:sub:2",
+                        "item": {"type": "text", "role": "assistant", "text": "delayed child"},
+                    },
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                assert state.ack_tracker.is_committed(2) is False
+                assert state.ack_tracker.is_committed(3) is False
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.subagent_child_ids["sub-retry"] == "child-retry-1"
+                assert any(sid == "child-retry-1" for sid, _ in forwarded)
+
+                # (c) A status for an agent the broker never heard of must not hold up the
+                # session: real Claude compaction ended a helper agent and delayed the rest.
+                await server.emit_session_event(
+                    "sess-f4",
+                    4,
+                    {"type": "subagent.status", "subagent_id": "sub-unknown", "status": "idle"},
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(4) is True
+                assert not state.http_queue
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding5_legacy_broker_suppresses_switched_false_model_reports() -> None:
+    """Finding 5: legacy 0.4.1 broker must only receive switched=True HTTP model reports."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[dict[str, Any]] = []
+
+    async def _post_model(_sid: str, payload: dict[str, Any]) -> None:
+        posted_models.append(payload)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for idx, ev in enumerate(frame.events):
+            if ev.get("type") == "external_model_change":
+                dispatcher.acknowledge(
+                    EventAckFrame(
+                        id=frame.id,
+                        applied=idx,
+                        outcome="rejected",
+                        status=422,
+                        error="event type is not allowed on runner tunnel",
+                    )
+                )
+                return
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f5", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-f5",
+                    1,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-alias",
+                        "switched": False,
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-f5",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-sonnet-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                state = bridge.get_session("sess-f5")
+                assert state is not None
+                assert posted_models == [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-sonnet-5", "switched": True},
+                    }
+                ]
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding6_rejected_external_session_id_not_used_for_resume() -> None:
+    """Finding 6: permanently rejected external_session_id must never be selected for resume."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def _patch_ext_id(_sid: str, ext_id: str) -> bool:
+        return ext_id != "bad-ext-id"
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                external_session_id_poster=_patch_ext_id,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session(
+                    "sess-f6",
+                    "claude",
+                    "/tmp/work",
+                    external_session_id="orig-ext-id",
+                )
+                await bridge.flush()
+                await server.emit_session_event(
+                    "sess-f6",
+                    1,
+                    {"type": "session.external_session_id", "external_session_id": "bad-ext-id"},
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-f6")
+                assert state is not None
+                assert "bad-ext-id" in state.rejected_external_session_ids
+                assert state.observed_external_session_id == "bad-ext-id"
+                assert state.external_session_id == "orig-ext-id"
+                assert state.resume_external_session_id("orig-ext-id") == "orig-ext-id"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_turn_done_and_cancelled_cancel_matching_open_policies() -> None:
+    """Turn-scoped turn.done / turn.cancelled cancel matching _open_policies only."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    started: dict[str, asyncio.Event] = {
+        "eval_t1": asyncio.Event(),
+        "eval_t2": asyncio.Event(),
+    }
+    cancelled_events: dict[str, asyncio.Event] = {
+        "eval_t1": asyncio.Event(),
+        "eval_t2": asyncio.Event(),
+    }
+    cancelled: list[str] = []
+
+    async def _policy_eval(
+        _sid: str,
+        eval_id: str,
+        _phase: str,
+        _data: dict[str, Any],
+    ) -> dict[str, Any]:
+        started[eval_id].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(eval_id)
+            cancelled_events[eval_id].set()
+            raise
+        return {"action": "POLICY_ACTION_DENY"}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                policy_evaluator=_policy_eval,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-op", "agy", "/tmp/work")
+                await bridge.flush()
+                await server.emit_session_event(
+                    "sess-op",
+                    1,
+                    {
+                        "type": "policy.evaluate",
+                        "turn_id": "t1",
+                        "evaluation_id": "eval_t1",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "execute"},
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-op",
+                    2,
+                    {
+                        "type": "policy.evaluate",
+                        "turn_id": "t2",
+                        "evaluation_id": "eval_t2",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "execute"},
+                    },
+                )
+                await asyncio.wait_for(started["eval_t1"].wait(), timeout=2.0)
+                await asyncio.wait_for(started["eval_t2"].wait(), timeout=2.0)
+
+                await server.emit_session_event(
+                    "sess-op",
+                    3,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t1",
+                        "status": "completed",
+                        "turn_edge_id": "turn:t1:done",
+                    },
+                )
+                await asyncio.wait_for(cancelled_events["eval_t1"].wait(), timeout=2.0)
+                await client.ping()
+
+                assert cancelled == ["eval_t1"]
+                assert ("sess-op", "eval_t1") not in bridge._open_policies
+                assert ("sess-op", "eval_t2") in bridge._open_policies
+
+                await server.emit_session_event(
+                    "sess-op",
+                    4,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "t2",
+                        "turn_edge_id": "turn:t2:cancelled",
+                    },
+                )
+                await asyncio.wait_for(cancelled_events["eval_t2"].wait(), timeout=2.0)
+                await client.ping()
+
+                assert cancelled == ["eval_t1", "eval_t2"]
+                assert ("sess-op", "eval_t2") not in bridge._open_policies
             finally:
                 await bridge.close()
     finally:

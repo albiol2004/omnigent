@@ -2810,6 +2810,7 @@ async def test_first_turn_emits_model_change(
     )
     _, mc_data = model_change_events[0]
     assert mc_data["model"] == "Gemini 2.5 Flash"
+    assert mc_data["switched"] is False
 
 
 @pytest.mark.asyncio
@@ -2867,7 +2868,9 @@ async def test_model_switch_mid_session_emits_new_model_change(
         f"expected 2 model_change events (one per distinct model), got {len(model_change_events)}"
     )
     assert model_change_events[0][1]["model"] == "Gemini 2.5 Flash"
+    assert model_change_events[0][1]["switched"] is False
     assert model_change_events[1][1]["model"] == "Gemini 2.5 Pro"
+    assert model_change_events[1][1]["switched"] is True
 
 
 @pytest.mark.asyncio
@@ -2964,7 +2967,9 @@ async def test_model_change_reports_cli_id_and_effort_instead_of_display_label(
 
     model_change_events = [(et, d) for et, d in sink.posts if et == "external_model_change"]
     effort_events = [(et, d) for et, d in sink.posts if et == "external_reasoning_effort_change"]
-    assert model_change_events == [("external_model_change", {"model": "gemini-4-neon"})]
+    assert model_change_events == [
+        ("external_model_change", {"model": "gemini-4-neon", "switched": False})
+    ]
     assert effort_events == [("external_reasoning_effort_change", {"reasoning_effort": "high"})]
 
 

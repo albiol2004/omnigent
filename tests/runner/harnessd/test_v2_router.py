@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -242,6 +243,10 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
             {"target": "shell", "command": "ls"},
         )
 
+    # The broker only accepts this id format; anything else is a 400.
+    elicitation_id = captured[0][1].pop("_omnigent_elicitation_id")
+    assert elicitation_id.startswith("elicit_evaluate_")
+    assert len(bytes.fromhex(elicitation_id.removeprefix("elicit_evaluate_"))) == 16
     assert captured == [
         (
             "/v1/sessions/sess-1/policies/evaluate",
@@ -249,7 +254,8 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
                 "event": {
                     "type": "PHASE_TOOL_CALL",
                     "target": "shell",
-                    "data": {"target": "shell", "command": "ls"},
+                    "data": {"name": "shell", "arguments": {"command": "ls"}},
+                    "context": {},
                 }
             },
         )
@@ -257,6 +263,13 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
     assert verdict.action == POLICY_ACTION_ALLOW
     assert verdict.reason == "ok"
     assert verdict.data == {"sanitized": True}
+
+
+def _advancing_sleep(clock: Any) -> Callable[[float], Awaitable[None]]:
+    async def _sleep(seconds: float) -> None:
+        await clock.advance(seconds)
+
+    return _sleep
 
 
 @pytest.mark.parametrize("phase", ["PHASE_REQUEST", "PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"])
@@ -279,9 +292,57 @@ async def test_broker_policy_evaluator_fails_closed_for_m2_phases(
         base_url="http://broker.test",
         transport=transport,
     ) as http_client:
-        evaluator = BrokerPolicyEvaluator(http_client)
+        clock = FakeClock()
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
         verdict = await evaluator("sess-fail", "eval-fail", phase, {"target": "bash"})
 
+    assert verdict.action == POLICY_ACTION_DENY
+
+
+async def test_broker_policy_evaluator_waits_out_a_broker_restart() -> None:
+    """Real 25 s broker outage: every command was refused at the first failed connection."""
+    clock = FakeClock()
+    back_at = 25.0
+    seen_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_ids.append(json.loads(request.content)["_omnigent_elicitation_id"])
+        if clock() < back_at:
+            if len(seen_ids) % 2:
+                raise httpx.ConnectError("All connection attempts failed")
+            return httpx.Response(503)
+        return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=httpx.MockTransport(handler)
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
+        verdict = await evaluator("s", "e", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert verdict.action == POLICY_ACTION_ALLOW
+        # One id for all attempts, so a waiting approval card is re-attached, not doubled.
+        assert len(seen_ids) > 2 and len(set(seen_ids)) == 1
+
+        back_at = float("inf")
+        before = clock()
+        verdict = await evaluator("s", "e2", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert verdict.action == POLICY_ACTION_DENY
+        assert 150.0 < clock() - before <= 180.0
+
+
+async def test_broker_policy_evaluator_slow_rate_limit_spends_the_retry_budget() -> None:
+    """A slow 429 is not a held approval: it once reset the budget and never ended."""
+    clock = FakeClock()
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        assert clock() < 400.0, "retry budget never spent"
+        await clock.advance(11.0)
+        return httpx.Response(429, headers={"Retry-After": "10"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=httpx.MockTransport(handler)
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
+        verdict = await evaluator("s", "e", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
     assert verdict.action == POLICY_ACTION_DENY
 
 
@@ -3050,3 +3111,2355 @@ async def test_runner_cursor_tui_attach_refuses_and_rejects_real_cursor_dir(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_config_resolver_and_tui_env_support_user_login_while_keeping_account_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: resolver passes user-login folders (set/unset, symlink) and TUI accepts them."""
+    from omnigent.runner.harnessd.config_resolver import resolve_v2_configs
+
+    fake_home = tmp_path / "home"
+    real_claude = tmp_path / "real-claude-target"
+    real_codex = tmp_path / "real-codex-target"
+    real_claude.mkdir()
+    real_codex.mkdir()
+    (fake_home / ".claude").parent.mkdir(parents=True, exist_ok=True)
+    (fake_home / ".claude").symlink_to(real_claude)
+    (fake_home / ".codex").symlink_to(real_codex)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    # 1. CLAUDE_CONFIG_DIR unset -> passes ~/.claude symlink + _UNSET=1.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    claude_unset_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cl-unset",
+        turn_id="t1",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert claude_unset_cfg.env is not None
+    assert claude_unset_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(fake_home / ".claude")
+    assert claude_unset_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"] == "1"
+    assert "CLAUDE_CONFIG_DIR" not in claude_unset_cfg.env
+
+    # 2. CLAUDE_CONFIG_DIR set -> passes target without _UNSET.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(real_claude))
+    claude_set_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cl-set",
+        turn_id="t2",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert claude_set_cfg.env is not None
+    assert claude_set_cfg.env["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(real_claude)
+    assert "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET" not in claude_set_cfg.env
+
+    # 3. CODEX_HOME unset -> passes ~/.codex symlink; explicit account home omits user var.
+    codex_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-cx",
+        turn_id="t3",
+        harness_name="codex",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert codex_cfg.env is not None
+    assert codex_cfg.env["OMNIGENT_CODEX_USER_HOME"] == str(fake_home / ".codex")
+
+    acct_home = tmp_path / "acct-claude"
+    acct_cfg, _ = await resolve_v2_configs(
+        session_id="sess-ul-acct",
+        turn_id="t4",
+        harness_name="claude",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+        spawn_env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": str(acct_home)},
+    )
+    assert acct_cfg.env is not None
+    assert "OMNIGENT_CLAUDE_USER_CONFIG_DIR" not in acct_cfg.env
+
+    # 4. TUI attach/fallback accepts user-login env (unset omits CLAUDE_CONFIG_DIR; set passes it)
+    #    while still refusing real ~/.claude as isolated CLAUDE_CONFIG_DIR.
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                await runner.open_session_config(claude_unset_cfg)
+                await runner.open_tui_fallback("sess-ul-cl-unset", cwd=str(tmp_path))
+                await runner.open_session_config(claude_set_cfg)
+                await runner.open_tui_fallback("sess-ul-cl-set", cwd=str(tmp_path))
+
+                with pytest.raises(ValueError, match="CLAUDE_CONFIG_DIR"):
+                    await runner.open_tui_fallback(
+                        "sess-ul-cl-unset",
+                        cwd=str(tmp_path),
+                        env={"CLAUDE_CONFIG_DIR": str(fake_home / ".claude")},
+                    )
+
+                pty_calls = [p for m, p in server.received_calls if m == "pty.open"]
+                assert len(pty_calls) == 2
+                assert "CLAUDE_CONFIG_DIR" not in pty_calls[0]["env"]
+                assert pty_calls[0]["env"]["OMNIGENT_CLAUDE_USER_CONFIG_DIR"] == str(
+                    fake_home / ".claude"
+                )
+                assert pty_calls[0]["env"]["OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"] == "1"
+                assert pty_calls[1]["env"]["CLAUDE_CONFIG_DIR"] == str(real_claude)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+async def test_codex_user_login_omits_defaults_and_refused_permissions_route_to_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug caught (B.4, C): user-login Codex must leave permissions unset for config.toml
+    defaults, and explicit or user-settings picks refused by harnessd must route to v1."""
+    from omnigent.runner.harnessd.config_resolver import (
+        resolve_v2_configs,
+        v2_permission_refusal_reason,
+    )
+
+    fake_home = tmp_path / "home"
+    user_claude = fake_home / ".claude"
+    user_codex = fake_home / ".codex"
+    user_claude.mkdir(parents=True)
+    user_codex.mkdir(parents=True)
+    (user_claude / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+        encoding="utf-8",
+    )
+    (user_codex / "config.toml").write_text(
+        'approval_policy = "on-request"\n'
+        'approvals_reviewer = "auto_review"\n'
+        'default_permissions = ":workspace"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # B.4: Codex user login with nothing picked leaves permission fields unset.
+    cx_cfg, _ = await resolve_v2_configs(
+        session_id="sess-cx-ul-perm",
+        turn_id="t1",
+        harness_name="codex",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert cx_cfg.permission_mode is None
+    assert cx_cfg.sandbox_mode is None
+    assert cx_cfg.approval_policy is None
+    assert (
+        v2_permission_refusal_reason(
+            "codex",
+            permission_mode=cx_cfg.permission_mode,
+            sandbox_mode=cx_cfg.sandbox_mode,
+            approval_policy=cx_cfg.approval_policy,
+            cwd=str(tmp_path),
+            spawn_env=cx_cfg.env,
+        )
+        is None
+    )
+
+    # C: Explicit disallowed picks and refused user-settings defaults are caught.
+    assert v2_permission_refusal_reason("claude", permission_mode="bypassPermissions") is not None
+    assert (
+        v2_permission_refusal_reason(
+            "claude",
+            permission_mode=None,
+            cwd=str(tmp_path),
+            spawn_env={"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(user_claude)},
+        )
+        is not None
+    )
+    assert v2_permission_refusal_reason("codex", permission_mode="full-access") is not None
+    assert v2_permission_refusal_reason("codex", approval_policy="never") is not None
+    assert v2_permission_refusal_reason("codex", sandbox_mode="danger-full-access") is not None
+    assert v2_permission_refusal_reason("agy", permission_mode="bypassPermissions") is not None
+    assert v2_permission_refusal_reason("agy", permission_mode="default") is None
+
+    (user_codex / "config.toml").write_text(
+        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n',
+        encoding="utf-8",
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "codex",
+            cwd=str(tmp_path),
+            spawn_env={"OMNIGENT_CODEX_USER_HOME": str(user_codex)},
+        )
+        is not None
+    )
+
+
+async def test_unlabelled_old_runner_codex_session_and_refused_pick_stay_on_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug caught (C, D.7): unlabelled sessions with an existing old-runner thread must never
+    open on v2 across runner restart, and refused bypass picks must route to v1 before output."""
+    import logging
+
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    pin_calls: list[tuple[str, dict[str, object]]] = []
+    v1_calls: list[str] = []
+
+    class _RecordingV1Manager:
+        def __init__(self) -> None:
+            self.active_clients: dict[str, object] = {}
+
+        async def get_client(self, session_id: str, *_args: object, **_kwargs: object) -> object:
+            v1_calls.append(session_id)
+            raise AssertionError(f"v1_selected:{session_id}")
+
+    async def _fake_launch_native_terminal(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+
+    session_bodies: dict[str, dict[str, object]] = {
+        "sess-old-codex": {
+            "id": "sess-old-codex",
+            "labels": {},
+            "has_prior_turns": True,
+            "harness": "codex-native",
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/sessions/") and path.endswith("/runner-adapter"):
+            sid = path.split("/")[3]
+            payload = json.loads(request.content.decode("utf-8"))
+            pin_calls.append((sid, payload))
+            return httpx.Response(200, json={"adapter": payload["adapter"]})
+        if path.startswith("/v1/sessions/"):
+            sid = path.split("/")[3]
+            if sid in session_bodies:
+                return httpx.Response(200, json=session_bodies[sid])
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={})
+
+    server = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_RecordingV1Manager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # D.7: missing omnigent.runner.adapter label on existing session -> v1.
+                    with pytest.raises(AssertionError, match="v1_selected:sess-old-codex"):
+                        await http_client.post(
+                            "/v1/sessions/sess-old-codex/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "continue"}],
+                            },
+                        )
+
+                    # C: explicit bypassPermissions routes to v1 before any v2 open/output,
+                    # with a log line and durable v1 pin.
+                    with caplog.at_level(logging.WARNING):
+                        with pytest.raises(
+                            AssertionError, match="v1_selected:sess-new-bypass-404"
+                        ):
+                            await http_client.post(
+                                "/v1/sessions/sess-new-bypass-404/events?stream=true",
+                                json={
+                                    "type": "message",
+                                    "harness": "claude-native",
+                                    "permission_mode": "bypassPermissions",
+                                    "content": [{"type": "text", "text": "hi"}],
+                                },
+                            )
+
+                assert v1_calls == ["sess-old-codex", "sess-new-bypass-404"]
+                assert all(m != "session.open" for m, _ in server.received_calls)
+                assert any("bypassPermissions" in rec.message for rec in caplog.records)
+                assert any(
+                    sid == "sess-new-bypass-404" and body.get("adapter") == "v1"
+                    for sid, body in pin_calls
+                )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v1_fallback_pin_conflict_and_error_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug caught (round-2 item 3): both v1 fallback branches ignored _pin_runner_adapter's
+    result; on conflict or error they must not record a pin and must not start v1."""
+    from omnigent.runner import app as runner_app
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    v1_calls: list[str] = []
+    pin_calls: list[str] = []
+    pin_status_by_session: dict[str, int] = {
+        "sess-fb-404-conflict": 409,
+        "sess-fb-404-error": 503,
+        "sess-fb-mem-conflict": 409,
+        "sess-fb-mem-error": 503,
+    }
+    spec = AgentSpec(
+        spec_version=1,
+        name="fb-test-agent",
+        description="Test agent",
+        instructions="Test.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    class _RecordingV1Manager:
+        def __init__(self) -> None:
+            self.active_clients: dict[str, object] = {}
+
+        def clear_in_flight(self, _session_id: str) -> None:
+            pass
+
+        async def get_client(self, session_id: str, *_args: object, **_kwargs: object) -> object:
+            v1_calls.append(session_id)
+            raise AssertionError(f"v1_must_not_start:{session_id}")
+
+    async def _fake_launch_native_terminal(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/sessions/") and path.endswith("/runner-adapter"):
+            sid = path.split("/")[3]
+            pin_calls.append(sid)
+            return httpx.Response(pin_status_by_session.get(sid, 500), json={"detail": "nope"})
+        if path.startswith("/v1/sessions/"):
+            return httpx.Response(404, json={"detail": "not found"})
+        if path == "/v1/server/version":
+            return httpx.Response(200, json={"version": "0.1.0"})
+        return httpx.Response(200, json={})
+
+    server = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_RecordingV1Manager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    spec_resolver=_spec_resolver,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # Branch 2: snapshot 404 fallback.
+                    r1 = await http_client.post(
+                        "/v1/sessions/sess-fb-404-conflict/events?stream=true",
+                        json={
+                            "type": "message",
+                            "agent_id": "agent-fb",
+                            "harness": "claude-native",
+                            "permission_mode": "bypassPermissions",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert r1.status_code == 409
+                    assert r1.json()["error"] == "runner_adapter_conflict"
+
+                    r2 = await http_client.post(
+                        "/v1/sessions/sess-fb-404-error/events?stream=true",
+                        json={
+                            "type": "message",
+                            "agent_id": "agent-fb",
+                            "harness": "claude-native",
+                            "permission_mode": "bypassPermissions",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert r2.status_code == 503
+                    assert r2.json()["error"] == "runner_adapter_pin_failed"
+
+                    # Branch 1: in-memory v2 pin fallback (created via POST /v1/sessions
+                    # without broker pin).
+                    for sid, expected_status, expected_code in (
+                        ("sess-fb-mem-conflict", 409, "runner_adapter_conflict"),
+                        ("sess-fb-mem-error", 503, "runner_adapter_pin_failed"),
+                    ):
+                        init_resp = await http_client.post(
+                            "/v1/sessions",
+                            json={"session_id": sid, "agent_id": "agent-fb"},
+                        )
+                        assert init_resp.status_code == 201
+                        turn_resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "agent_id": "agent-fb",
+                                "harness": "claude-native",
+                                "permission_mode": "bypassPermissions",
+                                "content": [{"type": "text", "text": "hi"}],
+                            },
+                        )
+                        assert turn_resp.status_code == expected_status
+                        assert turn_resp.json()["error"] == expected_code
+
+                        # Subsequent request must NOT treat the session as broker-pinned.
+                        retry_resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "agent_id": "agent-fb",
+                                "harness": "claude-native",
+                                "permission_mode": "bypassPermissions",
+                                "content": [{"type": "text", "text": "hi"}],
+                            },
+                        )
+                        assert retry_resp.status_code == expected_status
+
+                assert pin_calls.count("sess-fb-mem-conflict") == 2
+                assert pin_calls.count("sess-fb-mem-error") == 2
+                assert v1_calls == []
+                assert all(m != "session.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_setting_sources_scoping_and_codex_approval_policy_parity(tmp_path: Path) -> None:
+    """Bug caught (round-2 items 6, 7): inspect only loaded Claude settingSources, and
+    enforce the exact same Codex approval_policy / sandbox_mode allowlist as harnessd."""
+    from omnigent.runner.harnessd.config_resolver import (
+        ALLOWED_CODEX_APPROVAL_POLICIES,
+        ALLOWED_CODEX_SANDBOX_MODES,
+        v2_permission_refusal_reason,
+    )
+
+    # Item 6: bypassPermissions in local settings ignored when only ("user",) or () loaded.
+    user_claude = tmp_path / "claude-cfg"
+    cwd = tmp_path / "proj"
+    user_claude.mkdir()
+    (cwd / ".claude").mkdir(parents=True)
+    (cwd / ".claude" / "settings.local.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+        encoding="utf-8",
+    )
+    env = {"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(user_claude)}
+    assert (
+        v2_permission_refusal_reason("claude", cwd=str(cwd), spawn_env=env, setting_sources=())
+        is None
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "claude", cwd=str(cwd), spawn_env=env, setting_sources=("user",)
+        )
+        is None
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "claude", cwd=str(cwd), spawn_env=env, setting_sources=("local",)
+        )
+        is not None
+    )
+    assert (
+        v2_permission_refusal_reason("claude", cwd=str(cwd), spawn_env=env, setting_sources=None)
+        is not None
+    )
+
+    # Item 7: one shared allowlist across all approval policies and sandbox modes.
+    assert frozenset({"on-request"}) == ALLOWED_CODEX_APPROVAL_POLICIES
+    assert frozenset({"read-only", "workspace-write"}) == ALLOWED_CODEX_SANDBOX_MODES
+    assert v2_permission_refusal_reason("codex", approval_policy="on-request") is None
+    for refused_policy in ("on-failure", "untrusted", "never", "unknown", ""):
+        assert (
+            v2_permission_refusal_reason("codex", approval_policy=refused_policy) is not None
+        ), refused_policy
+    for allowed_sandbox in ("read-only", "workspace-write"):
+        assert v2_permission_refusal_reason("codex", sandbox_mode=allowed_sandbox) is None
+    for refused_sandbox in ("danger-full-access", ":danger-full-access", "unknown", ""):
+        assert (
+            v2_permission_refusal_reason("codex", sandbox_mode=refused_sandbox) is not None
+        ), refused_sandbox
+
+
+@pytest.mark.parametrize(
+    ("harness", "phase", "raw_data", "expected_event"),
+    [
+        (
+            "claude",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "tool_use_id": "tu_1",
+                "target": "Bash",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "Bash",
+                "data": {"name": "Bash", "arguments": {"command": "ls"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude-mcp",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__github__list_issues",
+                "tool_input": {"repo": "org/repo"},
+                "mcp_server": "github",
+                "target": "mcp__github__list_issues",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "mcp__github__list_issues",
+                "data": {
+                    "name": "mcp__github__list_issues",
+                    "arguments": {"repo": "org/repo"},
+                },
+                "context": {},
+            },
+        ),
+        (
+            "codex-hook",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "shell",
+                "tool_input": {"command": "pwd"},
+                "turn_id": "turn_1",
+                "target": "shell",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "shell",
+                "data": {"name": "shell", "arguments": {"command": "pwd"}},
+                "context": {},
+            },
+        ),
+        (
+            "codex-approval",
+            "PHASE_TOOL_CALL",
+            {
+                "method": "item/commandExecution/requestApproval",
+                "target": "commandExecution",
+                "command": "npm test",
+                "cwd": "/workspace/repo",
+                "turnId": "turn_2",
+                "itemId": "item_1",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "commandExecution",
+                "data": {
+                    "name": "commandExecution",
+                    "arguments": {"command": "npm test", "cwd": "/workspace/repo"},
+                },
+                "context": {},
+            },
+        ),
+        (
+            "opencode",
+            "PHASE_TOOL_CALL",
+            {
+                "tool_name": "bash",
+                "raw_input": {"command": "echo hi"},
+                "tool_call_id": "tc_1",
+                "options": [],
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "bash",
+                "data": {"name": "bash", "arguments": {"command": "echo hi"}},
+                "context": {},
+            },
+        ),
+        (
+            "cursor",
+            "PHASE_TOOL_CALL",
+            {
+                "event": "beforeShellExecution",
+                "tool_name": "shell",
+                "payload": {"command": "whoami"},
+                "target": "shell",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "shell",
+                "data": {"name": "shell", "arguments": {"payload": {"command": "whoami"}}},
+                "context": {},
+            },
+        ),
+        (
+            "agy",
+            "PHASE_TOOL_CALL",
+            {
+                "title": "Read File",
+                "kind": "read",
+                "raw_input": {"path": "README.md"},
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "Read File",
+                "data": {"name": "Read File", "arguments": {"path": "README.md"}},
+                "context": {},
+            },
+        ),
+        (
+            "dsh",
+            "PHASE_TOOL_CALL",
+            {
+                "tool_name": "mcp__brainy__search",
+                "raw_input": {"query": "specs"},
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "mcp__brainy__search",
+                "data": {"name": "mcp__brainy__search", "arguments": {"query": "specs"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude",
+            "PHASE_TOOL_RESULT",
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "tool_response": "file.txt",
+                "target": "Bash",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "Bash",
+                "data": {"result": "file.txt"},
+                "request_data": {"name": "Bash", "arguments": {"command": "ls"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude-failure",
+            "PHASE_TOOL_RESULT",
+            {
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "false"},
+                "error": "exit 1",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "Bash",
+                "data": {"result": {"error": "exit 1"}, "is_error": True},
+                "request_data": {"name": "Bash", "arguments": {"command": "false"}},
+                "context": {},
+            },
+        ),
+        (
+            "opencode",
+            "PHASE_TOOL_RESULT",
+            {"tool": "read", "result": "hello", "target": "read"},
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "read",
+                "data": {"result": "hello"},
+                "request_data": {"name": "read", "arguments": {}},
+                "context": {},
+            },
+        ),
+        (
+            "cursor",
+            "PHASE_TOOL_RESULT",
+            {
+                "event": "postToolUse",
+                "tool_name": "shell",
+                "tool_input": {"command": "date"},
+                "tool_output": "2026-12-22",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "shell",
+                "data": {"result": "2026-12-22"},
+                "request_data": {"name": "shell", "arguments": {"command": "date"}},
+                "context": {},
+            },
+        ),
+        (
+            "acp-error",
+            "PHASE_TOOL_RESULT",
+            {"tool_name": "bash", "output": "boom", "exit_code": 2},
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "bash",
+                "data": {"result": "boom", "is_error": True},
+                "request_data": {"name": "bash", "arguments": {}},
+                "context": {},
+            },
+        ),
+        (
+            "request-prompt",
+            "PHASE_REQUEST",
+            {"turn_id": "turn_1", "prompt": "hello"},
+            {"type": "PHASE_REQUEST", "data": {"text": "hello"}, "context": {}},
+        ),
+        (
+            "request-text",
+            "PHASE_REQUEST",
+            {"text": "from opencode"},
+            {"type": "PHASE_REQUEST", "data": {"text": "from opencode"}, "context": {}},
+        ),
+        (
+            "llm-request",
+            "PHASE_LLM_REQUEST",
+            {"model": "claude-sonnet", "messages_count": 3},
+            {
+                "type": "PHASE_LLM_REQUEST",
+                "data": {"model": "claude-sonnet", "messages_count": 3},
+                "context": {},
+            },
+        ),
+        (
+            "llm-response",
+            "PHASE_LLM_RESPONSE",
+            {"model": "claude-sonnet", "text": "done"},
+            {
+                "type": "PHASE_LLM_RESPONSE",
+                "data": {"model": "claude-sonnet", "text": "done"},
+                "context": {},
+            },
+        ),
+    ],
+)
+def test_build_broker_policy_event_canonical_mapping(
+    harness: str,
+    phase: str,
+    raw_data: dict[str, Any],
+    expected_event: dict[str, Any],
+) -> None:
+    """Pin canonical broker policy event shape for every harness and phase."""
+    from omnigent.runner.harnessd.v2_router import build_broker_policy_event
+
+    del harness
+    assert build_broker_policy_event(phase, raw_data) == expected_event
+
+
+def test_build_broker_policy_event_omits_missing_tool_name() -> None:
+    """Missing tool name on PHASE_TOOL_CALL stays absent so the broker fails closed."""
+    from omnigent.runner.harnessd.v2_router import build_broker_policy_event
+
+    event = build_broker_policy_event("PHASE_TOOL_CALL", {"command": "ls"})
+    assert "name" not in event["data"]
+    assert event["data"] == {"arguments": {"command": "ls"}}
+    assert "target" not in event
+
+
+async def test_v2_runner_reconnects_with_bounded_backoff_and_reopens_session_on_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live runner reconnects with bounded backoff, resumes session, and runs turn 2."""
+    del monkeypatch
+
+    def _make_turn_handler(srv: FakeHarnessdServer) -> Any:
+        async def _handle(
+            _method: str,
+            params: dict[str, Any],
+            writer: asyncio.StreamWriter,
+        ) -> dict[str, Any]:
+            await srv.emit_session_event(
+                params["session_id"],
+                1,
+                {
+                    "type": "turn.done",
+                    "turn_id": params["turn_id"],
+                    "status": "completed",
+                    "turn_edge_id": f"edge-{params['turn_id']}",
+                },
+                writer=writer,
+            )
+            return {
+                "session_id": params["session_id"],
+                "turn_id": params["turn_id"],
+                "accepted": True,
+                "resend_count": 0,
+            }
+
+        return _handle
+
+    server1 = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server1.custom_handlers["turn.start"] = _make_turn_handler(server1)
+    await server1.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    backoff_sleeps: list[float] = []
+    reconnect_ready = asyncio.Event()
+
+    async def recording_sleep(delay: float) -> None:
+        backoff_sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    try:
+        client = HarnessdClient(
+            socket_path=server1.socket_path,
+            token_path=server1.token_path,
+        )
+        await client.connect()
+        bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+        runner = HarnessdV2SessionRunner(
+            bridge,
+            reconnect_initial_delay_s=0.05,
+            reconnect_max_delay_s=0.2,
+            reconnect_backoff_factor=2.0,
+            sleep=recording_sleep,
+        )
+        try:
+            open1 = await runner.open_session(
+                "sess-rec-1",
+                "claude",
+                "/tmp/work",
+                external_session_id="ext-claude-42",
+            )
+            assert open1.external_session_id == "ext-claude-42"
+            turn1 = await runner.run_turn("sess-rec-1", "turn-1", "first")
+            assert turn1.event_type == "turn.done"
+            assert not runner.needs_session_open("sess-rec-1")
+
+            # Restart daemon on the same socket path.
+            disconnected = asyncio.Event()
+            unregister_disc = client.register_disconnect_listener(lambda _err: disconnected.set())
+            try:
+                await server1.stop()
+                await asyncio.wait_for(disconnected.wait(), timeout=5.0)
+            finally:
+                unregister_disc()
+            assert not client.connected
+            assert runner.needs_session_open("sess-rec-1")
+
+            server2 = FakeHarnessdServer(
+                runtime_dir=server1.runtime_dir,
+                capabilities=_V2_CAPS,
+            )
+            server2.custom_handlers["turn.start"] = _make_turn_handler(server2)
+            await server2.start()
+            try:
+                assert await runner.ensure_connected()
+                reconnect_ready.set()
+                assert client.connected
+                assert runner.needs_session_open("sess-rec-1")
+
+                # Next turn reopens/resumes with external_session_id before turn.start.
+                turn2 = await runner.run_turn("sess-rec-1", "turn-2", "second")
+                assert turn2.event_type == "turn.done"
+                assert not runner.needs_session_open("sess-rec-1")
+                reopen_calls = [p for m, p in server2.received_calls if m == "session.open"]
+                assert len(reopen_calls) == 1
+                assert reopen_calls[0]["external_session_id"] == "ext-claude-42"
+                assert all(d <= 0.2 for d in backoff_sleeps)
+            finally:
+                await server2.stop()
+        finally:
+            runner.close()
+            await bridge.close()
+            await client.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+
+
+async def test_v2_claude_bridge_prep_does_not_wipe_live_v1_session_bridge_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: foreign bridge owner logged warning and launched against the other session's relay.
+
+    Refuse the launch on foreign ``bridge.json`` or ``tool_relay.json`` ownership,
+    never invoke ``session.open``, and leave foreign files intact.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+    from omnigent.runner import app as runner_app
+
+    del tmp_path
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    opened_sessions: list[str] = []
+
+    async def _open_handler(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_sessions.append(str(params["session_id"]))
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "resumed": False,
+        }
+
+    server.custom_handlers["session.open"] = _open_handler
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    conv_id = "sess-v2-protect"
+    bridge_dir = claude_bridge.bridge_dir_for_conversation_id(conv_id)
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    bridge_json = bridge_dir / "bridge.json"
+    state_json = bridge_dir / "state.json"
+    original_config = {"active_session_id": "other-live-v1-session", "token": "keep-this-token"}
+    bridge_json.write_text(json.dumps(original_config), encoding="utf-8")
+    state_json.write_text('{"live": true}', encoding="utf-8")
+
+    relay_conv_id = "sess-v2-protect-relay"
+    relay_bridge_dir = claude_bridge.bridge_dir_for_conversation_id(relay_conv_id)
+    relay_bridge_dir.mkdir(parents=True, exist_ok=True)
+    relay_json = relay_bridge_dir / "tool_relay.json"
+    original_relay = {"session_id": "other-live-relay-owner", "url": "http://127.0.0.1:9"}
+    relay_json.write_text(json.dumps(original_relay), encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path in (
+            f"/v1/sessions/{conv_id}",
+            f"/v1/sessions/{relay_conv_id}",
+        ):
+            sid = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"id": sid, "labels": {"omnigent.runner.adapter": "v2"}},
+            )
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(404, json={})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    for sid, expected_owner in (
+                        (conv_id, "other-live-v1-session"),
+                        (relay_conv_id, "other-live-relay-owner"),
+                    ):
+                        resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "claude-native",
+                                "content": [{"type": "text", "text": "hello"}],
+                            },
+                        )
+                        assert resp.status_code == 200
+                        assert "response.failed" in resp.text
+                        assert "harness_v2_error" in resp.text
+                assert opened_sessions == []
+                assert json.loads(bridge_json.read_text(encoding="utf-8")) == original_config
+                assert state_json.read_text(encoding="utf-8") == '{"live": true}'
+                assert json.loads(relay_json.read_text(encoding="utf-8")) == original_relay
+                del expected_owner
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_claude_bridge_and_relay_serve_mcp_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: Claude v2 skipped prepare_bridge_dir when create path already started a relay.
+
+    Covers new session, second session, resume, runner restart, and daemon restart,
+    launching real ``serve-mcp`` from resolved ``mcp_config`` with only the child env
+    (differing ``TMPDIR`` and ``HOME``).
+    """
+    from omnigent.runner import app as runner_app
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    captured_mcp: dict[str, dict[str, Any]] = {}
+
+    async def _open_handler(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        captured_mcp[sid] = dict(params.get("mcp_config") or {})
+        return {
+            "session_id": sid,
+            "external_session_id": params.get("external_session_id") or f"ext-{sid}",
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": server.ack_floors.get(sid, 0),
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    async def _turn_handler(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-{params['turn_id']}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = _open_handler
+    server.custom_handlers["turn.start"] = _turn_handler
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="claude-mcp-test",
+        description="Test agent",
+        instructions="Test.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    async def _fake_launch_native_terminal(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.startswith("/v1/sessions/"):
+            sid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"id": sid, "labels": {"omnigent.runner.adapter": "v2"}},
+            )
+        if request.method == "POST" and path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(200, json={})
+
+    async def _verify_serve_mcp(entry: dict[str, Any]) -> None:
+        import contextlib as _contextlib
+        import os as _os
+
+        other_tmp = tmp_path / "daemon-tmp"
+        other_home = tmp_path / "daemon-home"
+        other_tmp.mkdir(parents=True, exist_ok=True)
+        other_home.mkdir(parents=True, exist_ok=True)
+        # Only what the harness child receives, with differing TMPDIR and HOME.
+        child_env = {
+            "PATH": _os.environ.get("PATH", ""),
+            "HOME": str(other_home),
+            "TMPDIR": str(other_tmp),
+            **dict(entry.get("env") or {}),
+        }
+        proc = await asyncio.create_subprocess_exec(
+            entry["command"],
+            *entry["args"],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=child_env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "1.0"},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await proc.stdin.drain()
+            init_raw = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
+            assert init_raw, (
+                "serve-mcp exited before init: "
+                + (await proc.stderr.read()).decode("utf-8", "replace")
+                if proc.stderr is not None
+                else ""
+            )
+            assert "result" in json.loads(init_raw.decode("utf-8"))
+            init_done = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            proc.stdin.write(f"{init_done}\n".encode())
+            proc.stdin.write(
+                (
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await proc.stdin.drain()
+            list_raw = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
+            assert list_raw, "serve-mcp exited before tools/list"
+            tools = {t["name"] for t in json.loads(list_raw.decode("utf-8"))["result"]["tools"]}
+            assert "sys_session_get_info" in tools
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                with _contextlib.suppress(TimeoutError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+    def _bridge_dir_from_entry(entry: dict[str, Any]) -> Path:
+        args = list(entry["args"])
+        return Path(args[args.index("--bridge-dir") + 1])
+
+    async def _send_turn(http_client: httpx.AsyncClient, sid: str) -> None:
+        resp = await http_client.post(
+            f"/v1/sessions/{sid}/events?stream=true",
+            json={
+                "type": "message",
+                "agent_id": "test-agent",
+                "harness": "claude-native",
+                "content": [{"type": "text", "text": "hi"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert "response.failed" not in resp.text, resp.text
+
+    sid1 = "sess-claude-mcp-1"
+    sid2 = "sess-claude-mcp-2"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    spec_resolver=_spec_resolver,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # 1. New session through create path (relay started before bridge prep).
+                    await _send_turn(http_client, sid1)
+                    entry1 = captured_mcp[sid1]["mcpServers"]["omnigent"]
+                    bdir1 = _bridge_dir_from_entry(entry1)
+                    assert (bdir1 / "bridge.json").is_file()
+                    assert (bdir1 / "tool_relay.json").is_file()
+                    assert (bdir1 / "tool_relay.env").is_file()
+                    await _verify_serve_mcp(entry1)
+
+                    # 2. Second session gets distinct bridge dir & working serve-mcp.
+                    await _send_turn(http_client, sid2)
+                    entry2 = captured_mcp[sid2]["mcpServers"]["omnigent"]
+                    bdir2 = _bridge_dir_from_entry(entry2)
+                    assert bdir2 != bdir1
+                    await _verify_serve_mcp(entry2)
+
+                    # 3. Resume existing session keeps working token.
+                    orig_tok = json.loads((bdir1 / "bridge.json").read_text())["token"]
+                    bridge._sessions.pop(sid1, None)  # force reopen
+                    await _send_turn(http_client, sid1)
+                    assert json.loads((bdir1 / "bridge.json").read_text())["token"] == orig_tok
+                    await _verify_serve_mcp(captured_mcp[sid1]["mcpServers"]["omnigent"])
+
+                    # 4. Daemon restart with missing/corrupt bridge.json while relay is live.
+                    (bdir1 / "bridge.json").write_text("{corrupt", encoding="utf-8")
+                    (bdir1 / "tool_relay.env").unlink(missing_ok=True)
+                    bridge._sessions.pop(sid1, None)
+                    await _send_turn(http_client, sid1)
+                    assert json.loads((bdir1 / "bridge.json").read_text())["token"]
+                    assert (bdir1 / "tool_relay.json").is_file()
+                    assert (bdir1 / "tool_relay.env").is_file()
+                    await _verify_serve_mcp(captured_mcp[sid1]["mcpServers"]["omnigent"])
+            finally:
+                runner.close()
+                await bridge.close()
+
+        # 5. Runner restart: fresh app + bridge + runner re-establishes reachable relay.
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker2,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client2,
+        ):
+            bridge2 = HarnessdSessionBridge(client2, dispatcher, clock=clock, sleep=clock.sleep)
+            runner2 = HarnessdV2SessionRunner(bridge2)
+            try:
+                app2 = runner_app.create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker2,
+                    spec_resolver=_spec_resolver,
+                    harnessd_v2_runner=runner2,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app2),
+                ) as http_client2:
+                    await _send_turn(http_client2, sid1)
+                    await _verify_serve_mcp(captured_mcp[sid1]["mcpServers"]["omnigent"])
+            finally:
+                runner2.close()
+                await bridge2.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_relay_start_failure_posts_visible_session_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: relay start failure silently launched v2 session with no tools or warning."""
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+
+    def _boom(*_args: object, **_kwargs: object) -> Any:
+        raise OSError("simulated relay bind failure")
+
+    monkeypatch.setattr(claude_bridge, "start_tool_relay", _boom)
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+
+    async def _turn_handler(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-{params['turn_id']}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = _turn_handler
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_events: list[dict[str, Any]] = []
+    conv_id = "sess-relay-fail"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}":
+            return httpx.Response(
+                200,
+                json={"id": conv_id, "labels": {"omnigent.runner.adapter": "v2"}},
+            )
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{conv_id}/events":
+            posted_events.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(404, json={})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{conv_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                    assert "response.completed" in resp.text
+                error_items = [
+                    ev
+                    for ev in posted_events
+                    if ev.get("type") == "external_conversation_item"
+                    and isinstance(ev.get("data"), dict)
+                    and ev["data"].get("item_type") == "error"
+                    and ev["data"].get("item_data", {}).get("code") == "tool_relay_start_failed"
+                ]
+                assert error_items, posted_events
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_pin_returns_pinned_adapter_and_cas_before_v1_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: after pinning v2, _resolve returned stale None and open failure fell back
+    to v1 in memory without broker CAS v2 -> v1."""
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+
+    async def _fail_open(
+        _method: str,
+        _params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        raise RuntimeError("daemon unavailable")
+
+    server.custom_handlers["session.open"] = _fail_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pin_requests: list[tuple[str, dict[str, Any]]] = []
+    v1_started: list[str] = []
+
+    class _NoStartV1Manager:
+        active_clients: dict[str, object] = {}
+
+        def clear_in_flight(self, _session_id: str) -> None:
+            pass
+
+        async def get_client(self, session_id: str, *_args: object, **_kwargs: object) -> object:
+            v1_started.append(session_id)
+            raise AssertionError(f"v1 must not start for {session_id}")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.startswith("/v1/sessions/"):
+            return httpx.Response(404, json={})
+        if request.method == "POST" and path.endswith("/runner-adapter"):
+            sid = path.split("/")[3]
+            body = json.loads(request.content.decode("utf-8"))
+            pin_requests.append((sid, body))
+            if body.get("adapter") == "v2":
+                return httpx.Response(200, json={"adapter": "v2"})
+            return httpx.Response(409, json={"detail": "already pinned to v2"})
+        return httpx.Response(200, json={})
+
+    conv_id = "sess-pin-cas-refused"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_NoStartV1Manager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{conv_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                    assert "response.failed" in resp.text
+                assert pin_requests == [
+                    (conv_id, {"adapter": "v2"}),
+                    (conv_id, {"adapter": "v1", "expected": "v2"}),
+                ]
+                assert v1_started == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def _complete_turn_handler(server: FakeHarnessdServer) -> Any:
+    async def _handle(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        tid = str(params["turn_id"])
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.done", "turn_id": tid, "status": "completed"},
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    return _handle
+
+
+@pytest.mark.parametrize(
+    "lifecycle_state",
+    ["not_open", "open", "after_daemon_restart"],
+)
+@pytest.mark.parametrize(
+    ("control_case", "harness", "payload", "expected_status", "expected_rpc"),
+    [
+        (
+            "model_set",
+            "claude-native",
+            {"type": "model_change", "model": "custom-model-pick-1"},
+            204,
+            ("session.set_model", "custom-model-pick-1"),
+        ),
+        (
+            "model_reset",
+            "claude-native",
+            {"type": "model_change", "model": None},
+            204,
+            None,
+        ),
+        (
+            "effort_set",
+            "claude-native",
+            {"type": "effort_change", "effort": "high"},
+            204,
+            ("session.set_effort", "high"),
+        ),
+        (
+            "effort_reset",
+            "claude-native",
+            {"type": "effort_change", "effort": None},
+            204,
+            ("session.set_effort", ""),
+        ),
+        (
+            "codex_model_and_effort",
+            "codex-native",
+            {"type": "model_change", "model": "codex-custom-pick", "effort": "medium"},
+            200,
+            ("session.set_model", "codex-custom-pick"),
+        ),
+        (
+            "permission_mode_set",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": "acceptEdits"},
+            200,
+            None,
+        ),
+        (
+            "permission_mode_reset",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": None},
+            204,
+            None,
+        ),
+        (
+            "collaboration_mode_plan",
+            "codex-native",
+            {"type": "plan_mode_change", "enabled": True},
+            204,
+            None,
+        ),
+        (
+            "codex_approval_mode_idle",
+            "codex-native",
+            {"type": "codex_approval_mode_change", "approval_mode": "ask-for-approval"},
+            204,
+            None,
+        ),
+        (
+            "interrupt_idle",
+            "claude-native",
+            {"type": "interrupt"},
+            204,
+            None,
+        ),
+        (
+            "stop_idle",
+            "claude-native",
+            {"type": "stop_session"},
+            204,
+            None,
+        ),
+        (
+            "invalid_model_type",
+            "claude-native",
+            {"type": "model_change", "model": 123},
+            400,
+            None,
+        ),
+        (
+            "invalid_effort_value",
+            "claude-native",
+            {"type": "effort_change", "effort": "bogus-effort"},
+            400,
+            None,
+        ),
+        (
+            "invalid_plan_mode_type",
+            "codex-native",
+            {"type": "plan_mode_change", "enabled": "yes"},
+            400,
+            None,
+        ),
+        (
+            "invalid_permission_mode_type",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": 42},
+            400,
+            None,
+        ),
+        (
+            "invalid_codex_approval_mode",
+            "codex-native",
+            {"type": "codex_approval_mode_change", "approval_mode": "not-a-preset"},
+            400,
+            None,
+        ),
+    ],
+)
+async def test_v2_controls_across_session_states_table(
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_state: str,
+    control_case: str,
+    harness: str,
+    payload: dict[str, Any],
+    expected_status: int,
+    expected_rpc: tuple[str, str] | None,
+) -> None:
+    """Bug: V2 controls fail with -32003 Session not found when no harness session is open."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    replacement: FakeHarnessdServer | None = None
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_state: dict[str, Any] = {
+        "id": f"sess-ctrl-{lifecycle_state}-{control_case}",
+        "agent_id": "ag-ctrl-test",
+        "harness": harness,
+        "harness_override": harness,
+        "labels": {"omnigent.runner.adapter": "v2"},
+    }
+    session_id = str(broker_state["id"])
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json=dict(broker_state))
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(200, json={})
+
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    active_server = server
+                    if lifecycle_state in ("open", "after_daemon_restart"):
+                        open_resp = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": "seed"}],
+                            },
+                        )
+                        assert open_resp.status_code == 200
+                        active_server.received_calls.clear()
+
+                    if lifecycle_state == "after_daemon_restart":
+                        runtime_dir = server.runtime_dir
+                        await client.close()
+                        await server.stop()
+                        replacement = FakeHarnessdServer(
+                            runtime_dir=runtime_dir, capabilities=_V2_CAPS
+                        )
+                        replacement.custom_handlers["turn.start"] = _complete_turn_handler(
+                            replacement
+                        )
+                        await replacement.start()
+                        assert await runner.ensure_connected()
+                        active_server = replacement
+
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json=payload,
+                    )
+                    assert resp.status_code == expected_status, resp.text
+                    if control_case == "permission_mode_set":
+                        assert resp.json() == {"permission_mode": "acceptEdits"}
+                    if control_case == "codex_model_and_effort":
+                        assert resp.json() == {"codex_settings_applied": True}
+
+                    assert process_manager.get_client_calls == 0
+                    control_rpcs = [
+                        (m, p)
+                        for m, p in active_server.received_calls
+                        if m in ("session.set_model", "session.set_effort", "turn.interrupt")
+                    ]
+                    if lifecycle_state == "open" and expected_rpc is not None:
+                        rpc_method, rpc_value = expected_rpc
+                        key = "model" if rpc_method == "session.set_model" else "reasoning_effort"
+                        assert any(
+                            m == rpc_method and p.get(key) == rpc_value for m, p in control_rpcs
+                        ), control_rpcs
+                    else:
+                        assert control_rpcs == [], control_rpcs
+
+                    # Simulate broker persisting the override and verify next open uses it.
+                    if (
+                        expected_status in (200, 204)
+                        and lifecycle_state != "open"
+                        and control_case in ("model_set", "effort_set", "codex_model_and_effort")
+                    ):
+                        if "model" in payload:
+                            broker_state["model_override"] = payload["model"]
+                        if "effort" in payload:
+                            broker_state["reasoning_effort"] = payload["effort"]
+                        turn_resp = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": "after-control"}],
+                            },
+                        )
+                        assert turn_resp.status_code == 200
+                        opens = [p for m, p in active_server.received_calls if m == "session.open"]
+                        assert opens, active_server.received_calls
+                        if "model" in payload:
+                            assert opens[-1].get("model") == payload["model"]
+                        if "effort" in payload:
+                            assert opens[-1].get("reasoning_effort") == payload["effort"]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        if replacement is not None:
+            await replacement.stop()
+        await server.stop()
+
+
+async def test_v2_idle_close_and_open_harness_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: idle-close -32003 must accept & mark closed, while open harness errors still 502."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.errors import (
+        HarnessdRpcError,
+        HarnessdSessionNotFoundError,
+    )
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    session_id = "sess-idle-close-and-reject"
+    broker_state: dict[str, Any] = {
+        "id": session_id,
+        "harness_override": "claude-native",
+        "labels": {"omnigent.runner.adapter": "v2"},
+    }
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json=dict(broker_state))
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(200, json={})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_open = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "open"}],
+                        },
+                    )
+                    assert r_open.status_code == 200
+
+                    # Open harness truly rejects model change -> must fail visibly (502).
+                    orig_set_model = runner.set_model
+
+                    async def _reject_model(_sid: str, _model: str) -> dict[str, Any]:
+                        raise HarnessdRpcError(-32000, "model rejected by harness")
+
+                    runner.set_model = _reject_model  # type: ignore[method-assign]
+                    r_reject = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "bad-model"},
+                    )
+                    assert r_reject.status_code == 502
+                    runner.set_model = orig_set_model  # type: ignore[method-assign]
+
+                    # Idle close returns -32003 -> accept 204, mark closed, reopen with new model.
+                    async def _session_gone(_sid: str, _model: str) -> dict[str, Any]:
+                        raise HarnessdSessionNotFoundError(-32003, "Session not found")
+
+                    runner.set_model = _session_gone  # type: ignore[method-assign]
+                    r_gone = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "reopen-model"},
+                    )
+                    assert r_gone.status_code == 204
+                    assert runner.needs_session_open(session_id) is True
+                    runner.set_model = orig_set_model  # type: ignore[method-assign]
+
+                    broker_state["model_override"] = "reopen-model"
+                    server.received_calls.clear()
+                    r_next = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "after idle close"}],
+                        },
+                    )
+                    assert r_next.status_code == 200
+                    opens = [p for m, p in server.received_calls if m == "session.open"]
+                    assert opens and opens[-1].get("model") == "reopen-model"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_queued_message_waits_bounded_and_cancel_approval_closes_card() -> None:
+    """Bug: queued messages fail immediately during restart; approvals stay open forever."""
+    from omnigent.runner.harnessd.errors import (
+        DAEMON_UNAVAILABLE_MESSAGE,
+        HarnessdDisconnectedError,
+    )
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    resolved_posts: list[tuple[str, dict[str, Any]]] = []
+
+    def _broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/resolve"):
+            resolved_posts.append((req.url.path, json.loads(req.content.decode("utf-8"))))
+            return httpx.Response(202, json={"queued": False})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_broker_handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        await proxy.cancel_approval("sess-ap-1", "elicit-1", reason="daemon_lost")
+    assert resolved_posts == [
+        ("/v1/sessions/sess-ap-1/elicitations/elicit-1/resolve", {"action": "cancel"})
+    ]
+
+    server1 = FakeHarnessdServer(capabilities=_V2_CAPS)
+
+    def _make_turn_handler(srv: FakeHarnessdServer) -> Any:
+        async def _handle(
+            _method: str,
+            params: dict[str, Any],
+            writer: asyncio.StreamWriter,
+        ) -> dict[str, Any]:
+            await srv.emit_session_event(
+                params["session_id"],
+                1,
+                {
+                    "type": "turn.done",
+                    "turn_id": params["turn_id"],
+                    "status": "completed",
+                    "turn_edge_id": f"edge-{params['turn_id']}",
+                },
+                writer=writer,
+            )
+            return {
+                "session_id": params["session_id"],
+                "turn_id": params["turn_id"],
+                "accepted": True,
+                "resend_count": 0,
+            }
+
+        return _handle
+
+    server1.custom_handlers["turn.start"] = _make_turn_handler(server1)
+    await server1.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    server2: FakeHarnessdServer | None = None
+    try:
+        client = HarnessdClient(
+            socket_path=server1.socket_path,
+            token_path=server1.token_path,
+        )
+        await client.connect()
+        bridge = HarnessdSessionBridge(
+            client,
+            dispatcher,
+            clock=clock,
+            sleep=clock.sleep,
+            auto_handle_disconnect=True,
+        )
+        attempts = 0
+        restart_server: list[FakeHarnessdServer] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            nonlocal attempts
+            attempts += 1
+            await clock.advance(delay)
+            if attempts == 2 and restart_server:
+                await restart_server[0].start()
+
+        runner = HarnessdV2SessionRunner(
+            bridge,
+            reconnect_initial_delay_s=0.05,
+            reconnect_max_delay_s=0.1,
+            reconnect_backoff_factor=2.0,
+            reconnect_wait_timeout_s=0.3,
+            clock=clock,
+            sleep=_fake_sleep,
+        )
+        try:
+            await runner.open_session("sess-q-1", "claude", "/tmp/work")
+            disc = asyncio.Event()
+            unreg = client.register_disconnect_listener(lambda _err: disc.set())
+            try:
+                await server1.stop()
+                await asyncio.wait_for(disc.wait(), timeout=5.0)
+            finally:
+                unreg()
+
+            # Stays down past bounded wait -> clear user-facing unavailable error.
+            with pytest.raises(HarnessdDisconnectedError, match=DAEMON_UNAVAILABLE_MESSAGE):
+                await runner.run_turn("sess-q-1", "t-timeout", "queued-while-down")
+            assert attempts >= 1
+
+            # Comes back during bounded wait -> queued message runs once.
+            attempts = 0
+            server2 = FakeHarnessdServer(
+                runtime_dir=server1.runtime_dir,
+                capabilities=_V2_CAPS,
+            )
+            server2.custom_handlers["turn.start"] = _make_turn_handler(server2)
+            restart_server.append(server2)
+            done = await runner.run_turn("sess-q-1", "t-back", "queued-after-back")
+            assert done.event_type == "turn.done"
+            assert done.event.get("status") == "completed"
+        finally:
+            runner.close()
+            await bridge.close()
+            await client.close()
+    finally:
+        if server2 is not None:
+            await server2.stop()
+        await _shutdown_dispatcher(dispatcher)
+
+
+@pytest.mark.parametrize("failure_mode", ["wrong_token", "missing_socket", "corrupt_token"])
+async def test_finding7_v2_startup_failure_preserves_v1_runner(
+    failure_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """Finding 7: V2 init failures (bad/corrupt token, missing socket) preserve V1 startup."""
+    import logging
+
+    from omnigent.runner._entry import create_app as create_runner_entry_app
+    from omnigent.runner.harnessd.paths import SOCKET_PATH_ENV_VAR, TOKEN_FILE_ENV_VAR
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+
+    server: FakeHarnessdServer | None = None
+    if failure_mode == "missing_socket":
+        runtime_dir = tmp_path / "missing-rt"
+        runtime_dir.mkdir(mode=0o700)
+        token_path = runtime_dir / "daemon.token"
+        token_path.write_text("dummy-token", encoding="utf-8")
+        token_path.chmod(0o600)
+        socket_path = runtime_dir / "does-not-exist.sock"
+    elif failure_mode == "wrong_token":
+        server = FakeHarnessdServer(capabilities=_V2_CAPS)
+        await server.start()
+        bad_token = server.runtime_dir / "wrong.token"
+        bad_token.write_text("not-the-right-token", encoding="utf-8")
+        bad_token.chmod(0o600)
+        socket_path = server.socket_path
+        token_path = bad_token
+    else:
+        server = FakeHarnessdServer(capabilities=_V2_CAPS)
+        await server.start()
+        corrupt_token = server.runtime_dir / "corrupt.token"
+        corrupt_token.write_bytes(b"\xff\xfe\x00\x80")
+        corrupt_token.chmod(0o600)
+        socket_path = server.socket_path
+        token_path = corrupt_token
+
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(socket_path))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(token_path))
+    caplog.set_level(logging.WARNING)
+    try:
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        async with runner_app.router.lifespan_context(runner_app):
+            assert getattr(runner_app.state, "harnessd_v2_runner", None) is None
+            assert getattr(runner_app.state, "harnessd_v2_lifecycle", None) is None
+        assert any(
+            "v2" in rec.message.lower() and "v1" in rec.message.lower()
+            for rec in caplog.records
+        )
+    finally:
+        if server is not None:
+            await server.stop()
+
+
+async def test_gating_defects_1_5_6_9_proxy_evaluator_and_pending_mode() -> None:
+    """Defects 1, 5, 6, 9: approval retry, verdict match, ask_approved, pending mode."""
+    from omnigent.runner.harnessd.v2_router import (
+        BrokerApprovalProxy,
+        BrokerPolicyEvaluator,
+    )
+
+    # Defect 1: transient 500 + HTTPError + 429 retry with SAME elicitation_id and backoff;
+    # succeed on 4th attempt without declining.
+    seen_elicit_ids: list[str] = []
+    sleeps: list[float] = []
+    now = 0.0
+
+    def _clock() -> float:
+        return now
+
+    async def _sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+
+    attempts = 0
+
+    def _retry_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        body = json.loads(req.content.decode("utf-8"))
+        seen_elicit_ids.append(body["elicitation_id"])
+        if attempts == 1:
+            raise httpx.ConnectError("broker restarting", request=req)
+        if attempts == 2:
+            return httpx.Response(503, text="restarting-body")
+        if attempts == 3:
+            return httpx.Response(429, headers={"Retry-After": "3"}, text="rate-limited")
+        if attempts == 4:
+            return httpx.Response(408, text="request-timeout")
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_retry_handler),
+    ) as client:
+        proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+        verdict = await proxy.request_approval("s1", "elicit_same", "digest", {"tool": "Bash"})
+    assert verdict.action == "accept"
+    assert seen_elicit_ids == ["elicit_same"] * 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+
+    # Defect 1 & 3: permanent 403 declines immediately with status-only reason (no raw body).
+    def _perm_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="SENSITIVE_RAW_BROKER_BODY")
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_perm_handler),
+    ) as client:
+        proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+        verdict = await proxy.request_approval("s1", "elicit_403", "digest", {"tool": "Bash"})
+    assert verdict.action == "decline"
+    assert verdict.content is not None
+    assert "403" in verdict.content["reason"]
+    assert "SENSITIVE_RAW_BROKER_BODY" not in verdict.content["reason"]
+
+    # Defect 1: malformed JSON / non-object / invalid action decline with clear reason.
+    for resp in (
+        httpx.Response(200, content=b"{bad json"),
+        httpx.Response(200, json=["not", "a", "dict"]),
+        httpx.Response(200, json={"action": "maybe"}),
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(lambda _r, resp=resp: resp),
+        ) as client:
+            proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
+            verdict = await proxy.request_approval("s1", "elicit_bad", "digest", {"tool": "Bash"})
+        assert verdict.action == "decline"
+        assert verdict.content and verdict.content.get("reason")
+
+    # Defect 1: retry budget exhaustion declines with clear reason at limit.
+    now = 0.0
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(502, text="down")),
+    ) as client:
+        proxy = BrokerApprovalProxy(
+            client,
+            timeout_s=5.0,
+            initial_backoff_s=2.0,
+            max_backoff_s=2.0,
+            clock=_clock,
+            sleep=_sleep,
+        )
+        verdict = await proxy.request_approval("s1", "elicit_to", "digest", {"tool": "Bash"})
+    assert verdict.action == "decline"
+    assert verdict.content and "limit" in verdict.content["reason"]
+
+    # Defect 5: BrokerPolicyEvaluator fails closed when result/action disagree or are invalid.
+    for bad_body in (
+        {"result": "POLICY_ACTION_ALLOW", "action": "POLICY_ACTION_DENY"},
+        {"result": "BOGUS_ACTION"},
+        {"result": "POLICY_ACTION_ALLOW", "action": 123},
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(lambda _r, b=bad_body: httpx.Response(200, json=b)),
+        ) as client:
+            evaluator = BrokerPolicyEvaluator(client)
+            res = await evaluator("s1", "e1", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert res.action == "POLICY_ACTION_DENY"
+
+    # Defect 6: x-omnigent-policy-ask-approved header sets ask_approved on ALLOW.
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={"result": "POLICY_ACTION_ALLOW"},
+                headers={"x-omnigent-policy-ask-approved": "true"},
+            )
+        ),
+    ) as client:
+        evaluator = BrokerPolicyEvaluator(client)
+        res = await evaluator("s1", "e2", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+    assert res.action == "POLICY_ACTION_ALLOW"
+    assert res.data == {"ask_approved": True}
+
+    # Defect 9: pending permission_mode is forwarded on next turn.start.
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    seen_turn_modes: list[str | None] = []
+
+    async def _handle_turn(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        seen_turn_modes.append(params.get("permission_mode"))
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"turn:{params['turn_id']}:done",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = _handle_turn
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                await runner.open_session("sess-pm", "claude", "/tmp/work")
+                runner.set_pending_permission_mode("sess-pm", "acceptEdits")
+                await runner.run_turn("sess-pm", "t1", "hello")
+                await runner.run_turn("sess-pm", "t2", "again")
+                assert seen_turn_modes == ["acceptEdits", None]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_list_all_child_sessions_pages_past_20_and_flags_incomplete() -> None:
+    """Finding 2: pages past 20 pages; truncated, capped, or stuck pages stay incomplete."""
+    from omnigent.runner.harnessd.v2_router import list_all_child_sessions
+
+    total_children = 2001
+    all_rows = [
+        {
+            "id": f"child-{idx}",
+            "labels": {"omnigent.claude_native.subagent_id": f"sub-{idx}"},
+        }
+        for idx in range(total_children)
+    ]
+
+    def _paginated_handler(request: httpx.Request) -> httpx.Response:
+        after = request.url.params.get("after")
+        start = 0
+        if after is not None:
+            start = int(after.removeprefix("child-")) + 1
+        page = all_rows[start : start + 100]
+        has_more = start + 100 < len(all_rows)
+        last_id = page[-1]["id"] if page else None
+        return httpx.Response(
+            200,
+            json={"data": page, "has_more": has_more, "last_id": last_id},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.example",
+        transport=httpx.MockTransport(_paginated_handler),
+    ) as client:
+        complete_listing = await list_all_child_sessions(client, "parent-many")
+        assert complete_listing.complete is True
+        assert len(complete_listing.children) == total_children
+        assert complete_listing.children[-1]["id"] == "child-2000"
+
+    for bad_payload in (
+        {"data": [], "has_more": True, "last_id": "child-0"},
+        {"data": [{"id": "child-0"}]},
+        {"data": [{"id": "child-0"}], "has_more": True, "last_id": None},
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.example",
+            transport=httpx.MockTransport(
+                lambda _req, body=bad_payload: httpx.Response(200, json=body)
+            ),
+        ) as bad_client:
+            listing = await list_all_child_sessions(bad_client, "parent-bad")
+            assert listing.complete is False
+
+    # Stuck cursor (same last_id repeated across pages) must be treated as incomplete.
+    async with httpx.AsyncClient(
+        base_url="http://broker.example",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"data": [{"id": "child-loop"}], "has_more": True, "last_id": "child-loop"},
+            )
+        ),
+    ) as loop_client:
+        loop_listing = await list_all_child_sessions(loop_client, "parent-loop")
+        assert loop_listing.complete is False

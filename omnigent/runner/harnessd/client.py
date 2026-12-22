@@ -44,20 +44,23 @@ from omnigent.runner.harnessd.protocol import (
     SkillSpec,
     TurnRequestConfig,
     UsageSnapshot,
+    parse_usage_baseline,
 )
 
 _logger = logging.getLogger(__name__)
 
 _READ_CHUNK_BYTES = 65536
+DEFAULT_HELLO_TIMEOUT_S = 10.0
 
 SessionEventListener = Callable[[SessionEventEnvelope], Awaitable[None] | None]
 DisconnectListener = Callable[[BaseException | None], Awaitable[None] | None]
 
 
-def _serialize_usage(usage: UsageSnapshot | Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(usage, UsageSnapshot):
-        return usage.to_dict()
-    return dict(usage)
+def _serialize_usage(usage: UsageSnapshot | Mapping[str, Any]) -> dict[str, Any] | None:
+    parsed = parse_usage_baseline(usage)
+    if parsed is None:
+        return None
+    return parsed.to_dict()
 
 
 class HarnessdClient:
@@ -80,6 +83,7 @@ class HarnessdClient:
         uid: int | None = None,
         env: Mapping[str, str] | None = None,
         max_line_bytes: int = MAX_NDJSON_LINE_BYTES,
+        hello_timeout_s: float | None = DEFAULT_HELLO_TIMEOUT_S,
         on_disconnect: DisconnectListener | None = None,
     ) -> None:
         if socket_path is None:
@@ -98,10 +102,13 @@ class HarnessdClient:
         self._client_pid = os.getpid() if client_pid is None else client_pid
         self._uid = uid
         self._max_line_bytes = max_line_bytes
+        self._hello_timeout_s = hello_timeout_s
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._write_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._connection_generation = 0
         self._next_id = 0
         self._pending: dict[int | str, asyncio.Future[dict[str, Any]]] = {}
         self._reader_task: asyncio.Task[None] | None = None
@@ -134,6 +141,11 @@ class HarnessdClient:
     def connected(self) -> bool:
         """Whether the UDS transport is open and ``daemon.hello`` succeeded."""
         return self._connected and self._authenticated
+
+    @property
+    def connection_generation(self) -> int:
+        """Monotonic counter incremented each time ``connect()`` completes ``daemon.hello``."""
+        return self._connection_generation
 
     @property
     def hello_result(self) -> HelloResult | None:
@@ -200,51 +212,68 @@ class HarnessdClient:
         if self.connected and self._hello_result is not None:
             return self._hello_result
 
-        verify_private_socket_dir(self._socket_path, uid=self._uid)
-        token = (
-            self._explicit_token
-            if self._explicit_token is not None
-            else read_private_token(self._token_path, uid=self._uid)
-        )
+        async with self._connect_lock:
+            if self.connected and self._hello_result is not None:
+                return self._hello_result
 
-        self._closing = False
-        self._authenticated = False
-        self._hello_result = None
-        self._event_queue = asyncio.Queue()
-
-        try:
-            reader, writer = await asyncio.open_unix_connection(str(self._socket_path))
-        except OSError as exc:
-            raise HarnessdDisconnectedError(
-                f"Failed to connect to omg-harnessd socket {self._socket_path}: {exc}"
-            ) from exc
-
-        self._reader = reader
-        self._writer = writer
-        self._connected = True
-        self._dispatch_task = asyncio.create_task(
-            self._event_dispatch_loop(),
-            name="harnessd-event-dispatch",
-        )
-        self._reader_task = asyncio.create_task(
-            self._read_loop(),
-            name="harnessd-uds-reader",
-        )
-
-        try:
-            hello_result = await self.hello(
-                token=token,
-                client_id=self._client_id,
-                client_pid=self._client_pid,
-                protocol_version=PROTOCOL_VERSION,
+            verify_private_socket_dir(self._socket_path, uid=self._uid)
+            token = (
+                self._explicit_token
+                if self._explicit_token is not None
+                else read_private_token(self._token_path, uid=self._uid)
             )
-        except Exception:
-            await self.close()
-            raise
 
-        self._authenticated = True
-        self._hello_result = hello_result
-        return hello_result
+            self._closing = False
+            self._authenticated = False
+            self._hello_result = None
+            self._event_queue = asyncio.Queue()
+
+            try:
+                connect_coro = asyncio.open_unix_connection(str(self._socket_path))
+                if self._hello_timeout_s is not None:
+                    reader, writer = await asyncio.wait_for(
+                        connect_coro, timeout=self._hello_timeout_s
+                    )
+                else:
+                    reader, writer = await connect_coro
+            except OSError as exc:
+                raise HarnessdDisconnectedError(
+                    f"Failed to connect to omg-harnessd socket {self._socket_path}: {exc}"
+                ) from exc
+
+            self._reader = reader
+            self._writer = writer
+            self._connected = True
+            self._dispatch_task = asyncio.create_task(
+                self._event_dispatch_loop(),
+                name="harnessd-event-dispatch",
+            )
+            self._reader_task = asyncio.create_task(
+                self._read_loop(),
+                name="harnessd-uds-reader",
+            )
+
+            try:
+                hello_coro = self.hello(
+                    token=token,
+                    client_id=self._client_id,
+                    client_pid=self._client_pid,
+                    protocol_version=PROTOCOL_VERSION,
+                )
+                if self._hello_timeout_s is not None:
+                    hello_result = await asyncio.wait_for(
+                        hello_coro, timeout=self._hello_timeout_s
+                    )
+                else:
+                    hello_result = await hello_coro
+            except BaseException:
+                await self.close()
+                raise
+
+            self._authenticated = True
+            self._hello_result = hello_result
+            self._connection_generation += 1
+            return hello_result
 
     async def flush_events(self) -> None:
         """Wait until all currently queued ``session.event`` notifications have been dispatched."""
@@ -360,6 +389,7 @@ class HarnessdClient:
         was_connected = self._connected
         self._connected = False
         self._authenticated = False
+        self._hello_result = None
         writer = self._writer
         self._writer = None
         if writer is not None:
@@ -645,7 +675,9 @@ class HarnessdClient:
         if tools_key is not None:
             params["tools_key"] = tools_key
         if native_usage_baseline is not None:
-            params["native_usage_baseline"] = _serialize_usage(native_usage_baseline)
+            serialized = _serialize_usage(native_usage_baseline)
+            if serialized is not None:
+                params["native_usage_baseline"] = serialized
         result = await self._send_raw_request("session.attach", params)
         return SessionAttachResult.from_dict(result)
 
@@ -676,6 +708,13 @@ class HarnessdClient:
         return await self._send_raw_request(
             "session.set_effort",
             {"session_id": session_id, "reasoning_effort": reasoning_effort},
+        )
+
+    async def session_compact(self, session_id: str) -> dict[str, Any]:
+        """Send ``session.compact`` to trigger manual compaction on the session."""
+        return await self._send_raw_request(
+            "session.compact",
+            {"session_id": session_id},
         )
 
     async def session_switch_account(
@@ -946,6 +985,7 @@ class HarnessdClient:
 
 
 __all__ = [
+    "DEFAULT_HELLO_TIMEOUT_S",
     "DisconnectListener",
     "HarnessdClient",
     "SessionEventListener",

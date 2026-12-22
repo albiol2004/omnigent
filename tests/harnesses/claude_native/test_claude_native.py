@@ -15948,7 +15948,9 @@ async def test_fork_history_stops_at_last_usable_compaction_newest_first() -> No
             "id": "c_usable",
             "type": "compaction",
             "summary": "ok",
-            "compacted_messages": [{"role": "user", "content": [{"type": "input_text", "text": "s"}]}],
+            "compacted_messages": [
+                {"role": "user", "content": [{"type": "input_text", "text": "s"}]}
+            ],
         },
         _msg("m2", "user", "should not be kept"),
     ]
@@ -15979,15 +15981,17 @@ async def test_fork_history_stops_at_last_usable_compaction_newest_first() -> No
 
 
 @pytest.mark.asyncio
-async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_preserves_tool_pairs() -> None:
+async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_preserves_tool_pairs() -> (
+    None
+):
     """Bug caught: an uncompacted fork larger than the target model's context carries
     everything (context_length_exceeded), splits a tool call from its result, or omits
     the leading note saying earlier history was left out."""
     from omnigent.harnesses.fork_history import (
         OMITTED_HISTORY_NOTE,
+        build_fork_starting_history,
         estimate_item_content_bytes,
         fork_history_byte_budget,
-        select_fork_history_tail,
     )
 
     def _msg(item_id: str, role: str, text: str) -> dict[str, object]:
@@ -16002,7 +16006,13 @@ async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_pres
     page_desc_1 = [
         _msg("m_last", "assistant", "final " + "a" * 3000),
         {"id": "out_1", "type": "function_call_output", "call_id": "call_1", "output": "r" * 4000},
-        {"id": "call_1", "type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+        {
+            "id": "call_1",
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "bash",
+            "arguments": "{}",
+        },
         _msg("m_user_keep", "user", "keep this turn " + "u" * 3000),
         _msg("m_old_1", "assistant", "old " + "o" * 8000),
         _msg("m_old_0", "user", "old user " + "x" * 8000),
@@ -16013,7 +16023,9 @@ async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_pres
         assert request.url.params.get("order") == "desc"
         seen_afters.append(request.url.params.get("after"))
         if request.url.params.get("after") is not None:
-            raise AssertionError("must stop once budget is exceeded without fetching ancient pages")
+            raise AssertionError(
+                "must stop once budget is exceeded without fetching ancient pages"
+            )
         body: dict[str, object] = {"data": page_desc_1, "has_more": True, "last_id": "m_old_0"}
         if request.url.params.get("include_tail_meta") == "1":
             body["last_usable_compaction"] = None
@@ -16043,14 +16055,19 @@ async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_pres
     # Also verify a tool pair straddling a tight byte limit is never split.
     chron = [
         _msg("u0", "user", "hi"),
-        {"id": "c1", "type": "function_call", "call_id": "cid1", "name": "read", "arguments": "x" * 200},
+        {
+            "id": "c1",
+            "type": "function_call",
+            "call_id": "cid1",
+            "name": "read",
+            "arguments": "x" * 200,
+        },
         {"id": "o1", "type": "function_call_output", "call_id": "cid1", "output": "y" * 200},
         _msg("a1", "assistant", "done"),
     ]
-    selected, omitted = select_fork_history_tail(chron, max_bytes=300, truncated_before=False)
-    assert omitted is True
-    # Only the final assistant message fits without splitting (c1, o1).
-    assert [it["id"] for it in selected] == ["a1"]
+    selected = build_fork_starting_history(None, chron, max_bytes=300)
+    # Only the omission note and final assistant message fit without splitting (c1, o1).
+    assert [it["id"] for it in selected] == ["fork-history-omitted", "a1"]
 
 
 @pytest.mark.asyncio
@@ -16093,36 +16110,6 @@ async def test_normal_non_fork_resume_still_fetches_ascending_unchanged() -> Non
     assert seen_orders == ["asc"]
     assert [it["id"] for it in items] == ["m1", "m2"]
     assert all(OMITTED_HISTORY_NOTE not in json.dumps(it) for it in items)
-
-
-@pytest.mark.asyncio
-async def test_fork_history_shortens_oversized_single_message_to_fit_budget() -> None:
-    """Finding 3 — Bug caught: a sole oversized user message was admitted whole
-    above max_bytes with no shortening mark or omission note."""
-    from omnigent.harnesses.fork_history import (
-        OMITTED_HISTORY_NOTE,
-        SHORTENED_MARK,
-        estimate_item_content_bytes,
-        fetch_fork_history_tail,
-    )
-
-    sole = {
-        "id": "m_huge",
-        "type": "message",
-        "role": "user",
-        "content": [{"type": "input_text", "text": "1 " * 500_000}],
-    }
-    max_bytes = 300_000
-
-    async def fetch_desc(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
-        return ([sole] if after is None else []), False, None
-
-    result = await fetch_fork_history_tail(fetch_desc, max_bytes=max_bytes)
-
-    total = sum(estimate_item_content_bytes(it) for it in result)
-    assert total <= max_bytes, f"expected total <= {max_bytes}, got {total}"
-    assert OMITTED_HISTORY_NOTE in result[0]["content"][0]["text"]
-    assert SHORTENED_MARK.strip() in result[1]["content"][0]["text"]
 
 
 @pytest.mark.asyncio
@@ -16184,7 +16171,7 @@ async def test_fork_history_never_orphans_tool_result_or_call() -> None:
     assert all(it.get("type") != "function_call_output" for it in res2)
     assert OMITTED_HISTORY_NOTE in res2[0]["content"][0]["text"]
 
-    # Case 3: both halves visible within scan cap -> shorten oversized output while keeping pair intact.
+    # Case 3: both halves visible -> shorten oversized output while keeping pair intact.
     big_paired_output = {
         "id": "o_pair",
         "type": "function_call_output",
@@ -16197,12 +16184,10 @@ async def test_fork_history_never_orphans_tool_result_or_call() -> None:
             return [big_paired_output, matching_call], False, None
         return [], False, None
 
-    res3 = await fetch_fork_history_tail(
-        fetch_pair, max_bytes=max_bytes, compaction_resolved=True
-    )
+    res3 = await fetch_fork_history_tail(fetch_pair, max_bytes=max_bytes, compaction_resolved=True)
     assert sum(estimate_item_content_bytes(it) for it in res3) <= max_bytes
-    assert [it.get("type") for it in res3] == ["message", "function_call", "function_call_output"]
-    assert SHORTENED_MARK.strip() in res3[2]["output"]
+    assert [it.get("type") for it in res3] == ["function_call", "function_call_output"]
+    assert SHORTENED_MARK.strip() in res3[1]["output"]
 
 
 @pytest.mark.asyncio
@@ -16237,7 +16222,9 @@ async def test_fork_history_compaction_wins_far_back_and_uses_broker_meta() -> N
     turn1 = _msg("u1", "user", "a" * turn_len)
 
     # 1. Standalone fetch_fork_history_tail still finds compaction behind two 60% turns.
-    async def fetch_standalone(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+    async def fetch_standalone(
+        after: str | None,
+    ) -> tuple[list[dict[str, object]], bool, str | None]:
         if after is None:
             return [turn2, turn1, comp], False, None
         return [], False, None
@@ -16334,3 +16321,430 @@ async def test_fork_history_emits_omission_note_when_loading_or_incomplete() -> 
             )
         assert [it["id"] for it in items] == ["fork-history-omitted", "m_recent"], flag
         assert OMITTED_HISTORY_NOTE in items[0]["content"][0]["text"], flag
+
+
+@pytest.mark.asyncio
+async def test_fork_history_review_findings_a_b_c() -> None:
+    """Regression examples for findings A, B, and C."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_ITEM_ID,
+        OMITTED_HISTORY_NOTE,
+        SHORTENED_MARK,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    max_bytes = 300_000
+
+    # A1: large compaction with 130 messages + tiny latest user turn.
+    comp_a = {
+        "id": "comp_a",
+        "type": "compaction",
+        "summary": "summary",
+        "compacted_messages": [
+            {
+                "role": "user" if idx % 2 == 0 else "assistant",
+                "content": [
+                    {
+                        "type": "input_text" if idx % 2 == 0 else "output_text",
+                        "text": f"msg{idx}-" + ("x" * 5_000),
+                    }
+                ],
+            }
+            for idx in range(130)
+        ],
+    }
+    latest_a = {
+        "id": "u_latest",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "latest"}],
+    }
+
+    async def fetch_a1(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return ([latest_a, comp_a] if after is None else []), False, None
+
+    res_a1 = await fetch_fork_history_tail(fetch_a1, max_bytes=max_bytes, compaction_resolved=True)
+    assert sum(estimate_item_content_bytes(it) for it in res_a1) <= max_bytes
+    assert [it["id"] for it in res_a1] == ["comp_a", "u_latest"]
+    assert estimate_item_content_bytes(res_a1[0]) <= int(max_bytes * 0.6)
+    assert SHORTENED_MARK.strip() in res_a1[0]["compacted_messages"][0]["content"][0]["text"]
+
+    # A2: sole user message with 130 large input_text blocks while loading.
+    sole_a2 = {
+        "id": "u_blocks",
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": f"blk{idx}-" + ("y" * 5_000)} for idx in range(130)
+        ],
+    }
+
+    async def fetch_a2(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return ([sole_a2] if after is None else []), False, None
+
+    res_a2 = await fetch_fork_history_tail(
+        fetch_a2, max_bytes=max_bytes, history_loading=True, compaction_resolved=True
+    )
+    assert sum(estimate_item_content_bytes(it) for it in res_a2) <= max_bytes
+    assert [it["id"] for it in res_a2] == [OMITTED_HISTORY_ITEM_ID, "u_blocks"]
+    assert SHORTENED_MARK.strip() in res_a2[1]["content"][0]["text"]
+
+    # B: oversized tool output followed immediately on the SAME page by its matching call.
+    out_b = {
+        "id": "o_b",
+        "type": "function_call_output",
+        "call_id": "x",
+        "output": "z" * 1_200_000,
+    }
+    call_b = {
+        "id": "c_b",
+        "type": "function_call",
+        "call_id": "x",
+        "name": "read",
+        "arguments": "{}",
+    }
+
+    async def fetch_b(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return ([out_b, call_b] if after is None else []), False, None
+
+    res_b = await fetch_fork_history_tail(fetch_b, max_bytes=max_bytes, compaction_resolved=True)
+    assert sum(estimate_item_content_bytes(it) for it in res_b) <= max_bytes
+    assert [it["id"] for it in res_b] == ["c_b", "o_b"]
+    assert SHORTENED_MARK.strip() in res_b[1]["output"]
+
+    # C: usable compaction with short message while loading or incomplete still emits the note.
+    comp_c = {
+        "id": "comp_c",
+        "type": "compaction",
+        "summary": "short",
+        "compacted_messages": [{"role": "user", "content": [{"type": "input_text", "text": "s"}]}],
+    }
+    user_c = {
+        "id": "u_c",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    async def fetch_c(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return ([user_c, comp_c] if after is None else []), False, None
+
+    for kw in ({"history_loading": True}, {"history_incomplete": True}):
+        res_c = await fetch_fork_history_tail(
+            fetch_c, max_bytes=max_bytes, compaction_resolved=True, **kw
+        )
+        assert [it["id"] for it in res_c] == ["comp_c", OMITTED_HISTORY_ITEM_ID, "u_c"]
+        assert OMITTED_HISTORY_NOTE in res_c[1]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_fork_history_seeded_invariants() -> None:
+    """Property test over seeded random histories, compactions, pairings, page sizes, and flags."""
+    import random
+
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_ITEM_ID,
+        build_fork_starting_history,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    rng = random.Random(20261222)
+    budgets = (16_384, 24_000, 32_768, 65_536, 150_000)
+
+    def _rand_text(max_len: int) -> str:
+        choice = rng.random()
+        if choice < 0.2:
+            return "é" * rng.randint(1, max(1, max_len // 2))
+        if choice < 0.4:
+            return "a" * rng.randint(0, max_len)
+        return ("w " * rng.randint(1, max(1, max_len // 2)))[:max_len]
+
+    def _make_compaction(idx: int) -> dict[str, object]:
+        mode = rng.choice(("small", "big_strings", "many_tiny"))
+        if mode == "small":
+            msgs = [{"role": "user", "content": [{"type": "input_text", "text": _rand_text(80)}]}]
+        elif mode == "big_strings":
+            msgs = [
+                {
+                    "role": "user" if j % 2 == 0 else "assistant",
+                    "content": [
+                        {
+                            "type": "input_text" if j % 2 == 0 else "output_text",
+                            "text": _rand_text(rng.randint(500, 6_000)),
+                        }
+                    ],
+                }
+                for j in range(rng.randint(5, 30))
+            ]
+        else:
+            msgs = [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"t{j}"}],
+                }
+                for j in range(rng.randint(250, 450))
+            ]
+        return {
+            "id": f"comp_{idx}",
+            "type": "compaction",
+            "summary": _rand_text(400),
+            "compacted_messages": msgs,
+        }
+
+    def _make_items(seed_idx: int) -> list[dict[str, object]]:
+        items: list[dict[str, object]] = []
+        count = rng.randint(0, 12)
+        for seq in range(1, count + 1):
+            kind = rng.choices(
+                [
+                    "user",
+                    "meta_user",
+                    "assistant",
+                    "pair",
+                    "parallel",
+                    "orphan_call",
+                    "orphan_out",
+                    "empty_comp",
+                ],
+                weights=[3, 1, 3, 2, 1, 1, 1, 1],
+            )[0]
+            if kind in ("user", "meta_user", "assistant"):
+                role = "assistant" if kind == "assistant" else "user"
+                ctype = "output_text" if role == "assistant" else "input_text"
+                n_blocks = rng.choices([1, 2, 20], weights=[5, 2, 1])[0]
+                text_cap = rng.choice([20, 400, 5_000, 20_000])
+                item: dict[str, object] = {
+                    "id": f"i{seed_idx}_{seq}",
+                    "type": "message",
+                    "role": role,
+                    "content": [
+                        {"type": ctype, "text": _rand_text(text_cap)} for _ in range(n_blocks)
+                    ],
+                }
+                if kind == "meta_user":
+                    item["is_meta"] = True
+                items.append(item)
+            elif kind == "pair":
+                cid = f"c{seed_idx}_{seq}"
+                arg_kind = rng.choice(("json_obj", "json_list", "raw"))
+                if arg_kind == "json_obj":
+                    args = json.dumps(
+                        {"path": "/tmp/f", "body": _rand_text(rng.choice([20, 4_000, 18_000]))}
+                    )
+                elif arg_kind == "json_list":
+                    args = json.dumps(
+                        [_rand_text(rng.choice([10, 1_500])) for _ in range(rng.randint(1, 5))]
+                    )
+                else:
+                    args = _rand_text(rng.choice([20, 2_000]))
+                items.append(
+                    {
+                        "id": f"fc{seed_idx}_{seq}",
+                        "type": "function_call",
+                        "call_id": cid,
+                        "name": "tool_fn",
+                        "arguments": args,
+                    }
+                )
+                out_kind = rng.choice(("str", "list"))
+                out_val: object = (
+                    _rand_text(rng.choice([20, 4_000, 25_000]))
+                    if out_kind == "str"
+                    else [
+                        {"type": "input_text", "text": _rand_text(10)}
+                        for _ in range(rng.randint(1, 10))
+                    ]
+                )
+                items.append(
+                    {
+                        "id": f"fo{seed_idx}_{seq}",
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": out_val,
+                    }
+                )
+            elif kind == "parallel":
+                c1, c2 = f"p1_{seed_idx}_{seq}", f"p2_{seed_idx}_{seq}"
+                for cid in (c1, c2):
+                    items.append(
+                        {
+                            "id": f"fc_{cid}",
+                            "type": "function_call",
+                            "call_id": cid,
+                            "name": "par",
+                            "arguments": json.dumps({"k": _rand_text(rng.choice([10, 1_000]))}),
+                        }
+                    )
+                for cid in (c1, c2):
+                    items.append(
+                        {
+                            "id": f"fo_{cid}",
+                            "type": "function_call_output",
+                            "call_id": cid,
+                            "output": _rand_text(rng.choice([10, 3_000])),
+                        }
+                    )
+            elif kind == "orphan_call":
+                items.append(
+                    {
+                        "id": f"oc{seed_idx}_{seq}",
+                        "type": "function_call",
+                        "call_id": f"orph_c_{seed_idx}_{seq}",
+                        "name": "orph",
+                        "arguments": "{}",
+                    }
+                )
+            elif kind == "orphan_out":
+                items.append(
+                    {
+                        "id": f"oo{seed_idx}_{seq}",
+                        "type": "function_call_output",
+                        "call_id": f"orph_o_{seed_idx}_{seq}",
+                        "output": _rand_text(rng.choice([20, 30_000])),
+                    }
+                )
+            elif kind == "empty_comp":
+                items.append(
+                    {
+                        "id": f"ec{seed_idx}_{seq}",
+                        "type": "compaction",
+                        "summary": "empty",
+                        "compacted_messages": [],
+                    }
+                )
+        return items
+
+    def _check_invariants(
+        result: list[dict[str, object]],
+        *,
+        max_bytes: int,
+        comp: dict[str, object] | None,
+        post_items: list[dict[str, object]],
+        earlier_missing: bool,
+        check_newest: bool = True,
+    ) -> None:
+        total = sum(estimate_item_content_bytes(it) for it in result)
+        assert total <= max_bytes, f"total {total} > max_bytes {max_bytes}"
+
+        # No orphaned tool halves.
+        calls = {it.get("call_id") for it in result if it.get("type") == "function_call"}
+        outs = {it.get("call_id") for it in result if it.get("type") == "function_call_output"}
+        assert None not in calls and "" not in calls
+        assert None not in outs and "" not in outs
+        assert calls == outs
+
+        # Compaction first when given; note directly after compaction (or first).
+        if comp is not None:
+            assert result and result[0]["id"] == comp["id"]
+            assert result[0]["type"] == "compaction"
+            note_positions = [
+                i for i, it in enumerate(result) if it["id"] == OMITTED_HISTORY_ITEM_ID
+            ]
+            assert note_positions in ([], [1])
+        else:
+            note_positions = [
+                i for i, it in enumerate(result) if it["id"] == OMITTED_HISTORY_ITEM_ID
+            ]
+            assert note_positions in ([], [0])
+
+        # Every non-note id comes from input and order is preserved.
+        all_input = ([comp] if comp is not None else []) + list(post_items)
+        pos_by_id = {it["id"]: idx for idx, it in enumerate(all_input)}
+        input_by_id = {it["id"]: it for it in all_input}
+        non_note = [it for it in result if it["id"] != OMITTED_HISTORY_ITEM_ID]
+        prev_pos = -1
+        for it in non_note:
+            assert it["id"] in pos_by_id
+            assert pos_by_id[it["id"]] > prev_pos
+            prev_pos = pos_by_id[it["id"]]
+            orig = input_by_id[it["id"]]
+            for protected in ("id", "type", "role", "name", "call_id"):
+                assert it.get(protected) == orig.get(protected)
+            if orig.get("type") == "function_call" and isinstance(orig.get("arguments"), str):
+                try:
+                    json.loads(orig["arguments"])
+                    orig_valid = True
+                except ValueError:
+                    orig_valid = False
+                if orig_valid:
+                    json.loads(it["arguments"])
+
+        # Note presence matches whether anything is missing (shortened items aside).
+        expected_ids = {it["id"] for it in all_input}
+        kept_ids = {it["id"] for it in non_note}
+        has_note = any(it["id"] == OMITTED_HISTORY_ITEM_ID for it in result)
+        assert has_note == (earlier_missing or kept_ids != expected_ids)
+
+        # Newest surviving item is always present.
+        if check_newest:
+            call_set = {
+                it.get("call_id") for it in post_items if it.get("type") == "function_call"
+            } - {None, ""}
+            out_set = {
+                it.get("call_id") for it in post_items if it.get("type") == "function_call_output"
+            } - {None, ""}
+            paired = call_set & out_set
+            surviving = [
+                it
+                for it in post_items
+                if it.get("type") not in {"function_call", "function_call_output"}
+                or it.get("call_id") in paired
+            ]
+            if surviving:
+                assert surviving[-1]["id"] in kept_ids
+
+    for case in range(180):
+        max_bytes = rng.choice(budgets)
+        comp = _make_compaction(case) if rng.random() < 0.5 else None
+        post_items = _make_items(case)
+        if case % 2 == 0:
+            earlier_missing = rng.random() < 0.35
+            res = build_fork_starting_history(
+                comp, post_items, max_bytes=max_bytes, earlier_missing=earlier_missing
+            )
+            _check_invariants(
+                res,
+                max_bytes=max_bytes,
+                comp=comp,
+                post_items=post_items,
+                earlier_missing=earlier_missing,
+            )
+        else:
+            page_size = rng.choice((1, 2, 3, 5, 10))
+            history_loading = rng.random() < 0.25
+            history_incomplete = rng.random() < 0.25
+            comp_resolved = rng.random() < 0.6
+            prefix_old = _make_items(1000 + case)[: rng.randint(0, 3)] if comp is not None else []
+            full_chron = prefix_old + ([comp] if comp is not None else []) + post_items
+            full_desc = list(reversed(full_chron))
+
+            async def _fetch_page(
+                after: str | None,
+                _desc: list[dict[str, object]] = full_desc,
+                _ps: int = page_size,
+            ) -> tuple[list[dict[str, object]], bool, str | None]:
+                start = 0 if after is None else int(after)
+                chunk = _desc[start : start + _ps]
+                end = start + len(chunk)
+                has_more = end < len(_desc)
+                return chunk, has_more, (str(end) if has_more else None)
+
+            res = await fetch_fork_history_tail(
+                _fetch_page,
+                max_bytes=max_bytes,
+                history_loading=history_loading,
+                history_incomplete=history_incomplete,
+                last_usable_compaction=(comp if comp_resolved else None),
+                compaction_resolved=comp_resolved,
+            )
+            newest_is_msg = bool(post_items) and post_items[-1].get("type") == "message"
+            _check_invariants(
+                res,
+                max_bytes=max_bytes,
+                comp=comp,
+                post_items=post_items,
+                earlier_missing=history_loading or history_incomplete,
+                check_newest=newest_is_msg,
+            )

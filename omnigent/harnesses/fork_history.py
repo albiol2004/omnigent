@@ -12,17 +12,17 @@ _JsonObject = dict[str, Any]
 OMITTED_HISTORY_ITEM_ID = "fork-history-omitted"
 OMITTED_HISTORY_NOTE = "[Earlier conversation history was omitted to fit the context window.]"
 SHORTENED_MARK = " [shortened]"
+_BARE_SHORTENED_MARK = SHORTENED_MARK.strip()
 
 _ENVELOPE_KEYS = frozenset({"id", "response_id", "created_at", "status", "created_by", "object"})
+_NON_TRUNCATED_KEYS = frozenset({"type", "role", "id", "call_id", "name", "namespace", "object"})
+_TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
 _MIN_HISTORY_BYTE_BUDGET = 16_384
 # Reserve headroom for system prompt, tool schemas, JSON framing, and model output.
-# Using ~1.5 UTF-8 bytes per token of context window targets ~37-50% for typical text
-# and stays safely within the window even for dense code/JSON (~2 bytes/token).
 _BYTES_PER_CONTEXT_TOKEN = 1.5
 # Allow scanning past max_bytes only to finish an open tool-call/result pair or locate
 # the enclosing user turn without walking hundreds of megabytes of uncompacted history.
 _MAX_SCAN_MULTIPLIER = 4
-_NON_TRUNCATED_KEYS = frozenset({"type", "role", "id", "call_id", "name", "namespace", "object"})
 
 
 def is_fork_labels(labels: Mapping[str, object] | None) -> bool:
@@ -69,7 +69,9 @@ def fork_history_byte_budget(context_window: int | None) -> int:
 
     window = (
         context_window
-        if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0
+        if isinstance(context_window, int)
+        and not isinstance(context_window, bool)
+        and context_window > 0
         else DEFAULT_CONTEXT_WINDOW
     )
     return max(_MIN_HISTORY_BYTE_BUDGET, int(window * _BYTES_PER_CONTEXT_TOKEN))
@@ -113,308 +115,281 @@ def _call_id(item: Mapping[str, object]) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
 
-def _drop_orphaned_tool_items(items: Sequence[_JsonObject]) -> tuple[list[_JsonObject], bool]:
-    """Drop any function_call or function_call_output whose matching counterpart is absent."""
-    call_ids: set[str] = set()
-    output_ids: set[str] = set()
-    for item in items:
-        cid = _call_id(item)
-        if cid is None:
-            continue
-        kind = item.get("type")
-        if kind == "function_call":
-            call_ids.add(cid)
-        elif kind == "function_call_output":
-            output_ids.add(cid)
-    paired = call_ids & output_ids
-    kept: list[_JsonObject] = []
-    dropped = False
-    for item in items:
-        kind = item.get("type")
-        if kind in {"function_call", "function_call_output"}:
-            cid = _call_id(item)
-            if cid is None or cid not in paired:
-                dropped = True
-                continue
-        kept.append(item)
-    return kept, dropped
+def _total_bytes(items: Sequence[Mapping[str, object]]) -> int:
+    return sum(estimate_item_content_bytes(item) for item in items)
 
 
-def _tool_pair_safe_flags(items: Sequence[_JsonObject]) -> list[bool]:
-    """Return per-index flag: True iff keeping items[i:] never splits a tool call from its result."""
-    n = len(items)
-    earliest_call: dict[str, int] = {}
-    earliest_output: dict[str, int] = {}
-    for idx, item in enumerate(items):
-        cid = _call_id(item)
-        if cid is None:
-            continue
-        kind = item.get("type")
-        if kind == "function_call" and cid not in earliest_call:
-            earliest_call[cid] = idx
-        elif kind == "function_call_output" and cid not in earliest_output:
-            earliest_output[cid] = idx
+def _build_units(items: Sequence[_JsonObject]) -> tuple[list[list[_JsonObject]], bool]:
+    """Drop orphaned tool halves and group paired calls/results into contiguous units."""
+    call_ids = {_call_id(it) for it in items if it.get("type") == "function_call"} - {None}
+    out_ids = {_call_id(it) for it in items if it.get("type") == "function_call_output"} - {None}
+    paired = call_ids & out_ids
+    kept = [it for it in items if it.get("type") not in _TOOL_ITEM_TYPES or _call_id(it) in paired]
+    dropped = len(kept) != len(items)
 
-    # For every output at idx referencing a call at c < idx, any start in (c, idx] splits the pair.
-    # Symmetrically, if an output appears before its call (unlikely), mark (o, c] unsafe too.
-    diff = [0] * (n + 1)
-    for idx, item in enumerate(items):
-        cid = _call_id(item)
-        if cid is None:
-            continue
-        kind = item.get("type")
-        if kind == "function_call_output" and cid in earliest_call:
-            call_pos = earliest_call[cid]
-            if call_pos < idx:
-                diff[call_pos + 1] += 1
-                diff[idx + 1] -= 1
-        elif kind == "function_call" and cid in earliest_output:
-            out_pos = earliest_output[cid]
-            if out_pos < idx:
-                diff[out_pos + 1] += 1
-                diff[idx + 1] -= 1
+    spans: dict[str, list[int]] = {}
+    for idx, it in enumerate(kept):
+        if it.get("type") in _TOOL_ITEM_TYPES:
+            cid = _call_id(it)
+            assert cid is not None
+            span = spans.setdefault(cid, [idx, idx])
+            span[1] = idx
 
-    safe = [False] * n
-    blocked = 0
-    for idx in range(n):
-        blocked += diff[idx]
-        safe[idx] = blocked == 0
-    return safe
+    # Merge overlapping tool spans so chronological order is kept and no pair is split.
+    merged: list[list[int]] = []
+    for start, end in sorted(spans.values()):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+
+    units: list[list[_JsonObject]] = []
+    pos = 0
+    for start, end in merged:
+        units.extend([kept[i]] for i in range(pos, start))
+        units.append(kept[start : end + 1])
+        pos = end + 1
+    units.extend([kept[i]] for i in range(pos, len(kept)))
+    return units, dropped
 
 
-def _collect_string_slots(obj: Any, *, priority: bool = False) -> list[tuple[Any, Any, int]]:
-    """Collect mutable ``(container, key_or_index, length)`` slots holding strings."""
-    slots: list[tuple[Any, Any, int]] = []
+def _cut_text(original: str, limit: int) -> str:
+    if len(original) <= limit:
+        return original
+    candidate = _BARE_SHORTENED_MARK if limit <= 0 else original[:limit] + SHORTENED_MARK
+    return candidate if len(candidate) < len(original) else original
+
+
+def _iter_slots(obj: Any, *, skip_arguments: bool = False) -> Any:
+    """Yield ``(container, key_or_index, value)`` for non-protected entries recursively."""
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if key in _NON_TRUNCATED_KEYS or key in _ENVELOPE_KEYS:
+            if (
+                key in _NON_TRUNCATED_KEYS
+                or key in _ENVELOPE_KEYS
+                or (skip_arguments and key == "arguments")
+            ):
                 continue
-            if isinstance(value, str):
-                if priority or key in {"text", "output", "arguments", "summary", "content"}:
-                    slots.append((obj, key, len(value)))
-                else:
-                    slots.append((obj, key, len(value)))
-            elif isinstance(value, (dict, list)):
-                slots.extend(_collect_string_slots(value, priority=priority))
+            yield obj, key, value
+            if isinstance(value, (dict, list)):
+                yield from _iter_slots(value)
     elif isinstance(obj, list):
         for idx, value in enumerate(obj):
-            if isinstance(value, str):
-                slots.append((obj, idx, len(value)))
-            elif isinstance(value, (dict, list)):
-                slots.extend(_collect_string_slots(value, priority=priority))
-    return slots
+            yield obj, idx, value
+            if isinstance(value, (dict, list)):
+                yield from _iter_slots(value)
 
 
-def _shorten_item_to_budget(item: _JsonObject, max_bytes: int) -> _JsonObject:
-    """Return a copy of ``item`` shortened with ``SHORTENED_MARK`` to fit ``max_bytes``."""
-    work = copy.deepcopy(item)
-    if estimate_item_content_bytes(work) <= max_bytes:
-        return work
+def _bisect_drop(length: int, fits: Callable[[int], bool]) -> int:
+    """Return the smallest prefix drop in ``1..length-1`` that satisfies ``fits``."""
+    lo, hi = 1, length - 1
+    best = hi
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            best = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
 
-    bare_mark = SHORTENED_MARK.strip()
-    # Repeatedly shorten the longest string slot until the item fits or no slot can shrink further.
-    for _ in range(64):
-        current_bytes = estimate_item_content_bytes(work)
-        if current_bytes <= max_bytes:
-            return work
-        slots = [
-            slot
-            for slot in _collect_string_slots(work)
-            if isinstance(slot[0][slot[1]], str) and slot[0][slot[1]] != bare_mark and slot[2] > len(bare_mark)
-        ]
-        if not slots:
+
+def _drop_oldest_entries(
+    work: list[_JsonObject],
+    budget: int,
+    json_slots: list[tuple[_JsonObject, list[Any]]],
+    sync_json: Callable[[], None],
+) -> None:
+    while _total_bytes(work) > budget:
+        lists: list[list[Any]] = []
+        dicts: list[dict[str, Any]] = []
+        for _, wrapper in json_slots:
+            root = wrapper[0]
+            if isinstance(root, list) and len(root) > 1:
+                lists.append(root)
+            elif isinstance(root, dict) and len(root) > 1:
+                dicts.append(root)
+            for _, _, value in _iter_slots(root):
+                if isinstance(value, list) and len(value) > 1:
+                    lists.append(value)
+                elif isinstance(value, dict) and len(value) > 1:
+                    dicts.append(value)
+        for item in work:
+            for _, _, value in _iter_slots(item):
+                if isinstance(value, list) and len(value) > 1:
+                    lists.append(value)
+                elif isinstance(value, dict) and len(value) > 1:
+                    dicts.append(value)
+        containers = lists or dicts
+        if not containers:
             break
-        container, key, _ = max(slots, key=lambda s: s[2])
-        original = container[key]
-        mark = SHORTENED_MARK if original else bare_mark
+        target = max(containers, key=len)
+        if isinstance(target, list):
+            orig_list = list(target)
 
-        # First test the minimal marker; if even that exceeds max_bytes, keep the mark and continue
-        # shrinking other large slots.
-        container[key] = bare_mark
-        if estimate_item_content_bytes(work) > max_bytes:
-            continue
+            def _apply_list(count: int, _t: list[Any] = target, _o: list[Any] = orig_list) -> bool:
+                _t[:] = _o[count:]
+                sync_json()
+                return _total_bytes(work) <= budget
 
-        # Binary search the longest prefix such that prefix + mark fits in max_bytes.
-        lo = 0
-        hi = len(original)
-        best = bare_mark
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            candidate = bare_mark if mid == 0 else (original[:mid] + mark)
-            container[key] = candidate
-            if estimate_item_content_bytes(work) <= max_bytes:
-                best = candidate
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        container[key] = best
-        if estimate_item_content_bytes(work) <= max_bytes:
+            _apply_list(_bisect_drop(len(target), _apply_list))
+        else:
+            orig_items = list(target.items())
+
+            def _apply_dict(
+                count: int,
+                _t: dict[str, Any] = target,
+                _o: list[tuple[str, Any]] = orig_items,
+            ) -> bool:
+                _t.clear()
+                _t.update(_o[count:])
+                sync_json()
+                return _total_bytes(work) <= budget
+
+            _apply_dict(_bisect_drop(len(target), _apply_dict))
+
+    # Multi-item unit still oversized (e.g. many interleaved parallel tool pairs):
+    # drop the oldest item (and its matching call_id partner), never the newest item.
+    while _total_bytes(work) > budget and len(work) > 1:
+        newest = work[-1]
+        newest_cid = _call_id(newest) if newest.get("type") in _TOOL_ITEM_TYPES else None
+        drop_idx = next(
+            (
+                i
+                for i, it in enumerate(work[:-1])
+                if newest_cid is None or _call_id(it) != newest_cid
+            ),
+            None,
+        )
+        if drop_idx is None:
+            break
+        drop_it = work[drop_idx]
+        drop_cid = _call_id(drop_it) if drop_it.get("type") in _TOOL_ITEM_TYPES else None
+        if drop_cid is not None:
+            work[:] = [
+                it
+                for it in work
+                if not (it.get("type") in _TOOL_ITEM_TYPES and _call_id(it) == drop_cid)
+            ]
+        else:
+            del work[drop_idx]
+
+
+def _shorten_items_to_budget(items: Sequence[_JsonObject], budget: int) -> list[_JsonObject]:
+    """Shorten ``items`` to fit ``budget`` by binary-searching one per-string limit."""
+    if _total_bytes(items) <= budget:
+        return list(items)
+
+    work = copy.deepcopy(list(items))
+    text_slots: list[tuple[Any, Any, str]] = []
+    json_slots: list[tuple[_JsonObject, list[Any]]] = []
+    for item in work:
+        parsed: list[Any] | None = None
+        if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+            try:
+                parsed = [json.loads(item["arguments"])]
+            except (ValueError, TypeError):
+                parsed = None
+        if parsed is not None:
+            json_slots.append((item, parsed))
+            text_slots.extend((c, k, v) for c, k, v in _iter_slots(parsed) if isinstance(v, str))
+        text_slots.extend(
+            (c, k, v)
+            for c, k, v in _iter_slots(item, skip_arguments=parsed is not None)
+            if isinstance(v, str)
+        )
+
+    def _sync_json() -> None:
+        for item, wrapper in json_slots:
+            item["arguments"] = json.dumps(wrapper[0], separators=(",", ":"))
+
+    def _apply_limit(limit: int) -> None:
+        for container, key, original in text_slots:
+            container[key] = _cut_text(original, limit)
+        _sync_json()
+
+    if text_slots:
+        max_len = max(len(original) for _, _, original in text_slots)
+        _apply_limit(0)
+        if _total_bytes(work) <= budget:
+            best = 0
+            lo, hi = 1, max_len - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                _apply_limit(mid)
+                if _total_bytes(work) <= budget:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            _apply_limit(best)
             return work
+    if _total_bytes(work) > budget:
+        _drop_oldest_entries(work, budget, json_slots, _sync_json)
     return work
 
 
-def _select_suffix_within_budget(
+def build_fork_starting_history(
+    compaction: _JsonObject | None,
     items_asc: Sequence[_JsonObject],
     *,
     max_bytes: int,
-) -> tuple[list[_JsonObject], bool]:
-    """
-    Choose the longest tool-pair-safe suffix fitting within ``max_bytes``,
-    preferring to start at a non-meta user message. When even the newest safe
-    unit alone exceeds ``max_bytes``, shorten it with ``SHORTENED_MARK`` so the
-    result always stays within budget without splitting any tool pair.
-    """
-    if not items_asc:
-        return [], False
-    if max_bytes <= 0:
-        return [], True
-
-    sizes = [estimate_item_content_bytes(item) for item in items_asc]
-    safe = _tool_pair_safe_flags(items_asc)
-
-    acc_bytes = 0
-    best_user_start: int | None = None
-    best_safe_start: int | None = None
-    for idx in range(len(items_asc) - 1, -1, -1):
-        acc_bytes += sizes[idx]
-        if acc_bytes > max_bytes:
-            break
-        if safe[idx]:
-            best_safe_start = idx
-            if is_user_message_item(items_asc[idx]):
-                best_user_start = idx
-
-    if best_user_start is not None:
-        return list(items_asc[best_user_start:]), best_user_start > 0
-    if best_safe_start is not None:
-        return list(items_asc[best_safe_start:]), best_safe_start > 0
-
-    newest_safe_start: int | None = None
-    for idx in range(len(items_asc) - 1, -1, -1):
-        if safe[idx]:
-            newest_safe_start = idx
-            break
-    if newest_safe_start is None:
-        return [], True
-
-    unit = list(items_asc[newest_safe_start:])
-    if len(unit) == 1:
-        shortened = _shorten_item_to_budget(unit[0], max_bytes)
-        if estimate_item_content_bytes(shortened) <= max_bytes:
-            return [shortened], True
-        return [], True
-
-    # Multi-item safe unit (e.g. function_call + huge function_call_output):
-    # shorten the largest item(s) to fit together without splitting the pair.
-    work = [copy.deepcopy(it) for it in unit]
-    work_sizes = [estimate_item_content_bytes(it) for it in work]
-    while sum(work_sizes) > max_bytes:
-        largest_idx = max(range(len(work)), key=lambda i: work_sizes[i])
-        other_bytes = sum(work_sizes) - work_sizes[largest_idx]
-        target = max_bytes - other_bytes
-        if target <= 0:
-            return [], True
-        shortened = _shorten_item_to_budget(work[largest_idx], target)
-        new_sz = estimate_item_content_bytes(shortened)
-        if new_sz >= work_sizes[largest_idx]:
-            return [], True
-        work[largest_idx] = shortened
-        work_sizes[largest_idx] = new_sz
-    return work, True
-
-
-def _build_with_compaction(
-    compaction_item: _JsonObject,
-    post_items_asc: Sequence[_JsonObject],
-    *,
-    max_bytes: int,
-    truncated_after_compaction: bool,
+    earlier_missing: bool = False,
 ) -> list[_JsonObject]:
-    """
-    Build starting history anchored at ``compaction_item``.
+    """Select and bound a fork's starting history from a compaction and chronological items."""
+    units, dropped_orphan = _build_units(items_asc)
+    missing = earlier_missing or dropped_orphan
+    comp_items = [compaction] if compaction is not None else []
+    unit_items = [item for unit in units for item in unit]
 
-    Returns ``[compaction, *post]`` when everything after it fits within ``max_bytes``
-    and no items were omitted; otherwise returns ``[compaction, omitted_note, *suffix]``
-    with total estimated bytes guaranteed ``<= max_bytes``.
-    """
-    post_clean, post_dropped = _drop_orphaned_tool_items(post_items_asc)
-    comp_bytes = estimate_item_content_bytes(compaction_item)
-    post_bytes = sum(estimate_item_content_bytes(it) for it in post_clean)
-    if not truncated_after_compaction and not post_dropped and comp_bytes + post_bytes <= max_bytes:
-        return [compaction_item, *post_clean]
+    if not missing and _total_bytes(comp_items) + _total_bytes(unit_items) <= max_bytes:
+        return [*comp_items, *unit_items]
+
+    comp_out: list[_JsonObject] = []
+    if compaction is not None:
+        comp_budget = int(max_bytes * 0.6)
+        comp_out = _shorten_items_to_budget([compaction], comp_budget)
+    comp_bytes = _total_bytes(comp_out)
 
     note = omitted_history_note_item()
     note_bytes = estimate_item_content_bytes(note)
-    if comp_bytes + note_bytes <= max_bytes:
-        rem = max_bytes - comp_bytes - note_bytes
-        suffix, _ = _select_suffix_within_budget(post_clean, max_bytes=rem)
-        return [compaction_item, note, *suffix]
+    unit_sizes = [_total_bytes(unit) for unit in units]
+    all_units_bytes = sum(unit_sizes)
+    need_note = missing or (len(units) > 1 and all_units_bytes > max_bytes - comp_bytes)
+    tail_budget = max(0, max_bytes - comp_bytes - (note_bytes if need_note else 0))
 
-    # The compaction item itself exceeds max_bytes - note_bytes: shorten it to fit.
-    if post_clean and note_bytes < max_bytes:
-        short_comp = _shorten_item_to_budget(compaction_item, max_bytes - note_bytes)
-        if estimate_item_content_bytes(short_comp) + note_bytes <= max_bytes:
-            return [short_comp, note]
-    short_comp = _shorten_item_to_budget(compaction_item, max_bytes)
-    if estimate_item_content_bytes(short_comp) <= max_bytes:
-        return [short_comp]
-    return []
+    kept_units: list[list[_JsonObject]] = []
+    if units:
+        acc = 0
+        fit_start = len(units)
+        for idx in range(len(units) - 1, -1, -1):
+            if acc + unit_sizes[idx] > tail_budget:
+                break
+            acc += unit_sizes[idx]
+            fit_start = idx
+        if fit_start == len(units):
+            kept_units = [_shorten_items_to_budget(units[-1], tail_budget)]
+        else:
+            start = fit_start
+            if fit_start > 0 or missing:
+                for idx in range(fit_start, len(units)):
+                    if len(units[idx]) == 1 and is_user_message_item(units[idx][0]):
+                        start = idx
+                        break
+            kept_units = units[start:]
 
-
-def select_fork_history_tail(
-    items_asc: Sequence[_JsonObject],
-    *,
-    max_bytes: int,
-    truncated_before: bool = False,
-    history_loading: bool = False,
-    history_incomplete: bool = False,
-) -> tuple[list[_JsonObject], bool]:
-    """
-    Select a fork's starting history from chronological items.
-
-    - If any usable compaction item exists, start at the last (newest) one. When
-      everything after it fits, return ``([compaction, ...], False)``. Otherwise
-      return ``([compaction, omitted_note, ...newest_that_fits], False)`` so the
-      caller does not prepend a second note before the compaction.
-    - Otherwise, drop any orphaned tool call/result items, and if everything fits
-      and nothing earlier is missing/loading/incomplete, return ``(items, False)``.
-    - Otherwise, return ``(suffix, True)`` fitting within ``max_bytes - note_bytes``,
-      starting at a non-meta user message where possible and shortening the newest
-      safe item with ``SHORTENED_MARK`` if it alone exceeds budget.
-    """
-    if not items_asc:
-        return [], (truncated_before or history_loading or history_incomplete)
-
-    last_compaction_idx: int | None = None
-    for idx in range(len(items_asc) - 1, -1, -1):
-        if is_usable_compaction(items_asc[idx]):
-            last_compaction_idx = idx
-            break
-    if last_compaction_idx is not None:
-        return (
-            _build_with_compaction(
-                items_asc[last_compaction_idx],
-                items_asc[last_compaction_idx + 1 :],
-                max_bytes=max_bytes,
-                truncated_after_compaction=False,
-            ),
-            False,
-        )
-
-    clean, dropped_orphan = _drop_orphaned_tool_items(items_asc)
-    must_omit = truncated_before or history_loading or history_incomplete or dropped_orphan
-    total_bytes = sum(estimate_item_content_bytes(item) for item in clean)
-    if not must_omit and total_bytes <= max_bytes:
-        return list(clean), False
-
-    note_bytes = estimate_item_content_bytes(omitted_history_note_item())
-    rem = max(0, max_bytes - note_bytes)
-    suffix, _ = _select_suffix_within_budget(clean, max_bytes=rem)
-    return suffix, True
+    result = list(comp_out)
+    if need_note:
+        result.append(note)
+    for unit in kept_units:
+        result.extend(unit)
+    return result
 
 
 async def _find_last_usable_compaction_via_pages(
-    fetch_compaction_page: Callable[[str | None], Awaitable[tuple[list[_JsonObject], bool, str | None]]],
+    fetch_compaction_page: Callable[
+        [str | None], Awaitable[tuple[list[_JsonObject], bool, str | None]]
+    ],
 ) -> _JsonObject | None:
     """Walk compaction-only pages newest-first until finding a usable compaction item."""
     after: str | None = None
@@ -440,15 +415,7 @@ async def fetch_fork_history_tail(
         Callable[[str | None], Awaitable[tuple[list[_JsonObject], bool, str | None]]] | None
     ) = None,
 ) -> list[_JsonObject]:
-    """
-    Fetch fork starting history newest-first, guaranteeing:
-    1. The last usable compaction item always wins, however far back it is.
-    2. Total estimated content bytes of the returned items (including any
-       compaction item and omission note) never exceed ``max_bytes``.
-    3. No orphaned ``function_call`` or ``function_call_output`` is ever returned.
-    4. When earlier history was omitted, still loading, or permanently incomplete,
-       an omission note is included (before the tail, or right after the compaction).
-    """
+    """Fetch fork starting history newest-first and pass it to ``build_fork_starting_history``."""
     if not compaction_resolved and fetch_compaction_page is not None:
         last_usable_compaction = await _find_last_usable_compaction_via_pages(
             fetch_compaction_page
@@ -456,7 +423,10 @@ async def fetch_fork_history_tail(
         compaction_resolved = True
 
     compaction_item: _JsonObject | None = (
-        last_usable_compaction if isinstance(last_usable_compaction, dict) and is_usable_compaction(last_usable_compaction) else None
+        last_usable_compaction
+        if isinstance(last_usable_compaction, dict)
+        and is_usable_compaction(last_usable_compaction)
+        else None
     )
     target_compaction_id: str | None = (
         compaction_item.get("id")
@@ -468,9 +438,8 @@ async def fetch_fork_history_tail(
     seen_bytes = 0
     open_call_ids: set[str] = set()
     has_user_msg = False
-    saw_compaction_in_tail = False
     tail_done = False
-    truncated_before = False
+    skipped_any = False
     after: str | None = None
     max_scan_bytes = max_bytes * _MAX_SCAN_MULTIPLIER
 
@@ -478,16 +447,15 @@ async def fetch_fork_history_tail(
         page, has_more, last_id = await fetch_desc_page(after)
         stop = False
         for idx, item in enumerate(page):
-            item_id = item.get("id")
             if is_usable_compaction(item) or (
-                target_compaction_id is not None and item_id == target_compaction_id
+                target_compaction_id is not None and item.get("id") == target_compaction_id
             ):
                 if compaction_item is None or is_usable_compaction(item):
                     compaction_item = item
-                saw_compaction_in_tail = not tail_done
                 stop = True
                 break
             if tail_done:
+                skipped_any = True
                 continue
             items_desc.append(item)
             seen_bytes += estimate_item_content_bytes(item)
@@ -500,38 +468,32 @@ async def fetch_fork_history_tail(
                     open_call_ids.add(cid)
                 elif kind == "function_call":
                     open_call_ids.discard(cid)
-            if seen_bytes > max_bytes and (
-                (not open_call_ids and has_user_msg) or seen_bytes >= max_scan_bytes
+            if (
+                seen_bytes > max_bytes
+                and not open_call_ids
+                and (has_user_msg or seen_bytes >= max_scan_bytes)
             ):
-                truncated_before = has_more or (idx + 1 < len(page))
                 if compaction_resolved:
+                    skipped_any = has_more or (idx + 1 < len(page))
                     stop = True
                     break
-                # Standalone callers without a compaction lookup still scan forward
-                # solely to find the last usable compaction item without keeping older items.
                 tail_done = True
         if stop or not has_more:
             break
         if not last_id:
+            if compaction_resolved:
+                skipped_any = True
             break
+        if not tail_done and seen_bytes >= max_scan_bytes:
+            if compaction_resolved:
+                skipped_any = True
+                break
+            tail_done = True
         after = last_id
 
-    if compaction_item is not None:
-        return _build_with_compaction(
-            compaction_item,
-            list(reversed(items_desc)),
-            max_bytes=max_bytes,
-            truncated_after_compaction=not saw_compaction_in_tail,
-        )
-
-    items_asc = list(reversed(items_desc))
-    selected, omitted = select_fork_history_tail(
-        items_asc,
+    return build_fork_starting_history(
+        compaction_item,
+        list(reversed(items_desc)),
         max_bytes=max_bytes,
-        truncated_before=truncated_before,
-        history_loading=history_loading,
-        history_incomplete=history_incomplete,
+        earlier_missing=history_loading or history_incomplete or skipped_any,
     )
-    if omitted:
-        return [omitted_history_note_item(), *selected]
-    return selected

@@ -3523,3 +3523,58 @@ async def test_turn_cancelled_emits_interrupted_signal_and_marker_item() -> None
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_session_todos_posts_external_session_todos_before_ack() -> None:
+    """Bug caught: V2 dropped session.todos instead of posting external_session_todos."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    should_fail = True
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if should_fail:
+            raise RuntimeError("transient broker error")
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-todos", "codex", "/tmp/work")
+                todos = [{"content": "Step 1", "status": "in_progress", "activeForm": "Step 1"}]
+                await server.emit_session_event(
+                    "sess-todos", 1, {"type": "session.todos", "todos": todos}
+                )
+                await client.ping()
+                await bridge.flush()
+                # Must NOT mark seq 1 committed while POST failed.
+                assert bridge.get_session("sess-todos").ack_tracker.is_committed(1) is False
+
+                should_fail = False
+                await server.emit_session_event(
+                    "sess-todos", 1, {"type": "session.todos", "todos": todos}
+                )
+                await client.ping()
+                await bridge.flush()
+                assert http_posts == [
+                    ("sess-todos", {"type": "external_session_todos", "data": {"todos": todos}})
+                ]
+                assert bridge.get_session("sess-todos").ack_tracker.is_committed(1) is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

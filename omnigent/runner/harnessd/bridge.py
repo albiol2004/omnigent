@@ -2083,6 +2083,27 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
+        if event_type == "session.todos":
+            state.ack_tracker.register(envelope.seq)
+            raw_todos = envelope.event.get("todos")
+            if not isinstance(raw_todos, list) or self._session_event_poster is None:
+                self._commit_local_seq(state, envelope.seq)
+                return
+            try:
+                await self._session_event_poster(
+                    session_id,
+                    {"type": "external_session_todos", "data": {"todos": raw_todos}},
+                )
+            except Exception:
+                _logger.warning(
+                    "Failed to post external_session_todos for session=%s",
+                    session_id,
+                    exc_info=True,
+                )
+                return
+            self._commit_local_seq(state, envelope.seq)
+            return
+
         if event_type == "subagent.started":
             state.ack_tracker.register(envelope.seq)
             await self._handle_subagent_started(state, envelope)

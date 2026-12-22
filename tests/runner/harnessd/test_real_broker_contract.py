@@ -1035,6 +1035,27 @@ async def test_real_broker_v2_transcript_parity_contract(
                 "[Request interrupted by user]" in json.dumps(it) for it in items_with_int
             ), items_with_int
 
+            # Parity2 item 3: external_session_todos persisted in real broker snapshot.
+            todo_payload = [
+                {
+                    "content": "Inspect broker",
+                    "status": "completed",
+                    "activeForm": "Inspecting broker",
+                },
+                {
+                    "content": "Verify todos",
+                    "status": "in_progress",
+                    "activeForm": "Verifying todos",
+                },
+            ]
+            todos_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "external_session_todos", "data": {"todos": todo_payload}},
+            )
+            assert todos_resp.status_code in (200, 201, 202), todos_resp.text
+            snap_with_todos = (await http.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_with_todos.get("todos") == todo_payload, snap_with_todos
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

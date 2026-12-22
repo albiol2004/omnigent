@@ -537,7 +537,8 @@ async def seed_v2_fork_history(
         state_dir if state_dir is not None else resolve_harnessd_paths(env=os.environ).state_dir
     )
     workspace = Path(cwd).resolve()
-    context_window = resolve_fork_context_window(snapshot=snapshot, model=launch_config.model)
+    # Only the model decides: the snapshot's own window can still describe the source's model.
+    context_window = resolve_fork_context_window(model=launch_config.model)
     reference_boundary = (
         SIDE_REFERENCE_ONLY_INSTRUCTIONS if label_map.get(SIDE_CHAT_LABEL_KEY) == "1" else None
     )

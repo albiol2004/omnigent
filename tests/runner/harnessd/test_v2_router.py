@@ -3231,6 +3231,8 @@ async def test_codex_user_login_omits_defaults_and_refused_permissions_route_to_
     assert v2_permission_refusal_reason("codex", permission_mode="full-access") is not None
     assert v2_permission_refusal_reason("codex", approval_policy="never") is not None
     assert v2_permission_refusal_reason("codex", sandbox_mode="danger-full-access") is not None
+    assert v2_permission_refusal_reason("agy", permission_mode="bypassPermissions") is not None
+    assert v2_permission_refusal_reason("agy", permission_mode="default") is None
 
     (user_codex / "config.toml").write_text(
         'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n',
@@ -5196,6 +5198,8 @@ async def test_gating_defects_1_5_6_9_proxy_evaluator_and_pending_mode() -> None
             return httpx.Response(503, text="restarting-body")
         if attempts == 3:
             return httpx.Response(429, headers={"Retry-After": "3"}, text="rate-limited")
+        if attempts == 4:
+            return httpx.Response(408, text="request-timeout")
         return httpx.Response(200, json={"action": "accept"})
 
     async with httpx.AsyncClient(
@@ -5205,8 +5209,8 @@ async def test_gating_defects_1_5_6_9_proxy_evaluator_and_pending_mode() -> None
         proxy = BrokerApprovalProxy(client, clock=_clock, sleep=_sleep)
         verdict = await proxy.request_approval("s1", "elicit_same", "digest", {"tool": "Bash"})
     assert verdict.action == "accept"
-    assert seen_elicit_ids == ["elicit_same"] * 4
-    assert sleeps == [1.0, 2.0, 4.0]
+    assert seen_elicit_ids == ["elicit_same"] * 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
 
     # Defect 1 & 3: permanent 403 declines immediately with status-only reason (no raw body).
     def _perm_handler(_req: httpx.Request) -> httpx.Response:

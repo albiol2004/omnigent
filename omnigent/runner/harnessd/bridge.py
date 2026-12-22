@@ -1419,6 +1419,7 @@ class _OpenApproval:
 class _OpenPolicy:
     evaluation_id: str
     phase: str
+    turn_id: str | None = None
     task: asyncio.Task[None] | None = None
     pending_seqs: set[int] = field(default_factory=set)
 
@@ -2254,14 +2255,19 @@ class HarnessdSessionBridge:
         turn_id: str | None = None,
     ) -> tuple[str, ...]:
         session_id = state.session_id
-        if turn_id is None:
-            for key, open_policy in list(self._open_policies.items()):
-                if key[0] != session_id:
-                    continue
-                self._open_policies.pop(key, None)
-                if open_policy.task is not None and not open_policy.task.done():
-                    open_policy.task.cancel()
-                self._settle_local_seqs(state, open_policy.pending_seqs)
+        for key, open_policy in list(self._open_policies.items()):
+            if key[0] != session_id:
+                continue
+            if (
+                turn_id is not None
+                and open_policy.turn_id is not None
+                and open_policy.turn_id != turn_id
+            ):
+                continue
+            self._open_policies.pop(key, None)
+            if open_policy.task is not None and not open_policy.task.done():
+                open_policy.task.cancel()
+            self._settle_local_seqs(state, open_policy.pending_seqs)
 
         cancelled_elicitations: list[str] = list(extra_elicitations)
         for sid, elicit_id in list(self._open_approvals):
@@ -3154,10 +3160,17 @@ class HarnessdSessionBridge:
                 state.process_loss_count = 0
             tid = turn_id if isinstance(turn_id, str) else None
             self._signal_turn_unwound(state, tid)
-            if tid is not None and any(
-                sid == state.session_id
-                and (entry.turn_id is None or entry.turn_id == tid)
-                for (sid, _), entry in self._open_approvals.items()
+            if tid is not None and (
+                any(
+                    sid == state.session_id
+                    and (entry.turn_id is None or entry.turn_id == tid)
+                    for (sid, _), entry in self._open_approvals.items()
+                )
+                or any(
+                    sid == state.session_id
+                    and (entry.turn_id is None or entry.turn_id == tid)
+                    for (sid, _), entry in self._open_policies.items()
+                )
             ):
                 self._track_task(
                     asyncio.create_task(
@@ -3177,10 +3190,17 @@ class HarnessdSessionBridge:
             state.status = "idle"
             tid = turn_id if isinstance(turn_id, str) else None
             self._signal_turn_unwound(state, tid)
-            if tid is not None and any(
-                sid == state.session_id
-                and (entry.turn_id is None or entry.turn_id == tid)
-                for (sid, _), entry in self._open_approvals.items()
+            if tid is not None and (
+                any(
+                    sid == state.session_id
+                    and (entry.turn_id is None or entry.turn_id == tid)
+                    for (sid, _), entry in self._open_approvals.items()
+                )
+                or any(
+                    sid == state.session_id
+                    and (entry.turn_id is None or entry.turn_id == tid)
+                    for (sid, _), entry in self._open_policies.items()
+                )
             ):
                 self._track_task(
                     asyncio.create_task(
@@ -4122,6 +4142,7 @@ class HarnessdSessionBridge:
         open_policy = _OpenPolicy(
             evaluation_id=payload.evaluation_id,
             phase=payload.phase,
+            turn_id=payload.turn_id,
             pending_seqs=pending_seqs,
         )
         self._open_policies[key] = open_policy

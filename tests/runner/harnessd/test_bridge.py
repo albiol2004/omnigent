@@ -4595,3 +4595,112 @@ async def test_finding6_rejected_external_session_id_not_used_for_resume() -> No
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_turn_done_and_cancelled_cancel_matching_open_policies() -> None:
+    """Turn-scoped turn.done / turn.cancelled cancel matching _open_policies only."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    started: dict[str, asyncio.Event] = {
+        "eval_t1": asyncio.Event(),
+        "eval_t2": asyncio.Event(),
+    }
+    cancelled_events: dict[str, asyncio.Event] = {
+        "eval_t1": asyncio.Event(),
+        "eval_t2": asyncio.Event(),
+    }
+    cancelled: list[str] = []
+
+    async def _policy_eval(
+        _sid: str,
+        eval_id: str,
+        _phase: str,
+        _data: dict[str, Any],
+    ) -> dict[str, Any]:
+        started[eval_id].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(eval_id)
+            cancelled_events[eval_id].set()
+            raise
+        return {"action": "POLICY_ACTION_DENY"}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                policy_evaluator=_policy_eval,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-op", "agy", "/tmp/work")
+                await bridge.flush()
+                await server.emit_session_event(
+                    "sess-op",
+                    1,
+                    {
+                        "type": "policy.evaluate",
+                        "turn_id": "t1",
+                        "evaluation_id": "eval_t1",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "execute"},
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-op",
+                    2,
+                    {
+                        "type": "policy.evaluate",
+                        "turn_id": "t2",
+                        "evaluation_id": "eval_t2",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "execute"},
+                    },
+                )
+                await asyncio.wait_for(started["eval_t1"].wait(), timeout=2.0)
+                await asyncio.wait_for(started["eval_t2"].wait(), timeout=2.0)
+
+                await server.emit_session_event(
+                    "sess-op",
+                    3,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "t1",
+                        "status": "completed",
+                        "turn_edge_id": "turn:t1:done",
+                    },
+                )
+                await asyncio.wait_for(cancelled_events["eval_t1"].wait(), timeout=2.0)
+                await client.ping()
+
+                assert cancelled == ["eval_t1"]
+                assert ("sess-op", "eval_t1") not in bridge._open_policies
+                assert ("sess-op", "eval_t2") in bridge._open_policies
+
+                await server.emit_session_event(
+                    "sess-op",
+                    4,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "t2",
+                        "turn_edge_id": "turn:t2:cancelled",
+                    },
+                )
+                await asyncio.wait_for(cancelled_events["eval_t2"].wait(), timeout=2.0)
+                await client.ping()
+
+                assert cancelled == ["eval_t1", "eval_t2"]
+                assert ("sess-op", "eval_t2") not in bridge._open_policies
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

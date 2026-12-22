@@ -667,6 +667,14 @@ def v2_permission_refusal_reason(
                 )
         return None
 
+    if canonical_harness == "agy":
+        if permission_mode == "bypassPermissions":
+            return (
+                'Antigravity permission_mode "bypassPermissions" '
+                "is refused by omg-harnessd"
+            )
+        return None
+
     return None
 
 

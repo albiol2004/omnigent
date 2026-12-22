@@ -1107,6 +1107,7 @@ class SessionBridgeState:
     forward_task: asyncio.Task[None] | None = None
     turn_unwind_events: dict[str | None, asyncio.Event] = field(default_factory=dict)
     subagent_child_ids: dict[str, str] = field(default_factory=dict)
+    last_item_id: str | None = None
 
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
@@ -2083,6 +2084,11 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
+        if event_type == "compaction.status":
+            state.ack_tracker.register(envelope.seq)
+            await self._handle_compaction_status(state, envelope)
+            return
+
         if event_type == "session.todos":
             state.ack_tracker.register(envelope.seq)
             raw_todos = envelope.event.get("todos")
@@ -2147,6 +2153,10 @@ class HarnessdSessionBridge:
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
             return
+        if target_session_id is None and event_type == "turn.item":
+            raw_source_id = envelope.event.get("source_id")
+            if isinstance(raw_source_id, str) and raw_source_id:
+                state.last_item_id = raw_source_id
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
             try:
@@ -2177,6 +2187,60 @@ class HarnessdSessionBridge:
                 self._session_forward_loop(state),
                 name=f"harnessd-forward-{session_id}",
             )
+
+    async def _handle_compaction_status(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
+        raw_status = envelope.event.get("status")
+        if raw_status not in ("in_progress", "completed", "failed"):
+            self._commit_local_seq(state, envelope.seq)
+            return
+        if self._session_event_poster is None:
+            self._commit_local_seq(state, envelope.seq)
+            return
+        try:
+            await self._session_event_poster(
+                state.session_id,
+                {"type": "external_compaction_status", "data": {"status": raw_status}},
+            )
+            if raw_status == "completed":
+                raw_summary = envelope.event.get("summary")
+                summary = (
+                    raw_summary
+                    if isinstance(raw_summary, str) and raw_summary.strip()
+                    else "Conversation compacted"
+                )
+                raw_tokens = envelope.event.get("token_count")
+                token_count = (
+                    int(raw_tokens)
+                    if isinstance(raw_tokens, (int, float))
+                    and not isinstance(raw_tokens, bool)
+                    and raw_tokens >= 0
+                    else 0
+                )
+                compact_data: dict[str, Any] = {
+                    "summary": summary,
+                    "last_item_id": state.last_item_id or "compact",
+                    "token_count": token_count,
+                }
+                raw_model = envelope.event.get("model")
+                if isinstance(raw_model, str) and raw_model.strip():
+                    compact_data["model"] = raw_model.strip()
+                await self._session_event_poster(
+                    state.session_id,
+                    {"type": "compaction", "data": compact_data},
+                )
+        except Exception:
+            _logger.warning(
+                "Failed to post compaction event (status=%s) for session=%s",
+                raw_status,
+                state.session_id,
+                exc_info=True,
+            )
+            return
+        self._commit_local_seq(state, envelope.seq)
 
     def _build_subagent_start_payload(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
         harness = str(event.get("harness") or "")

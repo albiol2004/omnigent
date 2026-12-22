@@ -953,6 +953,16 @@ class HarnessdV2SessionRunner:
             await self._client.connect()
             return await self._client.session_set_effort(session_id, normalized)
 
+    async def compact_session(self, session_id: str) -> dict[str, Any]:
+        """Trigger manual compaction for *session_id* on ``omg-harnessd``."""
+        if not self._client.connected:
+            await self._client.connect()
+        try:
+            return await self._client.session_compact(session_id)
+        except HarnessdDisconnectedError:
+            await self._client.connect()
+            return await self._client.session_compact(session_id)
+
     async def cancel_turn(
         self,
         session_id: str,

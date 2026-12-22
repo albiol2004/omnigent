@@ -11743,6 +11743,15 @@ def create_runner_app(
             return JSONResponse(status_code=status_code, content=payload)
 
         if body_type == "compact":
+            v2_runner_compact: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            if (
+                v2_runner_compact is not None
+                and v2_runner_compact.bridge.get_session(conversation_id) is not None
+            ):
+                await v2_runner_compact.compact_session(conversation_id)
+                return JSONResponse(status_code=200, content={"accepted": True})
             return await _compact_session(conversation_id)
 
         if body_type == "clear":

@@ -1056,6 +1056,33 @@ async def test_real_broker_v2_transcript_parity_contract(
             snap_with_todos = (await http.get(f"/v1/sessions/{session_id}")).json()
             assert snap_with_todos.get("todos") == todo_payload, snap_with_todos
 
+            # Parity2 item 4: external_compaction_status + durable compaction item stored.
+            for status in ("in_progress", "completed"):
+                cmp_st = await http.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "external_compaction_status", "data": {"status": status}},
+                )
+                assert cmp_st.status_code in (200, 201, 202), cmp_st.text
+            cmp_item_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "compaction",
+                    "data": {
+                        "summary": "Compacted contract conversation",
+                        "last_item_id": "interrupt:turn-tx-int",
+                        "token_count": 3400,
+                        "model": "claude-opus-test",
+                    },
+                },
+            )
+            assert cmp_item_resp.status_code in (200, 201, 202), cmp_item_resp.text
+            items_with_cmp = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                it.get("type") == "compaction"
+                and it.get("summary") == "Compacted contract conversation"
+                for it in items_with_cmp
+            ), items_with_cmp
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

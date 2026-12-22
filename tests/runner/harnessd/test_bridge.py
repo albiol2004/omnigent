@@ -3578,3 +3578,75 @@ async def test_session_todos_posts_external_session_todos_before_ack() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_compaction_status_posts_status_and_durable_compaction_item() -> None:
+    """Bug caught: V2 dropped compaction status and durable compaction items."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": True}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-cmp", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-cmp", 1, {"type": "compaction.status", "status": "in_progress"}
+                )
+                await server.emit_session_event(
+                    "sess-cmp",
+                    2,
+                    {
+                        "type": "compaction.status",
+                        "status": "completed",
+                        "summary": "Trimmed summary",
+                        "token_count": 2048,
+                        "model": "claude-opus-test",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-cmp",
+                        {"type": "external_compaction_status", "data": {"status": "in_progress"}},
+                    ),
+                    (
+                        "sess-cmp",
+                        {"type": "external_compaction_status", "data": {"status": "completed"}},
+                    ),
+                    (
+                        "sess-cmp",
+                        {
+                            "type": "compaction",
+                            "data": {
+                                "summary": "Trimmed summary",
+                                "last_item_id": "compact",
+                                "token_count": 2048,
+                                "model": "claude-opus-test",
+                            },
+                        },
+                    ),
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

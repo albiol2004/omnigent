@@ -1722,6 +1722,13 @@ def register_hooks_routes(
             ask_user_question.get("questions"), list
         ):
             extras["ask_user_question"] = ask_user_question
+        exit_plan_mode = payload.get("exit_plan_mode")
+        if (
+            isinstance(exit_plan_mode, dict)
+            and isinstance(exit_plan_mode.get("plan"), str)
+            and exit_plan_mode["plan"]
+        ):
+            extras["exit_plan_mode"] = exit_plan_mode
         params = ElicitationRequestParams(
             mode="form",
             message=message,
@@ -1745,7 +1752,7 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        if result.action == "decline" and payload.get("interrupt_on_decline") is not False:
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(

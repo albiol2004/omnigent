@@ -1741,6 +1741,187 @@ def _map_agy_ask_question_verdict_content(
     return mapped_content
 
 
+_CURSOR_QUESTION_FALLBACK_SKIP = "__ask_question_skip__"
+
+
+@dataclass(frozen=True)
+class _CursorSchemaQuestion:
+    key: str
+    question_text: str
+    is_multi_select: bool
+    label_to_id: dict[str, str]
+    ids: frozenset[str]
+
+
+def _parse_cursor_question_params(
+    params: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[_CursorSchemaQuestion]] | None:
+    """Parse Cursor ``ask_question`` or fallback-question params into UI cards and reverse map."""
+    if params.get("kind") != "question":
+        return None
+    schema = params.get("requested_schema")
+    raw_questions = schema.get("questions") if isinstance(schema, Mapping) else None
+    if isinstance(raw_questions, list) and raw_questions:
+        ui_questions: list[dict[str, Any]] = []
+        cursor_questions: list[_CursorSchemaQuestion] = []
+        for raw_q in raw_questions:
+            if not isinstance(raw_q, Mapping):
+                return None
+            qid = raw_q.get("id")
+            prompt = raw_q.get("question") or raw_q.get("prompt")
+            raw_options = raw_q.get("options")
+            if (
+                not isinstance(qid, str)
+                or not qid
+                or not isinstance(prompt, str)
+                or not prompt
+                or not isinstance(raw_options, list)
+                or not raw_options
+            ):
+                return None
+            ui_options: list[dict[str, str]] = []
+            label_to_id: dict[str, str] = {}
+            ids: set[str] = set()
+            for raw_opt in raw_options:
+                if not isinstance(raw_opt, Mapping):
+                    return None
+                opt_id = raw_opt.get("id")
+                opt_label = raw_opt.get("label")
+                if not isinstance(opt_id, str) or not opt_id or not isinstance(opt_label, str):
+                    return None
+                label = _unique_choice_label(opt_label or opt_id, label_to_id)
+                ui_options.append({"label": label})
+                label_to_id[label] = opt_id
+                ids.add(opt_id)
+            is_multi = raw_q.get("multiSelect") is True or raw_q.get("allowMultiple") is True
+            ui_questions.append(
+                {
+                    "id": qid,
+                    "question": prompt,
+                    "options": ui_options,
+                    "multiSelect": is_multi,
+                    # Cursor rejects any option id not in the offered list.
+                    "isOther": False,
+                }
+            )
+            cursor_questions.append(
+                _CursorSchemaQuestion(
+                    key=qid,
+                    question_text=prompt,
+                    is_multi_select=is_multi,
+                    label_to_id=label_to_id,
+                    ids=frozenset(ids),
+                )
+            )
+        return ui_questions, cursor_questions
+
+    raw_options = params.get("options")
+    if not isinstance(raw_options, list) or not any(
+        isinstance(opt, Mapping) and opt.get("optionId") == _CURSOR_QUESTION_FALLBACK_SKIP
+        for opt in raw_options
+    ):
+        return None
+    ui_options = []
+    label_to_id = {}
+    ids = set()
+    for raw_opt in raw_options:
+        if not isinstance(raw_opt, Mapping):
+            continue
+        opt_id = raw_opt.get("optionId")
+        if not isinstance(opt_id, str) or not opt_id or opt_id == _CURSOR_QUESTION_FALLBACK_SKIP:
+            continue
+        raw_label = raw_opt.get("name") or raw_opt.get("label") or opt_id
+        label = _unique_choice_label(str(raw_label), label_to_id)
+        ui_options.append({"label": label})
+        label_to_id[label] = opt_id
+        ids.add(opt_id)
+    if not ui_options:
+        return None
+    raw_prompt = params.get("message") or params.get("title") or params.get("tool_name")
+    prompt = (
+        raw_prompt.strip()
+        if isinstance(raw_prompt, str) and raw_prompt.strip()
+        else "Choose an option"
+    )
+    return (
+        [
+            {
+                "id": "optionId",
+                "question": prompt,
+                "options": ui_options,
+                "multiSelect": False,
+                "isOther": False,
+            }
+        ],
+        [
+            _CursorSchemaQuestion(
+                key="optionId",
+                question_text=prompt,
+                is_multi_select=False,
+                label_to_id=label_to_id,
+                ids=frozenset(ids),
+            )
+        ],
+    )
+
+
+def _map_cursor_question_verdict_content(
+    raw_content: Mapping[str, Any],
+    schema_questions: Sequence[_CursorSchemaQuestion],
+) -> dict[str, Any]:
+    mapped_content: dict[str, Any] = {}
+    consumed_keys: set[str] = set()
+    for spec in schema_questions:
+        if spec.key in raw_content:
+            value = raw_content[spec.key]
+            consumed_keys.add(spec.key)
+        elif spec.question_text in raw_content:
+            value = raw_content[spec.question_text]
+            consumed_keys.add(spec.question_text)
+        else:
+            continue
+        if value is None:
+            continue
+        if spec.is_multi_select:
+            entries = value if isinstance(value, list) else [value]
+            mapped_list: list[Any] = []
+            for entry in entries:
+                if isinstance(entry, str):
+                    mapped_list.append(spec.label_to_id.get(entry, entry))
+                elif entry is not None:
+                    mapped_list.append(entry)
+            mapped_content[spec.key] = mapped_list
+        elif isinstance(value, str):
+            mapped_content[spec.key] = spec.label_to_id.get(value, value)
+        else:
+            mapped_content[spec.key] = value
+    for extra_key, extra_val in raw_content.items():
+        if extra_key not in consumed_keys and extra_val is not None:
+            mapped_content[extra_key] = extra_val
+    return mapped_content
+
+
+def _parse_cursor_plan_params(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Parse Cursor ``create_plan`` params into a card title and ``exit_plan_mode`` payload."""
+    if params.get("kind") != "plan":
+        return None
+    raw_input = params.get("input")
+    plan_input = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+    raw_plan = plan_input.get("plan")
+    if not isinstance(raw_plan, str) or not raw_plan.strip():
+        raw_prompt = params.get("prompt")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            return None
+        plan_input["plan"] = raw_prompt
+    raw_title = params.get("title")
+    title = (
+        raw_title.strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else "Cursor Plan"
+    )
+    return title, plan_input
+
+
 class BrokerApprovalProxy:
     """Broker-backed approval proxy calling broker approval/elicitation hooks.
 
@@ -1784,6 +1965,14 @@ class BrokerApprovalProxy:
         del turn_id
         parsed_agy_question = _parse_agy_ask_question_schema(params)
         agy_questions: list[_AgySchemaQuestion] | None = None
+        cursor_questions: list[_CursorSchemaQuestion] | None = None
+        is_cursor = elicitation_id.startswith("elicit_cursor_")
+        parsed_cursor_question = _parse_cursor_question_params(params) if is_cursor else None
+        parsed_cursor_plan = (
+            _parse_cursor_plan_params(params)
+            if is_cursor and parsed_cursor_question is None
+            else None
+        )
         if parsed_agy_question is not None:
             ui_questions, agy_questions = parsed_agy_question
             body: dict[str, Any] = {
@@ -1799,6 +1988,33 @@ class BrokerApprovalProxy:
                 },
             }
             url = f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+        elif parsed_cursor_question is not None:
+            ui_questions, cursor_questions = parsed_cursor_question
+            raw_title = params.get("title")
+            message = (
+                raw_title.strip()
+                if isinstance(raw_title, str) and raw_title.strip()
+                else "Cursor is asking a question"
+            )
+            body = {
+                "elicitation_id": elicitation_id,
+                "operation_type": "question",
+                "message": message,
+                "ask_user_question": {"questions": ui_questions},
+                "content_preview": "AskUserQuestion("
+                + json.dumps({"questions": ui_questions})
+                + ")",
+            }
+            url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
+        elif parsed_cursor_plan is not None:
+            plan_title, plan_input = parsed_cursor_plan
+            body = {
+                "elicitation_id": elicitation_id,
+                "operation_type": "plan",
+                "message": plan_title,
+                "exit_plan_mode": plan_input,
+            }
+            url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
         else:
             tool = str(params.get("tool_name") or params.get("tool") or "tool")
             raw_message = params.get("message")
@@ -1808,21 +2024,32 @@ class BrokerApprovalProxy:
             elif isinstance(raw_title, str) and raw_title.strip():
                 message = raw_title.strip()
             else:
-                message = f"Harness wants approval to run {tool}"
-            body = {
-                "elicitation_id": elicitation_id,
-                "agent": "Harness",
-                "message": message,
-                "policy_name": "native_permission",
-                "content_preview": json.dumps(
-                    {"request_digest": request_digest, "params": params},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            }
-            url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
-        if elicitation_id.startswith("elicit_agy_"):
-            # agy is told "no" (or "skipped") and carries on, so a decline must not stop the turn.
+                subject = "Cursor" if is_cursor else "Harness"
+                message = f"{subject} wants approval to run {tool}"
+            content_preview = json.dumps(
+                {"request_digest": request_digest, "params": params},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if is_cursor:
+                body = {
+                    "elicitation_id": elicitation_id,
+                    "operation_type": "tool",
+                    "message": message,
+                    "content_preview": content_preview,
+                }
+                url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
+            else:
+                body = {
+                    "elicitation_id": elicitation_id,
+                    "agent": "Harness",
+                    "message": message,
+                    "policy_name": "native_permission",
+                    "content_preview": content_preview,
+                }
+                url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
+        if elicitation_id.startswith(("elicit_agy_", "elicit_cursor_")):
+            # agy and cursor handle denial/skip/reject and carry on; don't stop the turn.
             body["interrupt_on_decline"] = False
         req_timeout = httpx.Timeout(
             self._timeout_s,
@@ -1948,8 +2175,15 @@ class BrokerApprovalProxy:
         mapped_content: dict[str, Any] | None = (
             dict(raw_content) if isinstance(raw_content, Mapping) else None
         )
-        if raw_action == "accept" and agy_questions and mapped_content is not None:
-            mapped_content = _map_agy_ask_question_verdict_content(mapped_content, agy_questions)
+        if raw_action == "accept" and mapped_content is not None:
+            if agy_questions:
+                mapped_content = _map_agy_ask_question_verdict_content(
+                    mapped_content, agy_questions
+                )
+            elif cursor_questions:
+                mapped_content = _map_cursor_question_verdict_content(
+                    mapped_content, cursor_questions
+                )
         return ApprovalVerdict(action=raw_action, content=mapped_content)
 
     async def cancel_approval(

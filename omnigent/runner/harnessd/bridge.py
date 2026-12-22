@@ -861,16 +861,34 @@ def translate_session_events(
         return [{"type": "external_session_status", "data": done_data}]
 
     if event_type == "turn.cancelled":
+        turn_id = str(event.get("turn_id", ""))
+        turn_edge_id = str(event.get("turn_edge_id", ""))
         cancel_data: dict[str, Any] = {
             "status": "idle",
             "cancelled": True,
             "turn_outcome": "cancelled",
-            "turn_id": str(event.get("turn_id", "")),
-            "turn_edge_id": str(event.get("turn_edge_id", "")),
+            "turn_id": turn_id,
+            "turn_edge_id": turn_edge_id,
         }
         if isinstance(event.get("reason"), str):
             cancel_data["reason"] = event["reason"]
-        return [{"type": "external_session_status", "data": cancel_data}]
+        marker_source_id = _clamp_identifier(
+            f"interrupt:{turn_id or turn_edge_id or 'unknown'}",
+            256,
+        )
+        marker_item: dict[str, Any] = {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "[Request interrupted by user]"}],
+                },
+                "source_id": marker_source_id,
+                **({"turn_id": turn_id, "response_id": f"resp_{turn_id}"} if turn_id else {}),
+            },
+        }
+        return [marker_item, {"type": "external_session_status", "data": cancel_data}]
 
     if event_type == "session.model_reported":
         model = event.get("model")
@@ -1667,6 +1685,30 @@ class HarnessdSessionBridge:
             emitted_synthetic_status=True,
         )
 
+    async def _post_session_interrupted(
+        self,
+        session_id: str,
+        *,
+        turn_id: str | None,
+    ) -> None:
+        if self._session_event_poster is None:
+            return
+        data: dict[str, Any] = {}
+        if isinstance(turn_id, str) and turn_id:
+            data["response_id"] = f"resp_{turn_id}"
+        try:
+            await self._session_event_poster(
+                session_id,
+                {"type": "external_session_interrupted", "data": data},
+            )
+        except Exception:
+            _logger.warning(
+                "Failed to post external_session_interrupted for session=%s turn=%s",
+                session_id,
+                turn_id,
+                exc_info=True,
+            )
+
     async def _emit_synthetic_cancel_status(
         self,
         state: SessionBridgeState,
@@ -1678,6 +1720,7 @@ class HarnessdSessionBridge:
         state.status = "idle"
         if state.halted or self._dispatcher.is_session_halted(state.session_id):
             return
+        await self._post_session_interrupted(state.session_id, turn_id=turn_id)
         edge_target = turn_id or state.session_id
         payload: dict[str, Any] = {
             "type": "external_session_status",
@@ -1880,6 +1923,12 @@ class HarnessdSessionBridge:
         for envelope in envelopes:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
+            if envelope.event_type == "turn.cancelled":
+                raw_turn_id = envelope.event.get("turn_id")
+                await self._post_session_interrupted(
+                    session_id,
+                    turn_id=raw_turn_id if isinstance(raw_turn_id, str) else None,
+                )
             broker_events = translate_session_events(envelope, harness=state.harness)
             if not broker_events:
                 continue
@@ -2063,6 +2112,13 @@ class HarnessdSessionBridge:
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
                 return
+
+        if event_type == "turn.cancelled":
+            raw_turn_id = envelope.event.get("turn_id")
+            await self._post_session_interrupted(
+                session_id,
+                turn_id=raw_turn_id if isinstance(raw_turn_id, str) else None,
+            )
 
         broker_events = translate_session_events(envelope, harness=state.harness)
         if not broker_events:

@@ -997,6 +997,44 @@ async def test_real_broker_v2_transcript_parity_contract(
             )
             assert sub_idle.status_code in (200, 201, 202), sub_idle.text
 
+            # Parity2 item 2: external_session_interrupted + interrupt marker stored cleanly.
+            int_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_session_interrupted",
+                    "data": {"response_id": "resp_turn-tx-int"},
+                },
+            )
+            assert int_resp.status_code in (200, 201, 202), int_resp.text
+            int_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": "[Request interrupted by user]",
+                                    }
+                                ],
+                            },
+                            "source_id": "interrupt:turn-tx-int",
+                            "turn_id": "turn-tx-int",
+                            "response_id": "resp_turn-tx-int",
+                        },
+                    }
+                ],
+            )
+            assert int_ack.outcome == "applied", int_ack
+            items_with_int = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                "[Request interrupted by user]" in json.dumps(it) for it in items_with_int
+            ), items_with_int
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

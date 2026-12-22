@@ -3442,3 +3442,84 @@ async def test_subagent_lifecycle_routes_child_transcript_and_status() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_turn_cancelled_emits_interrupted_signal_and_marker_item() -> None:
+    """Bug caught: V2 turn.cancelled never posted external_session_interrupted or a marker item."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+    tunnel_events: list[dict[str, Any]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-int", "claude", "/tmp/work")
+                await bridge.start_turn("sess-int", "t-int-1", "long task")
+                await server.emit_session_event(
+                    "sess-int",
+                    1,
+                    {
+                        "type": "turn.cancelled",
+                        "turn_id": "t-int-1",
+                        "turn_edge_id": "turn:t-int-1:cancelled",
+                        "reason": "interrupted",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-int",
+                        {
+                            "type": "external_session_interrupted",
+                            "data": {"response_id": "resp_t-int-1"},
+                        },
+                    )
+                ]
+                assert [ev["type"] for ev in tunnel_events] == [
+                    "external_conversation_item",
+                    "external_session_status",
+                ]
+                assert (
+                    tunnel_events[0]["data"]["item_data"]["content"][0]["text"]
+                    == "[Request interrupted by user]"
+                )
+                assert tunnel_events[1]["data"]["status"] == "idle"
+                assert tunnel_events[1]["data"]["cancelled"] is True
+                # Session must be usable right after interrupt.
+                assert bridge.get_session("sess-int").active_turn_id is None
+                assert bridge.get_session("sess-int").status == "idle"
+                await bridge.start_turn("sess-int", "t-int-2", "follow up")
+                assert bridge.get_session("sess-int").active_turn_id == "t-int-2"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

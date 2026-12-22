@@ -145,6 +145,7 @@ from omnigent.runner.harnessd.errors import (
     RPC_ERR_POLICY_EVALUATION_NOT_FOUND,
     RPC_ERR_PROCESS_LOSS_LIMIT_EXCEEDED,
     RPC_ERR_RESEND_LIMIT_EXCEEDED,
+    RPC_ERR_TURN_STATE,
     RPC_ERR_UNAUTHORIZED,
     RPC_ERR_UNSUPPORTED_PLATFORM,
     HarnessdDisconnectedError,
@@ -2437,6 +2438,14 @@ def create_runner_app(
                 snapshot_adapter = "v2"
         _session_adapter_pins[conv_id] = "v2"
         return True, snapshot_adapter, None
+
+    def _is_turn_not_active_error(exc: BaseException) -> bool:
+        """Return True when harnessd refused a turn steer with RPC -32008 turn_not_active."""
+        return (
+            isinstance(exc, HarnessdTurnStateError)
+            and exc.code == RPC_ERR_TURN_STATE
+            and "turn_not_active" in exc.message.lower()
+        )
 
     def _steerable_v2_turn_id(
         runner: HarnessdV2SessionRunner | None,
@@ -9230,6 +9239,14 @@ def create_runner_app(
                             expected_turn_id=_steer_turn_id,
                             reason="steer_session_lost",
                         )
+                    elif _is_turn_not_active_error(exc):
+                        _logger.warning(
+                            "v2 steer refused with turn_not_active for session=%s turn_id=%s; "
+                            "starting a normal turn instead",
+                            conv_id,
+                            _steer_turn_id,
+                            extra={"session_id": conv_id},
+                        )
                     else:
                         _logger.warning(
                             "Rejected v2 steer for session=%s turn_id=%s: %s",
@@ -11082,6 +11099,14 @@ def create_runner_app(
                                 conversation_id,
                                 expected_turn_id=_steer_turn_id,
                                 reason="steer_session_lost",
+                            )
+                        elif _is_turn_not_active_error(exc):
+                            _logger.warning(
+                                "v2 steer refused with turn_not_active for session=%s turn_id=%s; "
+                                "starting a normal turn instead",
+                                conversation_id,
+                                _steer_turn_id,
+                                extra={"session_id": conversation_id},
                             )
                         else:
                             _logger.warning(

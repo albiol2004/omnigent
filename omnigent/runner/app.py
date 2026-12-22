@@ -139,6 +139,8 @@ from omnigent.runner.harnessd.config_resolver import (
     v2_permission_refusal_reason,
 )
 from omnigent.runner.harnessd.errors import (
+    DAEMON_RESTARTED_MESSAGE,
+    DAEMON_UNAVAILABLE_MESSAGE,
     RPC_ERR_ELICITATION,
     RPC_ERR_POLICY_EVALUATION_NOT_FOUND,
     RPC_ERR_PROCESS_LOSS_LIMIT_EXCEEDED,
@@ -151,6 +153,7 @@ from omnigent.runner.harnessd.errors import (
     HarnessdSessionNotFoundError,
     HarnessdSocketSecurityError,
     HarnessdTurnStateError,
+    is_dead_session_or_turn_error,
 )
 from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
@@ -2443,6 +2446,8 @@ def create_runner_app(
             return None
         interrupt_ev = _v2_turn_interrupt_events.get(session_id)
         if interrupt_ev is not None and interrupt_ev.is_set():
+            return None
+        if runner.needs_session_open(session_id):
             return None
         state = runner.bridge.get_session(session_id)
         if state is None or state.halted or state.open_in_flight > 0:
@@ -6163,6 +6168,7 @@ def create_runner_app(
         owner_response_id: str | None = None,
         sign_in_hold: bool = False,
         cancelled: bool = False,
+        suppress_status: bool = False,
         native_acceptance: NativeTurnAcceptance | None = None,
         acceptance_request: _subagent_work._ChildAcceptanceRequest | None = None,
     ) -> None:
@@ -6200,10 +6206,12 @@ def create_runner_app(
         has_buffered = bool(_session_message_buffers.get(conv_id))
         inbox_recovery_checked = False
         was_interrupted = conv_id in _interrupted_sessions
-        # Suppress terminal only if desync recovery claimed the token for THIS generation's epoch.
-        _suppress_status = _desync_terminalized.get(conv_id) == _turn_bind_epoch.get(conv_id, 0)
-        if _suppress_status:
+        # Suppress terminal only if desync recovery claimed the token for THIS generation's epoch
+        # or the v2 bridge already emitted the terminal status for this lost turn.
+        _desync_suppressed = _desync_terminalized.get(conv_id) == _turn_bind_epoch.get(conv_id, 0)
+        if _desync_suppressed:
             _desync_terminalized.pop(conv_id, None)
+        _suppress_status = suppress_status or _desync_suppressed
         if was_interrupted or cancelled:
             _interrupted_sessions.discard(conv_id)
             if was_interrupted:
@@ -9208,31 +9216,47 @@ def create_runner_app(
                     HarnessdSessionNotFoundError,
                     HarnessdDisconnectedError,
                 ) as exc:
-                    _logger.warning(
-                        "Rejected v2 steer for session=%s turn_id=%s: %s",
-                        conv_id,
-                        _steer_turn_id,
-                        exc,
-                        extra={"session_id": conv_id},
-                    )
+                    if is_dead_session_or_turn_error(exc):
+                        _logger.warning(
+                            "v2 steer found dead session/turn for session=%s turn_id=%s (%s); "
+                            "clearing stale turn and falling back to a new turn",
+                            conv_id,
+                            _steer_turn_id,
+                            exc,
+                            extra={"session_id": conv_id},
+                        )
+                        await v2_runner.settle_stale_turn(
+                            conv_id,
+                            expected_turn_id=_steer_turn_id,
+                            reason="steer_session_lost",
+                        )
+                    else:
+                        _logger.warning(
+                            "Rejected v2 steer for session=%s turn_id=%s: %s",
+                            conv_id,
+                            _steer_turn_id,
+                            exc,
+                            extra={"session_id": conv_id},
+                        )
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "error": "turn_not_steerable",
+                                "turn_id": _steer_turn_id,
+                                "detail": _client_safe_error_detail(
+                                    exc, context="omg-harnessd v2 steer"
+                                ),
+                            },
+                        )
+                else:
                     return JSONResponse(
-                        status_code=409,
+                        status_code=202,
                         content={
-                            "error": "turn_not_steerable",
+                            "status": "steered",
                             "turn_id": _steer_turn_id,
-                            "detail": _client_safe_error_detail(
-                                exc, context="omg-harnessd v2 steer"
-                            ),
+                            "detail": "Message steered into active v2 turn.",
                         },
                     )
-                return JSONResponse(
-                    status_code=202,
-                    content={
-                        "status": "steered",
-                        "turn_id": _steer_turn_id,
-                        "detail": "Message steered into active v2 turn.",
-                    },
-                )
 
             async def _v2_turn_stream() -> AsyncIterator[bytes]:
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
@@ -9501,6 +9525,64 @@ def create_runner_app(
                         turn_task.cancel()
                         await asyncio.gather(turn_task, return_exceptions=True)
                     raise
+                except (
+                    HarnessdDisconnectedError,
+                    HarnessdSessionNotFoundError,
+                    HarnessdTurnStateError,
+                ) as exc:
+                    if is_dead_session_or_turn_error(exc):
+                        _logger.warning(
+                            "omg-harnessd v2 daemon/session lost during turn for %s: %s",
+                            conv_id,
+                            exc,
+                            exc_info=exc,
+                            extra={"session_id": conv_id},
+                        )
+                        already_settled = v2_runner.bridge.was_turn_loss_settled(
+                            conv_id, _v2_turn_id
+                        )
+                        await v2_runner.settle_stale_turn(
+                            conv_id,
+                            expected_turn_id=_v2_turn_id,
+                            reason="daemon_lost",
+                            emit_status=False,
+                        )
+                        error_obj = {
+                            "code": "daemon_lost",
+                            "message": (
+                                DAEMON_UNAVAILABLE_MESSAGE
+                                if str(exc) == DAEMON_UNAVAILABLE_MESSAGE
+                                else DAEMON_RESTARTED_MESSAGE
+                            ),
+                        }
+                        failed_payload = _response_failed_payload(
+                            error_obj, source="harness", input_identity=_v2_identity
+                        )
+                        _publish_event(conv_id, failed_payload)
+                        _on_proxy_stream_end(
+                            conv_id,
+                            error=error_obj,
+                            suppress_status=already_settled,
+                        )
+                        yield _encode_sse_event(failed_payload)
+                    else:
+                        _logger.exception(
+                            "omg-harnessd v2 turn failed for %s",
+                            conv_id,
+                            extra={"session_id": conv_id},
+                        )
+                        error_obj = {
+                            "code": "harness_v2_error",
+                            "message": _client_safe_error_detail(
+                                exc, context="omg-harnessd v2 turn"
+                            ),
+                        }
+                        failed_payload = _response_failed_payload(
+                            error_obj, source="harness", input_identity=_v2_identity
+                        )
+                        _publish_event(conv_id, failed_payload)
+                        _on_proxy_stream_end(conv_id, error=error_obj)
+                        yield _encode_sse_event(failed_payload)
                 except Exception as exc:
                     _logger.exception(
                         "omg-harnessd v2 turn failed for %s",
@@ -10987,32 +11069,48 @@ def create_runner_app(
                         HarnessdSessionNotFoundError,
                         HarnessdDisconnectedError,
                     ) as exc:
-                        _logger.warning(
-                            "Rejected v2 steer for session=%s turn_id=%s: %s",
-                            conversation_id,
-                            _steer_turn_id,
-                            exc,
-                            extra={"session_id": conversation_id},
-                        )
+                        if is_dead_session_or_turn_error(exc):
+                            _logger.warning(
+                                "v2 steer found dead session/turn for session=%s turn_id=%s (%s); "
+                                "clearing stale turn and falling back to a new turn",
+                                conversation_id,
+                                _steer_turn_id,
+                                exc,
+                                extra={"session_id": conversation_id},
+                            )
+                            await _v2_steer_runner.settle_stale_turn(
+                                conversation_id,
+                                expected_turn_id=_steer_turn_id,
+                                reason="steer_session_lost",
+                            )
+                        else:
+                            _logger.warning(
+                                "Rejected v2 steer for session=%s turn_id=%s: %s",
+                                conversation_id,
+                                _steer_turn_id,
+                                exc,
+                                extra={"session_id": conversation_id},
+                            )
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "turn_not_steerable",
+                                    "turn_id": _steer_turn_id,
+                                    "detail": _client_safe_error_detail(
+                                        exc, context="omg-harnessd v2 steer"
+                                    ),
+                                },
+                            )
+                    else:
+                        _remember_taken_input(conversation_id, message_body)
                         return JSONResponse(
-                            status_code=409,
+                            status_code=202,
                             content={
-                                "error": "turn_not_steerable",
+                                "status": "steered",
                                 "turn_id": _steer_turn_id,
-                                "detail": _client_safe_error_detail(
-                                    exc, context="omg-harnessd v2 steer"
-                                ),
+                                "detail": "Message steered into active v2 turn.",
                             },
                         )
-                    _remember_taken_input(conversation_id, message_body)
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "status": "steered",
-                            "turn_id": _steer_turn_id,
-                            "detail": "Message steered into active v2 turn.",
-                        },
-                    )
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)

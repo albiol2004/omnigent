@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -38,6 +39,8 @@ from omnigent.runner.harnessd.bridge import (
 )
 from omnigent.runner.harnessd.client import DEFAULT_HELLO_TIMEOUT_S, HarnessdClient
 from omnigent.runner.harnessd.errors import (
+    DAEMON_RESTARTED_MESSAGE,
+    DAEMON_UNAVAILABLE_MESSAGE,
     ClaudeAccountSwitchDisabledError,
     ClaudeAccountSwitchForbiddenError,
     HarnessdDisconnectedError,
@@ -79,6 +82,8 @@ _DEFAULT_POLICY_EVAL_TIMEOUT_S = _ASK_GATE_DELIVERY_READ_TIMEOUT_S
 _DEFAULT_RECONNECT_INITIAL_DELAY_S = 0.1
 _DEFAULT_RECONNECT_MAX_DELAY_S = 5.0
 _DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
+_DEFAULT_RECONNECT_WAIT_TIMEOUT_S = 10.0
+_CANCEL_APPROVAL_TIMEOUT_S = 5.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
 _POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
     {
@@ -559,6 +564,8 @@ class HarnessdV2SessionRunner:
         reconnect_initial_delay_s: float = _DEFAULT_RECONNECT_INITIAL_DELAY_S,
         reconnect_max_delay_s: float = _DEFAULT_RECONNECT_MAX_DELAY_S,
         reconnect_backoff_factor: float = _DEFAULT_RECONNECT_BACKOFF_FACTOR,
+        reconnect_wait_timeout_s: float = _DEFAULT_RECONNECT_WAIT_TIMEOUT_S,
+        clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._bridge = bridge
@@ -571,6 +578,8 @@ class HarnessdV2SessionRunner:
         self._reconnect_initial_delay_s = reconnect_initial_delay_s
         self._reconnect_max_delay_s = reconnect_max_delay_s
         self._reconnect_backoff_factor = reconnect_backoff_factor
+        self._reconnect_wait_timeout_s = reconnect_wait_timeout_s
+        self._clock = clock
         self._sleep = sleep
         self._reconnect_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -679,8 +688,60 @@ class HarnessdV2SessionRunner:
             if self._reconnect_task is asyncio.current_task():
                 self._reconnect_task = None
 
+    async def wait_for_connected(self, *, timeout_s: float | None = None) -> bool:
+        """Wait up to *timeout_s* for ``omg-harnessd`` to accept a connection."""
+        if self._client.connected:
+            return True
+        if self._closed:
+            return False
+        if await self.ensure_connected():
+            return True
+        budget = self._reconnect_wait_timeout_s if timeout_s is None else timeout_s
+        deadline = self._clock() + max(0.0, budget)
+        delay = max(0.0, self._reconnect_initial_delay_s)
+        max_delay = max(delay, self._reconnect_max_delay_s)
+        factor = max(1.0, self._reconnect_backoff_factor)
+        while not self._closed and not self._client.connected:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return False
+            wait_s = min(delay, remaining)
+            await self._sleep(wait_s)
+            if self._closed:
+                return False
+            if self._client.connected or await self.ensure_connected():
+                return True
+            delay = min(delay * factor, max_delay) if delay > 0 else 0.0
+            if wait_s <= 0 and remaining == deadline - self._clock():
+                return False
+        return self._client.connected
+
+    async def settle_stale_turn(
+        self,
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+        reason: str = "daemon_lost",
+        emit_status: bool = True,
+    ) -> None:
+        """Invalidate a stale open generation, unblock waiters, and settle the dead turn."""
+        self._session_open_generations.pop(session_id, None)
+        self._fail_session_waiters(
+            session_id,
+            HarnessdDisconnectedError(DAEMON_RESTARTED_MESSAGE),
+            turn_id=expected_turn_id,
+        )
+        await self._bridge.settle_stale_turn(
+            session_id,
+            expected_turn_id=expected_turn_id,
+            reason=reason,
+            emit_status=emit_status,
+        )
+
     def has_active_turn(self, session_id: str) -> bool:
         """Return whether *session_id* currently has an active turn on the bridge."""
+        if self.needs_session_open(session_id):
+            return False
         state = self._bridge.get_session(session_id)
         return bool(state is not None and state.active_turn_id)
 
@@ -803,12 +864,24 @@ class HarnessdV2SessionRunner:
                 additional_dirs=additional_dirs,
             )
 
+        is_known_session = (
+            session_id in self._session_launch_configs
+            or self._bridge.get_session(session_id) is not None
+        )
         if not self._client.connected:
-            await self._client.connect()
+            if is_known_session:
+                if not await self.wait_for_connected():
+                    raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
+            else:
+                await self._client.connect()
         try:
             result = await open_bridge_session()
         except HarnessdDisconnectedError:
-            await self._client.connect()
+            if is_known_session:
+                if not await self.wait_for_connected():
+                    raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE) from None
+            else:
+                await self._client.connect()
             result = await open_bridge_session()
         # Replace isolated TUI env and harness on every open/reopen so stale
         # OPENCODE_DB/XDG_*/CODEX_HOME never leak.
@@ -874,7 +947,8 @@ class HarnessdV2SessionRunner:
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
         if not self._client.connected:
-            await self._client.connect()
+            if not await self.wait_for_connected():
+                raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
         if self._session_open_generations.get(session_id) != self._client.connection_generation:
             saved_config = self._session_launch_configs.get(session_id)
             if saved_config is not None:
@@ -1274,6 +1348,23 @@ class HarnessdV2SessionRunner:
         self._fail_all_waiters(HarnessdDisconnectedError(reason))
         self._schedule_reconnect()
 
+    def _fail_session_waiters(
+        self,
+        session_id: str,
+        error: BaseException,
+        *,
+        turn_id: str | None = None,
+    ) -> None:
+        for key, waiter in list(self._turn_waiters.items()):
+            sid, tid = key
+            if sid != session_id:
+                continue
+            if turn_id is not None and tid != turn_id:
+                continue
+            self._turn_waiters.pop(key, None)
+            if not waiter.done():
+                waiter.set_exception(error)
+
     def _fail_all_waiters(self, error: BaseException) -> None:
         for waiter in list(self._turn_waiters.values()):
             if not waiter.done():
@@ -1344,6 +1435,29 @@ class BrokerApprovalProxy:
             reason,
             extra={"session_id": session_id},
         )
+        try:
+            response = await self._server_client.post(
+                f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+                json={"action": "cancel"},
+                timeout=_CANCEL_APPROVAL_TIMEOUT_S,
+            )
+            if response.status_code not in (200, 202, 404, 409):
+                _logger.warning(
+                    "Unexpected status %s cancelling v2 approval session=%s elicitation=%s",
+                    response.status_code,
+                    session_id,
+                    elicitation_id,
+                    extra={"session_id": session_id},
+                )
+        except (httpx.HTTPError, RuntimeError, TimeoutError):
+            _logger.warning(
+                "Failed to cancel v2 approval session=%s elicitation=%s reason=%s",
+                session_id,
+                elicitation_id,
+                reason,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
 
 
 @dataclass
@@ -1447,6 +1561,7 @@ async def create_and_start_harnessd_v2_runner(
             model_report_poster=_post_model_report,
             session_event_poster=_post_session_event,
             policy_eval_timeout_s=policy_eval_timeout_s,
+            auto_handle_disconnect=True,
         )
         runner = HarnessdV2SessionRunner(bridge, client=client)
         return HarnessdV2Lifecycle(client=client, bridge=bridge, runner=runner)

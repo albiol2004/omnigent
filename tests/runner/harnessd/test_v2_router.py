@@ -6993,7 +6993,7 @@ async def test_v2_agy_fork_empty_history_slash_command_and_image_attachment(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Bug: /compact was wrapped, image dropped, or empty fork treated turn 1 as history."""
+    """Bug: /compact was wrapped or lost the history, image dropped, or turn 1 became history."""
     from omnigent.harnesses.antigravity_native.bridge import (
         bridge_dir_for_bridge_id as agy_bridge_dir_for_bridge_id,
     )
@@ -7070,7 +7070,7 @@ async def test_v2_agy_fork_empty_history_slash_command_and_image_attachment(
             "session_id": params["session_id"],
             "harness": params["harness"],
             "reattached": False,
-            "external_session_id": None,
+            "external_session_id": f"agy-{params['session_id']}",
             "ack_floor": 0,
             "latest_seq": 0,
             "process_loss_count": 0,

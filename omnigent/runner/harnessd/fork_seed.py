@@ -258,9 +258,9 @@ async def prepare_agy_fork_preamble(
     label_map = labels if isinstance(labels, Mapping) else extract_session_labels(snapshot)
     if label_map.get(FORK_CARRY_HISTORY_LABEL_KEY) != "1":
         return None, None
-    # Keep slash commands verbatim (e.g. /compact must stay at position 0 for harnessd).
-    if is_slash_command_prompt(prompt):
-        return None, None
+    # A command such as /compact must reach agy verbatim. The history is still saved now, because
+    # the command creates agy's conversation id and a later turn no longer looks new.
+    is_command = is_slash_command_prompt(prompt)
     resolved_bridge_dir = (
         bridge_dir
         if bridge_dir is not None
@@ -274,7 +274,7 @@ async def prepare_agy_fork_preamble(
         return None, None
     existing_preamble = await asyncio.to_thread(read_fork_preamble, resolved_bridge_dir)
     if existing_preamble:
-        return existing_preamble, resolved_bridge_dir
+        return (None, None) if is_command else (existing_preamble, resolved_bridge_dir)
     if (
         _non_empty_str(launch_config.external_session_id) is not None
         or _non_empty_str(existing_external_session_id) is not None
@@ -328,7 +328,7 @@ async def prepare_agy_fork_preamble(
         await asyncio.to_thread(write_fork_preamble, resolved_bridge_dir, preamble)
     except OSError as exc:
         raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
-    return preamble, resolved_bridge_dir
+    return (None, None) if is_command else (preamble, resolved_bridge_dir)
 
 
 def _codex_rollout_has_history(rollout_path: Path) -> bool:

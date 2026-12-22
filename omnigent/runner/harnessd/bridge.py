@@ -497,6 +497,18 @@ def translate_session_event(
             cancel_data["reason"] = event["reason"]
         return {"type": "external_session_status", "data": cancel_data}
 
+    if event_type == "session.model_reported":
+        model = event.get("model")
+        if not isinstance(model, str) or not model.strip() or model == "<synthetic>":
+            return None
+        return {
+            "type": "external_model_change",
+            "data": {
+                "model": model,
+                "switched": bool(event.get("switched", False)),
+            },
+        }
+
     if event_type == "usage.report":
         cumulative = bool(event.get("cumulative", True))
         input_tokens = int(event.get("input_tokens", 0))
@@ -1578,9 +1590,10 @@ class HarnessdSessionBridge:
 
         broker_event = translate_session_event(envelope, harness=state.harness)
         if broker_event is None:
-            if event_type == "turn.item" and _is_empty_started_codex_message(
-                envelope.event.get("item")
-            ):
+            if (
+                event_type == "turn.item"
+                and _is_empty_started_codex_message(envelope.event.get("item"))
+            ) or event_type == "session.model_reported":
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
             return

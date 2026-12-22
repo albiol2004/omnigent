@@ -2964,3 +2964,60 @@ async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> 
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_session_model_reported_forwards_verbatim_external_model_change() -> None:
+    """Bug caught: Python bridge dropped harness model reports and never posted
+    ``external_model_change`` with verbatim ``model`` and ``switched``."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-model", "claude", "/tmp/work")
+                # Control ack must NOT produce external_model_change.
+                await server.emit_session_event(
+                    "sess-model",
+                    1,
+                    {"type": "session.settings_applied", "model": "requested-alias"},
+                )
+                await server.emit_session_event(
+                    "sess-model",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-4-6[1m]",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert sent_events == [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-4-6[1m]", "switched": True},
+                    }
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

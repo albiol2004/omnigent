@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1551,6 +1552,28 @@ async def create_and_start_harnessd_v2_runner(
     async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
         await _post_session_event(session_id, event_payload)
 
+    async def _post_external_session_id(session_id: str, external_session_id: str) -> bool:
+        response = await server_client.patch(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+            params={"include_usage": "false"},
+            json={"external_session_id": external_session_id},
+            timeout=10.0,
+        )
+        # Broker refuses overwriting a different write-once external_session_id with 400;
+        # latch off permanent 4xx rejections (except 429) like V1's forwarder.
+        if 400 <= response.status_code < 500 and response.status_code != 429:
+            _logger.warning(
+                "Broker rejected external_session_id PATCH (%s); "
+                "session=%s external_session_id=%s",
+                response.status_code,
+                session_id,
+                external_session_id,
+                extra={"session_id": session_id},
+            )
+            return False
+        response.raise_for_status()
+        return True
+
     bridge: HarnessdSessionBridge | None = None
     try:
         bridge = HarnessdSessionBridge(
@@ -1560,6 +1583,7 @@ async def create_and_start_harnessd_v2_runner(
             policy_evaluator=BrokerPolicyEvaluator(server_client, timeout_s=policy_eval_timeout_s),
             model_report_poster=_post_model_report,
             session_event_poster=_post_session_event,
+            external_session_id_poster=_post_external_session_id,
             policy_eval_timeout_s=policy_eval_timeout_s,
             auto_handle_disconnect=True,
         )

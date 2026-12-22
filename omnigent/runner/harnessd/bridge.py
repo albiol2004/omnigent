@@ -158,6 +158,16 @@ ColdResumeHandler = Callable[[str, str | None], Awaitable[None]]
 SettingsAppliedHandler = Callable[[str, str | None, str | None], Awaitable[None] | None]
 ModelReportPoster = Callable[[str, dict[str, Any]], Awaitable[None]]
 SessionEventPoster = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
+ExternalSessionIdPoster = Callable[[str, str], Awaitable[bool | None]]
+
+_EXTERNAL_SESSION_ID_RETRY_BASE_S = 1.0
+_EXTERNAL_SESSION_ID_RETRY_MAX_S = 60.0
+_EXTERNAL_SESSION_ID_EVENT_TYPES: frozenset[str] = frozenset(
+    {"ready", "session.ready", "session.external_session_id", "turn.status"}
+)
+_EXTERNAL_SESSION_ID_ONLY_EVENT_TYPES: frozenset[str] = frozenset(
+    {"ready", "session.ready", "session.external_session_id"}
+)
 
 
 @dataclass(frozen=True)
@@ -1404,6 +1414,11 @@ class SessionBridgeState:
     model_options: list[dict[str, Any]] = field(default_factory=list)
     slash_commands: list[dict[str, Any]] = field(default_factory=list)
     pending_model_reports: deque[tuple[int, dict[str, Any]]] = field(default_factory=deque)
+    reported_external_session_id: str | None = None
+    rejected_external_session_ids: set[str] = field(default_factory=set)
+    pending_external_session_id: str | None = None
+    external_session_id_failures: int = 0
+    external_session_id_retry_at: float = 0.0
 
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
@@ -1506,6 +1521,7 @@ class HarnessdSessionBridge:
         on_settings_applied: SettingsAppliedHandler | None = None,
         model_report_poster: ModelReportPoster | None = None,
         session_event_poster: SessionEventPoster | None = None,
+        external_session_id_poster: ExternalSessionIdPoster | None = None,
         pty_proxy: HarnessdPtyProxy | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -1526,6 +1542,7 @@ class HarnessdSessionBridge:
         self._on_settings_applied = on_settings_applied
         self._model_report_poster = model_report_poster
         self._session_event_poster = session_event_poster
+        self._external_session_id_poster = external_session_id_poster
         self._pty_proxy = (
             pty_proxy
             if pty_proxy is not None
@@ -1545,6 +1562,9 @@ class HarnessdSessionBridge:
         self._open_policies: dict[tuple[str, str], _OpenPolicy] = {}
         self._resolved_policies: set[tuple[str, str]] = set()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._external_session_id_tasks: dict[str, asyncio.Task[None]] = {}
+        self._external_session_id_attempt_done: dict[str, asyncio.Event] = {}
+        self._external_session_id_in_flight: set[str] = set()
         self._child_to_parent_session: dict[str, str] = {}
         self._tunnel_supports_model_change: bool | None = None
 
@@ -1699,6 +1719,8 @@ class HarnessdSessionBridge:
 
             if not result.reattached or result.external_session_id is not None:
                 state.external_session_id = result.external_session_id
+                if state.external_session_id:
+                    self._schedule_external_session_id_report(state, state.external_session_id)
             if not result.reattached:
                 state.submitted_by_id.clear()
                 state.submitted_fifo.clear()
@@ -2330,6 +2352,7 @@ class HarnessdSessionBridge:
         for envelope in envelopes:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
+            self._maybe_report_external_session_id_from_envelope(state, envelope)
             if envelope.event_type == "turn.cancelled":
                 raw_turn_id = envelope.event.get("turn_id")
                 await self._post_session_interrupted(
@@ -2358,6 +2381,8 @@ class HarnessdSessionBridge:
             await state.forward_queue.join()
             if state.pending_model_reports:
                 await self._flush_pending_model_reports(state)
+            if state.pending_external_session_id is not None:
+                await self._flush_pending_external_session_id(state)
         while self._background_tasks:
             pending = [task for task in self._background_tasks if not task.done()]
             if not pending:
@@ -2374,6 +2399,10 @@ class HarnessdSessionBridge:
         self._pty_proxy.detach()
 
         tasks: list[asyncio.Task[Any]] = list(self._background_tasks)
+        tasks.extend(self._external_session_id_tasks.values())
+        self._external_session_id_tasks.clear()
+        self._external_session_id_attempt_done.clear()
+        self._external_session_id_in_flight.clear()
         for state in self._sessions.values():
             if state.forward_task is not None and not state.forward_task.done():
                 state.forward_task.cancel()
@@ -2433,6 +2462,7 @@ class HarnessdSessionBridge:
             await self._flush_pending_model_reports(state)
 
         self._update_session_state_from_envelope(state, envelope)
+        self._maybe_report_external_session_id_from_envelope(state, envelope)
 
         if event_type in ("pty.output", "pty.exit"):
             state.ack_tracker.register(envelope.seq)
@@ -2683,6 +2713,11 @@ class HarnessdSessionBridge:
             return
 
         if event_type == "mcp.status":
+            state.ack_tracker.register(envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type in _EXTERNAL_SESSION_ID_ONLY_EVENT_TYPES:
             state.ack_tracker.register(envelope.seq)
             self._commit_local_seq(state, envelope.seq)
             return
@@ -3049,6 +3084,137 @@ class HarnessdSessionBridge:
         if state.ack_tracker.floor > previous_floor:
             await self._send_ack_floor_if_advanced(state)
         return True
+
+    def _maybe_report_external_session_id_from_envelope(
+        self,
+        state: SessionBridgeState,
+        envelope: SessionEventEnvelope,
+    ) -> None:
+        event_type = envelope.event_type
+        if event_type in ("subagent.started", "subagent.status"):
+            return
+        if event_type not in _EXTERNAL_SESSION_ID_EVENT_TYPES:
+            return
+        # Sub-agent threads must never overwrite the parent session's external_session_id.
+        raw_subagent_id = envelope.event.get("subagent_id")
+        if isinstance(raw_subagent_id, str) and raw_subagent_id:
+            return
+        raw_ext_id = envelope.event.get("external_session_id")
+        if not isinstance(raw_ext_id, str):
+            return
+        ext_id = raw_ext_id.strip()
+        if not ext_id:
+            return
+        state.external_session_id = ext_id
+        self._schedule_external_session_id_report(state, ext_id)
+
+    def _schedule_external_session_id_report(
+        self,
+        state: SessionBridgeState,
+        raw_ext_id: str,
+    ) -> None:
+        if self._external_session_id_poster is None:
+            return
+        ext_id = raw_ext_id.strip()
+        if (
+            not ext_id
+            or ext_id == state.reported_external_session_id
+            or ext_id in state.rejected_external_session_ids
+        ):
+            return
+        sid = state.session_id
+        existing_task = self._external_session_id_tasks.get(sid)
+        if (
+            state.pending_external_session_id == ext_id
+            and existing_task is not None
+            and not existing_task.done()
+        ):
+            return
+        if existing_task is not None and not existing_task.done():
+            existing_task.cancel()
+        state.pending_external_session_id = ext_id
+        state.external_session_id_failures = 0
+        state.external_session_id_retry_at = 0.0
+        self._external_session_id_in_flight.add(sid)
+        self._external_session_id_attempt_done[sid] = asyncio.Event()
+        task = asyncio.create_task(
+            self._report_external_session_id_loop(state, ext_id),
+            name=f"harnessd-external-id-{sid}",
+        )
+        self._external_session_id_tasks[sid] = task
+
+    def _finish_external_id_attempt(self, session_id: str) -> None:
+        self._external_session_id_in_flight.discard(session_id)
+        attempt_done = self._external_session_id_attempt_done.get(session_id)
+        if attempt_done is not None:
+            attempt_done.set()
+
+    async def _flush_pending_external_session_id(self, state: SessionBridgeState) -> None:
+        sid = state.session_id
+        if sid in self._external_session_id_in_flight:
+            attempt_done = self._external_session_id_attempt_done.get(sid)
+            if attempt_done is not None:
+                await attempt_done.wait()
+
+    async def _report_external_session_id_loop(
+        self,
+        state: SessionBridgeState,
+        target_id: str,
+    ) -> None:
+        sid = state.session_id
+        poster = self._external_session_id_poster
+        current = asyncio.current_task()
+        if poster is None:
+            if self._external_session_id_tasks.get(sid) is current:
+                self._finish_external_id_attempt(sid)
+                self._external_session_id_tasks.pop(sid, None)
+            return
+        try:
+            while state.pending_external_session_id == target_id:
+                self._external_session_id_in_flight.add(sid)
+                attempt_done = self._external_session_id_attempt_done.get(sid)
+                if attempt_done is None or attempt_done.is_set():
+                    self._external_session_id_attempt_done[sid] = asyncio.Event()
+                try:
+                    outcome = await poster(sid, target_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if state.pending_external_session_id != target_id:
+                        return
+                    state.external_session_id_failures += 1
+                    delay = min(
+                        _EXTERNAL_SESSION_ID_RETRY_BASE_S
+                        * 2 ** min(state.external_session_id_failures - 1, 16),
+                        _EXTERNAL_SESSION_ID_RETRY_MAX_S,
+                    )
+                    state.external_session_id_retry_at = self._clock() + delay
+                    _logger.warning(
+                        "Transient error reporting external_session_id=%s for session=%s; "
+                        "retrying in %.1fs",
+                        target_id,
+                        sid,
+                        delay,
+                        exc_info=True,
+                    )
+                    if self._external_session_id_tasks.get(sid) is current:
+                        self._finish_external_id_attempt(sid)
+                    await self._sleep(delay)
+                    continue
+                if state.pending_external_session_id != target_id:
+                    return
+                if outcome is False:
+                    state.rejected_external_session_ids.add(target_id)
+                else:
+                    state.reported_external_session_id = target_id
+                state.pending_external_session_id = None
+                state.external_session_id_failures = 0
+                state.external_session_id_retry_at = 0.0
+                return
+        finally:
+            if self._external_session_id_tasks.get(sid) is current:
+                self._finish_external_id_attempt(sid)
+                self._external_session_id_tasks.pop(sid, None)
 
     async def _submit_tracked_batch(
         self,
@@ -3493,6 +3659,7 @@ __all__ = [
     "CancelTurnResult",
     "ColdResumeHandler",
     "DaemonLossOutcome",
+    "ExternalSessionIdPoster",
     "HarnessdSessionBridge",
     "ModelReportPoster",
     "PolicyEvaluator",

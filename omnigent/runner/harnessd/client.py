@@ -44,6 +44,7 @@ from omnigent.runner.harnessd.protocol import (
     SkillSpec,
     TurnRequestConfig,
     UsageSnapshot,
+    parse_usage_baseline,
 )
 
 _logger = logging.getLogger(__name__)
@@ -55,10 +56,11 @@ SessionEventListener = Callable[[SessionEventEnvelope], Awaitable[None] | None]
 DisconnectListener = Callable[[BaseException | None], Awaitable[None] | None]
 
 
-def _serialize_usage(usage: UsageSnapshot | Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(usage, UsageSnapshot):
-        return usage.to_dict()
-    return dict(usage)
+def _serialize_usage(usage: UsageSnapshot | Mapping[str, Any]) -> dict[str, Any] | None:
+    parsed = parse_usage_baseline(usage)
+    if parsed is None:
+        return None
+    return parsed.to_dict()
 
 
 class HarnessdClient:
@@ -673,7 +675,9 @@ class HarnessdClient:
         if tools_key is not None:
             params["tools_key"] = tools_key
         if native_usage_baseline is not None:
-            params["native_usage_baseline"] = _serialize_usage(native_usage_baseline)
+            serialized = _serialize_usage(native_usage_baseline)
+            if serialized is not None:
+                params["native_usage_baseline"] = serialized
         result = await self._send_raw_request("session.attach", params)
         return SessionAttachResult.from_dict(result)
 

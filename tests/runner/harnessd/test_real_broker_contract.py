@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -1258,5 +1259,390 @@ async def test_real_broker_policy_context_ask_approval_and_relay_warning() -> No
                 for item in items
             ), items
     finally:
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_claude_resume_with_broker_baseline_and_sigkill_mid_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real-broker test for Claude resume baseline bug and SIGKILL mid-tool-call recovery.
+
+    1. Stores Claude usage in the real broker, reads back its real ``native_usage_baseline``
+       (which omits ``model`` and uses ``cumulative_*`` names), restarts ``omg-harnessd``,
+       and confirms the next turn succeeds without ``-32602`` or an invented model.
+    2. Restarts the runner (fresh runner opening an existing V2 session with the broker's
+       exact ``native_usage_baseline``) and confirms the next turn succeeds.
+    3. Sends ``SIGKILL`` to ``omg-harnessd`` in the middle of a tool call (paused on
+       ``wait_cancel`` after emitting ``tool_use``), restarts ``omg-harnessd``, redelivers
+       the same ``idempotency_key``, and asserts a clear ``turn_interrupted`` error, no
+       second tool execution, and that the next new message succeeds.
+    """
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    harnessd_entry = _find_harnessd_entry()
+    if harnessd_entry is None:
+        pytest.skip("Real omg-harnessd bundle not available (set OMG_HARNESSD_ENTRY).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-res-")
+    harnessd_root = root / "hd"
+    harnessd_root.mkdir(mode=0o700)
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "opencode,claude,codex")
+
+    from omnigent.runner.harnessd import v2_router as _v2_router
+
+    _orig_norm = _v2_router.normalize_v2_harness_id
+    monkeypatch.setattr(
+        _v2_router,
+        "ROUTABLE_V2_HARNESSES",
+        _v2_router.ROUTABLE_V2_HARNESSES | {"fake"},
+    )
+    monkeypatch.setattr(
+        _v2_router,
+        "normalize_v2_harness_id",
+        lambda h: "fake" if h == "fake" else _orig_norm(h),
+    )
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    harnessd = HarnessdProcess(harnessd_root, harnessd_entry=harnessd_entry)
+    runner_token = "resume-contract-runner-token"
+    runner_id = token_bound_runner_id(runner_token)
+    monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+    monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+    monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(harnessd.socket_path))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(harnessd.token_path))
+
+    async def _boot_runner(
+        idle_event: asyncio.Event,
+        tool_seen_event: asyncio.Event | None = None,
+    ) -> tuple[Any, asyncio.Task[None], asyncio.Event, HarnessdV2Lifecycle]:
+        connected = asyncio.Event()
+
+        class _SigDispatcher(RunnerEventDispatcher):
+            def ready(self, send: Any) -> None:
+                super().ready(send)
+                connected.set()
+
+        dispatcher = _SigDispatcher()
+
+        async def _on_applied(
+            _sid: str,
+            _batch_id: str,
+            events: list[dict[str, Any]],
+            ack: Any,
+        ) -> None:
+            if ack.outcome != "applied":
+                return
+            if any(
+                ev.get("type") == "external_session_status"
+                and isinstance(ev.get("data"), dict)
+                and ev["data"].get("status") == "idle"
+                for ev in events
+            ):
+                idle_event.set()
+
+        dispatcher.register_applied_listener(_on_applied)
+        shutdown_event = asyncio.Event()
+        app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        app.state.runner_event_dispatcher = dispatcher
+        cm = app.router.lifespan_context(app)
+        await cm.__aenter__()
+        lifecycle: HarnessdV2Lifecycle = app.state.harnessd_v2_lifecycle
+        if tool_seen_event is not None:
+            lifecycle.client.register_event_listener(
+                lambda env: (
+                    tool_seen_event.set()
+                    if env.event_type == "turn.item"
+                    and isinstance(env.event.get("item"), dict)
+                    and env.event["item"].get("type") == "tool_use"
+                    else None
+                )
+            )
+        t_task = asyncio.create_task(
+            serve_tunnel(
+                app,
+                server_url=base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=runner_token,
+                event_dispatcher=dispatcher,
+                shutdown_event=shutdown_event,
+            )
+        )
+        await asyncio.wait_for(connected.wait(), timeout=10.0)
+        return cm, t_task, shutdown_event, lifecycle
+
+    async def _stop_runner(cm: Any, t_task: asyncio.Task[None]) -> None:
+        with contextlib.suppress(Exception):
+            await cm.__aexit__(None, None, None)
+        if not t_task.done():
+            t_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t_task
+
+    cm1: Any = None
+    t_task1: asyncio.Task[None] | None = None
+    cm2: Any = None
+    t_task2: asyncio.Task[None] | None = None
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            agents_data = (await http.get("/v1/agents")).json()["data"]
+            agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if a.get("name") == "claude-native-ui"),
+                    agents_data[0]["id"],
+                )
+            )
+            sess_resp = await http.post("/v1/sessions", json={"agent_id": agent_id})
+            assert sess_resp.status_code in (200, 201), sess_resp.text
+            session_id = str(sess_resp.json()["id"])
+
+            await harnessd.start()
+            idle1 = asyncio.Event()
+            cm1, t_task1, _sd1, lc1 = await _boot_runner(idle1)
+            bind_resp = await http.patch(
+                f"/v1/sessions/{session_id}", json={"runner_id": runner_id}
+            )
+            assert bind_resp.status_code == 200, bind_resp.text
+            await lc1.runner.open_session(session_id, "fake", str(work_dir))
+
+            turn1_script = {
+                "steps": [
+                    {
+                        "op": "item",
+                        "source_id": "claude:r1:assistant:m1:text:0",
+                        "item": {"type": "text", "role": "assistant", "text": "turn1-ok"},
+                    },
+                    {
+                        "op": "usage",
+                        "model": "claude-haiku-5-5",
+                        "input_tokens": 1328,
+                        "output_tokens": 21,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "cost_usd": 0.0001433,
+                        "usage_seq": 1,
+                        "turn_edge_id": "turn:r1:done",
+                    },
+                ]
+            }
+            done1 = await lc1.runner.run_turn(session_id, "r1", json.dumps(turn1_script))
+            assert done1.event_type == "turn.done"
+            await lc1.bridge.flush()
+            await asyncio.wait_for(idle1.wait(), timeout=10.0)
+
+            snap1 = (await http.get(f"/v1/sessions/{session_id}")).json()
+            broker_baseline = snap1.get("native_usage_baseline")
+            assert isinstance(broker_baseline, dict), snap1
+            assert "model" not in broker_baseline, broker_baseline
+            assert broker_baseline["cumulative_input_tokens"] == 1328
+            assert broker_baseline["cumulative_output_tokens"] == 21
+            assert broker_baseline["cumulative_cost_usd"] == pytest.approx(0.0001433)
+
+            # 1. Daemon restart with real broker baseline attached to runner session.
+            await lc1.runner.open_session(
+                session_id,
+                "fake",
+                str(work_dir),
+                native_usage_baseline=broker_baseline,
+            )
+            disc = asyncio.Event()
+            unreg = lc1.client.register_disconnect_listener(lambda _err: disc.set())
+            try:
+                await harnessd.stop()
+                await asyncio.wait_for(disc.wait(), timeout=5.0)
+            finally:
+                unreg()
+            await harnessd.start()
+            assert await lc1.runner.ensure_connected()
+            idle1.clear()
+            done2 = await lc1.runner.run_turn(
+                session_id,
+                "r2-after-daemon-restart",
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "claude:r2:assistant:m2:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "after-daemon-restart-ok",
+                                },
+                            }
+                        ]
+                    }
+                ),
+            )
+            assert done2.event_type == "turn.done"
+            assert done2.event.get("status") == "completed", done2.event
+            await lc1.bridge.flush()
+            await asyncio.wait_for(idle1.wait(), timeout=10.0)
+
+            # 2. Fresh runner opening the existing V2 session with the exact broker baseline.
+            await _stop_runner(cm1, t_task1)
+            cm1 = None
+            t_task1 = None
+
+            idle2 = asyncio.Event()
+            tool_seen = asyncio.Event()
+            cm2, t_task2, _sd2, lc2 = await _boot_runner(idle2, tool_seen_event=tool_seen)
+            await lc2.runner.open_session(
+                session_id,
+                "fake",
+                str(work_dir),
+                native_usage_baseline=broker_baseline,
+            )
+            idle2.clear()
+            done3 = await lc2.runner.run_turn(
+                session_id,
+                "r3-fresh-runner",
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "claude:r3:assistant:m3:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "fresh-runner-ok",
+                                },
+                            }
+                        ]
+                    }
+                ),
+            )
+            assert done3.event_type == "turn.done"
+            assert done3.event.get("status") == "completed", done3.event
+            await lc2.bridge.flush()
+            await asyncio.wait_for(idle2.wait(), timeout=10.0)
+
+            snap_after_resume = (await http.get(f"/v1/sessions/{session_id}")).json()
+            assert "" not in (snap_after_resume.get("usage_by_model") or {}), snap_after_resume
+            assert "claude-haiku-5-5" in (snap_after_resume.get("usage_by_model") or {})
+
+            # 3. SIGKILL omg-harnessd in the middle of a tool call.
+            mid_tool_script = {
+                "steps": [
+                    {
+                        "op": "item",
+                        "source_id": "claude:r4:assistant:m4:tool_use:toolu_sigkill_1",
+                        "item": {
+                            "type": "tool_use",
+                            "role": "assistant",
+                            "tool_use_id": "toolu_sigkill_1",
+                            "name": "Bash",
+                            "input": {"command": "echo once-only"},
+                            "item_id": "toolu_sigkill_1",
+                            "message_id": "m4",
+                        },
+                    },
+                    {"op": "wait_cancel"},
+                    {
+                        "op": "item",
+                        "source_id": "claude:r4:assistant:m4:text:after",
+                        "item": {
+                            "type": "text",
+                            "role": "assistant",
+                            "text": "TOOL-RAN-TWICE",
+                        },
+                    },
+                ]
+            }
+            disc2 = asyncio.Event()
+            unreg2 = lc2.client.register_disconnect_listener(lambda _err: disc2.set())
+            turn_task = asyncio.create_task(
+                lc2.runner.run_turn(
+                    session_id,
+                    "r4-sigkill",
+                    json.dumps(mid_tool_script),
+                    idempotency_key="sigkill-tool-idem-1",
+                )
+            )
+            try:
+                await asyncio.wait_for(tool_seen.wait(), timeout=10.0)
+                os.kill(harnessd.pid, signal.SIGKILL)
+                await asyncio.wait_for(disc2.wait(), timeout=5.0)
+            finally:
+                unreg2()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(turn_task, timeout=5.0)
+
+            await harnessd.stop()
+            await harnessd.start()
+            assert await lc2.runner.ensure_connected()
+
+            retry_done = await lc2.runner.run_turn(
+                session_id,
+                "r4-sigkill-retry",
+                json.dumps(mid_tool_script),
+                idempotency_key="sigkill-tool-idem-1",
+            )
+            assert retry_done.event_type == "turn.done"
+            assert retry_done.event.get("status") == "failed", retry_done.event
+            assert retry_done.event.get("error", {}).get("code") == "turn_interrupted", (
+                retry_done.event
+            )
+            await lc2.bridge.flush()
+
+            idle2.clear()
+            done5 = await lc2.runner.run_turn(
+                session_id,
+                "r5-after-sigkill",
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "claude:r5:assistant:m5:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "after-sigkill-ok",
+                                },
+                            }
+                        ]
+                    }
+                ),
+            )
+            assert done5.event_type == "turn.done"
+            assert done5.event.get("status") == "completed", done5.event
+            await lc2.bridge.flush()
+            await asyncio.wait_for(idle2.wait(), timeout=10.0)
+
+            items = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            raw_items = json.dumps(items)
+            assert "after-daemon-restart-ok" in raw_items
+            assert "fresh-runner-ok" in raw_items
+            assert "after-sigkill-ok" in raw_items
+            assert "TOOL-RAN-TWICE" not in raw_items
+            sigkill_calls = [
+                it
+                for it in items
+                if it.get("type") == "function_call" and it.get("call_id") == "toolu_sigkill_1"
+            ]
+            assert len(sigkill_calls) <= 1, sigkill_calls
+    finally:
+        if cm2 is not None and t_task2 is not None:
+            await _stop_runner(cm2, t_task2)
+        if cm1 is not None and t_task1 is not None:
+            await _stop_runner(cm1, t_task1)
+        with contextlib.suppress(Exception):
+            await harnessd.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)

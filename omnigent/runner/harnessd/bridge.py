@@ -45,6 +45,7 @@ from omnigent.runner.harnessd.protocol import (
     TurnRequestConfig,
     UsageSnapshot,
     monotonic_merge_usage,
+    parse_usage_baseline,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyProxy
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -1329,13 +1330,16 @@ class HarnessdSessionBridge:
         state = self._ensure_session(session_id)
         state.harness = harness
         state.cwd = cwd
+        baseline_snap: UsageSnapshot | None = None
         if native_usage_baseline is not None:
-            baseline = (
-                native_usage_baseline
-                if isinstance(native_usage_baseline, UsageSnapshot)
-                else UsageSnapshot.from_dict(dict(native_usage_baseline))
-            )
-            state.last_usage = monotonic_merge_usage(state.last_usage, baseline)
+            baseline_snap = parse_usage_baseline(native_usage_baseline)
+            if baseline_snap is None:
+                _logger.warning(
+                    "Ignoring malformed native_usage_baseline on session.open for %s",
+                    session_id,
+                )
+            else:
+                state.last_usage = monotonic_merge_usage(state.last_usage, baseline_snap)
 
         state.open_in_flight += 1
         open_released = False
@@ -1350,7 +1354,7 @@ class HarnessdSessionBridge:
                 account_key=account_key,
                 tools_key=tools_key,
                 mcp_config=mcp_config,
-                native_usage_baseline=native_usage_baseline,
+                native_usage_baseline=baseline_snap,
                 cost_control_mode=cost_control_mode,
                 external_session_id=external_session_id,
                 system_prompt=system_prompt,
@@ -1415,7 +1419,7 @@ class HarnessdSessionBridge:
                 ack_floor=result.ack_floor,
                 account_key=account_key,
                 tools_key=tools_key,
-                native_usage_baseline=native_usage_baseline,
+                native_usage_baseline=baseline_snap,
             )
         return result
 
@@ -1440,18 +1444,19 @@ class HarnessdSessionBridge:
         effective_floor = state.ack_tracker.acked_floor if ack_floor is None else ack_floor
         baseline_snap: UsageSnapshot | None = None
         if native_usage_baseline is not None:
-            baseline_snap = (
-                native_usage_baseline
-                if isinstance(native_usage_baseline, UsageSnapshot)
-                else UsageSnapshot.from_dict(dict(native_usage_baseline))
-            )
+            baseline_snap = parse_usage_baseline(native_usage_baseline)
+            if baseline_snap is None:
+                _logger.warning(
+                    "Ignoring malformed native_usage_baseline on session.attach for %s",
+                    session_id,
+                )
 
         result = await self._client.session_attach(
             session_id,
             ack_floor=effective_floor,
             account_key=account_key,
             tools_key=tools_key,
-            native_usage_baseline=native_usage_baseline,
+            native_usage_baseline=baseline_snap,
         )
         state.ack_tracker.seed_floor(result.ack_floor)
         state.last_stream_seq = result.ack_floor
@@ -2119,8 +2124,9 @@ class HarnessdSessionBridge:
             state.status = "idle"
             self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
         elif event_type == "usage.report":
-            snap = UsageSnapshot.from_dict(event)
-            state.last_usage = monotonic_merge_usage(state.last_usage, snap)
+            snap = parse_usage_baseline(event)
+            if snap is not None:
+                state.last_usage = monotonic_merge_usage(state.last_usage, snap)
 
     def _signal_turn_unwound(self, state: SessionBridgeState, turn_id: str | None) -> None:
         for key in (turn_id, None):

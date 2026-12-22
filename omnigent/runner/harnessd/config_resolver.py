@@ -795,7 +795,7 @@ def resolve_v2_usage_baseline(
                 else 0.0
             )
             return UsageSnapshot(
-                model=model or "",
+                model="",
                 input_tokens=int(raw["cumulative_input_tokens"]),
                 output_tokens=int(raw["cumulative_output_tokens"]),
                 cache_read_tokens=int(raw["cumulative_cache_read_input_tokens"]),
@@ -1069,7 +1069,7 @@ async def resolve_v2_configs(
         snapshot.get("external_session_id")
     )
     cost_control_mode = _non_empty_str(snapshot.get("cost_control_mode_override"))
-    usage_baseline = resolve_v2_usage_baseline(snapshot, model=model)
+    usage_baseline = resolve_v2_usage_baseline(snapshot)
 
     launch_config = SessionLaunchConfig(
         session_id=session_id,

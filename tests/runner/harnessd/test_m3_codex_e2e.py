@@ -91,9 +91,14 @@ async def test_real_local_codex_turn_e2e_policy_steer_tui_and_default_off(
     real_codex_dir = Path.home() / ".codex"
     real_codex_before = _snapshot_dir_mtime(real_codex_dir)
 
-    # 1. Default-OFF check: v2 routing disabled and _entry bootstrap skips v2 attachment.
+    # 1. Default-ON check for codex; explicit off disables routing and skips v2 attachment.
     monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
     monkeypatch.delenv(DSH_ACP_FLAG_ENV_VAR, raising=False)
+    assert should_route_harness_v2("codex") is True
+    assert should_route_harness_v2("codex-native") is True
+    assert should_route_harness_v2("agy") is False
+    assert should_route_harness_v2("cursor") is False
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "off")
     assert should_route_harness_v2("codex") is False
     assert should_route_harness_v2("codex-native") is False
 

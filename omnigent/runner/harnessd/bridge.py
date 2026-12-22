@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
@@ -30,11 +31,16 @@ from omnigent.runner.harnessd.protocol import (
     MAX_PROCESS_LOSS,
     ApprovalAction,
     ApprovalRequestPayload,
+    PluginSpec,
     PolicyEvaluatePayload,
     ReconcileResult,
     SessionAttachResult,
     SessionEventEnvelope,
+    SessionLaunchConfig,
     SessionOpenResult,
+    SettingSource,
+    SkillSpec,
+    TurnRequestConfig,
     UsageSnapshot,
     monotonic_merge_usage,
 )
@@ -45,6 +51,24 @@ from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 _logger = logging.getLogger(__name__)
 
 _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "waiting", "failed"})
+_TURN_STATUS_IDLE_OUTCOMES: frozenset[str] = frozenset({"completed", "cancelled", "done"})
+_TURN_STATUS_FAILED_OUTCOMES: frozenset[str] = frozenset({"error", "policy_denied"})
+
+
+def _normalize_turn_status(raw_status: str, turn_id: Any) -> str:
+    """Normalize a daemon ``turn.status`` string onto a broker session status."""
+    if raw_status in _BROKER_SESSION_STATUS_VALUES:
+        return raw_status
+    if raw_status in _TURN_STATUS_IDLE_OUTCOMES:
+        return "idle"
+    if raw_status in _TURN_STATUS_FAILED_OUTCOMES:
+        return "failed"
+    # Informational mid-turn statuses keep an active turn running instead of flipping idle.
+    stripped_turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+    if stripped_turn_id and stripped_turn_id != "unassigned":
+        return "running"
+    return "idle"
+
 
 POLICY_ACTION_ALLOW = "POLICY_ACTION_ALLOW"
 POLICY_ACTION_DENY = "POLICY_ACTION_DENY"
@@ -251,23 +275,41 @@ def _normalize_turn_item_for_broker(
     source_id: str,
     turn_id: str | None,
     event_item_id: str | None = None,
+    harness: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize an ACP or Codex ``turn.item`` payload to ``omg-broker``'s schema.
+    """Normalize an ACP, Codex, or Claude ``turn.item`` payload to ``omg-broker``'s schema.
 
     Payloads that already specify ``item_type`` and ``item_data`` pass through
     unchanged so M1 ``fake-harness-child`` and existing callers stay verbatim.
     """
     data: dict[str, Any] = dict(raw_item)
+    cleaned_harness = harness.strip() if isinstance(harness, str) and harness.strip() else None
     if "item_type" not in data or not isinstance(data.get("item_data"), dict):
+        canonical_harness = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
+        is_claude = canonical_harness == "claude" or source_id.startswith("claude:")
         kind = data.get("kind")
         item_type_tag = data.get("type")
         response_id = data.get("response_id")
         if not isinstance(response_id, str) or not response_id.strip():
             response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
-        if kind == "assistant_message":
+        if kind == "assistant_message" or (
+            item_type_tag == "text" and data.get("role") == "assistant"
+        ):
             text = str(data.get("text", ""))
             model = data.get("model")
-            agent = model if isinstance(model, str) and model else "opencode"
+            raw_agent = data.get("agent")
+            if is_claude:
+                agent = (
+                    raw_agent
+                    if isinstance(raw_agent, str) and raw_agent
+                    else model
+                    if isinstance(model, str) and model
+                    else "claude"
+                )
+            else:
+                agent = (
+                    model if isinstance(model, str) and model else (cleaned_harness or "opencode")
+                )
             normalized: dict[str, Any] = {
                 "item_type": "message",
                 "item_data": {
@@ -279,7 +321,35 @@ def _normalize_turn_item_for_broker(
             if response_id is not None:
                 normalized["response_id"] = response_id
             data = normalized
-        elif kind == "tool_call":
+        elif kind == "thinking" or item_type_tag == "thinking":
+            raw_thinking = data.get("thinking")
+            if not isinstance(raw_thinking, str):
+                raw_thinking = data.get("text")
+            thinking_text = raw_thinking if isinstance(raw_thinking, str) else ""
+            raw_agent = data.get("agent")
+            model = data.get("model")
+            default_agent = (
+                "claude" if is_claude else (canonical_harness or cleaned_harness or "opencode")
+            )
+            agent = (
+                raw_agent
+                if isinstance(raw_agent, str) and raw_agent
+                else model
+                if isinstance(model, str) and model
+                else default_agent
+            )
+            normalized = {
+                "item_type": "reasoning",
+                "item_data": {
+                    "agent": agent,
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": thinking_text}],
+                },
+            }
+            if response_id is not None:
+                normalized["response_id"] = response_id
+            data = normalized
+        elif kind in ("tool_call", "tool_result") or item_type_tag in ("tool_use", "tool_result"):
             normalized = {
                 "item_type": "native_tool",
                 "item_data": {"item": dict(raw_item)},
@@ -296,7 +366,7 @@ def _normalize_turn_item_for_broker(
             else:
                 content = [{"type": "output_text", "text": ""}]
             model = data.get("model")
-            agent = model if isinstance(model, str) and model else "codex"
+            agent = model if isinstance(model, str) and model else (cleaned_harness or "codex")
             normalized = {
                 "item_type": "message",
                 "item_data": {
@@ -341,7 +411,11 @@ def _normalize_turn_item_for_broker(
     return data
 
 
-def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | None:
+def translate_session_event(
+    envelope: SessionEventEnvelope,
+    *,
+    harness: str | None = None,
+) -> dict[str, Any] | None:
     """Translate a daemon ``session.event`` into a broker ``event.batch`` payload.
 
     Returns ``None`` for control/sidecar/PTY events that do not ride ``event.batch``.
@@ -358,11 +432,17 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
             return None
         turn_id = event.get("turn_id")
         event_item_id = event.get("item_id")
+        effective_harness = harness
+        if not (isinstance(effective_harness, str) and effective_harness.strip()):
+            raw_harness = event.get("harness")
+            if isinstance(raw_harness, str) and raw_harness.strip():
+                effective_harness = raw_harness
         data = _normalize_turn_item_for_broker(
             raw_item if isinstance(raw_item, Mapping) else {},
             source_id=source_id,
             turn_id=turn_id if isinstance(turn_id, str) else None,
             event_item_id=event_item_id if isinstance(event_item_id, str) else None,
+            harness=effective_harness,
         )
         return {"type": "external_conversation_item", "data": data}
 
@@ -378,7 +458,7 @@ def translate_session_event(envelope: SessionEventEnvelope) -> dict[str, Any] | 
 
     if event_type == "turn.status":
         raw_status = str(event.get("status", "running"))
-        normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
+        normalized = _normalize_turn_status(raw_status, event.get("turn_id"))
         status_data: dict[str, Any] = {"status": normalized}
         if normalized != raw_status:
             status_data["turn_outcome"] = raw_status
@@ -755,6 +835,33 @@ class HarnessdSessionBridge:
         state.halted_reason = None
         return self._dispatcher.rebind_session(session_id)
 
+    async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
+        """Open or reattach a session from a typed :class:`SessionLaunchConfig`."""
+        return await self.open_session(
+            config.session_id,
+            config.harness,
+            config.cwd,
+            env=config.env,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            account_key=config.account_key,
+            tools_key=config.tools_key,
+            mcp_config=config.mcp_config,
+            native_usage_baseline=config.native_usage_baseline,
+            cost_control_mode=config.cost_control_mode,
+            external_session_id=config.external_session_id,
+            system_prompt=config.system_prompt,
+            append_system_prompt=config.append_system_prompt,
+            instructions=config.instructions,
+            skills=config.skills,
+            plugins=config.plugins,
+            setting_sources=config.setting_sources,
+            permission_mode=config.permission_mode,
+            sandbox_mode=config.sandbox_mode,
+            approval_policy=config.approval_policy,
+            additional_dirs=config.additional_dirs,
+        )
+
     async def open_session(
         self,
         session_id: str,
@@ -770,6 +877,16 @@ class HarnessdSessionBridge:
         native_usage_baseline: UsageSnapshot | Mapping[str, Any] | None = None,
         cost_control_mode: str | None = None,
         external_session_id: str | None = None,
+        system_prompt: str | None = None,
+        append_system_prompt: str | None = None,
+        instructions: Sequence[str] | None = None,
+        skills: Sequence[SkillSpec] | None = None,
+        plugins: Sequence[PluginSpec] | None = None,
+        setting_sources: Sequence[SettingSource] | None = None,
+        permission_mode: str | None = None,
+        sandbox_mode: str | None = None,
+        approval_policy: str | None = None,
+        additional_dirs: Sequence[str] | None = None,
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
         state = self._ensure_session(session_id)
@@ -799,6 +916,16 @@ class HarnessdSessionBridge:
                 native_usage_baseline=native_usage_baseline,
                 cost_control_mode=cost_control_mode,
                 external_session_id=external_session_id,
+                system_prompt=system_prompt,
+                append_system_prompt=append_system_prompt,
+                instructions=instructions,
+                skills=skills,
+                plugins=plugins,
+                setting_sources=setting_sources,
+                permission_mode=permission_mode,
+                sandbox_mode=sandbox_mode,
+                approval_policy=approval_policy,
+                additional_dirs=additional_dirs,
             )
 
             if not result.reattached or result.external_session_id is not None:
@@ -906,6 +1033,20 @@ class HarnessdSessionBridge:
 
         return result
 
+    async def start_turn_config(self, config: TurnRequestConfig) -> dict[str, Any]:
+        """Start a turn from a typed :class:`TurnRequestConfig`."""
+        return await self.start_turn(
+            config.session_id,
+            config.turn_id,
+            config.prompt,
+            input_items=config.input_items,
+            model=config.model,
+            reasoning_effort=config.reasoning_effort,
+            permission_mode=config.permission_mode,
+            idempotency_key=config.idempotency_key,
+            resend=config.resend,
+        )
+
     async def start_turn(
         self,
         session_id: str,
@@ -913,6 +1054,9 @@ class HarnessdSessionBridge:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: str | None = None,
         idempotency_key: str | None = None,
         resend: bool | None = None,
     ) -> dict[str, Any]:
@@ -932,6 +1076,9 @@ class HarnessdSessionBridge:
                 turn_id,
                 prompt,
                 input_items=input_items,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                permission_mode=permission_mode,
                 idempotency_key=idempotency_key,
                 resend=resend,
             )
@@ -1272,7 +1419,7 @@ class HarnessdSessionBridge:
         for envelope in envelopes:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
-            broker_event = translate_session_event(envelope)
+            broker_event = translate_session_event(envelope, harness=state.harness)
             if broker_event is None:
                 continue
             state.ack_tracker.register(envelope.seq)
@@ -1429,7 +1576,7 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
-        broker_event = translate_session_event(envelope)
+        broker_event = translate_session_event(envelope, harness=state.harness)
         if broker_event is None:
             if event_type == "turn.item" and _is_empty_started_codex_message(
                 envelope.event.get("item")
@@ -1471,9 +1618,17 @@ class HarnessdSessionBridge:
                 state.process_loss_count = 0
                 if raw_status == "idle":
                     state.active_turn_id = None
-            elif raw_status == "failed":
+            elif raw_status in _TURN_STATUS_IDLE_OUTCOMES:
+                state.status = "idle"
+                state.process_loss_count = 0
+                state.active_turn_id = None
+            elif raw_status == "failed" or raw_status in _TURN_STATUS_FAILED_OUTCOMES:
                 state.status = "failed"
                 state.active_turn_id = None
+            elif raw_status and _normalize_turn_status(raw_status, turn_id) == "running":
+                state.status = "running"
+                if isinstance(turn_id, str):
+                    state.active_turn_id = turn_id
         elif event_type == "turn.done":
             turn_id = event.get("turn_id")
             raw_status = str(event.get("status", "completed"))

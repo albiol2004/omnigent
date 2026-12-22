@@ -4339,8 +4339,20 @@ async def test_send_hello_advertises_event_ack_v2_and_omits_harness_v2_when_flag
     assert isinstance(hello, HelloFrame)
     assert EVENT_INGEST_CAPABILITY in hello.capabilities
     assert EVENT_ACK_V2_CAPABILITY in hello.capabilities
-    assert STRUCTURED_HARNESS_V1_CAPABILITY not in hello.capabilities
-    assert not any(cap.startswith(HARNESS_V2_CAPABILITY_PREFIX) for cap in hello.capabilities)
+    assert hello.capabilities[-4:] == [
+        "structured-harness-v1",
+        "harness-v2:claude",
+        "harness-v2:codex",
+        "harness-v2:opencode",
+    ]
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "off")
+    sent.clear()
+    await _send_hello(capture, "0.25.0", event_dispatcher=RunnerEventDispatcher())
+    hello_off = decode_frame(sent[0])
+    assert isinstance(hello_off, HelloFrame)
+    assert STRUCTURED_HARNESS_V1_CAPABILITY not in hello_off.capabilities
+    assert not any(cap.startswith(HARNESS_V2_CAPABILITY_PREFIX) for cap in hello_off.capabilities)
 
     sent.clear()
     await _send_hello(capture, "0.25.0", event_dispatcher=None)

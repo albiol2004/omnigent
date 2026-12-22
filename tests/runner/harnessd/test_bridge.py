@@ -2537,3 +2537,430 @@ async def test_non_empty_started_user_message_emits_with_stable_source_id() -> N
     assert started_suffix is not None and completed_suffix is not None
     assert started_suffix["data"]["source_id"] == "codex:msg-99"
     assert completed_suffix["data"]["source_id"] == "codex:msg-99"
+
+
+@pytest.mark.parametrize(
+    ("raw_item", "harness", "expected_item_type", "expected_item_data"),
+    [
+        pytest.param(
+            {"kind": "assistant_message", "text": "hello from claude"},
+            "claude-native",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude",
+                "content": [{"type": "output_text", "text": "hello from claude"}],
+            },
+            id="claude-assistant-default-agent",
+        ),
+        pytest.param(
+            {"kind": "assistant_message", "text": "hi", "agent": "claude-custom"},
+            "claude",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude-custom",
+                "content": [{"type": "output_text", "text": "hi"}],
+            },
+            id="claude-assistant-explicit-agent",
+        ),
+        pytest.param(
+            {"kind": "assistant_message", "text": "hi", "model": "claude-sonnet-4"},
+            "claude",
+            "message",
+            {
+                "role": "assistant",
+                "agent": "claude-sonnet-4",
+                "content": [{"type": "output_text", "text": "hi"}],
+            },
+            id="claude-assistant-model-agent",
+        ),
+        pytest.param(
+            {"kind": "thinking", "thinking": "weighing options"},
+            "claude",
+            "reasoning",
+            {
+                "agent": "claude",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "weighing options"}],
+            },
+            id="claude-thinking-kind",
+        ),
+        pytest.param(
+            {"type": "thinking", "text": "checking edge case", "model": "claude-opus-4"},
+            "claude-native",
+            "reasoning",
+            {
+                "agent": "claude-opus-4",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "checking edge case"}],
+            },
+            id="claude-thinking-type",
+        ),
+        pytest.param(
+            {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"path": "a.py"}},
+            "claude",
+            "native_tool",
+            {
+                "item": {
+                    "type": "tool_use",
+                    "id": "tu-1",
+                    "name": "Read",
+                    "input": {"path": "a.py"},
+                }
+            },
+            id="claude-tool-use",
+        ),
+        pytest.param(
+            {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"},
+            "claude",
+            "native_tool",
+            {"item": {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}},
+            id="claude-tool-result-type",
+        ),
+        pytest.param(
+            {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"},
+            "claude",
+            "native_tool",
+            {"item": {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"}},
+            id="claude-tool-result-kind",
+        ),
+    ],
+)
+def test_translate_claude_turn_items_preserves_source_response_and_turn_ids(
+    raw_item: dict[str, Any],
+    harness: str,
+    expected_item_type: str,
+    expected_item_data: dict[str, Any],
+) -> None:
+    envelope = SessionEventEnvelope(
+        session_id="sess-cl-norm",
+        seq=1,
+        ts_ms=1_700_000_000_001,
+        event={
+            "type": "turn.item",
+            "turn_id": "turn-cl-9",
+            "source_id": "claude:turn-cl-9:item-1",
+            "item": {**raw_item, "response_id": "resp-explicit-9"},
+        },
+    )
+    out = translate_session_event(envelope, harness=harness)
+    assert out is not None
+    assert out["type"] == "external_conversation_item"
+    data = out["data"]
+    assert data["item_type"] == expected_item_type
+    if expected_item_type == "native_tool":
+        assert data["item_data"] == {
+            "item": {**raw_item, "response_id": "resp-explicit-9"},
+        }
+    else:
+        assert data["item_data"] == expected_item_data
+    assert data["source_id"] == "claude:turn-cl-9:item-1"
+    assert data["response_id"] == "resp-explicit-9"
+    assert data["turn_id"] == "turn-cl-9"
+
+
+@pytest.mark.parametrize("harness", ["agy", "cursor"])
+async def test_bridge_normalizes_agy_and_cursor_items_with_harness_attribution(
+    harness: str,
+) -> None:
+    msg_no_model = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:msg-1",
+                "item": {"kind": "assistant_message", "text": "hello"},
+            },
+        ),
+        harness=harness,
+    )
+    assert msg_no_model == {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "agent": harness,
+                "content": [{"type": "output_text", "text": "hello"}],
+            },
+            "response_id": "resp_t-1",
+            "source_id": f"{harness}:t-1:msg-1",
+            "turn_id": "t-1",
+        },
+    }
+
+    msg_with_model = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=2,
+            ts_ms=1_700_000_000_002,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:msg-2",
+                "harness": harness,
+                "item": {
+                    "kind": "assistant_message",
+                    "model": f"{harness}-pro",
+                    "text": "hi",
+                },
+            },
+        )
+    )
+    assert msg_with_model is not None
+    assert msg_with_model["data"]["item_data"]["agent"] == f"{harness}-pro"
+    assert msg_with_model["data"]["source_id"] == f"{harness}:t-1:msg-2"
+
+    tool_out = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=3,
+            ts_ms=1_700_000_000_003,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"{harness}:t-1:tool-1",
+                "item": {
+                    "kind": "tool_call",
+                    "name": "read_file",
+                    "input": {"path": "README.md"},
+                },
+            },
+        ),
+        harness=harness,
+    )
+    assert tool_out is not None
+    assert tool_out["data"]["item_type"] == "native_tool"
+    assert tool_out["data"]["item_data"]["item"]["name"] == "read_file"
+    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1"
+
+    usage_out = translate_session_event(
+        SessionEventEnvelope(
+            session_id=f"sess-{harness}",
+            seq=4,
+            ts_ms=1_700_000_000_004,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": f"{harness}-pro",
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cost_usd": 0.01,
+                "cumulative": True,
+            },
+        ),
+        harness=harness,
+    )
+    assert usage_out is not None
+    assert usage_out["type"] == "external_session_usage"
+    assert usage_out["data"]["model"] == f"{harness}-pro"
+
+    # End-to-end via bridge so state.harness propagates automatically on live events.
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session(f"sess-live-{harness}", harness, "/tmp/work")
+                await server.emit_session_event(
+                    f"sess-live-{harness}",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-live",
+                        "source_id": f"{harness}:live:1",
+                        "item": {"kind": "assistant_message", "text": "live reply"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert len(sent_events) == 1
+                assert sent_events[0]["data"]["item_data"]["agent"] == harness
+                assert sent_events[0]["data"]["source_id"] == f"{harness}:live:1"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    "raw_status",
+    [
+        "session_info",
+        "mode_updated",
+        "in_progress",
+        "plan",
+        "steering",
+        "retrying",
+        "provider_retrying",
+        "compaction_in_progress",
+        "cursor_update_todos",
+        "models_discovered",
+    ],
+)
+def test_turn_status_mid_turn_informational_stays_running(raw_status: str) -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={
+                "type": "turn.status",
+                "turn_id": "t1",
+                "status": raw_status,
+            },
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == "running"
+    assert out["data"]["turn_outcome"] == raw_status
+    assert out["data"]["turn_id"] == "t1"
+
+
+@pytest.mark.parametrize("turn_id", ["unassigned", "", None])
+def test_turn_status_pre_turn_informational_normalizes_idle(turn_id: str | None) -> None:
+    event: dict[str, Any] = {"type": "turn.status", "status": "models_discovered"}
+    if turn_id is not None:
+        event["turn_id"] = turn_id
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event=event,
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == "idle"
+    assert out["data"]["turn_outcome"] == "models_discovered"
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected_status", "expect_outcome"),
+    [
+        ("idle", "idle", False),
+        ("running", "running", False),
+        ("waiting", "waiting", False),
+        ("failed", "failed", False),
+        ("completed", "idle", True),
+        ("cancelled", "idle", True),
+        ("done", "idle", True),
+        ("policy_denied", "failed", True),
+        ("error", "failed", True),
+    ],
+)
+def test_turn_status_explicit_and_terminal_outcomes(
+    raw_status: str,
+    expected_status: str,
+    expect_outcome: bool,
+) -> None:
+    out = translate_session_event(
+        SessionEventEnvelope(
+            session_id="sess-status",
+            seq=1,
+            ts_ms=1_700_000_000_001,
+            event={"type": "turn.status", "turn_id": "t1", "status": raw_status},
+        )
+    )
+    assert out is not None
+    assert out["type"] == "external_session_status"
+    assert out["data"]["status"] == expected_status
+    if expect_outcome:
+        assert out["data"]["turn_outcome"] == raw_status
+    else:
+        assert "turn_outcome" not in out["data"]
+
+
+async def test_bridge_state_keeps_running_on_mid_turn_informational_status() -> None:
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-info", "agy", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-info",
+                    1,
+                    {"type": "turn.status", "turn_id": "t1", "status": "running"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    2,
+                    {"type": "turn.status", "turn_id": "t1", "status": "session_info"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    3,
+                    {"type": "turn.status", "turn_id": "t1", "status": "mode_updated"},
+                )
+                await server.emit_session_event(
+                    "sess-info",
+                    4,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "unassigned",
+                        "status": "models_discovered",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-info")
+                assert state is not None
+                assert state.status == "running"
+                assert state.active_turn_id == "t1"
+                assert [ev["data"]["status"] for ev in sent_events] == [
+                    "running",
+                    "running",
+                    "running",
+                    "idle",
+                ]
+                assert sent_events[1]["data"]["turn_outcome"] == "session_info"
+                assert sent_events[2]["data"]["turn_outcome"] == "mode_updated"
+                assert sent_events[3]["data"]["turn_outcome"] == "models_discovered"
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

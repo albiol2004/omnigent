@@ -119,7 +119,6 @@ class _OpenCodeCrashStack:
         *,
         external_session_id: str | None = None,
         native_usage_baseline: dict[str, Any] | None = None,
-        prime_after_resume: int | bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "session_id": session_id,
@@ -134,35 +133,6 @@ class _OpenCodeCrashStack:
             params["native_usage_baseline"] = native_usage_baseline
         opened = await worker.send_cmd("open_session", timeout=_OPENCODE_TIMEOUT_S, **params)
         self.track_child(opened["child_pid"])
-        prime_count = (
-            1
-            if prime_after_resume is True
-            else (int(prime_after_resume) if prime_after_resume else 0)
-        )
-        for idx in range(prime_count):
-            # Workaround for omg-harnessd session/load on opencode v2.0.20: one
-            # prompt+cancel per replayed turn clears stalled prompt state.
-            prime_id = f"prime-{opened['latest_seq']}-{idx}"
-            await worker.send_cmd(
-                "start_turn",
-                session_id=session_id,
-                turn_id=prime_id,
-                prompt="resume-prime",
-            )
-            await worker.send_cmd(
-                "cancel_turn",
-                session_id=session_id,
-                turn_id=prime_id,
-                reason="resume_prime",
-            )
-            await worker.send_cmd(
-                "wait_settled",
-                session_id=session_id,
-                turn_id=prime_id,
-                expect_event_type_counts={"turn.cancelled": 1},
-                min_ack_floor=0,
-                timeout=_OPENCODE_TIMEOUT_S,
-            )
         return opened
 
     async def k2_kill_daemon_and_verify_reap(self, child_pid: int) -> None:
@@ -400,7 +370,6 @@ async def test_oc_k2_daemon_sigkill_c2_usage_budget(oc_stack: _OpenCodeCrashStac
             "cost_usd": 1.50,
             "usage_seq": 2,
         },
-        prime_after_resume=2,
     )
     await w1.send_cmd(
         "wait_settled",

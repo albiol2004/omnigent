@@ -3740,3 +3740,92 @@ async def test_title_settings_and_background_work_post_to_broker() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_model_options_commands_and_slash_command_items() -> None:
+    """Bug caught: V2 dropped model_options, slash command list, and slash_command items."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    tunnel_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        tunnel_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-cat", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-cat",
+                    1,
+                    {
+                        "type": "session.model_options",
+                        "models": [{"id": "claude-opus-test", "displayName": "Opus"}],
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-cat",
+                    2,
+                    {
+                        "type": "session.commands",
+                        "commands": [{"name": "compact", "description": "Compact"}],
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-cat",
+                    3,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-s",
+                        "source_id": "claude:t-s:slash_command:u1",
+                        "item": {
+                            "type": "slash_command",
+                            "agent": "claude",
+                            "kind": "command",
+                            "name": "help",
+                            "arguments": "topic",
+                            "output": "ok",
+                        },
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-cat")
+                assert state.model_options == [{"id": "claude-opus-test", "displayName": "Opus"}]
+                assert state.slash_commands == [{"name": "compact", "description": "Compact"}]
+                assert tunnel_events == [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "slash_command",
+                            "item_data": {
+                                "agent": "claude",
+                                "kind": "command",
+                                "name": "help",
+                                "arguments": "topic",
+                                "output": "ok",
+                            },
+                            "source_id": "claude:t-s:slash_command:u1",
+                            "response_id": "resp_t-s",
+                            "turn_id": "t-s",
+                        },
+                    }
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

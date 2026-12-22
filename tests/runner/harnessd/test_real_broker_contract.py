@@ -1119,6 +1119,33 @@ async def test_real_broker_v2_transcript_parity_contract(
             assert snap_meta.get("title") == "Parity2 Real Title", snap_meta
             assert snap_meta.get("reasoning_effort") == "high", snap_meta
 
+            # Parity2 item 6: slash_command item stored cleanly in real broker.
+            slash_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "slash_command",
+                            "item_data": {
+                                "agent": "claude",
+                                "kind": "command",
+                                "name": "help",
+                                "arguments": "topic",
+                                "output": "Help text",
+                            },
+                            "source_id": "claude:t-slash:slash_command:u1",
+                        },
+                    }
+                ],
+            )
+            assert slash_ack.outcome == "applied", slash_ack
+            items_with_slash = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                it.get("type") == "slash_command" and it.get("name") == "help"
+                for it in items_with_slash
+            ), items_with_slash
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

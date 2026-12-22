@@ -544,6 +544,28 @@ def _normalize_turn_items_for_broker(
             include_output=True,
         )
 
+    if item_type_tag == "slash_command":
+        name = str(data.get("name", "")).strip() or "command"
+        kind_val = data.get("kind") if data.get("kind") in ("skill", "command") else "command"
+        item_data: dict[str, Any] = {
+            "agent": str(data.get("agent") or cleaned_harness or "claude"),
+            "kind": kind_val,
+            "name": name,
+            "arguments": str(data.get("arguments", "")),
+        }
+        if isinstance(data.get("output"), str):
+            item_data["output"] = data["output"]
+        normalized = {
+            "item_type": "slash_command",
+            "item_data": item_data,
+            "source_id": _clamp_identifier(source_id, 256),
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        if isinstance(turn_id, str):
+            normalized["turn_id"] = turn_id
+        return [normalized]
+
     if item_type_tag == "tool_use":
         call_id = (
             data.get("tool_use_id")
@@ -1108,6 +1130,8 @@ class SessionBridgeState:
     turn_unwind_events: dict[str | None, asyncio.Event] = field(default_factory=dict)
     subagent_child_ids: dict[str, str] = field(default_factory=dict)
     last_item_id: str | None = None
+    model_options: list[dict[str, Any]] = field(default_factory=list)
+    slash_commands: list[dict[str, Any]] = field(default_factory=list)
 
 
 async def _await_any(awaitable: Awaitable[Any]) -> Any:
@@ -2143,6 +2167,43 @@ class HarnessdSessionBridge:
                 )
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
+            self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "session.model_options":
+            state.ack_tracker.register(envelope.seq)
+            raw_models = envelope.event.get("models")
+            if isinstance(raw_models, list):
+                state.model_options = [dict(m) for m in raw_models if isinstance(m, Mapping)]
+                canonical = normalize_v2_harness_id(state.harness) if state.harness else None
+                if (
+                    self._session_event_poster is not None
+                    and state.model_options
+                    and canonical not in ("claude", "codex")
+                ):
+                    try:
+                        await self._session_event_poster(
+                            session_id,
+                            {
+                                "type": "external_model_options",
+                                "data": {"models": state.model_options},
+                            },
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Failed to post external_model_options for session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
+                        return
+            self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "session.commands":
+            state.ack_tracker.register(envelope.seq)
+            raw_cmds = envelope.event.get("commands")
+            if isinstance(raw_cmds, list):
+                state.slash_commands = [dict(c) for c in raw_cmds if isinstance(c, Mapping)]
             self._commit_local_seq(state, envelope.seq)
             return
 

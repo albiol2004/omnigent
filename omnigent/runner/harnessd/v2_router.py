@@ -1563,6 +1563,15 @@ class _AgySchemaQuestion:
     consts: frozenset[str]
 
 
+def _unique_choice_label(label: str, taken: Mapping[str, str]) -> str:
+    """Number a repeated label: the answer comes back as the label, so each must be distinct."""
+    unique, n = label, 1
+    while unique in taken:
+        n += 1
+        unique = f"{label} ({n})"
+    return unique
+
+
 def _extract_schema_choice_options(
     field: Mapping[str, Any],
 ) -> tuple[list[dict[str, str]], dict[str, str], frozenset[str]]:
@@ -1579,18 +1588,23 @@ def _extract_schema_choice_options(
             continue
         for entry in entries:
             if isinstance(entry, str):
+                if entry in consts:
+                    continue
                 consts.add(entry)
-                options.append({"label": entry})
-                label_to_const.setdefault(entry, entry)
+                label = _unique_choice_label(entry, label_to_const)
+                options.append({"label": label})
+                label_to_const[label] = entry
             elif isinstance(entry, Mapping):
                 const_val = entry.get("const")
                 if not isinstance(const_val, str):
                     continue
                 title = entry.get("title")
-                label = title if isinstance(title, str) and title else const_val
+                label = _unique_choice_label(
+                    title if isinstance(title, str) and title else const_val, label_to_const
+                )
                 consts.add(const_val)
                 options.append({"label": label})
-                label_to_const.setdefault(label, const_val)
+                label_to_const[label] = const_val
         if consts:
             return options, label_to_const, frozenset(consts)
     enum_vals = target.get("enum")
@@ -1604,9 +1618,10 @@ def _extract_schema_choice_options(
                 candidate = enum_names[idx]
                 if isinstance(candidate, str) and candidate:
                     label = candidate
+            label = _unique_choice_label(label, label_to_const)
             consts.add(const_val)
             options.append({"label": label})
-            label_to_const.setdefault(label, const_val)
+            label_to_const[label] = const_val
     return options, label_to_const, frozenset(consts)
 
 

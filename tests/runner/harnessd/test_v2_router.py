@@ -6761,7 +6761,7 @@ async def test_v2_agy_fork_retries_preamble_after_failure_or_cancel_and_fetch_er
     fail_fetch = True
     fork_items_ok_fetches = 0
     open_calls = 0
-    turn_outcomes = ["failed", "cancelled", "completed"]
+    turn_outcomes = ["failed", "cancelled", "answered_then_cancelled", "completed"]
     captured_prompts: list[str] = []
 
     def broker_handler(request: httpx.Request) -> httpx.Response:
@@ -6826,7 +6826,15 @@ async def test_v2_agy_fork_retries_preamble_after_failure_or_cancel_and_fetch_er
         tid = params["turn_id"]
         retry_seq += 1
         outcome = turn_outcomes.pop(0) if turn_outcomes else "completed"
-        if outcome == "cancelled":
+        if outcome == "answered_then_cancelled":
+            await server.emit_session_event(
+                sid,
+                retry_seq,
+                {"type": "turn.delta", "turn_id": tid, "delta": "hi"},
+                writer=writer,
+            )
+            retry_seq += 1
+        if outcome.endswith("cancelled"):
             await server.emit_session_event(
                 sid,
                 retry_seq,
@@ -6937,7 +6945,8 @@ async def test_v2_agy_fork_retries_preamble_after_failure_or_cancel_and_fetch_er
                 finally:
                     runner1.close()
 
-            # 4) Runner restart before completion: next turn still carries preamble and marks done.
+            # 4) Runner restart before any answer: next turn still carries the preamble. agy
+            # answers before the stop, so it has the history and the turn after must not repeat it.
             async with HarnessdClient(
                 socket_path=server.socket_path, token_path=server.token_path
             ) as client2:
@@ -6963,7 +6972,7 @@ async def test_v2_agy_fork_retries_preamble_after_failure_or_cancel_and_fetch_er
                                 "content": [{"type": "text", "text": "third"}],
                             },
                         )
-                        assert _sse_events(r_ok.text)[-1]["type"] == "response.completed"
+                        assert _sse_events(r_ok.text)[-1]["type"] == "response.cancelled"
                         r_after = await http_client.post(
                             f"/v1/sessions/{session_id}/events?stream=true",
                             json={
@@ -7350,7 +7359,7 @@ async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passt
     session_id = "sess-v2-agy-question-multi"
     broker_requests: list[tuple[str, dict[str, Any]]] = []
     broker_replies = [
-        {"action": "accept", "content": {"tags": ["Alpha", "Beta"], "note": "ship it"}},
+        {"action": "accept", "content": {"tags": ["Alpha", "Beta (2)"], "note": "ship it"}},
         {"action": "accept", "content": None},
     ]
 
@@ -7380,6 +7389,7 @@ async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passt
                                 "oneOf": [
                                     {"const": "a", "title": "Alpha"},
                                     {"const": "b", "title": "Beta"},
+                                    {"const": "c", "title": "Beta"},
                                 ]
                             },
                         },
@@ -7414,7 +7424,7 @@ async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passt
             {
                 "id": "tags",
                 "question": "Pick tags",
-                "options": [{"label": "Alpha"}, {"label": "Beta"}],
+                "options": [{"label": "Alpha"}, {"label": "Beta"}, {"label": "Beta (2)"}],
                 "multiSelect": True,
                 "isOther": False,
             },
@@ -7429,7 +7439,7 @@ async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passt
         ]
     }
     assert multi_verdict.action == "accept"
-    assert multi_verdict.content == {"tags": ["a", "b"], "note": "ship it"}
+    assert multi_verdict.content == {"tags": ["a", "c"], "note": "ship it"}
     assert broker_requests[1][0] == f"/v1/sessions/{session_id}/hooks/native-permission-request"
     assert generic_verdict.action == "accept"
 

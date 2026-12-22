@@ -9357,6 +9357,17 @@ def create_runner_app(
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
                 interrupt_event = asyncio.Event()
                 _v2_turn_interrupt_events[conv_id] = interrupt_event
+                _agent_output_seen = False
+                _agy_preamble_bridge_dir: Path | None = None
+                _agy_preamble_text: str | None = None
+
+                async def _mark_agy_preamble_delivered() -> None:
+                    nonlocal _agy_preamble_text
+                    if _agy_preamble_text and _agy_preamble_bridge_dir is not None:
+                        _agy_preamble_text = None
+                        await asyncio.to_thread(
+                            mark_agy_fork_preamble_delivered, _agy_preamble_bridge_dir
+                        )
 
                 def _on_v2_event(envelope: SessionEventEnvelope) -> None:
                     if envelope.event_type not in ("turn.delta", "turn.item"):
@@ -9364,6 +9375,12 @@ def create_runner_app(
                     ev_turn_id = envelope.event.get("turn_id")
                     if isinstance(ev_turn_id, str) and ev_turn_id != _v2_turn_id:
                         return
+                    nonlocal _agent_output_seen
+                    ev_item = envelope.event.get("item")
+                    if not (
+                        isinstance(ev_item, Mapping) and ev_item.get("kind") == "user_message"
+                    ):
+                        _agent_output_seen = True
                     event_queue.put_nowait(envelope)
 
                 def _encode_v2_envelope(
@@ -9425,8 +9442,6 @@ def create_runner_app(
                         _v2_session_applied_model.pop(conv_id, None)
                         _v2_session_applied_effort.pop(conv_id, None)
                     _effective_turn_config = _v2_turn_config
-                    _agy_preamble_bridge_dir: Path | None = None
-                    _agy_preamble_text: str | None = None
                     if (
                         normalize_v2_harness_id(_v2_launch_config.harness) == "agy"
                         and _v2_labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
@@ -9687,6 +9702,10 @@ def create_runner_app(
                             {turn_task, get_task, interrupt_task},
                             return_when=asyncio.FIRST_COMPLETED,
                         )
+                        # Once agy has answered, the history is in its own conversation, so a
+                        # stop or restart from here on must not send it again.
+                        if _agent_output_seen:
+                            await _mark_agy_preamble_delivered()
                         if interrupt_task in done:
                             _v2_sessions_tearing_down.add(conv_id)
                             get_task.cancel()
@@ -9744,11 +9763,7 @@ def create_runner_app(
                         _on_proxy_stream_end(conv_id, error=error_obj)
                         yield _encode_sse_event(failed_payload)
                     else:
-                        if _agy_preamble_text and _agy_preamble_bridge_dir is not None:
-                            await asyncio.to_thread(
-                                mark_agy_fork_preamble_delivered,
-                                _agy_preamble_bridge_dir,
-                            )
+                        await _mark_agy_preamble_delivered()
                         completed_event: dict[str, object] = {
                             "type": "response.completed",
                             "response": {"id": _v2_response_id, "status": "completed"},

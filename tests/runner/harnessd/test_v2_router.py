@@ -3370,3 +3370,230 @@ async def test_unlabelled_old_runner_codex_session_and_refused_pick_stay_on_v1(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v1_fallback_pin_conflict_and_error_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug caught (round-2 item 3): both v1 fallback branches ignored _pin_runner_adapter's
+    result; on conflict or error they must not record a pin and must not start v1."""
+    from omnigent.runner import app as runner_app
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    v1_calls: list[str] = []
+    pin_calls: list[str] = []
+    pin_status_by_session: dict[str, int] = {
+        "sess-fb-404-conflict": 409,
+        "sess-fb-404-error": 503,
+        "sess-fb-mem-conflict": 409,
+        "sess-fb-mem-error": 503,
+    }
+    spec = AgentSpec(
+        spec_version=1,
+        name="fb-test-agent",
+        description="Test agent",
+        instructions="Test.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    class _RecordingV1Manager:
+        def __init__(self) -> None:
+            self.active_clients: dict[str, object] = {}
+
+        def clear_in_flight(self, _session_id: str) -> None:
+            pass
+
+        async def get_client(self, session_id: str, *_args: object, **_kwargs: object) -> object:
+            v1_calls.append(session_id)
+            raise AssertionError(f"v1_must_not_start:{session_id}")
+
+    async def _fake_launch_native_terminal(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/sessions/") and path.endswith("/runner-adapter"):
+            sid = path.split("/")[3]
+            pin_calls.append(sid)
+            return httpx.Response(pin_status_by_session.get(sid, 500), json={"detail": "nope"})
+        if path.startswith("/v1/sessions/"):
+            return httpx.Response(404, json={"detail": "not found"})
+        if path == "/v1/server/version":
+            return httpx.Response(200, json={"version": "0.1.0"})
+        return httpx.Response(200, json={})
+
+    server = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_RecordingV1Manager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    spec_resolver=_spec_resolver,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # Branch 2: snapshot 404 fallback.
+                    r1 = await http_client.post(
+                        "/v1/sessions/sess-fb-404-conflict/events?stream=true",
+                        json={
+                            "type": "message",
+                            "agent_id": "agent-fb",
+                            "harness": "claude-native",
+                            "permission_mode": "bypassPermissions",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert r1.status_code == 409
+                    assert r1.json()["error"] == "runner_adapter_conflict"
+
+                    r2 = await http_client.post(
+                        "/v1/sessions/sess-fb-404-error/events?stream=true",
+                        json={
+                            "type": "message",
+                            "agent_id": "agent-fb",
+                            "harness": "claude-native",
+                            "permission_mode": "bypassPermissions",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert r2.status_code == 503
+                    assert r2.json()["error"] == "runner_adapter_pin_failed"
+
+                    # Branch 1: in-memory v2 pin fallback (created via POST /v1/sessions
+                    # without broker pin).
+                    for sid, expected_status, expected_code in (
+                        ("sess-fb-mem-conflict", 409, "runner_adapter_conflict"),
+                        ("sess-fb-mem-error", 503, "runner_adapter_pin_failed"),
+                    ):
+                        init_resp = await http_client.post(
+                            "/v1/sessions",
+                            json={"session_id": sid, "agent_id": "agent-fb"},
+                        )
+                        assert init_resp.status_code == 201
+                        turn_resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "agent_id": "agent-fb",
+                                "harness": "claude-native",
+                                "permission_mode": "bypassPermissions",
+                                "content": [{"type": "text", "text": "hi"}],
+                            },
+                        )
+                        assert turn_resp.status_code == expected_status
+                        assert turn_resp.json()["error"] == expected_code
+
+                        # Subsequent request must NOT treat the session as broker-pinned.
+                        retry_resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "agent_id": "agent-fb",
+                                "harness": "claude-native",
+                                "permission_mode": "bypassPermissions",
+                                "content": [{"type": "text", "text": "hi"}],
+                            },
+                        )
+                        assert retry_resp.status_code == expected_status
+
+                assert pin_calls.count("sess-fb-mem-conflict") == 2
+                assert pin_calls.count("sess-fb-mem-error") == 2
+                assert v1_calls == []
+                assert all(m != "session.open" for m, _ in server.received_calls)
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_setting_sources_scoping_and_codex_approval_policy_parity(tmp_path: Path) -> None:
+    """Bug caught (round-2 items 6, 7): inspect only loaded Claude settingSources, and
+    enforce the exact same Codex approval_policy / sandbox_mode allowlist as harnessd."""
+    from omnigent.runner.harnessd.config_resolver import (
+        ALLOWED_CODEX_APPROVAL_POLICIES,
+        ALLOWED_CODEX_SANDBOX_MODES,
+        v2_permission_refusal_reason,
+    )
+
+    # Item 6: bypassPermissions in local settings ignored when only ("user",) or () loaded.
+    user_claude = tmp_path / "claude-cfg"
+    cwd = tmp_path / "proj"
+    user_claude.mkdir()
+    (cwd / ".claude").mkdir(parents=True)
+    (cwd / ".claude" / "settings.local.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+        encoding="utf-8",
+    )
+    env = {"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(user_claude)}
+    assert (
+        v2_permission_refusal_reason("claude", cwd=str(cwd), spawn_env=env, setting_sources=())
+        is None
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "claude", cwd=str(cwd), spawn_env=env, setting_sources=("user",)
+        )
+        is None
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "claude", cwd=str(cwd), spawn_env=env, setting_sources=("local",)
+        )
+        is not None
+    )
+    assert (
+        v2_permission_refusal_reason("claude", cwd=str(cwd), spawn_env=env, setting_sources=None)
+        is not None
+    )
+
+    # Item 7: one shared allowlist across all approval policies and sandbox modes.
+    assert frozenset({"on-request"}) == ALLOWED_CODEX_APPROVAL_POLICIES
+    assert frozenset({"read-only", "workspace-write"}) == ALLOWED_CODEX_SANDBOX_MODES
+    assert v2_permission_refusal_reason("codex", approval_policy="on-request") is None
+    for refused_policy in ("on-failure", "untrusted", "never", "unknown", ""):
+        assert (
+            v2_permission_refusal_reason("codex", approval_policy=refused_policy) is not None
+        ), refused_policy
+    for allowed_sandbox in ("read-only", "workspace-write"):
+        assert v2_permission_refusal_reason("codex", sandbox_mode=allowed_sandbox) is None
+    for refused_sandbox in ("danger-full-access", ":danger-full-access", "unknown", ""):
+        assert (
+            v2_permission_refusal_reason("codex", sandbox_mode=refused_sandbox) is not None
+        ), refused_sandbox

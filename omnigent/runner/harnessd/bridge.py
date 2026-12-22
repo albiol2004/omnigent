@@ -198,7 +198,7 @@ ExternalSessionIdPoster = Callable[[str, str], Awaitable[bool | None]]
 _HTTP_RETRY_BASE_S = 1.0
 _HTTP_RETRY_MAX_S = 30.0
 _HTTP_MAX_RETRIES = 8
-_MAX_PENDING_HTTP_EVENTS = 256
+_MAX_PENDING_HTTP_EVENTS = 4096
 _MAX_COMMITTED_ACK_RANGES = 1024
 _INDEFINITE_RETRY_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 502, 503, 504})
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 1.0
@@ -1393,10 +1393,6 @@ class AckFloorTracker:
             return False
         self._uncommitted.add(seq)
         return True
-
-    def unregister(self, seq: int) -> None:
-        """Drop an uncommitted registration when an event is refused for backpressure."""
-        self._uncommitted.discard(seq)
 
     def mark_committed(self, seq: int) -> int:
         """Mark *seq* committed and return the highest contiguous committed floor."""
@@ -2678,7 +2674,7 @@ class HarnessdSessionBridge:
         if state.ack_tracker.is_committed(envelope.seq):
             return
 
-        if event_type == "turn.status" and self._is_non_parent_turn_status(state, envelope.event):
+        if event_type == "turn.status" and _is_child_turn_status_event(envelope.event):
             raw_subagent_id = envelope.event.get("subagent_id")
             if not (isinstance(raw_subagent_id, str) and raw_subagent_id):
                 state.ack_tracker.register(envelope.seq)
@@ -3217,23 +3213,6 @@ class HarnessdSessionBridge:
                 name=f"harnessd-forward-{state.session_id}",
             )
 
-    def _is_non_parent_turn_status(
-        self,
-        state: SessionBridgeState,
-        event: Mapping[str, Any],
-    ) -> bool:
-        if _is_child_turn_status_event(event):
-            return True
-        turn_id = event.get("turn_id")
-        return (
-            state.active_turn_id is not None
-            and isinstance(turn_id, str)
-            and bool(turn_id)
-            and turn_id != "unassigned"
-            and turn_id != state.active_turn_id
-            and turn_id not in state.pending_start_turn_ids
-        )
-
     def _update_session_state_from_envelope(
         self,
         state: SessionBridgeState,
@@ -3242,7 +3221,7 @@ class HarnessdSessionBridge:
         event = envelope.event
         event_type = envelope.event_type
         if event_type == "turn.status":
-            if self._is_non_parent_turn_status(state, event):
+            if _is_child_turn_status_event(event):
                 return
             raw_status = str(event.get("status", ""))
             turn_id = event.get("turn_id")
@@ -3375,6 +3354,7 @@ class HarnessdSessionBridge:
         subagent_id: str,
         envelope: SessionEventEnvelope,
     ) -> None:
+        state.ack_tracker.register(envelope.seq)
         bucket = state.pending_child_events.get(subagent_id)
         if bucket is not None and any(existing.seq == envelope.seq for existing in bucket):
             return
@@ -3389,7 +3369,6 @@ class HarnessdSessionBridge:
                     envelope.seq,
                 )
             return
-        state.ack_tracker.register(envelope.seq)
         if bucket is None:
             bucket = deque()
             state.pending_child_events[subagent_id] = bucket
@@ -3530,8 +3509,9 @@ class HarnessdSessionBridge:
             if state.ack_tracker.is_committed(seq) or seq in state.http_queued_seqs:
                 return False
         if not bypass_bound and self._pending_http_count(state) >= self._max_pending_http_events:
+            # Stays registered: a reopen would otherwise close this seq as a journal gap.
             if seq is not None:
-                state.ack_tracker.unregister(seq)
+                state.ack_tracker.register(seq)
             if not state.http_queue_overflowed:
                 state.http_queue_overflowed = True
                 _logger.warning(

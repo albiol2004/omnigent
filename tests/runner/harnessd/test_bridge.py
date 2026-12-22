@@ -4443,7 +4443,10 @@ async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound(
                     state.ack_tracker.register(committed_seq)
                     state.ack_tracker.mark_committed(committed_seq)
                 assert len(state.ack_tracker._committed_ranges) == 1
-                assert len(state.ack_tracker._uncommitted) <= 4
+                # A reopen closes journal gaps; events refused by the full queue are not gaps.
+                state.ack_tracker.mark_internal_gap(7, 1020)
+                assert state.ack_tracker.floor == 6
+                assert state.ack_tracker.is_committed(19) is False
                 # Sanity check default retry cap is 30s and error classification matrix.
                 import httpx
 
@@ -4593,7 +4596,7 @@ async def test_finding2_incomplete_child_listing_retries_without_discarding() ->
 
 
 async def test_finding3_agy_child_turn_status_ignored_on_parent() -> None:
-    """Finding 3: child/foreign turn.status must not flip parent running or overwrite turn_id."""
+    """Finding 3: child turn.status must not flip parent running or overwrite turn_id."""
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
@@ -4648,7 +4651,7 @@ async def test_finding3_agy_child_turn_status_ignored_on_parent() -> None:
                 assert state.ack_tracker.is_committed(1) is True
                 assert sent_events == []
 
-                # (c) While parent turn is active, child/foreign turn.status cannot hijack turn_id.
+                # (c) While parent turn is active, child turn.status cannot hijack turn_id.
                 await server.emit_session_event(
                     "parent-agy",
                     2,
@@ -4659,8 +4662,8 @@ async def test_finding3_agy_child_turn_status_ignored_on_parent() -> None:
                     3,
                     {
                         "type": "turn.status",
-                        "turn_id": "other-child-turn",
-                        "status": "running",
+                        "turn_id": child_uuid,
+                        "status": "child_working",
                     },
                 )
                 await server.emit_session_event(

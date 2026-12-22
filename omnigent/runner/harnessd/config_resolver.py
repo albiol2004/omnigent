@@ -7,6 +7,7 @@ request bodies into :class:`SessionLaunchConfig` and :class:`TurnRequestConfig`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tomllib
@@ -443,6 +444,137 @@ def resolve_v2_reasoning_effort(
     return candidate
 
 
+_CODEX_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
+    {"full-access", "bypass", "bypassPermissions", "yolo", "never", "danger-full-access"}
+)
+_CODEX_DISALLOWED_APPROVAL_POLICIES: frozenset[str] = frozenset({"never", "untrusted"})
+_CODEX_DISALLOWED_SANDBOX_MODES: frozenset[str] = frozenset(
+    {"danger-full-access", ":danger-full-access"}
+)
+
+
+def _read_claude_user_default_permission_mode(claude_config_dir: str, cwd: str) -> str | None:
+    """Read effective ``permissions.defaultMode`` from user/project/local Claude settings."""
+    candidates = (
+        Path(claude_config_dir) / "settings.json",
+        Path(cwd) / ".claude" / "settings.json",
+        Path(cwd) / ".claude" / "settings.local.json",
+    )
+    effective: str | None = None
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        perms = parsed.get("permissions")
+        if not isinstance(perms, Mapping):
+            continue
+        default_mode = _non_empty_str(perms.get("defaultMode"))
+        if default_mode is not None:
+            effective = default_mode
+    return effective
+
+
+def _read_codex_user_permission_defaults(
+    codex_home: str,
+) -> tuple[str | None, str | None]:
+    """Read ``(approval_policy, sandbox_or_default_permissions)`` from user ``config.toml``."""
+    config_path = Path(codex_home) / "config.toml"
+    try:
+        if not config_path.is_file():
+            return None, None
+        parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    profile_name = _non_empty_str(parsed.get("profile"))
+    profiles = parsed.get("profiles")
+    profile_table = (
+        profiles.get(profile_name)
+        if profile_name
+        and isinstance(profiles, Mapping)
+        and isinstance(profiles.get(profile_name), Mapping)
+        else None
+    )
+
+    def _pick(key: str) -> str | None:
+        if profile_table is not None:
+            val = _non_empty_str(profile_table.get(key))
+            if val is not None:
+                return val
+        return _non_empty_str(parsed.get(key))
+
+    approval_policy = _pick("approval_policy")
+    sandbox_mode = _pick("sandbox_mode") or _pick("default_permissions")
+    return approval_policy, sandbox_mode
+
+
+def v2_permission_refusal_reason(
+    canonical_harness: str,
+    *,
+    permission_mode: str | None = None,
+    sandbox_mode: str | None = None,
+    approval_policy: str | None = None,
+    cwd: str | None = None,
+    spawn_env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a reason string when harnessd would refuse the session's permission config.
+
+    Checks both explicit session picks (Claude ``bypassPermissions``, Codex
+    ``full-access`` / ``never`` / ``danger-full-access`` / ``untrusted``) and
+    user-login defaults from ``settings.json`` / ``config.toml`` when nothing
+    was explicitly picked.
+    """
+    env_map = spawn_env or {}
+    if canonical_harness == "claude":
+        if permission_mode == "bypassPermissions":
+            return 'Claude permission_mode "bypassPermissions" is refused by omg-harnessd'
+        if permission_mode is None:
+            user_dir = _non_empty_str(env_map.get(CLAUDE_USER_CONFIG_DIR_ENV_VAR))
+            has_isolated = bool(
+                _non_empty_str(env_map.get("OMNIGENT_CLAUDE_ACCOUNT_HOME"))
+                or _non_empty_str(env_map.get("CLAUDE_CONFIG_DIR"))
+            )
+            if user_dir and not has_isolated:
+                default_mode = _read_claude_user_default_permission_mode(user_dir, cwd or ".")
+                if default_mode == "bypassPermissions":
+                    return (
+                        'Claude settings permissions.defaultMode "bypassPermissions" '
+                        "is refused by omg-harnessd"
+                    )
+        return None
+
+    if canonical_harness == "codex":
+        if permission_mode in _CODEX_DISALLOWED_PERMISSION_MODES:
+            return f'Codex permission_mode "{permission_mode}" is refused by omg-harnessd'
+        if approval_policy in _CODEX_DISALLOWED_APPROVAL_POLICIES:
+            return f'Codex approval_policy "{approval_policy}" is refused by omg-harnessd'
+        if sandbox_mode in _CODEX_DISALLOWED_SANDBOX_MODES:
+            return f'Codex sandbox_mode "{sandbox_mode}" is refused by omg-harnessd'
+        user_home = _non_empty_str(env_map.get(CODEX_USER_HOME_ENV_VAR))
+        has_isolated = bool(_non_empty_str(env_map.get("OMNIGENT_CODEX_ACCOUNT_HOME")))
+        if user_home and not has_isolated:
+            cfg_approval, cfg_sandbox = _read_codex_user_permission_defaults(user_home)
+            if approval_policy is None and cfg_approval in _CODEX_DISALLOWED_APPROVAL_POLICIES:
+                return (
+                    f'Codex user config approval_policy "{cfg_approval}" '
+                    "is refused by omg-harnessd"
+                )
+            if sandbox_mode is None and cfg_sandbox in _CODEX_DISALLOWED_SANDBOX_MODES:
+                return (
+                    f'Codex user config sandbox/default_permissions "{cfg_sandbox}" '
+                    "is refused by omg-harnessd"
+                )
+        return None
+
+    return None
+
+
 def resolve_v2_permission_settings(
     canonical_harness: str,
     body: Mapping[str, object],
@@ -450,6 +582,7 @@ def resolve_v2_permission_settings(
     spec_entry: object | None,
     *,
     labels: Mapping[str, str] | None = None,
+    user_login: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
     """Return ``(permission_mode, sandbox_mode, approval_policy)`` reusing v1 helpers.
 
@@ -504,6 +637,20 @@ def resolve_v2_permission_settings(
     if canonical_harness == "codex":
         if label_map.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
             return "bypass", "danger-full-access", "never"
+
+        has_persisted_args = bool(launch_args)
+        has_explicit_reviewer = _non_empty_str(snapshot.get("approvals_reviewer")) is not None
+        # With user login opt-in and nothing picked by the session, leave permission fields
+        # unset so harnessd applies approval_policy / approvals_reviewer / sandbox_mode /
+        # default_permissions from the user's config.toml.
+        if (
+            user_login
+            and not role_enforced
+            and not has_persisted_args
+            and explicit_mode is None
+            and not has_explicit_reviewer
+        ):
+            return None, None, None
 
         effective_args = launch_args
         if (
@@ -819,12 +966,19 @@ async def resolve_v2_configs(
         snapshot,
         remembered_effort=remembered_effort,
     )
+    has_codex_user_login = bool(
+        canonical == "codex"
+        and merged_env
+        and _non_empty_str(merged_env.get(CODEX_USER_HOME_ENV_VAR))
+        and not _non_empty_str(merged_env.get("OMNIGENT_CODEX_ACCOUNT_HOME"))
+    )
     permission_mode, sandbox_mode, approval_policy = resolve_v2_permission_settings(
         canonical,
         body,
         snapshot,
         spec_entry,
         labels=labels,
+        user_login=has_codex_user_login,
     )
     mcp_config = resolve_v2_mcp_config(
         canonical,
@@ -888,6 +1042,7 @@ async def resolve_v2_configs(
 
 
 __all__ = [
+    "_merge_v2_spawn_env",
     "extract_v2_prompt_and_input_items",
     "resolve_v2_configs",
     "resolve_v2_mcp_config",
@@ -895,4 +1050,5 @@ __all__ = [
     "resolve_v2_permission_settings",
     "resolve_v2_reasoning_effort",
     "resolve_v2_usage_baseline",
+    "v2_permission_refusal_reason",
 ]

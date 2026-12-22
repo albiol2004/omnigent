@@ -3161,3 +3161,212 @@ async def test_config_resolver_and_tui_env_support_user_login_while_keeping_acco
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+async def test_codex_user_login_omits_defaults_and_refused_permissions_route_to_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug caught (B.4, C): user-login Codex must leave permissions unset for config.toml
+    defaults, and explicit or user-settings picks refused by harnessd must route to v1."""
+    from omnigent.runner.harnessd.config_resolver import (
+        resolve_v2_configs,
+        v2_permission_refusal_reason,
+    )
+
+    fake_home = tmp_path / "home"
+    user_claude = fake_home / ".claude"
+    user_codex = fake_home / ".codex"
+    user_claude.mkdir(parents=True)
+    user_codex.mkdir(parents=True)
+    (user_claude / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}),
+        encoding="utf-8",
+    )
+    (user_codex / "config.toml").write_text(
+        'approval_policy = "on-request"\n'
+        'approvals_reviewer = "auto_review"\n'
+        'default_permissions = ":workspace"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    # B.4: Codex user login with nothing picked leaves permission fields unset.
+    cx_cfg, _ = await resolve_v2_configs(
+        session_id="sess-cx-ul-perm",
+        turn_id="t1",
+        harness_name="codex",
+        cwd=str(tmp_path),
+        body={"prompt": "hi"},
+    )
+    assert cx_cfg.permission_mode is None
+    assert cx_cfg.sandbox_mode is None
+    assert cx_cfg.approval_policy is None
+    assert (
+        v2_permission_refusal_reason(
+            "codex",
+            permission_mode=cx_cfg.permission_mode,
+            sandbox_mode=cx_cfg.sandbox_mode,
+            approval_policy=cx_cfg.approval_policy,
+            cwd=str(tmp_path),
+            spawn_env=cx_cfg.env,
+        )
+        is None
+    )
+
+    # C: Explicit disallowed picks and refused user-settings defaults are caught.
+    assert v2_permission_refusal_reason("claude", permission_mode="bypassPermissions") is not None
+    assert (
+        v2_permission_refusal_reason(
+            "claude",
+            permission_mode=None,
+            cwd=str(tmp_path),
+            spawn_env={"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(user_claude)},
+        )
+        is not None
+    )
+    assert v2_permission_refusal_reason("codex", permission_mode="full-access") is not None
+    assert v2_permission_refusal_reason("codex", approval_policy="never") is not None
+    assert v2_permission_refusal_reason("codex", sandbox_mode="danger-full-access") is not None
+
+    (user_codex / "config.toml").write_text(
+        'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n',
+        encoding="utf-8",
+    )
+    assert (
+        v2_permission_refusal_reason(
+            "codex",
+            cwd=str(tmp_path),
+            spawn_env={"OMNIGENT_CODEX_USER_HOME": str(user_codex)},
+        )
+        is not None
+    )
+
+
+async def test_unlabelled_old_runner_codex_session_and_refused_pick_stay_on_v1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Bug caught (C, D.7): unlabelled sessions with an existing old-runner thread must never
+    open on v2 across runner restart, and refused bypass picks must route to v1 before output."""
+    import logging
+
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    pin_calls: list[tuple[str, dict[str, object]]] = []
+    v1_calls: list[str] = []
+
+    class _RecordingV1Manager:
+        def __init__(self) -> None:
+            self.active_clients: dict[str, object] = {}
+
+        async def get_client(self, session_id: str, *_args: object, **_kwargs: object) -> object:
+            v1_calls.append(session_id)
+            raise AssertionError(f"v1_selected:{session_id}")
+
+    async def _fake_launch_native_terminal(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"ok": True}
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", _fake_launch_native_terminal)
+
+    session_bodies: dict[str, dict[str, object]] = {
+        "sess-old-codex": {
+            "id": "sess-old-codex",
+            "labels": {},
+            "has_prior_turns": True,
+            "harness": "codex-native",
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/sessions/") and path.endswith("/runner-adapter"):
+            sid = path.split("/")[3]
+            payload = json.loads(request.content.decode("utf-8"))
+            pin_calls.append((sid, payload))
+            return httpx.Response(200, json={"adapter": payload["adapter"]})
+        if path.startswith("/v1/sessions/"):
+            sid = path.split("/")[3]
+            if sid in session_bodies:
+                return httpx.Response(200, json=session_bodies[sid])
+            return httpx.Response(404, json={"detail": "not found"})
+        return httpx.Response(200, json={})
+
+    server = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_RecordingV1Manager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    # D.7: missing omnigent.runner.adapter label on existing session -> v1.
+                    with pytest.raises(AssertionError, match="v1_selected:sess-old-codex"):
+                        await http_client.post(
+                            "/v1/sessions/sess-old-codex/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "continue"}],
+                            },
+                        )
+
+                    # C: explicit bypassPermissions routes to v1 before any v2 open/output,
+                    # with a log line and durable v1 pin.
+                    with caplog.at_level(logging.WARNING):
+                        with pytest.raises(
+                            AssertionError, match="v1_selected:sess-new-bypass-404"
+                        ):
+                            await http_client.post(
+                                "/v1/sessions/sess-new-bypass-404/events?stream=true",
+                                json={
+                                    "type": "message",
+                                    "harness": "claude-native",
+                                    "permission_mode": "bypassPermissions",
+                                    "content": [{"type": "text", "text": "hi"}],
+                                },
+                            )
+
+                assert v1_calls == ["sess-old-codex", "sess-new-bypass-404"]
+                assert all(m != "session.open" for m, _ in server.received_calls)
+                assert any("bypassPermissions" in rec.message for rec in caplog.records)
+                assert any(
+                    sid == "sess-new-bypass-404" and body.get("adapter") == "v1"
+                    for sid, body in pin_calls
+                )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

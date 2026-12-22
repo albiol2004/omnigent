@@ -372,3 +372,40 @@ async def test_client_hello_timeout_falls_back_in_runner_startup() -> None:
         if dispatcher._workers:
             await asyncio.gather(*dispatcher._workers, return_exceptions=True)
         await server.stop()
+
+
+async def test_client_connect_cancel_during_hello_cleans_up_writer_and_tasks() -> None:
+    """Bug caught (D.8): cancelling connect() during daemon.hello leaked writer and tasks."""
+    server = FakeHarnessdServer()
+    entered_hello = asyncio.Event()
+    hang_hello = asyncio.Event()
+
+    async def wedge_hello(
+        _m: str,
+        _p: dict[str, object],
+        _w: asyncio.StreamWriter,
+    ) -> dict[str, object]:
+        entered_hello.set()
+        await hang_hello.wait()
+        return {"protocol_version": 1, "daemon_pid": 1, "daemon_version": "0.1.0"}
+
+    server.custom_handlers["daemon.hello"] = wedge_hello
+    await server.start()
+    try:
+        client = HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+            hello_timeout_s=30.0,
+        )
+        task = asyncio.create_task(client.connect())
+        await entered_hello.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._writer is None
+        assert client._reader_task is None
+        assert client._dispatch_task is None
+        assert not client.connected
+    finally:
+        hang_hello.set()
+        await server.stop()

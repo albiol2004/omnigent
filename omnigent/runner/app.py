@@ -128,11 +128,13 @@ from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.config_resolver import (
+    _merge_v2_spawn_env,
     extract_v2_prompt_and_input_items,
     resolve_v2_configs,
     resolve_v2_model,
     resolve_v2_permission_settings,
     resolve_v2_reasoning_effort,
+    v2_permission_refusal_reason,
 )
 from omnigent.runner.harnessd.errors import (
     RPC_ERR_ELICITATION,
@@ -2124,6 +2126,7 @@ def create_runner_app(
         *,
         pin_before_v2_turn: bool = False,
         defer_on_snapshot_error: bool = False,
+        permission_refusal_reason: str | None = None,
     ) -> tuple[bool | None, str | None, _AdapterResolutionError | None]:
         """Resolve whether *conv_id* routes to v2 or v1.
 
@@ -2142,10 +2145,42 @@ def create_runner_app(
         if _has_live_v1_client(conv_id):
             _session_adapter_pins[conv_id] = "v1"
             return False, known_broker_adapter, None
-        # 3. Existing in-memory v2 pin or live bridge session -> stay on v2.
+        # 3. Existing in-memory v2 pin or live bridge session -> stay on v2
+        #    (unless no v2 turn/bridge has started yet and harnessd would refuse
+        #    the session's permission pick or user settings default).
         if _session_adapter_pins.get(conv_id) == "v2" or (
             v2_runner is not None and v2_runner.bridge.get_session(conv_id) is not None
         ):
+            if (
+                permission_refusal_reason is not None
+                and conv_id not in _v2_turn_started_sessions
+                and (v2_runner is None or v2_runner.bridge.get_session(conv_id) is None)
+            ):
+                if known_broker_adapter == "v2" or conv_id in _session_adapter_broker_pinned:
+                    decision = await _confirm_v2_to_v1_fallback(conv_id)
+                    if decision == "allow":
+                        _log_v2_fallback(conv_id, harness_name or "", permission_refusal_reason)
+                        return False, "v1", None
+                    if decision == "error":
+                        return (
+                            False,
+                            known_broker_adapter,
+                            _AdapterResolutionError(
+                                status_code=503,
+                                error_code="runner_adapter_pin_failed",
+                                detail=(
+                                    f"Could not durably confirm v1 fallback for session {conv_id} "
+                                    "with the broker"
+                                ),
+                            ),
+                        )
+                else:
+                    _log_v2_fallback(conv_id, harness_name or "", permission_refusal_reason)
+                    if pin_before_v2_turn and server_client is not None:
+                        await _pin_runner_adapter(conv_id, "v1", expected=None)
+                        _session_adapter_broker_pinned.add(conv_id)
+                    _session_adapter_pins[conv_id] = "v1"
+                    return False, known_broker_adapter, None
             _session_adapter_pins[conv_id] = "v2"
             if (
                 pin_before_v2_turn
@@ -2248,6 +2283,9 @@ def create_runner_app(
         elif v2_reason is not None:
             fallback_reason = v2_reason
 
+        if fallback_reason is None and permission_refusal_reason is not None:
+            fallback_reason = permission_refusal_reason
+
         if fallback_reason is not None:
             if snapshot_adapter == "v2":
                 decision = await _confirm_v2_to_v1_fallback(conv_id)
@@ -2282,8 +2320,18 @@ def create_runner_app(
                         ),
                     ),
                 )
-            if v2_reason is not None and _should_delegate_harness_v2(harness_name):
-                _log_v2_fallback(conv_id, harness_name, v2_reason)
+            if (
+                v2_reason is not None or permission_refusal_reason is not None
+            ) and _should_delegate_harness_v2(harness_name):
+                _log_v2_fallback(conv_id, harness_name, fallback_reason)
+                if (
+                    permission_refusal_reason is not None
+                    and pin_before_v2_turn
+                    and server_client is not None
+                    and conv_id not in _session_adapter_broker_pinned
+                ):
+                    await _pin_runner_adapter(conv_id, "v1", expected=None)
+                    _session_adapter_broker_pinned.add(conv_id)
             _session_adapter_pins[conv_id] = "v1"
             return False, snapshot_adapter, None
 
@@ -8660,6 +8708,65 @@ def create_runner_app(
             _turn_snapshot_adapter: str | None = None
             _turn_pin_error: _AdapterResolutionError | None = None
         else:
+            _permission_refusal_reason: str | None = None
+            _canonical_for_perm = normalize_v2_harness_id(harness_name or "")
+            if (
+                _canonical_for_perm in ("claude", "codex")
+                and _session_adapter_pins.get(conv_id) != "v1"
+                and conv_id not in _v2_turn_started_sessions
+                and _should_delegate_harness_v2(harness_name)
+            ):
+                if startup_envelope is not None:
+                    _perm_snapshot = startup_envelope.snapshot.model_dump(mode="json")
+                elif server_client is not None:
+                    try:
+                        _perm_resp = await server_client.get(
+                            f"/v1/sessions/{conv_id}", params=_SESSION_METADATA_PARAMS
+                        )
+                        _perm_snapshot = (
+                            _perm_resp.json()
+                            if _perm_resp.status_code == 200
+                            and isinstance(_perm_resp.json(), Mapping)
+                            else {}
+                        )
+                    except (httpx.HTTPError, ValueError):
+                        _perm_snapshot = {}
+                else:
+                    _perm_snapshot = {}
+                _perm_spec = (
+                    selected_spec_entry
+                    if selected_spec_entry is not None
+                    else _session_spec_cache.get(conv_id) or _session_root_spec_cache.get(conv_id)
+                )
+                _perm_env = _merge_v2_spawn_env(
+                    spawn_env, canonical_harness=_canonical_for_perm
+                )
+                _perm_user_login = bool(
+                    _canonical_for_perm == "codex"
+                    and _perm_env
+                    and _perm_env.get("OMNIGENT_CODEX_USER_HOME")
+                    and not _perm_env.get("OMNIGENT_CODEX_ACCOUNT_HOME")
+                )
+                try:
+                    _pm, _sm, _ap = resolve_v2_permission_settings(
+                        _canonical_for_perm,
+                        body,
+                        _perm_snapshot,
+                        _perm_spec,
+                        user_login=_perm_user_login,
+                    )
+                    _perm_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
+                    _permission_refusal_reason = v2_permission_refusal_reason(
+                        _canonical_for_perm,
+                        permission_mode=_pm,
+                        sandbox_mode=_sm,
+                        approval_policy=_ap,
+                        cwd=_perm_cwd,
+                        spawn_env=_perm_env,
+                    )
+                except OmnigentError:
+                    # Role policy violations continue to fail closed on v2 config resolution.
+                    _permission_refusal_reason = None
             (
                 _turn_use_v2,
                 _turn_snapshot_adapter,
@@ -8668,6 +8775,7 @@ def create_runner_app(
                 conv_id,
                 harness_name,
                 pin_before_v2_turn=True,
+                permission_refusal_reason=_permission_refusal_reason,
             )
         if _turn_pin_error is not None:
             return JSONResponse(

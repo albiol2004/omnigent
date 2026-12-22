@@ -253,7 +253,7 @@ class HarnessdClient:
                 )
             else:
                 hello_result = await hello_coro
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 

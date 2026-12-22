@@ -1491,6 +1491,7 @@ class _PendingHttpEvent:
     subagent_id: str | None = None
     on_permanent_drop: Callable[[], Awaitable[None]] | None = None
     attempts: int = 0
+    rejected_attempts: int = 0  # answers that count towards giving the event up
     next_retry_at: float = 0.0
 
 
@@ -3644,7 +3645,9 @@ class HarnessdSessionBridge:
 
                     item.attempts += 1
                     indefinite = _is_indefinite_retry_http_error(exc)
-                    if indefinite or item.attempts < self._http_max_retries:
+                    if not indefinite:
+                        item.rejected_attempts += 1
+                    if indefinite or item.rejected_attempts < self._http_max_retries:
                         delay = min(
                             self._http_retry_base_s * 2 ** min(item.attempts - 1, 16),
                             self._http_retry_max_s,
@@ -3653,7 +3656,7 @@ class HarnessdSessionBridge:
                         attempt_label = (
                             f"attempt {item.attempts}"
                             if indefinite
-                            else f"attempt {item.attempts}/{self._http_max_retries}"
+                            else f"attempt {item.rejected_attempts}/{self._http_max_retries}"
                         )
                         _logger.warning(
                             "Transient error posting %s for session=%s seq=%s "

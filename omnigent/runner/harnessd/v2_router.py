@@ -402,11 +402,14 @@ class BrokerPolicyEvaluator:
                         max_delay=_EVALUATE_POLICY_MAX_RETRY_AFTER_S,
                     )
             now = self._clock()
-            if now - started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
+            severed = isinstance(error, (httpx.ReadError, httpx.RemoteProtocolError)) or (
+                response is not None and response.status_code != 429
+            )
+            if severed and now - started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
                 # The broker was holding an approval: the outage starts now, not before it.
                 deadline = now + self._retry_budget_s
                 delay_s = backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-            if not retry or now + delay_s > deadline:
+            if not retry or now + delay_s >= deadline:
                 if error is not None:
                     raise error
                 assert response is not None

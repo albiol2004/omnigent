@@ -329,6 +329,23 @@ async def test_broker_policy_evaluator_waits_out_a_broker_restart() -> None:
         assert 150.0 < clock() - before <= 180.0
 
 
+async def test_broker_policy_evaluator_slow_rate_limit_spends_the_retry_budget() -> None:
+    """A slow 429 is not a held approval: it once reset the budget and never ended."""
+    clock = FakeClock()
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        assert clock() < 400.0, "retry budget never spent"
+        await clock.advance(11.0)
+        return httpx.Response(429, headers={"Retry-After": "10"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=httpx.MockTransport(handler)
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
+        verdict = await evaluator("s", "e", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+    assert verdict.action == POLICY_ACTION_DENY
+
+
 async def test_broker_policy_evaluator_fails_open_for_advisory_llm_request() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": "down"})

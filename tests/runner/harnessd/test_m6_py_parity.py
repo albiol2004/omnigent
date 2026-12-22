@@ -23,6 +23,7 @@ from omnigent.runner.harnessd.config_resolver import (
     extract_v2_prompt_and_input_items,
     resolve_v2_configs,
     resolve_v2_mcp_config,
+    resolve_v2_model,
     resolve_v2_permission_settings,
     resolve_v2_usage_baseline,
 )
@@ -1733,3 +1734,156 @@ async def test_v2_effort_vocabulary_rejected_before_model_or_effort_rpc(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("harness_name", "canonical", "agent_name"),
+    [
+        ("claude-native", "claude", "claude-native-ui"),
+        ("codex-native", "codex", "codex-native-ui"),
+        ("opencode-native", "opencode", "opencode-native-ui"),
+    ],
+)
+async def test_v2_request_ignores_agent_name_in_body_model(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    harness_name: str,
+    canonical: str,
+    agent_name: str,
+) -> None:
+    """body['model'] carries the agent name at the request boundary, never an LLM model."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, canonical)
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=_V2_BROKER_BODY))
+    process_manager = _NoV1ProcessManager()
+    session_id = f"sess-agent-name-model-{canonical}"
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "model": agent_name,
+                            "content": [{"type": "text", "text": "first"}],
+                        },
+                    )
+                    assert r1.status_code == 200
+                    assert process_manager.get_client_calls == 0
+
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "model": agent_name,
+                            "content": [{"type": "text", "text": "second"}],
+                        },
+                    )
+                    assert r2.status_code == 200
+
+                    r3 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "model": agent_name,
+                            "model_override": f"{canonical}-explicit-model",
+                            "content": [{"type": "text", "text": "third"}],
+                        },
+                    )
+                    assert r3.status_code == 200
+
+                    r4 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": harness_name,
+                            "model": agent_name,
+                            "content": [{"type": "text", "text": "fourth"}],
+                        },
+                    )
+                    assert r4.status_code == 200
+
+                open_call = next(p for m, p in server.received_calls if m == "session.open")
+                assert "model" not in open_call
+
+                turn_starts = [p for m, p in server.received_calls if m == "turn.start"]
+                assert len(turn_starts) == 4
+                assert "model" not in turn_starts[0]
+                assert "model" not in turn_starts[1]
+                assert turn_starts[2]["model"] == f"{canonical}-explicit-model"
+                assert "model" not in turn_starts[3]
+
+                set_models = [p for m, p in server.received_calls if m == "session.set_model"]
+                assert set_models == [
+                    {"session_id": session_id, "model": f"{canonical}-explicit-model"}
+                ]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    # Precedence: body.model_override > snapshot.model_override > spec model; never body.model.
+    resolved_spec = _make_resolved_spec(
+        tmp_path,
+        harness=harness_name,
+        model=f"{canonical}-spec-model",
+    )
+    body_agent_name: dict[str, object] = {"model": agent_name, "content": "hi"}
+    assert resolve_v2_model(canonical, body_agent_name, {}, None) is None
+    assert resolve_v2_model(canonical, body_agent_name, {}, resolved_spec) == (
+        f"{canonical}-spec-model"
+    )
+    assert (
+        resolve_v2_model(
+            canonical,
+            body_agent_name,
+            {"model_override": f"{canonical}-snap-model"},
+            resolved_spec,
+        )
+        == f"{canonical}-snap-model"
+    )
+    assert (
+        resolve_v2_model(
+            canonical,
+            {**body_agent_name, "model_override": f"{canonical}-body-model"},
+            {"model_override": f"{canonical}-snap-model"},
+            resolved_spec,
+        )
+        == f"{canonical}-body-model"
+    )
+    launch_cfg, turn_cfg = await resolve_v2_configs(
+        session_id=f"sess-spec-only-{canonical}",
+        turn_id="t-spec",
+        harness_name=harness_name,
+        cwd=str(tmp_path),
+        body=body_agent_name,
+        spec_entry=resolved_spec,
+    )
+    assert launch_cfg.model == f"{canonical}-spec-model"
+    assert turn_cfg.model is None

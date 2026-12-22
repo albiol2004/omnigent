@@ -398,9 +398,6 @@ def resolve_v2_model(
         override = _non_empty_str(source.get("model_override"))
         if override is not None:
             return override
-    body_model = _non_empty_str(body.get("model"))
-    if body_model is not None:
-        return body_model
     if canonical_harness == "claude":
         return _claude_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
     if canonical_harness == "opencode":
@@ -768,6 +765,9 @@ async def resolve_v2_configs(
     )
     prompt, input_items = extract_v2_prompt_and_input_items(body)
     merged_env = _merge_v2_spawn_env(spawn_env)
+    model_override = _non_empty_str(body.get("model_override")) or _non_empty_str(
+        snapshot.get("model_override")
+    )
     model = resolve_v2_model(canonical, body, snapshot, spec_entry)
     reasoning_effort = resolve_v2_reasoning_effort(
         canonical,
@@ -836,7 +836,7 @@ async def resolve_v2_configs(
         turn_id=turn_id,
         prompt=prompt,
         input_items=input_items,
-        model=model,
+        model=model_override,
         reasoning_effort=reasoning_effort,
         permission_mode=permission_mode,
     )

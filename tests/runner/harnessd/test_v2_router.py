@@ -4577,3 +4577,400 @@ async def test_v2_pin_returns_pinned_adapter_and_cas_before_v1_fallback(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+def _complete_turn_handler(server: FakeHarnessdServer) -> Any:
+    async def _handle(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        tid = str(params["turn_id"])
+        await server.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.done", "turn_id": tid, "status": "completed"},
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    return _handle
+
+
+@pytest.mark.parametrize(
+    "lifecycle_state",
+    ["not_open", "open", "after_daemon_restart"],
+)
+@pytest.mark.parametrize(
+    ("control_case", "harness", "payload", "expected_status", "expected_rpc"),
+    [
+        (
+            "model_set",
+            "claude-native",
+            {"type": "model_change", "model": "custom-model-pick-1"},
+            204,
+            ("session.set_model", "custom-model-pick-1"),
+        ),
+        (
+            "model_reset",
+            "claude-native",
+            {"type": "model_change", "model": None},
+            204,
+            None,
+        ),
+        (
+            "effort_set",
+            "claude-native",
+            {"type": "effort_change", "effort": "high"},
+            204,
+            ("session.set_effort", "high"),
+        ),
+        (
+            "effort_reset",
+            "claude-native",
+            {"type": "effort_change", "effort": None},
+            204,
+            ("session.set_effort", ""),
+        ),
+        (
+            "codex_model_and_effort",
+            "codex-native",
+            {"type": "model_change", "model": "codex-custom-pick", "effort": "medium"},
+            200,
+            ("session.set_model", "codex-custom-pick"),
+        ),
+        (
+            "permission_mode_set",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": "acceptEdits"},
+            200,
+            None,
+        ),
+        (
+            "permission_mode_reset",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": None},
+            204,
+            None,
+        ),
+        (
+            "collaboration_mode_plan",
+            "codex-native",
+            {"type": "plan_mode_change", "enabled": True},
+            204,
+            None,
+        ),
+        (
+            "codex_approval_mode_idle",
+            "codex-native",
+            {"type": "codex_approval_mode_change", "approval_mode": "ask-for-approval"},
+            204,
+            None,
+        ),
+        (
+            "interrupt_idle",
+            "claude-native",
+            {"type": "interrupt"},
+            204,
+            None,
+        ),
+        (
+            "stop_idle",
+            "claude-native",
+            {"type": "stop_session"},
+            204,
+            None,
+        ),
+        (
+            "invalid_model_type",
+            "claude-native",
+            {"type": "model_change", "model": 123},
+            400,
+            None,
+        ),
+        (
+            "invalid_effort_value",
+            "claude-native",
+            {"type": "effort_change", "effort": "bogus-effort"},
+            400,
+            None,
+        ),
+        (
+            "invalid_plan_mode_type",
+            "codex-native",
+            {"type": "plan_mode_change", "enabled": "yes"},
+            400,
+            None,
+        ),
+        (
+            "invalid_permission_mode_type",
+            "claude-native",
+            {"type": "permission_mode_change", "permission_mode": 42},
+            400,
+            None,
+        ),
+        (
+            "invalid_codex_approval_mode",
+            "codex-native",
+            {"type": "codex_approval_mode_change", "approval_mode": "not-a-preset"},
+            400,
+            None,
+        ),
+    ],
+)
+async def test_v2_controls_across_session_states_table(
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_state: str,
+    control_case: str,
+    harness: str,
+    payload: dict[str, Any],
+    expected_status: int,
+    expected_rpc: tuple[str, str] | None,
+) -> None:
+    """Bug: V2 controls fail with -32003 Session not found when no harness session is open."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    replacement: FakeHarnessdServer | None = None
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    broker_state: dict[str, Any] = {
+        "id": f"sess-ctrl-{lifecycle_state}-{control_case}",
+        "agent_id": "ag-ctrl-test",
+        "harness": harness,
+        "harness_override": harness,
+        "labels": {"omnigent.runner.adapter": "v2"},
+    }
+    session_id = str(broker_state["id"])
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json=dict(broker_state))
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(200, json={})
+
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    active_server = server
+                    if lifecycle_state in ("open", "after_daemon_restart"):
+                        open_resp = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": "seed"}],
+                            },
+                        )
+                        assert open_resp.status_code == 200
+                        active_server.received_calls.clear()
+
+                    if lifecycle_state == "after_daemon_restart":
+                        runtime_dir = server.runtime_dir
+                        await client.close()
+                        await server.stop()
+                        replacement = FakeHarnessdServer(
+                            runtime_dir=runtime_dir, capabilities=_V2_CAPS
+                        )
+                        replacement.custom_handlers["turn.start"] = _complete_turn_handler(
+                            replacement
+                        )
+                        await replacement.start()
+                        assert await runner.ensure_connected()
+                        active_server = replacement
+
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json=payload,
+                    )
+                    assert resp.status_code == expected_status, resp.text
+                    if control_case == "permission_mode_set":
+                        assert resp.json() == {"permission_mode": "acceptEdits"}
+                    if control_case == "codex_model_and_effort":
+                        assert resp.json() == {"codex_settings_applied": True}
+
+                    assert process_manager.get_client_calls == 0
+                    control_rpcs = [
+                        (m, p)
+                        for m, p in active_server.received_calls
+                        if m in ("session.set_model", "session.set_effort", "turn.interrupt")
+                    ]
+                    if lifecycle_state == "open" and expected_rpc is not None:
+                        rpc_method, rpc_value = expected_rpc
+                        key = "model" if rpc_method == "session.set_model" else "reasoning_effort"
+                        assert any(
+                            m == rpc_method and p.get(key) == rpc_value for m, p in control_rpcs
+                        ), control_rpcs
+                    else:
+                        assert control_rpcs == [], control_rpcs
+
+                    # Simulate broker persisting the override and verify next open uses it.
+                    if (
+                        expected_status in (200, 204)
+                        and lifecycle_state != "open"
+                        and control_case in ("model_set", "effort_set", "codex_model_and_effort")
+                    ):
+                        if "model" in payload:
+                            broker_state["model_override"] = payload["model"]
+                        if "effort" in payload:
+                            broker_state["reasoning_effort"] = payload["effort"]
+                        turn_resp = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": "after-control"}],
+                            },
+                        )
+                        assert turn_resp.status_code == 200
+                        opens = [p for m, p in active_server.received_calls if m == "session.open"]
+                        assert opens, active_server.received_calls
+                        if "model" in payload:
+                            assert opens[-1].get("model") == payload["model"]
+                        if "effort" in payload:
+                            assert opens[-1].get("reasoning_effort") == payload["effort"]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        if replacement is not None:
+            await replacement.stop()
+        await server.stop()
+
+
+async def test_v2_idle_close_and_open_harness_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: idle-close -32003 must accept & mark closed, while open harness errors still 502."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.errors import (
+        HarnessdRpcError,
+        HarnessdSessionNotFoundError,
+    )
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    session_id = "sess-idle-close-and-reject"
+    broker_state: dict[str, Any] = {
+        "id": session_id,
+        "harness_override": "claude-native",
+        "labels": {"omnigent.runner.adapter": "v2"},
+    }
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json=dict(broker_state))
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(200, json={})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_open = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "open"}],
+                        },
+                    )
+                    assert r_open.status_code == 200
+
+                    # Open harness truly rejects model change -> must fail visibly (502).
+                    orig_set_model = runner.set_model
+
+                    async def _reject_model(_sid: str, _model: str) -> dict[str, Any]:
+                        raise HarnessdRpcError(-32000, "model rejected by harness")
+
+                    runner.set_model = _reject_model  # type: ignore[method-assign]
+                    r_reject = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "bad-model"},
+                    )
+                    assert r_reject.status_code == 502
+                    runner.set_model = orig_set_model  # type: ignore[method-assign]
+
+                    # Idle close returns -32003 -> accept 204, mark closed, reopen with new model.
+                    async def _session_gone(_sid: str, _model: str) -> dict[str, Any]:
+                        raise HarnessdSessionNotFoundError(-32003, "Session not found")
+
+                    runner.set_model = _session_gone  # type: ignore[method-assign]
+                    r_gone = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "reopen-model"},
+                    )
+                    assert r_gone.status_code == 204
+                    assert runner.needs_session_open(session_id) is True
+                    runner.set_model = orig_set_model  # type: ignore[method-assign]
+
+                    broker_state["model_override"] = "reopen-model"
+                    server.received_calls.clear()
+                    r_next = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "after idle close"}],
+                        },
+                    )
+                    assert r_next.status_code == 200
+                    opens = [p for m, p in server.received_calls if m == "session.open"]
+                    assert opens and opens[-1].get("model") == "reopen-model"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

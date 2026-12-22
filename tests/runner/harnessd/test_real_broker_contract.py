@@ -1260,3 +1260,267 @@ async def test_real_broker_policy_context_ask_approval_and_relay_warning() -> No
     finally:
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_patch_before_first_message_persists_and_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: PATCH model_override before first message on V2 returns 503 and loses the pick."""
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+    from tests.runner.harnessd._fake_daemon import FakeHarnessdServer
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-ctrl-")
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    claude_dir = root / "claude-cfg"
+    claude_dir.mkdir(mode=0o700)
+    codex_dir = root / "codex-cfg"
+    codex_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+
+    broker_proc, base_url, _logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    fake_daemon = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+
+    async def _complete_turn(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        tid = str(params["turn_id"])
+        await fake_daemon.emit_session_event(
+            sid,
+            1,
+            {"type": "turn.done", "turn_id": tid, "status": "completed"},
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    fake_daemon.custom_handlers["turn.start"] = _complete_turn
+    await fake_daemon.start()
+
+    tunnel_connected = asyncio.Event()
+
+    class _SignalingDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _SignalingDispatcher()
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    try:
+        runner_token = "controls-contract-token"
+        runner_id = token_bound_runner_id(runner_token)
+        monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(fake_daemon.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(fake_daemon.token_path))
+
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        runner_app.state.runner_event_dispatcher = dispatcher
+        lifespan_cm = runner_app.router.lifespan_context(runner_app)
+        await lifespan_cm.__aenter__()
+        tunnel_task = asyncio.create_task(
+            serve_tunnel(
+                runner_app,
+                server_url=base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=runner_token,
+                event_dispatcher=dispatcher,
+                shutdown_event=shutdown_event,
+            )
+        )
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=10.0)
+            agents = (await http.get("/v1/agents")).json()["data"]
+            claude_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "claude-native-ui")
+            )
+            codex_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "codex-native-ui")
+            )
+            pin_headers = {RUNNER_TUNNEL_TOKEN_HEADER: runner_token}
+
+            # 1. Claude: PATCH model_override before first message returns 200,
+            #    broker stores it, and the launched harness receives it.
+            c_resp = await http.post("/v1/sessions", json={"agent_id": claude_agent_id})
+            assert c_resp.status_code in (200, 201), c_resp.text
+            claude_sid = str(c_resp.json()["id"])
+            c_bind = await http.patch(
+                f"/v1/sessions/{claude_sid}",
+                json={"runner_id": runner_id},
+            )
+            assert c_bind.status_code == 200, c_bind.text
+            c_pin = await http.post(
+                f"/v1/sessions/{claude_sid}/runner-adapter",
+                json={"adapter": "v2"},
+                headers=pin_headers,
+            )
+            assert c_pin.status_code in (200, 201, 204), c_pin.text
+
+            patch_c = await http.patch(
+                f"/v1/sessions/{claude_sid}",
+                json={"model_override": "claude-picked-before-open"},
+            )
+            assert patch_c.status_code == 200, patch_c.text
+            stored_c = (await http.get(f"/v1/sessions/{claude_sid}")).json()
+            assert stored_c["model_override"] == "claude-picked-before-open", stored_c
+            assert not any(m == "session.set_model" for m, _ in fake_daemon.received_calls)
+
+            claude_opened = asyncio.Event()
+            codex_opened = asyncio.Event()
+            orig_open = fake_daemon.custom_handlers.get("session.open")
+
+            async def _track_open(
+                method: str,
+                params: dict[str, Any],
+                writer: asyncio.StreamWriter,
+            ) -> dict[str, Any]:
+                if orig_open is not None:
+                    result = await orig_open(method, params, writer)
+                else:
+                    result = {
+                        "session_id": params["session_id"],
+                        "external_session_id": f"ext-{params['session_id']}",
+                        "floor_seq": 0,
+                        "status": "idle",
+                    }
+                if params.get("session_id") == claude_sid:
+                    claude_opened.set()
+                if params.get("session_id") == codex_sid:
+                    codex_opened.set()
+                return result
+
+            codex_sid = ""
+            fake_daemon.custom_handlers["session.open"] = _track_open
+
+            t_c = await http.post(
+                f"/v1/sessions/{claude_sid}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello claude"}],
+                    },
+                },
+            )
+            assert t_c.status_code in (200, 201, 202), t_c.text
+            await asyncio.wait_for(claude_opened.wait(), timeout=15.0)
+
+            claude_opens = [
+                p
+                for m, p in fake_daemon.received_calls
+                if m == "session.open" and p.get("session_id") == claude_sid
+            ]
+            assert claude_opens, fake_daemon.received_calls
+            assert claude_opens[-1].get("model") == "claude-picked-before-open"
+
+            # 2. Codex: PATCH set, reset to default (null), and re-pick before first message.
+            x_resp = await http.post("/v1/sessions", json={"agent_id": codex_agent_id})
+            assert x_resp.status_code in (200, 201), x_resp.text
+            codex_sid = str(x_resp.json()["id"])
+            x_bind = await http.patch(
+                f"/v1/sessions/{codex_sid}",
+                json={"runner_id": runner_id},
+            )
+            assert x_bind.status_code == 200, x_bind.text
+            x_pin = await http.post(
+                f"/v1/sessions/{codex_sid}/runner-adapter",
+                json={"adapter": "v2"},
+                headers=pin_headers,
+            )
+            assert x_pin.status_code in (200, 201, 204), x_pin.text
+
+            patch_x1 = await http.patch(
+                f"/v1/sessions/{codex_sid}",
+                json={
+                    "model_override": "codex-initial-pick",
+                    "reasoning_effort": "high",
+                },
+            )
+            assert patch_x1.status_code == 200, patch_x1.text
+            stored_x1 = (await http.get(f"/v1/sessions/{codex_sid}")).json()
+            assert stored_x1["model_override"] == "codex-initial-pick", stored_x1
+            assert stored_x1["reasoning_effort"] == "high", stored_x1
+
+            patch_x_reset = await http.patch(
+                f"/v1/sessions/{codex_sid}",
+                json={"model_override": "default", "reasoning_effort": "default"},
+            )
+            assert patch_x_reset.status_code == 200, patch_x_reset.text
+            stored_x_reset = (await http.get(f"/v1/sessions/{codex_sid}")).json()
+            assert stored_x_reset.get("model_override") is None, stored_x_reset
+            assert stored_x_reset.get("reasoning_effort") is None, stored_x_reset
+
+            patch_x2 = await http.patch(
+                f"/v1/sessions/{codex_sid}",
+                json={
+                    "model_override": "codex-final-pick",
+                    "reasoning_effort": "medium",
+                },
+            )
+            assert patch_x2.status_code == 200, patch_x2.text
+
+            t_x = await http.post(
+                f"/v1/sessions/{codex_sid}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello codex"}],
+                    },
+                },
+            )
+            assert t_x.status_code in (200, 201, 202), t_x.text
+            await asyncio.wait_for(codex_opened.wait(), timeout=15.0)
+
+            codex_opens = [
+                p
+                for m, p in fake_daemon.received_calls
+                if m == "session.open" and p.get("session_id") == codex_sid
+            ]
+            assert codex_opens, fake_daemon.received_calls
+            assert codex_opens[-1].get("model") == "codex-final-pick"
+            assert codex_opens[-1].get("reasoning_effort") == "medium"
+    finally:
+        shutdown_event.set()
+        if tunnel_task is not None:
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        for worker in list(dispatcher._workers):
+            worker.cancel()
+        if dispatcher._workers:
+            await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+        await fake_daemon.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

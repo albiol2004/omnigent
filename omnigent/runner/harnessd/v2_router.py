@@ -608,6 +608,10 @@ class HarnessdV2SessionRunner:
             return True
         return self._session_open_generations.get(session_id) != self._client.connection_generation
 
+    def mark_session_closed(self, session_id: str) -> None:
+        """Record that *session_id* is no longer open in the daemon."""
+        self._session_open_generations.pop(session_id, None)
+
     async def ensure_connected(self) -> bool:
         """Ensure the ``omg-harnessd`` client is connected, returning ``True`` on success."""
         if self._client.connected:

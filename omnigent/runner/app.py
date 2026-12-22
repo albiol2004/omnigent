@@ -12026,13 +12026,42 @@ def create_runner_app(
                             "detail": "Body 'permission_mode' must be a string or null",
                         },
                     )
-                _session_init_envelopes.pop(conversation_id, None)
                 normalized_mode = mode.strip() if isinstance(mode, str) and mode.strip() else None
                 if normalized_mode is not None:
+                    assert v2_runner_perm is not None
+                    from omnigent.runner.harnessd.config_resolver import (
+                        v2_permission_refusal_reason,
+                    )
+
+                    harness = _session_harness_name(conversation_id)
+                    v2_perm_state = v2_runner_perm.bridge.get_session(conversation_id)
+                    v2_perm_harness = (
+                        normalize_v2_harness_id(
+                            harness
+                            or (v2_perm_state.harness if v2_perm_state is not None else None)
+                            or ""
+                        )
+                        or ""
+                    )
+                    refusal = v2_permission_refusal_reason(
+                        v2_perm_harness,
+                        permission_mode=normalized_mode,
+                    )
+                    if refusal is not None:
+                        return JSONResponse(
+                            status_code=400,
+                            content={
+                                "error": "permission_mode_refused",
+                                "detail": refusal,
+                            },
+                        )
+                    v2_runner_perm.set_pending_permission_mode(conversation_id, normalized_mode)
+                    _session_init_envelopes.pop(conversation_id, None)
                     return JSONResponse(
                         status_code=200,
                         content={"permission_mode": normalized_mode},
                     )
+                _session_init_envelopes.pop(conversation_id, None)
                 return Response(status_code=204)
             harness = _session_harness_name(conversation_id)
             if harness in ("claude-native", "devin-native"):
@@ -12099,6 +12128,9 @@ def create_runner_app(
                 )
                 if v2_approval_harness == "codex":
                     from omnigent.codex_approval_modes import codex_permission_preset
+                    from omnigent.runner.harnessd.config_resolver import (
+                        v2_permission_refusal_reason,
+                    )
 
                     if codex_permission_preset(mode) is None:
                         return JSONResponse(
@@ -12106,6 +12138,18 @@ def create_runner_app(
                             content={
                                 "error": "invalid_input",
                                 "detail": f"Unknown codex approval mode {mode!r}",
+                            },
+                        )
+                    refusal = v2_permission_refusal_reason(
+                        "codex",
+                        permission_mode=mode,
+                    )
+                    if refusal is not None:
+                        return JSONResponse(
+                            status_code=400,
+                            content={
+                                "error": "codex_approval_mode_refused",
+                                "detail": refusal,
                             },
                         )
                     if not v2_runner_approval.needs_session_open(
@@ -12121,6 +12165,7 @@ def create_runner_app(
                                 ),
                             },
                         )
+                    v2_runner_approval.set_pending_permission_mode(conversation_id, mode)
                 _session_init_envelopes.pop(conversation_id, None)
                 return Response(status_code=204)
             harness = _session_harness_name(conversation_id)

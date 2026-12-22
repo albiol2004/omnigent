@@ -1409,6 +1409,7 @@ class _PendingHttpEvent:
 class _OpenApproval:
     elicitation_id: str
     request_digest: str
+    turn_id: str | None = None
     task: asyncio.Task[None] | None = None
     pending_seqs: set[int] = field(default_factory=set)
 
@@ -2249,19 +2250,29 @@ class HarnessdSessionBridge:
         *,
         reason: str,
         extra_elicitations: Sequence[str] = (),
+        turn_id: str | None = None,
     ) -> tuple[str, ...]:
         session_id = state.session_id
-        for key, open_policy in list(self._open_policies.items()):
-            if key[0] != session_id:
-                continue
-            self._open_policies.pop(key, None)
-            if open_policy.task is not None and not open_policy.task.done():
-                open_policy.task.cancel()
-            self._settle_local_seqs(state, open_policy.pending_seqs)
+        if turn_id is None:
+            for key, open_policy in list(self._open_policies.items()):
+                if key[0] != session_id:
+                    continue
+                self._open_policies.pop(key, None)
+                if open_policy.task is not None and not open_policy.task.done():
+                    open_policy.task.cancel()
+                self._settle_local_seqs(state, open_policy.pending_seqs)
 
         cancelled_elicitations: list[str] = list(extra_elicitations)
         for sid, elicit_id in list(self._open_approvals):
             if sid != session_id:
+                continue
+            existing = self._open_approvals.get((sid, elicit_id))
+            if (
+                turn_id is not None
+                and existing is not None
+                and existing.turn_id is not None
+                and existing.turn_id != turn_id
+            ):
                 continue
             self._resolved_approvals.add((sid, elicit_id))
             open_entry = self._open_approvals.pop((sid, elicit_id), None)
@@ -3129,14 +3140,46 @@ class HarnessdSessionBridge:
             else:
                 state.status = "idle"
                 state.process_loss_count = 0
-            self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
+            tid = turn_id if isinstance(turn_id, str) else None
+            self._signal_turn_unwound(state, tid)
+            if tid is not None and any(
+                sid == state.session_id
+                and (entry.turn_id is None or entry.turn_id == tid)
+                for (sid, _), entry in self._open_approvals.items()
+            ):
+                self._track_task(
+                    asyncio.create_task(
+                        self._cancel_open_approvals_and_policies(
+                            state,
+                            reason="turn_done",
+                            turn_id=tid,
+                        ),
+                        name=f"harnessd-cancel-approvals-{state.session_id}-{tid}",
+                    )
+                )
         elif event_type == "turn.cancelled":
             turn_id = event.get("turn_id")
             if isinstance(turn_id, str) and turn_id in state.pending_start_turn_ids:
                 state.settled_before_start_turn_ids.add(turn_id)
             state.active_turn_id = None
             state.status = "idle"
-            self._signal_turn_unwound(state, turn_id if isinstance(turn_id, str) else None)
+            tid = turn_id if isinstance(turn_id, str) else None
+            self._signal_turn_unwound(state, tid)
+            if tid is not None and any(
+                sid == state.session_id
+                and (entry.turn_id is None or entry.turn_id == tid)
+                for (sid, _), entry in self._open_approvals.items()
+            ):
+                self._track_task(
+                    asyncio.create_task(
+                        self._cancel_open_approvals_and_policies(
+                            state,
+                            reason="turn_cancelled",
+                            turn_id=tid,
+                        ),
+                        name=f"harnessd-cancel-approvals-{state.session_id}-{tid}",
+                    )
+                )
         elif event_type == "usage.report":
             snap = parse_usage_baseline(event)
             if snap is not None:
@@ -3913,6 +3956,7 @@ class HarnessdSessionBridge:
         open_entry = _OpenApproval(
             elicitation_id=payload.elicitation_id,
             request_digest=payload.request_digest,
+            turn_id=payload.turn_id,
             pending_seqs=carried_seqs,
         )
         self._open_approvals[key] = open_entry
@@ -3926,6 +3970,45 @@ class HarnessdSessionBridge:
         )
         open_entry.task = task
         self._track_task(task)
+
+    async def _post_approval_decline_notice(
+        self,
+        session_id: str,
+        elicitation_id: str,
+        reason: str,
+    ) -> None:
+        if self._session_event_poster is None:
+            return
+        state = self._sessions.get(session_id)
+        agent_name = state.harness if state is not None and state.harness else "omnigent"
+        try:
+            await self._session_event_poster(
+                session_id,
+                {
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "assistant",
+                            "agent": agent_name,
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": f"Approval declined: {reason}",
+                                }
+                            ],
+                        },
+                        "source_id": f"approval_decline:{elicitation_id}",
+                    },
+                },
+            )
+        except Exception:
+            _logger.warning(
+                "Failed to post approval decline notice for session=%s elicitation=%s",
+                session_id,
+                elicitation_id,
+                exc_info=True,
+            )
 
     async def _run_approval_proxy(
         self,
@@ -3943,11 +4026,35 @@ class HarnessdSessionBridge:
                 payload.params,
                 turn_id=payload.turn_id,
             )
-            if key in self._resolved_approvals:
-                state = self._sessions.get(session_id)
-                if state is not None:
-                    self._settle_local_seqs(state, open_entry.pending_seqs)
-                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.exception(
+                "Approval proxy failed for session=%s elicitation=%s (%s); failing closed",
+                session_id,
+                payload.elicitation_id,
+                type(exc).__name__,
+            )
+            verdict = ApprovalVerdict(
+                action="decline",
+                content={
+                    "reason": f"Approval proxy error ({type(exc).__name__}); declined fail-closed"
+                },
+            )
+
+        if key in self._resolved_approvals:
+            state = self._sessions.get(session_id)
+            if state is not None:
+                self._settle_local_seqs(state, open_entry.pending_seqs)
+            return
+
+        decline_reason: str | None = None
+        if verdict.action != "accept" and isinstance(verdict.content, Mapping):
+            raw_reason = verdict.content.get("reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                decline_reason = raw_reason.strip()
+
+        try:
             await self._client.approval_verdict(
                 session_id,
                 payload.elicitation_id,
@@ -3971,11 +4078,13 @@ class HarnessdSessionBridge:
                 payload.elicitation_id,
                 exc_info=True,
             )
-        except Exception:
-            _logger.exception(
-                "Approval proxy failed for session=%s elicitation=%s",
+            return
+
+        if decline_reason is not None:
+            await self._post_approval_decline_notice(
                 session_id,
                 payload.elicitation_id,
+                decline_reason,
             )
 
     # ── Policy sidecar ─────────────────────────────────────────────────

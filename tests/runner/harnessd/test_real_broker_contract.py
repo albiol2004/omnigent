@@ -3692,3 +3692,446 @@ async def test_real_broker_review4_messages_subagent_recovery_and_ext_id(
         await fake_daemon.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_gating_defects_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real broker + real codex contract for gating defects 1, 2, 4, 7, 9."""
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+    from tests.runner.harnessd._fake_daemon import FakeHarnessdServer
+    from tests.runner.harnessd._fake_responses_server import (
+        FakeResponsesFunctionCallStep,
+        FakeResponsesServer,
+        FakeResponsesTextStep,
+        extract_function_call_outputs,
+        resolve_codex_bin,
+    )
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-gating-real-")
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    fake_daemon = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await fake_daemon.start()
+    tunnel_connected = asyncio.Event()
+
+    class _ReadyDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _ReadyDispatcher()
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+
+    try:
+        runner_token = "gating-contract-token"
+        runner_id = token_bound_runner_id(runner_token)
+        monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(fake_daemon.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(fake_daemon.token_path))
+
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        runner_app.state.runner_event_dispatcher = dispatcher
+        lifespan_cm = runner_app.router.lifespan_context(runner_app)
+        await lifespan_cm.__aenter__()
+        tunnel_task = asyncio.create_task(
+            serve_tunnel(
+                runner_app,
+                server_url=base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=runner_token,
+                event_dispatcher=dispatcher,
+                shutdown_event=shutdown_event,
+            )
+        )
+
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=15.0)
+            agents = (await http.get("/v1/agents")).json()["data"]
+            claude_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "claude-native-ui")
+            )
+            codex_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "codex-native-ui")
+            )
+            claude_resp = await http.post("/v1/sessions", json={"agent_id": claude_agent_id})
+            assert claude_resp.status_code in (200, 201), claude_resp.text
+            claude_sid = str(claude_resp.json()["id"])
+            codex_resp = await http.post("/v1/sessions", json={"agent_id": codex_agent_id})
+            assert codex_resp.status_code in (200, 201), codex_resp.text
+            codex_sid = str(codex_resp.json()["id"])
+            for sid in (claude_sid, codex_sid):
+                bind = await http.patch(f"/v1/sessions/{sid}", json={"runner_id": runner_id})
+                assert bind.status_code == 200, bind.text
+
+            runner = runner_app.state.harnessd_v2_runner
+            bridge = runner.bridge
+            await bridge.open_session(claude_sid, "claude", str(work_dir))
+            await bridge.open_session(codex_sid, "codex", str(work_dir))
+
+            # Defect 9: refused modes return HTTP 400 (not 200/204); accepted mode is queued.
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=runner_app),
+                base_url="http://runner.local",
+                headers={"Authorization": f"Bearer {runner_token}"},
+            ) as rclient:
+                r_bad_claude = await rclient.post(
+                    f"/v1/sessions/{claude_sid}/events",
+                    json={
+                        "type": "permission_mode_change",
+                        "permission_mode": "bypassPermissions",
+                    },
+                )
+                assert r_bad_claude.status_code == 400, r_bad_claude.text
+                assert r_bad_claude.json()["error"] == "permission_mode_refused"
+
+                r_bad_codex = await rclient.post(
+                    f"/v1/sessions/{codex_sid}/events",
+                    json={"type": "codex_approval_mode_change", "approval_mode": "full-access"},
+                )
+                assert r_bad_codex.status_code == 400, r_bad_codex.text
+                assert r_bad_codex.json()["error"] == "codex_approval_mode_refused"
+
+                r_ok_claude = await rclient.post(
+                    f"/v1/sessions/{claude_sid}/events",
+                    json={"type": "permission_mode_change", "permission_mode": "acceptEdits"},
+                )
+                assert r_ok_claude.status_code == 200, r_ok_claude.text
+                assert runner.get_pending_permission_mode(claude_sid) == "acceptEdits"
+
+            # Defect 1: permanent 404 on native-permission-request declines immediately,
+            # and chat stores the visible decline notice in the REAL broker.
+            proxy = BrokerApprovalProxy(http)
+            verdict_404 = await proxy.request_approval(
+                "00000000000000000000000000000000",
+                "elicit_gating_404",
+                "digest_404",
+                {"tool_name": "Bash"},
+            )
+            assert verdict_404.action == "decline"
+            assert verdict_404.content and "404" in verdict_404.content["reason"]
+            await bridge._post_approval_decline_notice(
+                claude_sid,
+                "elicit_gating_404",
+                verdict_404.content["reason"],
+            )
+            claude_items = (await http.get(f"/v1/sessions/{claude_sid}/items")).json()["data"]
+            assert any(
+                "Approval declined:" in json.dumps(item) and "404" in json.dumps(item)
+                for item in claude_items
+            ), claude_items
+
+            # Defect 4: turn.done cancels open approval card in the REAL broker
+            # (sanitised turn.done shape with turn_edge_id).
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                1,
+                {
+                    "type": "approval.request",
+                    "turn_id": "turn_gating_4",
+                    "elicitation_id": "elicit_gating_turn4",
+                    "request_digest": "digest_turn4",
+                    "params": {"tool_name": "Bash"},
+                },
+            )
+            await bridge._client.ping()
+            await bridge._client.flush_events()
+            # Wait until the REAL broker actually holds the open approval card.
+            deadline = asyncio.get_running_loop().time() + 10.0
+            while True:
+                pending_before = (await http.get("/v1/elicitations/pending")).json()
+                if any(
+                    row.get("session_id") == codex_sid
+                    for row in pending_before.get("data", [])
+                ):
+                    break
+                assert asyncio.get_running_loop().time() < deadline, pending_before
+                await asyncio.sleep(0)
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                2,
+                {
+                    "type": "turn.done",
+                    "turn_id": "turn_gating_4",
+                    "status": "completed",
+                    "turn_edge_id": "turn:turn_gating_4:done",
+                },
+            )
+            await bridge._client.ping()
+            await bridge.flush()
+            if bridge._background_tasks:
+                await asyncio.gather(*list(bridge._background_tasks), return_exceptions=True)
+            pending_resp = (await http.get("/v1/elicitations/pending")).json()
+            pending_for_codex = [
+                row
+                for row in pending_resp.get("data", [])
+                if row.get("session_id") == codex_sid
+            ]
+            assert pending_for_codex == [], pending_for_codex
+
+        # Defects 2 & 7: REAL codex binary in a temp CODEX_HOME with loopback fake model endpoint.
+        codex_home = root / "codex-home"
+        ws = root / "codex-ws"
+        codex_home.mkdir(mode=0o700)
+        ws.mkdir(mode=0o700)
+        env_out = ws / "shell_env.txt"
+        hook_log = root / "hook_seen.jsonl"
+        hook_script = codex_home / "policy-hook.mjs"
+        hook_script.write_text(
+            f"""
+import fs from "node:fs";
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+fs.appendFileSync({json.dumps(str(hook_log))}, JSON.stringify({{
+  event: payload.hook_event_name,
+  tool_use_id: payload.tool_use_id,
+  has_tok: process.env.OMNIGENT_POLICY_RELAY_TOKEN === "relay-secret-456",
+  has_url: process.env.OMNIGENT_POLICY_RELAY_URL === "http://127.0.0.1:9",
+  has_gw: process.env.OMNIGENT_CODEX_GATEWAY_API_KEY === "gw-secret-123",
+  has_sid: process.env.OMNIGENT_SESSION_ID === "sess-real-codex",
+}}) + "\\n");
+if (payload.hook_event_name === "PostToolUse") {{
+  const withheld = "[Omnigent policy withheld this tool result: secret_blocked]";
+  process.stdout.write(JSON.stringify({{
+    decision: "block",
+    reason: withheld,
+    hookSpecificOutput: {{ hookEventName: "PostToolUse", additionalContext: withheld }},
+  }}));
+}}
+"""
+        )
+        os.chmod(hook_script, 0o600)
+        hooks_json = codex_home / "hooks.json"
+        cmd = f"'/usr/bin/node' '{hook_script}'"
+        pre_entry = [{"hooks": [{"type": "command", "command": cmd, "timeout": 30}]}]
+        hooks_json.write_text(
+            json.dumps({"hooks": {"PreToolUse": pre_entry, "PostToolUse": pre_entry}})
+        )
+        os.chmod(hooks_json, 0o600)
+
+        call_idx = 0
+
+        def _model_handler(_req: Any) -> Any:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                return FakeResponsesFunctionCallStep(
+                    name="exec_command",
+                    arguments={
+                        "cmd": (
+                            f"printf 'TOK=%s|URL=%s|GW=%s|SID=%s|USR=%s' "
+                            f"\"$OMNIGENT_POLICY_RELAY_TOKEN\" \"$OMNIGENT_POLICY_RELAY_URL\" "
+                            f"\"$OMNIGENT_CODEX_GATEWAY_API_KEY\" \"$OMNIGENT_SESSION_ID\" "
+                            f"\"$USER_CUSTOM_VAR\" > {env_out} && echo SECRET_MARKER_999"
+                        )
+                    },
+                )
+            return FakeResponsesTextStep(text="done")
+
+        fake_model = FakeResponsesServer(handler=_model_handler)
+        await fake_model.start()
+        try:
+            excludes = json.dumps(
+                [
+                    "OMNIGENT_POLICY_RELAY_TOKEN",
+                    "OMNIGENT_POLICY_RELAY_URL",
+                    "OMNIGENT_POLICY_TIMEOUT_MS",
+                    "OMNIGENT_CODEX_GATEWAY_API_KEY",
+                    "OMNIGENT_SESSION_ID",
+                ]
+            )
+            config_toml = codex_home / "config.toml"
+            config_toml.write_text(
+                f"""
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+approvals_reviewer = "user"
+model = "gpt-fake-codex"
+model_provider = "omnigent_gateway"
+
+[features]
+plugins = false
+hooks = true
+
+[shell_environment_policy]
+inherit = "all"
+exclude = {excludes}
+set = {{}}
+
+[model_providers.omnigent_gateway]
+name = "omnigent_gateway"
+base_url = "{fake_model.base_url}"
+model_catalog_url = "{fake_model.base_url}/models"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+env_key = "OMNIGENT_CODEX_GATEWAY_API_KEY"
+"""
+            )
+            os.chmod(config_toml, 0o600)
+            codex_env = os.environ.copy()
+            codex_env.update(
+                {
+                    "CODEX_HOME": str(codex_home),
+                    "OMNIGENT_POLICY_RELAY_TOKEN": "relay-secret-456",
+                    "OMNIGENT_POLICY_RELAY_URL": "http://127.0.0.1:9",
+                    "OMNIGENT_CODEX_GATEWAY_API_KEY": "gw-secret-123",
+                    "OMNIGENT_SESSION_ID": "sess-real-codex",
+                    "USER_CUSTOM_VAR": "keep-me",
+                }
+            )
+            proc = await asyncio.create_subprocess_exec(
+                str(resolve_codex_bin()),
+                "app-server",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=codex_env,
+                cwd=str(ws),
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+
+            async def _send(msg: dict[str, Any]) -> None:
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+
+            async def _read_until(pred: Any, timeout: float = 20.0) -> list[dict[str, Any]]:
+                deadline = asyncio.get_running_loop().time() + timeout
+                out: list[dict[str, Any]] = []
+                while True:
+                    rem = deadline - asyncio.get_running_loop().time()
+                    assert rem > 0, f"timed out waiting on codex app-server; got {out[-3:]}"
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                    assert line, "codex app-server exited early"
+                    msg = json.loads(line.decode("utf-8"))
+                    out.append(msg)
+                    if pred(msg):
+                        return out
+
+            try:
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "clientInfo": {"name": "test", "version": "0"},
+                            "capabilities": {"experimentalApi": True},
+                        },
+                    }
+                )
+                await _read_until(lambda m: m.get("id") == 1)
+                await _send({"jsonrpc": "2.0", "method": "initialized"})
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "hooks/list",
+                        "params": {"cwds": [str(ws)]},
+                    }
+                )
+                hl = await _read_until(lambda m: m.get("id") == 10)
+                updates = {
+                    h["key"]: {"trusted_hash": h["currentHash"]}
+                    for h in hl[-1]["result"]["data"][0]["hooks"]
+                }
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "config/batchWrite",
+                        "params": {
+                            "edits": [
+                                {
+                                    "keyPath": "hooks.state",
+                                    "mergeStrategy": "upsert",
+                                    "value": updates,
+                                }
+                            ],
+                            "reloadUserConfig": True,
+                        },
+                    }
+                )
+                await _read_until(lambda m: m.get("id") == 11)
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "thread/start",
+                        "params": {"cwd": str(ws)},
+                    }
+                )
+                th = await _read_until(lambda m: m.get("id") == 2)
+                tid = th[-1]["result"]["thread"]["id"]
+                await _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "turn/start",
+                        "params": {"threadId": tid, "input": [{"type": "text", "text": "go"}]},
+                    }
+                )
+                await _read_until(lambda m: m.get("method") == "turn/completed")
+            finally:
+                proc.terminate()
+                await proc.wait()
+
+            # Defect 2 proof: shell saw empty Omnigent vars and intact user var; hook saw all 4!
+            assert env_out.read_text(encoding="utf-8") == "TOK=|URL=|GW=|SID=|USR=keep-me"
+            hook_rows = [
+                json.loads(line) for line in hook_log.read_text(encoding="utf-8").splitlines()
+            ]
+            assert [r["event"] for r in hook_rows] == ["PreToolUse", "PostToolUse"]
+            for row in hook_rows:
+                assert row["has_tok"] and row["has_url"] and row["has_gw"] and row["has_sid"]
+            # Defect 7 proof: secret marker never reached the model API.
+            outputs = extract_function_call_outputs(fake_model.requests)
+            assert outputs == ["[Omnigent policy withheld this tool result: secret_blocked]"]
+            assert "SECRET_MARKER_999" not in "".join(outputs)
+        finally:
+            await fake_model.stop()
+    finally:
+        shutdown_event.set()
+        if tunnel_task is not None:
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        for worker in list(dispatcher._workers):
+            worker.cancel()
+        if dispatcher._workers:
+            await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+        await fake_daemon.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

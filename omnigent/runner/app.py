@@ -9110,11 +9110,33 @@ def create_runner_app(
                         return
                     event_queue.put_nowait(envelope)
 
-                def _encode_v2_envelope(envelope: SessionEventEnvelope) -> dict[str, object]:
+                def _encode_v2_envelope(
+                    envelope: SessionEventEnvelope,
+                ) -> dict[str, object] | None:
                     if envelope.event_type == "turn.delta":
+                        channel = envelope.event.get("channel")
+                        if (
+                            isinstance(channel, str)
+                            and channel
+                            and channel not in ("text", "output_text", "output")
+                        ):
+                            return None
+                        message_id = next(
+                            (
+                                candidate
+                                for candidate in (
+                                    envelope.event.get("message_id"),
+                                    envelope.event.get("item_id"),
+                                    _v2_turn_id,
+                                )
+                                if isinstance(candidate, str) and candidate
+                            ),
+                            _v2_turn_id,
+                        )
                         return {
                             "type": "response.output_text.delta",
                             "delta": str(envelope.event.get("delta", "")),
+                            "message_id": message_id,
                             "response_id": _v2_response_id,
                             **_v2_identity,
                         }
@@ -9278,16 +9300,18 @@ def create_runner_app(
                             return
                         if get_task in done:
                             payload = _encode_v2_envelope(get_task.result())
-                            _publish_event(conv_id, payload)
-                            yield _encode_sse_event(payload)
+                            if payload is not None:
+                                _publish_event(conv_id, payload)
+                                yield _encode_sse_event(payload)
                         else:
                             get_task.cancel()
                             await asyncio.gather(get_task, return_exceptions=True)
 
                     while not event_queue.empty():
                         payload = _encode_v2_envelope(event_queue.get_nowait())
-                        _publish_event(conv_id, payload)
-                        yield _encode_sse_event(payload)
+                        if payload is not None:
+                            _publish_event(conv_id, payload)
+                            yield _encode_sse_event(payload)
 
                     terminal_env = turn_task.result()
                     if interrupt_event.is_set() or terminal_env.event_type == "turn.cancelled":

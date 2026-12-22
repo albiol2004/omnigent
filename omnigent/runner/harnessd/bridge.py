@@ -10,7 +10,9 @@ reconciliation, and detached PTY proxying.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import time
 from collections import deque
@@ -151,6 +153,7 @@ RecoveryAdmitter = Callable[
 
 ColdResumeHandler = Callable[[str, str | None], Awaitable[None]]
 SettingsAppliedHandler = Callable[[str, str | None, str | None], Awaitable[None] | None]
+ModelReportPoster = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -269,14 +272,231 @@ def _normalize_codex_user_content(
     return blocks
 
 
-def _normalize_turn_item_for_broker(
+_TEXT_DELTA_CHANNELS: frozenset[str] = frozenset({"text", "output_text", "output"})
+_CODEX_TOOL_ITEM_TYPES: frozenset[str] = frozenset(
+    {
+        "commandExecution",
+        "fileChange",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+        "mcpToolCall",
+    }
+)
+_TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "error"})
+_MAX_BROKER_TURN_EDGE_ID_LENGTH = 128
+
+
+def _clamp_identifier(value: str, max_len: int) -> str:
+    """Deterministically clamp an identifier to *max_len* code points with a SHA-256 suffix."""
+    if len(value) <= max_len:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+    suffix = f":{digest}"
+    if max_len <= len(suffix):
+        return digest[:max_len]
+    return f"{value[: max_len - len(suffix)]}{suffix}"
+
+
+def _stringify_json_compact(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value if value is not None else {}, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _strip_inline_image_data(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_inline_image_data(item) for item in value]
+    if not isinstance(value, Mapping):
+        return value
+    if (
+        value.get("type") == "image"
+        and isinstance(value.get("source"), Mapping)
+        and value["source"].get("type") == "base64"
+    ):
+        return {"type": "image", "omitted": True}
+    return {k: _strip_inline_image_data(v) for k, v in value.items()}
+
+
+def _claude_tool_result_output(raw_item: Mapping[str, Any]) -> str:
+    content = raw_item.get("content")
+    if content is not None:
+        if isinstance(content, str):
+            return content
+        return _stringify_json_compact(_strip_inline_image_data(content))
+    tool_use_result = raw_item.get("tool_use_result")
+    if tool_use_result is None:
+        tool_use_result = raw_item.get("toolUseResult")
+    if tool_use_result is not None:
+        if isinstance(tool_use_result, str):
+            return tool_use_result
+        return _stringify_json_compact(_strip_inline_image_data(tool_use_result))
+    return ""
+
+
+def _extract_mcp_output_text(raw_item: Mapping[str, Any]) -> str:
+    err = raw_item.get("error")
+    if err is not None:
+        if isinstance(err, str):
+            return err
+        if isinstance(err, Mapping) and isinstance(err.get("message"), str):
+            return err["message"]
+        return _stringify_json_compact(err)
+    result = raw_item.get("result")
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    if isinstance(result, Mapping) and isinstance(result.get("content"), list):
+        parts = [
+            block["text"]
+            for block in result["content"]
+            if isinstance(block, Mapping)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        ]
+        if parts:
+            return "\n".join(parts)
+    return _stringify_json_compact(result)
+
+
+def _build_codex_tool_pair(
+    raw_item: Mapping[str, Any],
+) -> tuple[str, str, dict[str, Any], str] | None:
+    """Return ``(call_id, name, arguments, output)`` for a completed Codex tool item."""
+    call_id = raw_item.get("id") or raw_item.get("item_id")
+    if not isinstance(call_id, str) or not call_id:
+        return None
+    item_type = raw_item.get("type")
+    if item_type == "commandExecution":
+        command = raw_item.get("command")
+        if not isinstance(command, str) or not command:
+            return None
+        args: dict[str, Any] = {"command": command}
+        cwd = raw_item.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            args["cwd"] = cwd
+        output_raw = raw_item.get("aggregatedOutput")
+        output = output_raw if isinstance(output_raw, str) else ""
+        exit_code = raw_item.get("exitCode")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+            suffix = f"[exit code: {exit_code}]"
+            output = f"{output}\n{suffix}" if output else suffix
+        return call_id, "shell", args, output
+    if item_type == "fileChange":
+        changes = raw_item.get("changes")
+        if not isinstance(changes, list) or not changes:
+            return None
+        lines: list[str] = []
+        for change in changes:
+            if not isinstance(change, Mapping):
+                continue
+            kind_obj = change.get("kind")
+            kind_type = kind_obj.get("type") if isinstance(kind_obj, Mapping) else None
+            label = kind_type if isinstance(kind_type, str) and kind_type else "change"
+            lines.append(f"{label} {change.get('path', '')}")
+        return call_id, "apply_patch", {"changes": changes}, "\n".join(lines)
+    if item_type == "webSearch":
+        action = raw_item.get("action")
+        raw_queries = action.get("queries") if isinstance(action, Mapping) else None
+        queries = (
+            [q for q in raw_queries if isinstance(q, str) and q]
+            if isinstance(raw_queries, list)
+            else []
+        )
+        query = raw_item.get("query")
+        if not queries and isinstance(query, str) and query:
+            queries = [query]
+        if not queries:
+            return None
+        return call_id, "web_search", {"query": queries[0]}, "\n".join(queries)
+    if item_type == "imageView":
+        path = raw_item.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        return call_id, "view_image", {"path": path}, path
+    if item_type == "imageGeneration":
+        status = raw_item.get("status")
+        if not isinstance(status, str) or not status:
+            return None
+        args = {}
+        revised = raw_item.get("revisedPrompt")
+        if isinstance(revised, str) and revised:
+            args["revised_prompt"] = revised
+        lines = [f"status: {status}"]
+        saved = raw_item.get("savedPath")
+        if isinstance(saved, str) and saved:
+            lines.append(f"saved to {saved}")
+        return call_id, "generate_image", args, "\n".join(lines)
+    if item_type == "mcpToolCall":
+        tool = raw_item.get("tool")
+        if not isinstance(tool, str) or not tool:
+            return None
+        server = raw_item.get("server")
+        name = f"{server}__{tool}" if isinstance(server, str) and server else tool
+        raw_args = raw_item.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+        return call_id, name, args, _extract_mcp_output_text(raw_item)
+    return None
+
+
+def _make_tool_pair_payloads(
+    *,
+    agent: str,
+    call_id: str,
+    name: str,
+    arguments: Any,
+    output: str,
+    source_id: str,
+    turn_id: str | None,
+    response_id: str | None,
+    include_output: bool,
+) -> list[dict[str, Any]]:
+    base_source = (
+        source_id[: -len(":completed")] if source_id.endswith(":completed") else source_id
+    )
+    call_data: dict[str, Any] = {
+        "item_type": "function_call",
+        "item_data": {
+            "agent": agent,
+            "name": name,
+            "arguments": _stringify_json_compact(arguments),
+            "call_id": call_id,
+        },
+        "source_id": _clamp_identifier(f"{base_source}:call", 256),
+    }
+    if response_id is not None:
+        call_data["response_id"] = response_id
+    if isinstance(turn_id, str) and turn_id:
+        call_data["turn_id"] = turn_id
+    if not include_output:
+        return [call_data]
+    out_data: dict[str, Any] = {
+        "item_type": "function_call_output",
+        "item_data": {
+            "call_id": call_id,
+            "output": output,
+        },
+        "source_id": _clamp_identifier(f"{base_source}:output", 256),
+    }
+    if response_id is not None:
+        out_data["response_id"] = response_id
+    if isinstance(turn_id, str) and turn_id:
+        out_data["turn_id"] = turn_id
+    return [call_data, out_data]
+
+
+def _normalize_turn_items_for_broker(
     raw_item: Mapping[str, Any],
     *,
     source_id: str,
     turn_id: str | None,
     event_item_id: str | None = None,
     harness: str | None = None,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     """Normalize an ACP, Codex, or Claude ``turn.item`` payload to ``omg-broker``'s schema.
 
     Payloads that already specify ``item_type`` and ``item_data`` pass through
@@ -284,122 +504,262 @@ def _normalize_turn_item_for_broker(
     """
     data: dict[str, Any] = dict(raw_item)
     cleaned_harness = harness.strip() if isinstance(harness, str) and harness.strip() else None
-    if "item_type" not in data or not isinstance(data.get("item_data"), dict):
-        canonical_harness = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
-        is_claude = canonical_harness == "claude" or source_id.startswith("claude:")
-        kind = data.get("kind")
-        item_type_tag = data.get("type")
-        response_id = data.get("response_id")
-        if not isinstance(response_id, str) or not response_id.strip():
-            response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
-        if kind == "assistant_message" or (
-            item_type_tag == "text" and data.get("role") == "assistant"
-        ):
-            text = str(data.get("text", ""))
-            model = data.get("model")
-            raw_agent = data.get("agent")
-            if is_claude:
-                agent = (
-                    raw_agent
-                    if isinstance(raw_agent, str) and raw_agent
-                    else model
-                    if isinstance(model, str) and model
-                    else "claude"
-                )
-            else:
-                agent = (
-                    model if isinstance(model, str) and model else (cleaned_harness or "opencode")
-                )
-            normalized: dict[str, Any] = {
-                "item_type": "message",
-                "item_data": {
-                    "role": "assistant",
-                    "agent": agent,
-                    "content": [{"type": "output_text", "text": text}],
-                },
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
-        elif kind == "thinking" or item_type_tag == "thinking":
-            raw_thinking = data.get("thinking")
-            if not isinstance(raw_thinking, str):
-                raw_thinking = data.get("text")
-            thinking_text = raw_thinking if isinstance(raw_thinking, str) else ""
-            raw_agent = data.get("agent")
-            model = data.get("model")
-            default_agent = (
-                "claude" if is_claude else (canonical_harness or cleaned_harness or "opencode")
-            )
+    if "item_type" in data and isinstance(data.get("item_data"), dict):
+        data["source_id"] = _stable_codex_message_source_id(
+            raw_item,
+            source_id=source_id,
+            turn_id=turn_id,
+            event_item_id=event_item_id,
+        )
+        if isinstance(turn_id, str) and "turn_id" not in data:
+            data["turn_id"] = turn_id
+        return [data]
+
+    canonical_harness = normalize_v2_harness_id(harness) if isinstance(harness, str) else None
+    is_claude = canonical_harness == "claude" or source_id.startswith("claude:")
+    kind = data.get("kind")
+    item_type_tag = data.get("type")
+    phase = data.get("phase")
+    response_id = data.get("response_id")
+    if not isinstance(response_id, str) or not response_id.strip():
+        response_id = f"resp_{turn_id}" if isinstance(turn_id, str) and turn_id else None
+
+    if isinstance(item_type_tag, str) and item_type_tag in _CODEX_TOOL_ITEM_TYPES:
+        if phase == "started":
+            return []
+        pair = _build_codex_tool_pair(data)
+        if pair is None:
+            return []
+        call_id, name, args, output = pair
+        return _make_tool_pair_payloads(
+            agent=cleaned_harness or "codex",
+            call_id=call_id,
+            name=name,
+            arguments=args,
+            output=output,
+            source_id=source_id,
+            turn_id=turn_id,
+            response_id=response_id,
+            include_output=True,
+        )
+
+    if item_type_tag == "tool_use":
+        call_id = (
+            data.get("tool_use_id")
+            or data.get("id")
+            or data.get("item_id")
+            or event_item_id
+            or source_id
+        )
+        raw_agent = data.get("agent")
+        model = data.get("model")
+        agent = (
+            raw_agent
+            if isinstance(raw_agent, str) and raw_agent
+            else model
+            if isinstance(model, str) and model
+            else (cleaned_harness or "claude")
+        )
+        normalized: dict[str, Any] = {
+            "item_type": "function_call",
+            "item_data": {
+                "agent": agent,
+                "name": str(data.get("name", "")),
+                "arguments": _stringify_json_compact(data.get("input", {})),
+                "call_id": str(call_id),
+            },
+            "source_id": _clamp_identifier(source_id, 256),
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        if isinstance(turn_id, str):
+            normalized["turn_id"] = turn_id
+        return [normalized]
+
+    if item_type_tag == "tool_result" or kind == "tool_result":
+        call_id = (
+            data.get("tool_use_id")
+            or data.get("call_id")
+            or data.get("item_id")
+            or event_item_id
+            or source_id
+        )
+        normalized = {
+            "item_type": "function_call_output",
+            "item_data": {
+                "call_id": str(call_id),
+                "output": _claude_tool_result_output(data),
+            },
+            "source_id": _clamp_identifier(source_id, 256),
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        if isinstance(turn_id, str):
+            normalized["turn_id"] = turn_id
+        return [normalized]
+
+    if kind == "tool_call":
+        status = data.get("status") if isinstance(data.get("status"), str) else None
+        has_output = data.get("output") is not None or data.get("raw_output") is not None
+        is_terminal = status is not None and status in _TERMINAL_TOOL_STATUSES
+        if status is not None and not is_terminal and not has_output:
+            return []
+        call_id = (
+            data.get("tool_call_id")
+            or data.get("call_id")
+            or data.get("id")
+            or event_item_id
+            or source_id
+        )
+        name = next(
+            (
+                str(candidate)
+                for candidate in (data.get("name"), data.get("title"), data.get("tool_kind"))
+                if isinstance(candidate, str) and candidate
+            ),
+            "tool",
+        )
+        raw_output = (
+            data.get("output") if data.get("output") is not None else data.get("raw_output")
+        )
+        output_str = "" if raw_output is None else _stringify_json_compact(raw_output)
+        raw_input = data.get("input")
+        args_obj = (
+            dict(raw_input)
+            if isinstance(raw_input, Mapping)
+            else ({"value": raw_input} if raw_input is not None else {})
+        )
+        raw_agent = data.get("agent")
+        agent = (
+            raw_agent
+            if isinstance(raw_agent, str) and raw_agent
+            else (canonical_harness or cleaned_harness or "opencode")
+        )
+        return _make_tool_pair_payloads(
+            agent=agent,
+            call_id=str(call_id),
+            name=name,
+            arguments=args_obj,
+            output=output_str,
+            source_id=source_id,
+            turn_id=turn_id,
+            response_id=response_id,
+            include_output=is_terminal or has_output,
+        )
+
+    if kind == "assistant_message" or (
+        item_type_tag == "text" and data.get("role") == "assistant"
+    ):
+        text = str(data.get("text", ""))
+        model = data.get("model")
+        raw_agent = data.get("agent")
+        if is_claude:
             agent = (
                 raw_agent
                 if isinstance(raw_agent, str) and raw_agent
                 else model
                 if isinstance(model, str) and model
-                else default_agent
+                else "claude"
             )
-            normalized = {
-                "item_type": "reasoning",
-                "item_data": {
-                    "agent": agent,
-                    "summary": [],
-                    "content": [{"type": "reasoning_text", "text": thinking_text}],
-                },
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
-        elif kind in ("tool_call", "tool_result") or item_type_tag in ("tool_use", "tool_result"):
-            normalized = {
-                "item_type": "native_tool",
-                "item_data": {"item": dict(raw_item)},
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
-        elif item_type_tag == "agentMessage":
-            raw_text = data.get("text")
-            if isinstance(raw_text, str) and raw_text:
-                content = [{"type": "output_text", "text": raw_text}]
-            elif isinstance(data.get("content"), list) and data["content"]:
-                content = [dict(block) for block in data["content"] if isinstance(block, Mapping)]
-            else:
-                content = [{"type": "output_text", "text": ""}]
-            model = data.get("model")
-            agent = model if isinstance(model, str) and model else (cleaned_harness or "codex")
-            normalized = {
-                "item_type": "message",
-                "item_data": {
-                    "role": "assistant",
-                    "agent": agent,
-                    "content": content,
-                },
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
-        elif item_type_tag == "userMessage":
-            normalized = {
-                "item_type": "message",
-                "item_data": {
-                    "role": "user",
-                    "content": _normalize_codex_user_content(
-                        data.get("content"),
-                        raw_text=data.get("text"),
-                    ),
-                },
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
-        elif isinstance(item_type_tag, str) and "phase" in data:
-            normalized = {
-                "item_type": "native_tool",
-                "item_data": {"item": dict(raw_item)},
-            }
-            if response_id is not None:
-                normalized["response_id"] = response_id
-            data = normalized
+        else:
+            agent = model if isinstance(model, str) and model else (cleaned_harness or "opencode")
+        normalized = {
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "agent": agent,
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+    elif kind == "user_message" or (item_type_tag == "text" and data.get("role") == "user"):
+        normalized = {
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": _normalize_codex_user_content(
+                    data.get("content") or data.get("input_items"),
+                    raw_text=data.get("text"),
+                ),
+            },
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+    elif kind == "thinking" or item_type_tag == "thinking":
+        raw_thinking = data.get("thinking")
+        if not isinstance(raw_thinking, str):
+            raw_thinking = data.get("text")
+        thinking_text = raw_thinking if isinstance(raw_thinking, str) else ""
+        raw_agent = data.get("agent")
+        model = data.get("model")
+        default_agent = (
+            "claude" if is_claude else (canonical_harness or cleaned_harness or "opencode")
+        )
+        agent = (
+            raw_agent
+            if isinstance(raw_agent, str) and raw_agent
+            else model
+            if isinstance(model, str) and model
+            else default_agent
+        )
+        normalized = {
+            "item_type": "reasoning",
+            "item_data": {
+                "agent": agent,
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": thinking_text}],
+            },
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+    elif item_type_tag == "agentMessage":
+        raw_text = data.get("text")
+        if isinstance(raw_text, str) and raw_text:
+            content = [{"type": "output_text", "text": raw_text}]
+        elif isinstance(data.get("content"), list) and data["content"]:
+            content = [dict(block) for block in data["content"] if isinstance(block, Mapping)]
+        else:
+            content = [{"type": "output_text", "text": ""}]
+        model = data.get("model")
+        agent = model if isinstance(model, str) and model else (cleaned_harness or "codex")
+        normalized = {
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "agent": agent,
+                "content": content,
+            },
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+    elif item_type_tag == "userMessage":
+        normalized = {
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": _normalize_codex_user_content(
+                    data.get("content"),
+                    raw_text=data.get("text"),
+                ),
+            },
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+    elif isinstance(item_type_tag, str) and "phase" in data:
+        normalized = {
+            "item_type": "native_tool",
+            "item_data": {"item": dict(raw_item)},
+        }
+        if response_id is not None:
+            normalized["response_id"] = response_id
+        data = normalized
+
     data["source_id"] = _stable_codex_message_source_id(
         raw_item,
         source_id=source_id,
@@ -408,28 +768,25 @@ def _normalize_turn_item_for_broker(
     )
     if isinstance(turn_id, str) and "turn_id" not in data:
         data["turn_id"] = turn_id
-    return data
+    return [data]
 
 
-def translate_session_event(
+def translate_session_events(
     envelope: SessionEventEnvelope,
     *,
     harness: str | None = None,
-) -> dict[str, Any] | None:
-    """Translate a daemon ``session.event`` into a broker ``event.batch`` payload.
-
-    Returns ``None`` for control/sidecar/PTY events that do not ride ``event.batch``.
-    """
+) -> list[dict[str, Any]]:
+    """Translate a daemon ``session.event`` into zero or more broker ``event.batch`` payloads."""
     event = envelope.event
     event_type = envelope.event_type
 
     if event_type == "turn.item":
         source_id = event.get("source_id")
         if not isinstance(source_id, str) or not source_id:
-            return None
+            return []
         raw_item = event.get("item")
         if _is_empty_started_codex_message(raw_item):
-            return None
+            return []
         turn_id = event.get("turn_id")
         event_item_id = event.get("item_id")
         effective_harness = harness
@@ -437,24 +794,41 @@ def translate_session_event(
             raw_harness = event.get("harness")
             if isinstance(raw_harness, str) and raw_harness.strip():
                 effective_harness = raw_harness
-        data = _normalize_turn_item_for_broker(
+        items = _normalize_turn_items_for_broker(
             raw_item if isinstance(raw_item, Mapping) else {},
             source_id=source_id,
             turn_id=turn_id if isinstance(turn_id, str) else None,
             event_item_id=event_item_id if isinstance(event_item_id, str) else None,
             harness=effective_harness,
         )
-        return {"type": "external_conversation_item", "data": data}
+        return [{"type": "external_conversation_item", "data": data} for data in items]
 
     if event_type == "turn.delta":
+        channel = event.get("channel")
+        if isinstance(channel, str) and channel and channel not in _TEXT_DELTA_CHANNELS:
+            return []
         delta_data: dict[str, Any] = {"delta": str(event.get("delta", ""))}
         if isinstance(event.get("turn_id"), str):
             delta_data["turn_id"] = event["turn_id"]
+        message_id = next(
+            (
+                candidate
+                for candidate in (
+                    event.get("message_id"),
+                    event.get("item_id"),
+                    event.get("turn_id"),
+                )
+                if isinstance(candidate, str) and candidate
+            ),
+            None,
+        )
+        if message_id is not None:
+            delta_data["message_id"] = message_id
         if isinstance(event.get("item_id"), str):
             delta_data["item_id"] = event["item_id"]
-        if isinstance(event.get("channel"), str):
-            delta_data["channel"] = event["channel"]
-        return {"type": "external_output_text_delta", "data": delta_data}
+        if isinstance(channel, str):
+            delta_data["channel"] = channel
+        return [{"type": "external_output_text_delta", "data": delta_data}]
 
     if event_type == "turn.status":
         raw_status = str(event.get("status", "running"))
@@ -468,7 +842,7 @@ def translate_session_event(
             status_data["turn_edge_id"] = event["turn_edge_id"]
         if isinstance(event.get("detail"), dict):
             status_data["detail"] = dict(event["detail"])
-        return {"type": "external_session_status", "data": status_data}
+        return [{"type": "external_session_status", "data": status_data}]
 
     if event_type == "turn.done":
         raw_status = str(event.get("status", "completed"))
@@ -483,7 +857,7 @@ def translate_session_event(
             done_data["turn_completed"] = True
         if isinstance(event.get("error"), dict):
             done_data["error"] = dict(event["error"])
-        return {"type": "external_session_status", "data": done_data}
+        return [{"type": "external_session_status", "data": done_data}]
 
     if event_type == "turn.cancelled":
         cancel_data: dict[str, Any] = {
@@ -495,28 +869,32 @@ def translate_session_event(
         }
         if isinstance(event.get("reason"), str):
             cancel_data["reason"] = event["reason"]
-        return {"type": "external_session_status", "data": cancel_data}
+        return [{"type": "external_session_status", "data": cancel_data}]
 
     if event_type == "session.model_reported":
         model = event.get("model")
         if not isinstance(model, str) or not model.strip() or model == "<synthetic>":
-            return None
-        return {
-            "type": "external_model_change",
-            "data": {
-                "model": model,
-                "switched": bool(event.get("switched", False)),
-            },
-        }
+            return []
+        return [
+            {
+                "type": "external_model_change",
+                "data": {
+                    "model": model,
+                    "switched": bool(event.get("switched", False)),
+                },
+            }
+        ]
 
     if event_type == "usage.report":
         cumulative = bool(event.get("cumulative", True))
         input_tokens = int(event.get("input_tokens", 0))
         output_tokens = int(event.get("output_tokens", 0))
         cost_usd = float(event.get("cost_usd", 0.0))
+        usage_seq = int(event.get("usage_seq", 0))
+        model = str(event.get("model", ""))
         usage_data: dict[str, Any] = {
-            "usage_seq": int(event.get("usage_seq", 0)),
-            "model": str(event.get("model", "")),
+            "usage_seq": usage_seq,
+            "model": model,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_read_tokens": int(event.get("cache_read_tokens", 0)),
@@ -534,13 +912,51 @@ def translate_session_event(
                 event.get("cache_write_tokens", 0)
             )
             usage_data["cumulative_cost_usd"] = cost_usd
-        if isinstance(event.get("turn_edge_id"), str):
-            usage_data["turn_edge_id"] = event["turn_edge_id"]
+        context_tokens = event.get("context_tokens")
+        if (
+            isinstance(context_tokens, int)
+            and not isinstance(context_tokens, bool)
+            and context_tokens >= 0
+        ):
+            usage_data["context_tokens"] = context_tokens
+        context_window = event.get("context_window")
+        if (
+            isinstance(context_window, int)
+            and not isinstance(context_window, bool)
+            and context_window > 0
+        ):
+            usage_data["context_window"] = context_window
+        raw_edge_id = event.get("turn_edge_id")
+        if isinstance(raw_edge_id, str) and raw_edge_id.strip():
+            edge_id = raw_edge_id.strip()
+            model_trimmed = model.strip()
+            if model_trimmed and not edge_id.endswith(f":{model_trimmed}"):
+                edge_id = f"{edge_id}:{model_trimmed}"
+            if usage_seq >= 0 and not edge_id.endswith(f":seq{usage_seq}"):
+                edge_id = f"{edge_id}:seq{usage_seq}"
+            usage_data["turn_edge_id"] = _clamp_identifier(
+                edge_id, _MAX_BROKER_TURN_EDGE_ID_LENGTH
+            )
         if "reconciled" in event:
             usage_data["reconciled"] = bool(event["reconciled"])
-        return {"type": "external_session_usage", "data": usage_data}
+        return [{"type": "external_session_usage", "data": usage_data}]
 
-    return None
+    return []
+
+
+def translate_session_event(
+    envelope: SessionEventEnvelope,
+    *,
+    harness: str | None = None,
+) -> dict[str, Any] | None:
+    """Translate a daemon ``session.event`` into a single broker ``event.batch`` payload.
+
+    Returns ``None`` for control/sidecar/PTY events or skipped items. Prefer
+    :func:`translate_session_events` when a single event may expand into a tool
+    call/output pair.
+    """
+    events = translate_session_events(envelope, harness=harness)
+    return events[0] if events else None
 
 
 class AckFloorTracker:
@@ -665,7 +1081,8 @@ class SessionBridgeState:
     pending_forward_seqs: set[int] = field(default_factory=set)
     submitted_by_id: dict[int, int] = field(default_factory=dict)
     submitted_fifo: deque[_TrackedBrokerEvent] = field(default_factory=deque)
-    forward_queue: asyncio.Queue[tuple[int, dict[str, Any]] | None] = field(
+    remaining_events_by_seq: dict[int, int] = field(default_factory=dict)
+    forward_queue: asyncio.Queue[list[tuple[int, dict[str, Any]]] | None] = field(
         default_factory=asyncio.Queue
     )
     forward_task: asyncio.Task[None] | None = None
@@ -770,6 +1187,7 @@ class HarnessdSessionBridge:
         admit_recovery: RecoveryAdmitter | None = None,
         cold_resume_handler: ColdResumeHandler | None = None,
         on_settings_applied: SettingsAppliedHandler | None = None,
+        model_report_poster: ModelReportPoster | None = None,
         pty_proxy: HarnessdPtyProxy | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -788,6 +1206,7 @@ class HarnessdSessionBridge:
         self._admit_recovery = admit_recovery
         self._cold_resume_handler = cold_resume_handler
         self._on_settings_applied = on_settings_applied
+        self._model_report_poster = model_report_poster
         self._pty_proxy = (
             pty_proxy
             if pty_proxy is not None
@@ -971,7 +1390,7 @@ class HarnessdSessionBridge:
                 state.latest_seq = max(state.latest_seq, result.latest_seq)
             state.process_loss_count = max(state.process_loss_count, result.process_loss_count)
 
-            needs_tail_replay = result.reattached and result.latest_seq > result.ack_floor
+            needs_tail_replay = result.latest_seq > result.ack_floor
             if needs_tail_replay:
                 # Pin the unreplayed tail barrier BEFORE awaiting so concurrent live
                 # events (> latest_seq) cannot bridge (ack_floor, latest_seq] as gaps.
@@ -1456,11 +1875,13 @@ class HarnessdSessionBridge:
         for envelope in envelopes:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
-            broker_event = translate_session_event(envelope, harness=state.harness)
-            if broker_event is None:
+            broker_events = translate_session_events(envelope, harness=state.harness)
+            if not broker_events:
                 continue
             state.ack_tracker.register(envelope.seq)
-            batch_entries.append((envelope.seq, broker_event))
+            state.remaining_events_by_seq[envelope.seq] = len(broker_events)
+            for broker_event in broker_events:
+                batch_entries.append((envelope.seq, broker_event))
 
         if not batch_entries:
             return None
@@ -1613,13 +2034,23 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
 
-        broker_event = translate_session_event(envelope, harness=state.harness)
-        if broker_event is None:
-            if (
-                event_type == "turn.item"
-                and _is_empty_started_codex_message(envelope.event.get("item"))
-            ) or event_type == "session.model_reported":
+        broker_events = translate_session_events(envelope, harness=state.harness)
+        if not broker_events:
+            if event_type in ("turn.item", "turn.delta", "session.model_reported"):
                 state.ack_tracker.register(envelope.seq)
+                self._commit_local_seq(state, envelope.seq)
+            return
+        if event_type == "session.model_reported" and self._model_report_poster is not None:
+            state.ack_tracker.register(envelope.seq)
+            try:
+                await self._model_report_poster(session_id, broker_events[0])
+            except Exception:
+                _logger.warning(
+                    "Failed to post external_model_change for session %s",
+                    session_id,
+                    exc_info=True,
+                )
+            else:
                 self._commit_local_seq(state, envelope.seq)
             return
         if state.halted or self._dispatcher.is_session_halted(session_id):
@@ -1630,7 +2061,8 @@ class HarnessdSessionBridge:
 
         state.ack_tracker.register(envelope.seq)
         state.pending_forward_seqs.add(envelope.seq)
-        state.forward_queue.put_nowait((envelope.seq, broker_event))
+        state.remaining_events_by_seq[envelope.seq] = len(broker_events)
+        state.forward_queue.put_nowait([(envelope.seq, ev) for ev in broker_events])
         if state.forward_task is None or state.forward_task.done():
             state.forward_task = asyncio.create_task(
                 self._session_forward_loop(state),
@@ -1698,14 +2130,14 @@ class HarnessdSessionBridge:
 
     async def _session_forward_loop(self, state: SessionBridgeState) -> None:
         while True:
-            item = await state.forward_queue.get()
+            items = await state.forward_queue.get()
             try:
-                if item is None:
+                if items is None:
                     return
                 if state.halted or self._dispatcher.is_session_halted(state.session_id):
                     state.halted = True
                     continue
-                await self._submit_tracked_batch(state, [item])
+                await self._submit_tracked_batch(state, items)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1808,6 +2240,12 @@ class HarnessdSessionBridge:
 
         previous_floor = state.ack_tracker.floor
         for seq in committed_seqs:
+            remaining = state.remaining_events_by_seq.get(seq)
+            if remaining is not None:
+                if remaining > 1:
+                    state.remaining_events_by_seq[seq] = remaining - 1
+                    continue
+                state.remaining_events_by_seq.pop(seq, None)
             state.ack_tracker.mark_committed(seq)
         state.last_broker_committed_seq = max(
             state.last_broker_committed_seq,
@@ -2116,6 +2554,7 @@ __all__ = [
     "ColdResumeHandler",
     "DaemonLossOutcome",
     "HarnessdSessionBridge",
+    "ModelReportPoster",
     "PolicyEvaluator",
     "PolicyVerdict",
     "RecoveryAdmissionResult",
@@ -2124,4 +2563,5 @@ __all__ = [
     "SettingsAppliedHandler",
     "default_policy_verdict_for_phase",
     "translate_session_event",
+    "translate_session_events",
 ]

@@ -1092,6 +1092,21 @@ async def resolve_v2_configs(
         sandbox_mode=sandbox_mode,
         approval_policy=approval_policy,
     )
+    idempotency_key = next(
+        (
+            candidate
+            for key in (
+                "idempotency_key",
+                "input_stable_id",
+                "stable_id",
+                "delivery_id",
+                "server_input_id",
+                "client_input_id",
+            )
+            if (candidate := _non_empty_str(body.get(key))) is not None
+        ),
+        None,
+    )
     turn_config = TurnRequestConfig(
         session_id=session_id,
         turn_id=turn_id,
@@ -1100,6 +1115,7 @@ async def resolve_v2_configs(
         model=model_override,
         reasoning_effort=reasoning_effort,
         permission_mode=permission_mode,
+        idempotency_key=idempotency_key,
     )
     return launch_config, turn_config
 

@@ -18,6 +18,7 @@ from omnigent.runner.harnessd.bridge import (
     RecoveryAdmissionResult,
     default_policy_verdict_for_phase,
     translate_session_event,
+    translate_session_events,
 )
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import HarnessdRpcError
@@ -184,7 +185,7 @@ async def test_stream_events_translate_and_advance_ack_floor_on_broker_applied()
                 assert events[3]["data"]["input_tokens"] == 120
                 assert events[3]["data"]["output_tokens"] == 45
                 assert events[3]["data"]["cost_usd"] == 0.02
-                assert events[3]["data"]["turn_edge_id"] == "edge-end-1"
+                assert events[3]["data"]["turn_edge_id"] == "edge-end-1:fake-model:seq1"
                 assert events[4]["data"]["status"] == "idle"
                 assert events[4]["data"]["turn_edge_id"] == "edge-end-1"
             finally:
@@ -2600,29 +2601,27 @@ async def test_non_empty_started_user_message_emits_with_stable_source_id() -> N
         pytest.param(
             {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"path": "a.py"}},
             "claude",
-            "native_tool",
+            "function_call",
             {
-                "item": {
-                    "type": "tool_use",
-                    "id": "tu-1",
-                    "name": "Read",
-                    "input": {"path": "a.py"},
-                }
+                "agent": "claude",
+                "name": "Read",
+                "arguments": '{"path":"a.py"}',
+                "call_id": "tu-1",
             },
             id="claude-tool-use",
         ),
         pytest.param(
             {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"},
             "claude",
-            "native_tool",
-            {"item": {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}},
+            "function_call_output",
+            {"call_id": "tu-1", "output": "ok"},
             id="claude-tool-result-type",
         ),
         pytest.param(
             {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"},
             "claude",
-            "native_tool",
-            {"item": {"kind": "tool_result", "tool_use_id": "tu-2", "content": "done"}},
+            "function_call_output",
+            {"call_id": "tu-2", "output": "done"},
             id="claude-tool-result-kind",
         ),
     ],
@@ -2734,9 +2733,10 @@ async def test_bridge_normalizes_agy_and_cursor_items_with_harness_attribution(
         harness=harness,
     )
     assert tool_out is not None
-    assert tool_out["data"]["item_type"] == "native_tool"
-    assert tool_out["data"]["item_data"]["item"]["name"] == "read_file"
-    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1"
+    assert tool_out["data"]["item_type"] == "function_call"
+    assert tool_out["data"]["item_data"]["name"] == "read_file"
+    assert tool_out["data"]["item_data"]["call_id"] == f"{harness}:t-1:tool-1"
+    assert tool_out["data"]["source_id"] == f"{harness}:t-1:tool-1:call"
 
     usage_out = translate_session_event(
         SessionEventEnvelope(
@@ -3015,6 +3015,276 @@ async def test_session_model_reported_forwards_verbatim_external_model_change() 
                         "type": "external_model_change",
                         "data": {"model": "claude-opus-4-6[1m]", "switched": True},
                     }
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_transcript_parity_tools_deltas_fresh_replay_and_context_usage() -> None:
+    """Focused regression checks for V2 transcript parity bugs 1-5."""
+    # Bug 1: Codex started skipped; completed emits paired function_call + function_call_output.
+    for tool_item, expected_name in (
+        (
+            {
+                "type": "commandExecution",
+                "id": "exec-1",
+                "command": "/bin/bash -lc 'echo ok'",
+                "cwd": "/tmp/ws",
+                "aggregatedOutput": "ok\n",
+                "exitCode": 0,
+                "phase": "completed",
+            },
+            "shell",
+        ),
+        (
+            {
+                "type": "fileChange",
+                "id": "fc-1",
+                "changes": [{"path": "/tmp/ws/a.txt", "kind": {"type": "add"}, "diff": "+hi"}],
+                "status": "completed",
+                "phase": "completed",
+            },
+            "apply_patch",
+        ),
+        (
+            {
+                "type": "mcpToolCall",
+                "id": "mcp-1",
+                "server": "omnigent",
+                "tool": "sys_session_get_info",
+                "arguments": {},
+                "result": {"content": [{"type": "text", "text": '{"title":"demo"}'}]},
+                "error": None,
+                "status": "completed",
+                "phase": "completed",
+            },
+            "omnigent__sys_session_get_info",
+        ),
+    ):
+        started_ev = SessionEventEnvelope(
+            session_id="s-tx",
+            seq=1,
+            ts_ms=1,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"codex:t-1:item:{tool_item['id']}:started",
+                "item": {**tool_item, "phase": "started"},
+            },
+        )
+        assert translate_session_events(started_ev, harness="codex") == []
+        done_ev = SessionEventEnvelope(
+            session_id="s-tx",
+            seq=2,
+            ts_ms=2,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": f"codex:t-1:item:{tool_item['id']}:completed",
+                "item": tool_item,
+            },
+        )
+        out = translate_session_events(done_ev, harness="codex")
+        assert [ev["data"]["item_type"] for ev in out] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert out[0]["data"]["item_data"]["name"] == expected_name
+        assert out[0]["data"]["item_data"]["call_id"] == tool_item["id"]
+        assert out[1]["data"]["item_data"]["call_id"] == tool_item["id"]
+
+    # Bug 2: tool_input deltas are never forwarded as text; text deltas carry message_id.
+    assert (
+        translate_session_events(
+            SessionEventEnvelope(
+                session_id="s-tx",
+                seq=3,
+                ts_ms=3,
+                event={
+                    "type": "turn.delta",
+                    "turn_id": "t-1",
+                    "item_id": "toolu_1",
+                    "delta": '{"command":"ls"}',
+                    "channel": "tool_input",
+                },
+            ),
+            harness="claude",
+        )
+        == []
+    )
+    text_ev = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=4,
+            ts_ms=4,
+            event={
+                "type": "turn.delta",
+                "turn_id": "t-1",
+                "item_id": "block_0",
+                "delta": "hi",
+                "channel": "text",
+            },
+        ),
+        harness="claude",
+    )
+    assert text_ev == [
+        {
+            "type": "external_output_text_delta",
+            "data": {
+                "delta": "hi",
+                "turn_id": "t-1",
+                "message_id": "block_0",
+                "item_id": "block_0",
+                "channel": "text",
+            },
+        }
+    ]
+
+    # Bug 3: Claude user text item maps to user message with input_text.
+    user_out = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=5,
+            ts_ms=5,
+            event={
+                "type": "turn.item",
+                "turn_id": "t-1",
+                "source_id": "claude:t-1:user:u1:text:0",
+                "item": {"type": "text", "role": "user", "text": "hello"},
+            },
+        ),
+        harness="claude",
+    )
+    assert user_out[0]["data"]["item_type"] == "message"
+    assert user_out[0]["data"]["item_data"] == {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    # Bug 5: distinct turn_edge_id per model + context_tokens/context_window forwarded.
+    u_haiku = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=6,
+            ts_ms=6,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": "claude-haiku-test",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cost_usd": 0.001,
+                "turn_edge_id": "turn:t-1:done",
+            },
+        )
+    )[0]
+    u_opus = translate_session_events(
+        SessionEventEnvelope(
+            session_id="s-tx",
+            seq=7,
+            ts_ms=7,
+            event={
+                "type": "usage.report",
+                "usage_seq": 1,
+                "model": "claude-opus-test",
+                "input_tokens": 20,
+                "output_tokens": 5,
+                "context_tokens": 1500,
+                "context_window": 200000,
+                "cost_usd": 0.05,
+                "turn_edge_id": "turn:t-1:done",
+            },
+        )
+    )[0]
+    assert u_haiku["data"]["turn_edge_id"] != u_opus["data"]["turn_edge_id"]
+    assert u_opus["data"]["context_tokens"] == 1500
+    assert u_opus["data"]["context_window"] == 200000
+
+    # Bug 4: fresh open with reattached=False & latest_seq > ack_floor replays
+    # session.model_reported via model_report_poster without duplicates.
+    server = FakeHarnessdServer()
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{params['session_id']}",
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 4,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    async def handle_attach(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            4,
+            {
+                "type": "session.model_reported",
+                "model": "claude-opus-test",
+                "switched": False,
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "reattached": True,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 4,
+            "exited": False,
+            "child_start_time": 0,
+            "open_approvals": [],
+            "open_policies": [],
+            "reconciled_usage": None,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.attach"] = handle_attach
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_model(sid: str, payload: dict[str, Any]) -> None:
+        posted_models.append((sid, payload))
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-fresh-replay", "claude", "/tmp/work")
+                await client.ping()
+                await bridge.flush()
+                assert posted_models == [
+                    (
+                        "sess-fresh-replay",
+                        {
+                            "type": "external_model_change",
+                            "data": {"model": "claude-opus-test", "switched": False},
+                        },
+                    )
                 ]
             finally:
                 await bridge.close()

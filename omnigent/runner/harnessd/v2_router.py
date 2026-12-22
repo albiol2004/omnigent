@@ -1400,6 +1400,15 @@ async def create_and_start_harnessd_v2_runner(
             exc,
         )
         return None
+
+    async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
+        response = await server_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=event_payload,
+            timeout=10.0,
+        )
+        response.raise_for_status()
+
     bridge: HarnessdSessionBridge | None = None
     try:
         bridge = HarnessdSessionBridge(
@@ -1407,6 +1416,7 @@ async def create_and_start_harnessd_v2_runner(
             event_dispatcher,
             approval_proxy=BrokerApprovalProxy(server_client),
             policy_evaluator=BrokerPolicyEvaluator(server_client, timeout_s=policy_eval_timeout_s),
+            model_report_poster=_post_model_report,
             policy_eval_timeout_s=policy_eval_timeout_s,
         )
         runner = HarnessdV2SessionRunner(bridge, client=client)

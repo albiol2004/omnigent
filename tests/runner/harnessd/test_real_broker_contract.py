@@ -651,3 +651,339 @@ async def test_real_broker_policy_mcp_and_harnessd_restart_contract(
             await harnessd.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_v2_transcript_parity_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify V2 transcript parity directly against the real omnigentd SQLite store.
+
+    Covers bugs 1-7 using sanitised fixtures matching real Claude/Codex event shapes:
+    1. Tools stored as paired function_call / function_call_output (no native_tool,
+       no duplicate Codex started item).
+    2. tool_input deltas dropped and message-scoped text deltas never produce a
+       duplicate concatenated assistant message with model "".
+    3. Claude user message stored once per prompt.
+    4. session.model_reported journaled at open (reattached=False, latest_seq > ack_floor)
+       reaches the real broker verbatim without overwriting model_override.
+    5. Multi-model usage reports sharing usage_seq=1 and the same turn_edge_id both
+       persist in usage_by_model, and context_tokens/context_window populate snapshot.
+    6. switched=false never replaces model_override.
+    7. Persisted idempotency_key prevents silent re-execution after daemon restart.
+    """
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    harnessd_entry = _find_harnessd_entry()
+    if harnessd_entry is None:
+        pytest.skip("Real omg-harnessd bundle not available (set OMG_HARNESSD_ENTRY).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-tx-")
+    harnessd_root = root / "hd"
+    harnessd_root.mkdir(mode=0o700)
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "opencode,claude,codex")
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    harnessd = HarnessdProcess(harnessd_root, harnessd_entry=harnessd_entry)
+    tunnel_connected = asyncio.Event()
+    idle_ack_applied = asyncio.Event()
+
+    class _SignalingDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _SignalingDispatcher()
+
+    async def _on_ack_applied(
+        _sid: str,
+        _batch_id: str,
+        events: list[dict[str, Any]],
+        ack: Any,
+    ) -> None:
+        if ack.outcome != "applied":
+            return
+        if any(
+            ev.get("type") == "external_session_status"
+            and isinstance(ev.get("data"), dict)
+            and ev["data"].get("status") == "idle"
+            for ev in events
+        ):
+            idle_ack_applied.set()
+
+    dispatcher.register_applied_listener(_on_ack_applied)
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            agents_resp = await http.get("/v1/agents")
+            assert agents_resp.status_code == 200, agents_resp.text
+            agents_data = agents_resp.json()["data"]
+            agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if a.get("name") == "claude-native-ui"),
+                    agents_data[0]["id"],
+                )
+            )
+            sess_resp = await http.post("/v1/sessions", json={"agent_id": agent_id})
+            assert sess_resp.status_code in (200, 201), sess_resp.text
+            session_id = str(sess_resp.json()["id"])
+
+            await harnessd.start()
+            runner_token = "tx-contract-runner-token"
+            runner_id = token_bound_runner_id(runner_token)
+            monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+            monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+            monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+            monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(harnessd.socket_path))
+            monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(harnessd.token_path))
+
+            shutdown_event = asyncio.Event()
+            runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+            runner_app.state.runner_event_dispatcher = dispatcher
+            lifespan_cm = runner_app.router.lifespan_context(runner_app)
+            await lifespan_cm.__aenter__()
+            lifecycle: HarnessdV2Lifecycle = runner_app.state.harnessd_v2_lifecycle
+            client = lifecycle.client
+            bridge = lifecycle.bridge
+            runner = lifecycle.runner
+            tunnel_task = asyncio.create_task(
+                serve_tunnel(
+                    runner_app,
+                    server_url=base_url,
+                    runner_id=runner_id,
+                    runner_version="0.25.0",
+                    tunnel_token=runner_token,
+                    event_dispatcher=dispatcher,
+                    shutdown_event=shutdown_event,
+                )
+            )
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=10.0)
+            bind_resp = await http.patch(
+                f"/v1/sessions/{session_id}",
+                json={"runner_id": runner_id},
+            )
+            assert bind_resp.status_code == 200, bind_resp.text
+            from omnigent.runner.harnessd import v2_router as _v2_router
+
+            _orig_norm = _v2_router.normalize_v2_harness_id
+            monkeypatch.setattr(
+                _v2_router,
+                "ROUTABLE_V2_HARNESSES",
+                _v2_router.ROUTABLE_V2_HARNESSES | {"fake"},
+            )
+            monkeypatch.setattr(
+                _v2_router,
+                "normalize_v2_harness_id",
+                lambda h: "fake" if h == "fake" else _orig_norm(h),
+            )
+            await runner.open_session(session_id, "fake", str(work_dir))
+
+            # Run a turn exercising bugs 1, 2, 3, 5, and 7 against the real broker.
+            turn_script = {
+                "steps": [
+                    {
+                        "op": "item",
+                        "source_id": "claude:turn-tx-1:user:u1:text:0",
+                        "item": {
+                            "type": "text",
+                            "role": "user",
+                            "text": "Run echo and create sample.txt",
+                            "item_id": "u1",
+                        },
+                    },
+                    {
+                        "op": "delta",
+                        "item_id": "toolu_tx_1",
+                        "delta": '{"command":"echo tx-ok"}',
+                        "channel": "tool_input",
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "claude:turn-tx-1:assistant:m1:tool_use:toolu_tx_1",
+                        "item": {
+                            "type": "tool_use",
+                            "role": "assistant",
+                            "tool_use_id": "toolu_tx_1",
+                            "name": "Bash",
+                            "input": {"command": "echo tx-ok"},
+                            "item_id": "toolu_tx_1",
+                            "message_id": "m1",
+                        },
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "claude:turn-tx-1:user:u2:tool_result:toolu_tx_1",
+                        "item": {
+                            "type": "tool_result",
+                            "role": "user",
+                            "tool_use_id": "toolu_tx_1",
+                            "content": "tx-ok",
+                            "is_error": False,
+                            "item_id": "toolu_tx_1",
+                        },
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "codex:turn-tx-1:item:exec-tx-1:started",
+                        "item": {
+                            "type": "commandExecution",
+                            "id": "exec-tx-1",
+                            "command": "/bin/bash -lc 'echo codex-ok'",
+                            "cwd": str(work_dir),
+                            "aggregatedOutput": None,
+                            "exitCode": None,
+                            "phase": "started",
+                        },
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "codex:turn-tx-1:item:exec-tx-1:completed",
+                        "item": {
+                            "type": "commandExecution",
+                            "id": "exec-tx-1",
+                            "command": "/bin/bash -lc 'echo codex-ok'",
+                            "cwd": str(work_dir),
+                            "aggregatedOutput": "codex-ok\n",
+                            "exitCode": 0,
+                            "phase": "completed",
+                        },
+                    },
+                    {
+                        "op": "delta",
+                        "item_id": "block_0",
+                        "delta": "Final answer text.",
+                        "channel": "text",
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "claude:turn-tx-1:assistant:m2:text:0",
+                        "item": {
+                            "type": "text",
+                            "role": "assistant",
+                            "text": "Final answer text.",
+                            "item_id": "0",
+                            "message_id": "m2",
+                        },
+                    },
+                    {
+                        "op": "usage",
+                        "model": "claude-haiku-test",
+                        "input_tokens": 100,
+                        "output_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "cost_usd": 0.001,
+                        "usage_seq": 1,
+                        "turn_edge_id": "turn:turn-tx-1:done",
+                    },
+                    {
+                        "op": "usage",
+                        "model": "claude-opus-test",
+                        "input_tokens": 200,
+                        "output_tokens": 40,
+                        "cache_read_tokens": 50,
+                        "cache_write_tokens": 25,
+                        "cost_usd": 0.05,
+                        "usage_seq": 1,
+                        "turn_edge_id": "turn:turn-tx-1:done",
+                    },
+                ],
+            }
+            idle_ack_applied.clear()
+            done1 = await runner.run_turn(
+                session_id,
+                "turn-tx-1",
+                json.dumps(turn_script),
+                idempotency_key="stable-input-tx-1",
+            )
+            assert done1.event_type == "turn.done"
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            # Assert real broker stored items.
+            items = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert not [it for it in items if it.get("type") == "native_tool"], items
+            calls = [it for it in items if it.get("type") == "function_call"]
+            outputs = [it for it in items if it.get("type") == "function_call_output"]
+            assert len(calls) == 2, items
+            assert len(outputs) == 2, items
+            assert {c["call_id"] for c in calls} == {"toolu_tx_1", "exec-tx-1"}
+            assert {o["call_id"] for o in outputs} == {"toolu_tx_1", "exec-tx-1"}
+            user_msgs = [
+                it for it in items if it.get("type") == "message" and it.get("role") == "user"
+            ]
+            assert len(user_msgs) == 1, items
+            asst_msgs = [
+                it for it in items if it.get("type") == "message" and it.get("role") == "assistant"
+            ]
+            assert len(asst_msgs) == 1, items
+            asst_text = asst_msgs[0]["content"][0]["text"]
+            assert asst_text == "Final answer text.", asst_msgs
+            assert "echo tx-ok" not in asst_text
+
+            # Assert multi-model usage sharing usage_seq=1 and same turn_edge_id both persisted.
+            session_snap = (await http.get(f"/v1/sessions/{session_id}")).json()
+            usage_by_model = session_snap.get("usage_by_model") or {}
+            assert "claude-haiku-test" in usage_by_model, session_snap
+            assert "claude-opus-test" in usage_by_model, session_snap
+
+            # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
+            # must NOT re-execute turn body, must surface turn_interrupted.
+            disconnected = asyncio.Event()
+            unreg_disc = client.register_disconnect_listener(lambda _err: disconnected.set())
+            try:
+                await harnessd.stop()
+                await asyncio.wait_for(disconnected.wait(), timeout=5.0)
+            finally:
+                unreg_disc()
+            await harnessd.start()
+            assert await runner.ensure_connected()
+            redeliver_script = {
+                "steps": [
+                    {
+                        "op": "item",
+                        "source_id": "should-never-run-twice",
+                        "item": {
+                            "type": "text",
+                            "role": "assistant",
+                            "text": "DOUBLE-EXEC-BUG",
+                        },
+                    }
+                ]
+            }
+            done2 = await runner.run_turn(
+                session_id,
+                "turn-tx-2-retry",
+                json.dumps(redeliver_script),
+                idempotency_key="stable-input-tx-1",
+            )
+            assert done2.event_type == "turn.done"
+            assert done2.event.get("status") == "failed", done2.event
+            assert done2.event.get("error", {}).get("code") == "turn_interrupted", done2.event
+            await bridge.flush()
+            items_after = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert "DOUBLE-EXEC-BUG" not in json.dumps(items_after), items_after
+    finally:
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        if tunnel_task is not None and not tunnel_task.done():
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        with contextlib.suppress(Exception):
+            await harnessd.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

@@ -1297,3 +1297,68 @@ async def test_init_cached_v2_preserves_snapshot_adapter_for_open_fallback_cas(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+# Regression 5: Broker GET /v1/sessions/{id} returning 503 or raising a network error
+# with an offline omg-harnessd daemon fails closed without caching a v1 pin or calling CAS.
+@pytest.mark.parametrize("snapshot_mode", ["http_503", "network_error"])
+async def test_unavailable_broker_snapshot_with_offline_daemon_fails_closed_without_v1_pin(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT SPAWN V1")
+    pin_calls: list[dict[str, Any]] = []
+    broker_healthy = False
+    session_id = f"sess-snapshot-unavailable-{snapshot_mode}"
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(409, json={"error": "session already committed on v2"})
+        if not broker_healthy:
+            if snapshot_mode == "http_503":
+                return httpx.Response(503, json={"error": "broker temporarily unavailable"})
+            raise httpx.ConnectError("broker unreachable", request=req)
+        return httpx.Response(200, json={"labels": {"omnigent.runner.adapter": "v2"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            r1 = await http_client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            )
+            assert r1.status_code == 503
+            assert r1.json()["error"] == "runner_adapter_snapshot_unavailable"
+            assert pm.get_client_calls == []
+            assert pin_calls == []
+
+            # Once the broker recovers, the session must not be stuck on a cached v1 pin.
+            broker_healthy = True
+            r2 = await http_client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "retry"}],
+                },
+            )
+    assert r2.status_code == 503
+    assert r2.json()["error"] == "harness_v2_unavailable"
+    assert pin_calls == [{"adapter": "v1", "expected": "v2"}]
+    assert pm.get_client_calls == []

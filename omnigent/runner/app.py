@@ -2200,6 +2200,25 @@ def create_runner_app(
                     # Missing label on a broker snapshot = pre-M1 v1 session.
                     _session_adapter_pins[conv_id] = "v1"
                     return False, snapshot_adapter, None
+            elif snapshot.status_code != 404:
+                _logger.warning(
+                    "Broker snapshot unavailable for session %s (status=%s); failing closed",
+                    conv_id,
+                    snapshot.status_code,
+                    extra={"session_id": conv_id},
+                )
+                return (
+                    False,
+                    snapshot_adapter,
+                    _AdapterResolutionError(
+                        status_code=503,
+                        error_code="runner_adapter_snapshot_unavailable",
+                        detail=(
+                            f"Could not read runner adapter snapshot for session {conv_id} "
+                            f"from the broker (status={snapshot.status_code})"
+                        ),
+                    ),
+                )
 
         v2_reason: str | None = (
             "no HarnessdV2SessionRunner is configured"

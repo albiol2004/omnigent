@@ -5803,11 +5803,11 @@ async def test_v2_codex_fork_rebuild_seeds_rollout_and_provider_and_opens_with_i
         await server.stop()
 
 
-async def test_v2_fork_clone_preferred_and_v2_codex_source_layout_found(
+async def test_v2_fork_never_reads_the_source_chats_native_file(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Bug caught: clone skipped, account home cloned signed thinking, or v2 source missed."""
+    """Bug caught: the source's file leaked turns the fork was cut before, or added since."""
     from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
     from omnigent.runner.harnessd.fork_seed import seed_v2_fork_history
     from omnigent.runner.harnessd.protocol import SessionLaunchConfig
@@ -5828,22 +5828,19 @@ async def test_v2_fork_clone_preferred_and_v2_codex_source_layout_found(
                 "sessionId": source_ext_claude,
                 "cwd": str(workspace.resolve()),
                 "timestamp": "2026-12-01T00:00:00Z",
-                "message": {"role": "user", "content": "cloned claude fact"},
+                "message": {"role": "user", "content": "turn the fork must not see"},
             }
         )
         + "\n",
         encoding="utf-8",
     )
-    items_calls = 0
 
     def broker_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal items_calls
         if request.method == "GET" and request.url.path.endswith("/items"):
-            items_calls += 1
             return httpx.Response(
                 200,
                 json={
-                    "data": [_fork_user_item("i1", "rebuilt for account")],
+                    "data": [_fork_user_item("i1", "copied turn")],
                     "has_more": False,
                     "last_id": "i1",
                 },
@@ -5855,12 +5852,12 @@ async def test_v2_fork_clone_preferred_and_v2_codex_source_layout_found(
         base_url="http://broker.test",
         transport=httpx.MockTransport(broker_handler),
     ) as broker:
-        cloned_id = await seed_v2_fork_history(
-            session_id="sess-cl-clone",
+        seeded_id = await seed_v2_fork_history(
+            session_id="sess-cl-fork",
             harness="claude",
             cwd=str(workspace),
             launch_config=SessionLaunchConfig(
-                session_id="sess-cl-clone",
+                session_id="sess-cl-fork",
                 harness="claude",
                 cwd=str(workspace),
                 env={"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(claude_dir)},
@@ -5873,107 +5870,10 @@ async def test_v2_fork_clone_preferred_and_v2_codex_source_layout_found(
             server_client=broker,
             state_dir=state_dir,
         )
-        assert cloned_id is not None and cloned_id != source_ext_claude
-        assert items_calls == 0
-        cloned_file = src_project / f"{cloned_id}.jsonl"
-        assert cloned_file.is_file()
-        cloned_row = json.loads(cloned_file.read_text(encoding="utf-8").splitlines()[0])
-        assert cloned_row["sessionId"] == cloned_id
-        assert "cloned claude fact" in json.dumps(cloned_row)
-
-        # Isolated account home must NOT clone signed thinking; rebuilds from items.
-        acct_home = tmp_path / "acct-claude"
-        rebuilt_id = await seed_v2_fork_history(
-            session_id="sess-cl-acct",
-            harness="claude",
-            cwd=str(workspace),
-            launch_config=SessionLaunchConfig(
-                session_id="sess-cl-acct",
-                harness="claude",
-                cwd=str(workspace),
-                env={"OMNIGENT_CLAUDE_ACCOUNT_HOME": str(acct_home)},
-            ),
-            snapshot={},
-            labels={
-                "omnigent.fork.carry_history": "1",
-                "omnigent.fork.source_external_session_id": source_ext_claude,
-            },
-            server_client=broker,
-            state_dir=state_dir,
-        )
-        assert rebuilt_id is not None
-        assert items_calls == 1
-        acct_transcript = (
-            acct_home
-            / "projects"
-            / _sanitize_claude_project_name(str(workspace.resolve()))
-            / f"{rebuilt_id}.jsonl"
-        )
-        assert "rebuilt for account" in acct_transcript.read_text(encoding="utf-8")
-
-        # Codex clone finds source rollout in v2 layout without fetching items.
-        source_session_id = "sess-cx-src-v2"
-        source_thread = "019e96aa-0be2-7343-8d3b-6f914d60936b"
-        v2_src_dir = (
-            state_dir / "sessions" / source_session_id / "codex-home" / "sessions/2026/12/01"
-        )
-        v2_src_dir.mkdir(parents=True)
-        (v2_src_dir / f"rollout-2026-12-01T00-00-00-{source_thread}.jsonl").write_text(
-            json.dumps(
-                {
-                    "timestamp": "2026-12-01T00:00:00Z",
-                    "type": "session_meta",
-                    "payload": {
-                        "id": source_thread,
-                        "timestamp": "2026-12-01T00:00:00Z",
-                        "cwd": str(workspace.resolve()),
-                        "originator": "omnigent",
-                        "cli_version": "0.136.0",
-                        "model_provider": "openai",
-                    },
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "timestamp": "2026-12-01T00:00:01Z",
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "v2 codex cloned"}],
-                    },
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        cx_cloned_id = await seed_v2_fork_history(
-            session_id="sess-cx-clone",
-            harness="codex",
-            cwd=str(workspace),
-            launch_config=SessionLaunchConfig(
-                session_id="sess-cx-clone",
-                harness="codex",
-                cwd=str(workspace),
-            ),
-            snapshot={},
-            labels={
-                "omnigent.fork.carry_history": "1",
-                "omnigent.fork.source_id": source_session_id,
-                "omnigent.fork.source_external_session_id": source_thread,
-            },
-            server_client=broker,
-            state_dir=state_dir,
-        )
-        assert cx_cloned_id is not None and cx_cloned_id != source_thread
-        assert items_calls == 1
-        target_home = state_dir / "sessions" / "sess-cx-clone" / "codex-home"
-        matches = list((target_home / "sessions").glob(f"**/rollout-*-{cx_cloned_id}.jsonl"))
-        assert len(matches) == 1
-        text = matches[0].read_text(encoding="utf-8")
-        assert cx_cloned_id in text
-        assert "v2 codex cloned" in text
+        assert seeded_id is not None
+        transcript = (src_project / f"{seeded_id}.jsonl").read_text(encoding="utf-8")
+        assert "copied turn" in transcript
+        assert "must not see" not in transcript
 
 
 async def test_v2_fork_skips_reseed_when_external_id_exists_and_non_fork_unchanged(

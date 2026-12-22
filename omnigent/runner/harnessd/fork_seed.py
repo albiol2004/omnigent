@@ -1,4 +1,8 @@
-"""Seed native Claude/Codex transcripts for forked ``omg-harnessd`` v2 sessions."""
+"""Seed native Claude/Codex transcripts for forked ``omg-harnessd`` v2 sessions.
+
+The transcript is always built from the fork's own items. The source chat's native file is
+never copied: it can hold turns the fork must not see (rewound past, or added after the fork).
+"""
 
 from __future__ import annotations
 
@@ -27,8 +31,6 @@ from omnigent.runner.harnessd.protocol import SessionLaunchConfig
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
-    FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
-    FORK_SOURCE_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
 )
 
@@ -106,49 +108,36 @@ def _read_claude_meta(paths: HarnessdPaths, session_id: str) -> dict[str, Any] |
     return parsed
 
 
-def _same_dir(left: Path, right: Path) -> bool:
-    return os.path.realpath(left) == os.path.realpath(right)
+def _paths_for(state_dir: Path) -> HarnessdPaths:
+    return HarnessdPaths(
+        runtime_dir=state_dir,
+        socket_path=state_dir / "harnessd.sock",
+        token_path=state_dir / "harnessd.token",
+        state_dir=state_dir,
+    )
 
 
 def resolve_claude_fork_config_dir(
     state_dir: Path,
     session_id: str,
     env: Mapping[str, str] | None,
-) -> tuple[Path, bool, bool]:
-    """Return ``(claude_config_dir, user_login, allow_clone)`` matching ``launch.ts`` order."""
-    paths = HarnessdPaths(
-        runtime_dir=state_dir,
-        socket_path=state_dir / "harnessd.sock",
-        token_path=state_dir / "harnessd.token",
-        state_dir=state_dir,
-    )
-    account_home = _non_empty_str(env.get("OMNIGENT_CLAUDE_ACCOUNT_HOME")) if env else None
+) -> tuple[Path, bool]:
+    """Return ``(claude_config_dir, user_login)`` in the order ``launch.ts`` resolves them."""
+    env = env or {}
+    account_home = _non_empty_str(env.get("OMNIGENT_CLAUDE_ACCOUNT_HOME"))
     if account_home is not None:
-        # Explicit account override: rebuild signature-free instead of cloning signed thinking.
-        return _abs_path(account_home), False, False
-
-    existing_meta = _read_claude_meta(paths, session_id)
-    if existing_meta is not None:
-        meta_dir = _abs_path(str(existing_meta["claudeConfigDir"]))
-        user_login = existing_meta.get("userLogin") is True
-        return meta_dir, user_login, user_login
-
-    env_config_dir = _non_empty_str(env.get("CLAUDE_CONFIG_DIR")) if env else None
-    if env_config_dir is not None:
-        target = _abs_path(env_config_dir)
-        host_config_dir = _non_empty_str(os.environ.get("CLAUDE_CONFIG_DIR"))
-        user_config_dir = _non_empty_str(env.get(CLAUDE_USER_CONFIG_DIR_ENV_VAR)) if env else None
-        same_as_host = host_config_dir is not None and _same_dir(
-            target, _abs_path(host_config_dir)
-        )
-        same_as_user = user_config_dir is None or _same_dir(target, _abs_path(user_config_dir))
-        return target, False, (same_as_host and same_as_user)
-
-    user_config_dir = _non_empty_str(env.get(CLAUDE_USER_CONFIG_DIR_ENV_VAR)) if env else None
+        return _abs_path(account_home), False
+    paths = _paths_for(state_dir)
+    meta = _read_claude_meta(paths, session_id)
+    if meta is not None:
+        return _abs_path(str(meta["claudeConfigDir"])), meta.get("userLogin") is True
+    config_dir = _non_empty_str(env.get("CLAUDE_CONFIG_DIR"))
+    if config_dir is not None:
+        return _abs_path(config_dir), False
+    user_config_dir = _non_empty_str(env.get(CLAUDE_USER_CONFIG_DIR_ENV_VAR))
     if user_config_dir is not None:
-        return _abs_path(user_config_dir), True, True
-
-    return paths.session_state_dir(session_id) / "claude-config", False, False
+        return _abs_path(user_config_dir), True
+    return paths.session_state_dir(session_id) / "claude-config", False
 
 
 def resolve_codex_fork_home(
@@ -160,12 +149,7 @@ def resolve_codex_fork_home(
     account_home = _non_empty_str(env.get("OMNIGENT_CODEX_ACCOUNT_HOME")) if env else None
     if account_home is not None:
         return _abs_path(account_home)
-    paths = HarnessdPaths(
-        runtime_dir=state_dir,
-        socket_path=state_dir / "harnessd.sock",
-        token_path=state_dir / "harnessd.token",
-        state_dir=state_dir,
-    )
+    paths = _paths_for(state_dir)
     return paths.session_state_dir(session_id) / "codex-home"
 
 
@@ -291,13 +275,9 @@ async def _seed_claude_fork(
     reference_boundary: str | None,
 ) -> str | None:
     from omnigent.harnesses.claude_native.bridge import bridge_dir_for_conversation_id
-    from omnigent.harnesses.claude_native.main import (
-        _clone_claude_transcript,
-        _ensure_local_claude_resume_transcript,
-        _SideChatCloneBoundary,
-    )
+    from omnigent.harnesses.claude_native.main import _ensure_local_claude_resume_transcript
 
-    claude_config_dir, user_login, allow_clone = resolve_claude_fork_config_dir(
+    claude_config_dir, user_login = resolve_claude_fork_config_dir(
         state_dir, session_id, launch_config.env
     )
     if not user_login:
@@ -309,39 +289,6 @@ async def _seed_claude_fork(
     bridge_dir = resolve_v2_bridge_dir(
         "claude", session_id, spawn_env=launch_config.env, labels=labels
     ) or bridge_dir_for_conversation_id(session_id)
-    source_external_id = _non_empty_str(labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY))
-    if allow_clone and source_external_id is not None:
-        target_id = str(uuid.uuid4())
-        boundary = (
-            _SideChatCloneBoundary(
-                omnigent_session_id=session_id,
-                text=reference_boundary,
-                bridge_dir=bridge_dir,
-            )
-            if reference_boundary
-            else None
-        )
-        try:
-            cloned = await asyncio.to_thread(
-                _clone_claude_transcript,
-                source_external_session_id=source_external_id,
-                target_external_session_id=target_id,
-                clone_workspace=workspace,
-                side_chat_boundary=boundary,
-                claude_config_dir=claude_config_dir,
-            )
-        except Exception:
-            cloned = None
-            _logger.warning(
-                "Could not clone Claude transcript for forked v2 session %s; "
-                "trying item-history rebuild",
-                session_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-        if cloned is not None:
-            return target_id
-
     if server_client is None:
         return None
     target_id = str(uuid.uuid4())
@@ -374,19 +321,12 @@ async def _seed_codex_fork(
     workspace: Path,
     launch_config: SessionLaunchConfig,
     snapshot: Mapping[str, object] | None,
-    labels: Mapping[str, str],
     server_client: httpx.AsyncClient | None,
     state_dir: Path,
     context_window: int,
     reference_boundary: str | None,
 ) -> str | None:
-    from omnigent.harnesses.codex_native.bridge import (
-        bridge_dir_for_bridge_id,
-        codex_home_for_bridge_dir,
-    )
     from omnigent.harnesses.codex_native.main import (
-        _clone_codex_rollout,
-        _CodexForkModelMismatchError,
         _ensure_local_codex_resume_rollout,
         _mint_codex_thread_id,
     )
@@ -396,71 +336,6 @@ async def _seed_codex_fork(
         await asyncio.to_thread(_ensure_private_dir, codex_home)
     except OSError as exc:
         raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
-
-    paths = HarnessdPaths(
-        runtime_dir=state_dir,
-        socket_path=state_dir / "harnessd.sock",
-        token_path=state_dir / "harnessd.token",
-        state_dir=state_dir,
-    )
-    source_session_id = _non_empty_str(labels.get(FORK_SOURCE_LABEL_KEY))
-    source_external_id = _non_empty_str(labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY))
-    if source_session_id is not None and source_external_id is not None:
-        target_thread_id = _mint_codex_thread_id()
-        source_homes = (
-            paths.session_state_dir(source_session_id) / "codex-home",
-            codex_home_for_bridge_dir(bridge_dir_for_bridge_id(source_session_id)),
-        )
-        try:
-            cloned = await asyncio.to_thread(
-                _clone_codex_rollout,
-                source_session_id=source_session_id,
-                source_thread_id=source_external_id,
-                target_thread_id=target_thread_id,
-                clone_codex_home=codex_home,
-                clone_workspace=workspace,
-                clone_model=launch_config.model,
-                source_codex_homes=source_homes,
-            )
-        except _CodexForkModelMismatchError as exc:
-            cloned = None
-            _logger.info(
-                "Not cloning Codex rollout for forked v2 session %s (%s); rebuilding from items",
-                session_id,
-                exc,
-                extra={"session_id": session_id},
-            )
-        except Exception:
-            cloned = None
-            _logger.warning(
-                "Could not clone Codex rollout for forked v2 session %s; "
-                "trying item-history rebuild",
-                session_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-        if cloned is not None:
-            if reference_boundary:
-                try:
-                    fenced = await asyncio.to_thread(
-                        _append_codex_side_chat_boundary, cloned, reference_boundary
-                    )
-                except Exception:
-                    await asyncio.to_thread(_unlink_quietly, cloned)
-                    fenced = False
-                    _logger.warning(
-                        "Could not fence cloned Codex rollout for side chat %s; "
-                        "trying item-history rebuild",
-                        session_id,
-                        exc_info=True,
-                        extra={"session_id": session_id},
-                    )
-                if not fenced:
-                    await asyncio.to_thread(_unlink_quietly, cloned)
-                else:
-                    return target_thread_id
-            else:
-                return target_thread_id
 
     if server_client is None:
         return None
@@ -560,7 +435,6 @@ async def seed_v2_fork_history(
             workspace=workspace,
             launch_config=launch_config,
             snapshot=snapshot,
-            labels=label_map,
             server_client=server_client,
             state_dir=resolved_state_dir,
             context_window=context_window,

@@ -3112,7 +3112,6 @@ def _clone_claude_transcript(
     target_external_session_id: str,
     clone_workspace: Path,
     side_chat_boundary: _SideChatCloneBoundary | None = None,
-    claude_config_dir: Path | None = None,
 ) -> Path | None:
     """
     Clone a source Claude transcript into the clone's project dir.
@@ -3159,10 +3158,10 @@ def _clone_claude_transcript(
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(target_external_session_id):
         return None
-    source = _find_claude_transcript(source_external_session_id, config_dir=claude_config_dir)
+    source = _find_claude_transcript(source_external_session_id)
     if source is None:
         return None
-    target_dir = _claude_project_dir_for_cwd(clone_workspace, config_dir=claude_config_dir)
+    target_dir = _claude_project_dir_for_cwd(clone_workspace)
     target = target_dir / f"{target_external_session_id}.jsonl"
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = target.with_suffix(".jsonl.tmp")
@@ -3415,10 +3414,7 @@ class _SideChatCloneBoundaryScan:
 
 
 def _find_claude_transcript(
-    external_session_id: str,
-    *,
-    exclude: Path | None = None,
-    config_dir: Path | None = None,
+    external_session_id: str, *, exclude: Path | None = None
 ) -> Path | None:
     """
     Find a local Claude transcript by session id.
@@ -3427,12 +3423,11 @@ def _find_claude_transcript(
         e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
     :param exclude: Transcript path to ignore, e.g. the redirect
         target for the current cwd. ``None`` means include all matches.
-    :param config_dir: Optional explicit Claude config dir override.
     :returns: Transcript path, or ``None`` when absent.
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(external_session_id):
         return None
-    projects_dir = _claude_projects_dir(config_dir)
+    projects_dir = _claude_projects_dir()
     if not projects_dir.is_dir():
         return None
     matches: list[Path] = []

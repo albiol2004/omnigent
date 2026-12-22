@@ -9130,6 +9130,8 @@ async def _auto_create_antigravity_terminal(
                 session_id,
                 fork_history=True,
                 context_window=resolve_fork_context_window(snapshot=snapshot, model=model),
+                history_loading=bool(isinstance(snapshot, Mapping) and snapshot.get("history_loading")),
+                history_incomplete=bool(isinstance(snapshot, Mapping) and snapshot.get("history_incomplete")),
             )
             write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
         except Exception:

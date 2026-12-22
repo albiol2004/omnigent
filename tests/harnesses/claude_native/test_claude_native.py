@@ -16014,10 +16014,10 @@ async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_pres
         seen_afters.append(request.url.params.get("after"))
         if request.url.params.get("after") is not None:
             raise AssertionError("must stop once budget is exceeded without fetching ancient pages")
-        return httpx.Response(
-            200,
-            json={"data": page_desc_1, "has_more": True, "last_id": "m_old_0"},
-        )
+        body: dict[str, object] = {"data": page_desc_1, "has_more": True, "last_id": "m_old_0"}
+        if request.url.params.get("include_tail_meta") == "1":
+            body["last_usable_compaction"] = None
+        return httpx.Response(200, json=body)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle), base_url="http://test"
@@ -16093,3 +16093,244 @@ async def test_normal_non_fork_resume_still_fetches_ascending_unchanged() -> Non
     assert seen_orders == ["asc"]
     assert [it["id"] for it in items] == ["m1", "m2"]
     assert all(OMITTED_HISTORY_NOTE not in json.dumps(it) for it in items)
+
+
+@pytest.mark.asyncio
+async def test_fork_history_shortens_oversized_single_message_to_fit_budget() -> None:
+    """Finding 3 — Bug caught: a sole oversized user message was admitted whole
+    above max_bytes with no shortening mark or omission note."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_NOTE,
+        SHORTENED_MARK,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    sole = {
+        "id": "m_huge",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "1 " * 500_000}],
+    }
+    max_bytes = 300_000
+
+    async def fetch_desc(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return ([sole] if after is None else []), False, None
+
+    result = await fetch_fork_history_tail(fetch_desc, max_bytes=max_bytes)
+
+    total = sum(estimate_item_content_bytes(it) for it in result)
+    assert total <= max_bytes, f"expected total <= {max_bytes}, got {total}"
+    assert OMITTED_HISTORY_NOTE in result[0]["content"][0]["text"]
+    assert SHORTENED_MARK.strip() in result[1]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_fork_history_never_orphans_tool_result_or_call() -> None:
+    """Finding 4 — Bug caught: an orphaned function_call_output survived when its
+    function_call fell outside the scan cap or during partial history_loading."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_NOTE,
+        SHORTENED_MARK,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    max_bytes = 300_000
+
+    # Case 1: oversized tool result whose call is beyond the scan cap (not fetched).
+    orphan_output = {
+        "id": "o_big",
+        "type": "function_call_output",
+        "call_id": "x",
+        "output": "z" * 1_200_000,
+    }
+    matching_call = {
+        "id": "c_big",
+        "type": "function_call",
+        "call_id": "x",
+        "name": "read",
+        "arguments": "{}",
+    }
+
+    async def fetch_orphan(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        if after is None:
+            return [orphan_output], True, "o_big"
+        if after == "o_big":
+            return [matching_call], False, None
+        return [], False, None
+
+    res1 = await fetch_fork_history_tail(
+        fetch_orphan, max_bytes=max_bytes, compaction_resolved=True
+    )
+    assert sum(estimate_item_content_bytes(it) for it in res1) <= max_bytes
+    assert all(it.get("type") not in {"function_call", "function_call_output"} for it in res1)
+    assert OMITTED_HISTORY_NOTE in res1[0]["content"][0]["text"]
+
+    # Case 2: temporary end of visible history while loading still drops orphaned half.
+    small_orphan = {
+        "id": "o_small",
+        "type": "function_call_output",
+        "call_id": "loading_cid",
+        "output": "ok",
+    }
+
+    async def fetch_loading(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        return [small_orphan], False, None
+
+    res2 = await fetch_fork_history_tail(
+        fetch_loading, max_bytes=max_bytes, history_loading=True, compaction_resolved=True
+    )
+    assert all(it.get("type") != "function_call_output" for it in res2)
+    assert OMITTED_HISTORY_NOTE in res2[0]["content"][0]["text"]
+
+    # Case 3: both halves visible within scan cap -> shorten oversized output while keeping pair intact.
+    big_paired_output = {
+        "id": "o_pair",
+        "type": "function_call_output",
+        "call_id": "x",
+        "output": "z" * 500_000,
+    }
+
+    async def fetch_pair(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        if after is None:
+            return [big_paired_output, matching_call], False, None
+        return [], False, None
+
+    res3 = await fetch_fork_history_tail(
+        fetch_pair, max_bytes=max_bytes, compaction_resolved=True
+    )
+    assert sum(estimate_item_content_bytes(it) for it in res3) <= max_bytes
+    assert [it.get("type") for it in res3] == ["message", "function_call", "function_call_output"]
+    assert SHORTENED_MARK.strip() in res3[2]["output"]
+
+
+@pytest.mark.asyncio
+async def test_fork_history_compaction_wins_far_back_and_uses_broker_meta() -> None:
+    """Finding 5 — Bug caught: a usable compaction behind two user turns each consuming
+    60% of max_bytes was skipped; Python must always anchor on the last usable compaction
+    and use broker include_tail_meta (or type=compaction fallback) without paging 270 MB."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_NOTE,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    max_bytes = 300_000
+    turn_len = int(max_bytes * 0.6)
+
+    def _msg(item_id: str, role: str, text: str) -> dict[str, object]:
+        return {
+            "id": item_id,
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        }
+
+    comp = {
+        "id": "c_far",
+        "type": "compaction",
+        "summary": "summary-anchor",
+        "compacted_messages": [{"role": "user", "content": [{"type": "input_text", "text": "s"}]}],
+    }
+    turn2 = _msg("u2", "user", "b" * turn_len)
+    turn1 = _msg("u1", "user", "a" * turn_len)
+
+    # 1. Standalone fetch_fork_history_tail still finds compaction behind two 60% turns.
+    async def fetch_standalone(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
+        if after is None:
+            return [turn2, turn1, comp], False, None
+        return [], False, None
+
+    standalone = await fetch_fork_history_tail(fetch_standalone, max_bytes=max_bytes)
+    assert [it["id"] for it in standalone] == ["c_far", "fork-history-omitted", "u2"]
+    assert OMITTED_HISTORY_NOTE in standalone[1]["content"][0]["text"]
+    assert sum(estimate_item_content_bytes(it) for it in standalone) <= max_bytes
+
+    # 2. New broker returns last_usable_compaction on page 1 (single request, no paging).
+    calls: list[dict[str, str]] = []
+
+    def handle_new_broker(request: httpx.Request) -> httpx.Response:
+        calls.append(dict(request.url.params))
+        if request.url.params.get("after") is not None:
+            raise AssertionError("must not page further when broker returned compaction meta")
+        return httpx.Response(
+            200,
+            json={
+                "data": [turn2, turn1],
+                "has_more": True,
+                "last_id": "u1",
+                "last_usable_compaction": comp,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle_new_broker), base_url="http://test"
+    ) as client:
+        res_new = await claude_native._fetch_all_session_items_for_claude_resume(
+            client, "conv_new", fork_history=True, context_window=200_000
+        )
+    assert len(calls) == 1
+    assert calls[0].get("include_tail_meta") == "1"
+    assert [it["id"] for it in res_new] == ["c_far", "fork-history-omitted", "u2"]
+    assert sum(estimate_item_content_bytes(it) for it in res_new) <= max_bytes
+
+    # 3. Old broker (omits last_usable_compaction) falls back to type=compaction&order=desc.
+    old_calls: list[dict[str, str]] = []
+
+    def handle_old_broker(request: httpx.Request) -> httpx.Response:
+        old_calls.append(dict(request.url.params))
+        if request.url.params.get("type") == "compaction":
+            return httpx.Response(200, json={"data": [comp], "has_more": False})
+        if request.url.params.get("after") is not None:
+            raise AssertionError("must not page through intermediate items")
+        return httpx.Response(
+            200,
+            json={"data": [turn2, turn1], "has_more": True, "last_id": "u1"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle_old_broker), base_url="http://test"
+    ) as client:
+        res_old = await claude_native._fetch_all_session_items_for_claude_resume(
+            client, "conv_old", fork_history=True, context_window=200_000
+        )
+    assert any(p.get("type") == "compaction" for p in old_calls)
+    assert [it["id"] for it in res_old] == ["c_far", "fork-history-omitted", "u2"]
+    assert sum(estimate_item_content_bytes(it) for it in res_old) <= max_bytes
+
+
+@pytest.mark.asyncio
+async def test_fork_history_emits_omission_note_when_loading_or_incomplete() -> None:
+    """Finding 6 — Bug caught: when backfill published only a small recent turn
+    (has_more=false and fitting the budget), Python omitted the required omission note."""
+    from omnigent.harnesses.fork_history import OMITTED_HISTORY_NOTE
+
+    recent = {
+        "id": "m_recent",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hello"}],
+    }
+
+    for flag in ("history_loading", "history_incomplete"):
+
+        def handle(request: httpx.Request, _flag: str = flag) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [recent],
+                    "has_more": False,
+                    "last_usable_compaction": None,
+                    _flag: True,
+                },
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), base_url="http://test"
+        ) as client:
+            items = await claude_native._fetch_all_session_items_for_claude_resume(
+                client, f"conv_{flag}", fork_history=True, context_window=128_000
+            )
+        assert [it["id"] for it in items] == ["fork-history-omitted", "m_recent"], flag
+        assert OMITTED_HISTORY_NOTE in items[0]["content"][0]["text"], flag

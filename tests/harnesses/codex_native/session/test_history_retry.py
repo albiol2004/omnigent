@@ -237,7 +237,10 @@ async def test_codex_fork_history_reads_newest_first_and_fits_context_window() -
         order = request.url.params.get("order")
         seen_orders.append(order)
         if order == "desc":
-            return httpx.Response(200, json={"data": page_desc, "has_more": True, "last_id": "m0"})
+            body: dict[str, object] = {"data": page_desc, "has_more": True, "last_id": "m0"}
+            if request.url.params.get("include_tail_meta") == "1":
+                body["last_usable_compaction"] = None
+            return httpx.Response(200, json=body)
         return httpx.Response(200, json={"data": list(reversed(page_desc)), "has_more": False})
 
     async with httpx.AsyncClient(

@@ -6228,6 +6228,8 @@ async def _resolve_cold_resume_args(
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
         fork_history=is_fork_labels(labels),
         context_window=resolve_fork_context_window(snapshot=payload),
+        history_loading=bool(payload.get("history_loading")),
+        history_incomplete=bool(payload.get("history_incomplete")),
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or
@@ -6364,6 +6366,8 @@ async def _ensure_local_claude_resume_transcript(
     claude_config_dir: Path | None = None,
     fork_history: bool = False,
     context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6429,6 +6433,8 @@ async def _ensure_local_claude_resume_transcript(
             session_id,
             fork_history=fork_history,
             context_window=context_window,
+            history_loading=history_loading,
+            history_incomplete=history_incomplete,
         )
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
@@ -6544,6 +6550,8 @@ async def _fetch_all_session_items_for_claude_resume(
     *,
     fork_history: bool = False,
     context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> list[_JsonObject]:
     """
     Fetch committed session items in chronological order.
@@ -6568,12 +6576,19 @@ async def _fetch_all_session_items_for_claude_resume(
         after: str | None,
         *,
         order: str,
+        item_type: str | None = None,
+        include_tail_meta: bool = False,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[_JsonObject], bool, str | None]:
         nonlocal limit
         while True:
             params: dict[str, str | int] = {"limit": limit, "order": order}
             if after is not None:
                 params["after"] = after
+            if item_type is not None:
+                params["type"] = item_type
+            if include_tail_meta:
+                params["include_tail_meta"] = "1"
             try:
                 resp = await _request_with_429_retry(
                     functools.partial(
@@ -6650,17 +6665,61 @@ async def _fetch_all_session_items_for_claude_resume(
                         f"History fetch for {session_id!r} set has_more without last_id."
                     )
                 last_id = raw_last
+            if meta_out is not None and payload is not None:
+                if "last_usable_compaction" in payload:
+                    meta_out["compaction_resolved"] = True
+                    meta_out["last_usable_compaction"] = _json_object(
+                        payload.get("last_usable_compaction")
+                    )
+                if payload.get("history_loading"):
+                    meta_out["history_loading"] = True
+                if payload.get("history_incomplete"):
+                    meta_out["history_incomplete"] = True
             return parsed, has_more, last_id
 
     if fork_history:
         from omnigent.harnesses.fork_history import (
             fetch_fork_history_tail,
             fork_history_byte_budget,
+            is_usable_compaction,
         )
 
+        meta: dict[str, Any] = {}
+        first_page = await _fetch_page(
+            None,
+            order="desc",
+            include_tail_meta=True,
+            meta_out=meta,
+        )
+        first_items, first_has_more, _ = first_page
+        compaction_resolved = bool(meta.get("compaction_resolved"))
+        last_usable_compaction = meta.get("last_usable_compaction")
+        if not compaction_resolved:
+            if any(is_usable_compaction(it) for it in first_items) or not first_has_more:
+                compaction_resolved = True
+
+        used_first = False
+
+        async def _desc_page(after: str | None) -> tuple[list[_JsonObject], bool, str | None]:
+            nonlocal used_first
+            if after is None and not used_first:
+                used_first = True
+                return first_page
+            return await _fetch_page(after, order="desc")
+
+        fetch_compaction = (
+            None
+            if compaction_resolved
+            else lambda after: _fetch_page(after, order="desc", item_type="compaction")
+        )
         return await fetch_fork_history_tail(
-            lambda after: _fetch_page(after, order="desc"),
+            _desc_page,
             max_bytes=fork_history_byte_budget(context_window),
+            history_loading=history_loading or bool(meta.get("history_loading")),
+            history_incomplete=history_incomplete or bool(meta.get("history_incomplete")),
+            last_usable_compaction=last_usable_compaction,
+            compaction_resolved=compaction_resolved,
+            fetch_compaction_page=fetch_compaction,
         )
 
     items: list[_JsonObject] = []

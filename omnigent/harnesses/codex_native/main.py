@@ -1259,6 +1259,8 @@ async def _prepare_codex_terminal(
                     snapshot=payload,
                     model=_codex_launch.model or model,
                 ),
+                history_loading=bool(payload.get("history_loading")),
+                history_incomplete=bool(payload.get("history_incomplete")),
             )
         # Listen on a loopback WebSocket, mirroring the host-spawned
         # runner (``runner/app.py`` ``_auto_create_codex_terminal``).
@@ -1973,6 +1975,8 @@ async def _ensure_local_codex_resume_rollout(
     terminal_launch_args: Sequence[str] | None = None,
     fork_history: bool = False,
     context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> Path:
     """
     Refresh Codex's local rollout JSONL for cold resume.
@@ -2031,6 +2035,8 @@ async def _ensure_local_codex_resume_rollout(
             session_id,
             fork_history=fork_history,
             context_window=context_window,
+            history_loading=history_loading,
+            history_incomplete=history_incomplete,
         )
     except _CodexResumeHistoryUnavailableError:
         existing = _find_codex_rollout(codex_home, external_session_id)
@@ -2180,6 +2186,8 @@ async def _fetch_all_session_items_for_codex_resume(
     *,
     fork_history: bool = False,
     context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> list[_JsonObject]:
     """
     Fetch committed Omnigent session items in chronological order.
@@ -2203,10 +2211,17 @@ async def _fetch_all_session_items_for_codex_resume(
         after: str | None,
         *,
         order: str,
+        item_type: str | None = None,
+        include_tail_meta: bool = False,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[_JsonObject], bool, str | None]:
         params: dict[str, str | int] = {"limit": 1000, "order": order}
         if after is not None:
             params["after"] = after
+        if item_type is not None:
+            params["type"] = item_type
+        if include_tail_meta:
+            params["include_tail_meta"] = "1"
         resp: httpx.Response | None = None
         transport_error: httpx.TransportError | None = None
         for attempt in range(1, _CODEX_HISTORY_FETCH_ATTEMPTS + 1):
@@ -2280,17 +2295,60 @@ async def _fetch_all_session_items_for_codex_resume(
                     f"History fetch for {session_id!r} set has_more without last_id."
                 )
             last_id = raw_last
+        if meta_out is not None:
+            if "last_usable_compaction" in payload:
+                meta_out["compaction_resolved"] = True
+                raw_comp = payload.get("last_usable_compaction")
+                meta_out["last_usable_compaction"] = raw_comp if isinstance(raw_comp, dict) else None
+            if payload.get("history_loading"):
+                meta_out["history_loading"] = True
+            if payload.get("history_incomplete"):
+                meta_out["history_incomplete"] = True
         return parsed, has_more, last_id
 
     if fork_history:
         from omnigent.harnesses.fork_history import (
             fetch_fork_history_tail,
             fork_history_byte_budget,
+            is_usable_compaction,
         )
 
+        meta: dict[str, Any] = {}
+        first_page = await _fetch_page(
+            None,
+            order="desc",
+            include_tail_meta=True,
+            meta_out=meta,
+        )
+        first_items, first_has_more, _ = first_page
+        compaction_resolved = bool(meta.get("compaction_resolved"))
+        last_usable_compaction = meta.get("last_usable_compaction")
+        if not compaction_resolved:
+            if any(is_usable_compaction(it) for it in first_items) or not first_has_more:
+                compaction_resolved = True
+
+        used_first = False
+
+        async def _desc_page(after: str | None) -> tuple[list[_JsonObject], bool, str | None]:
+            nonlocal used_first
+            if after is None and not used_first:
+                used_first = True
+                return first_page
+            return await _fetch_page(after, order="desc")
+
+        fetch_compaction = (
+            None
+            if compaction_resolved
+            else lambda after: _fetch_page(after, order="desc", item_type="compaction")
+        )
         return await fetch_fork_history_tail(
-            lambda after: _fetch_page(after, order="desc"),
+            _desc_page,
             max_bytes=fork_history_byte_budget(context_window),
+            history_loading=history_loading or bool(meta.get("history_loading")),
+            history_incomplete=history_incomplete or bool(meta.get("history_incomplete")),
+            last_usable_compaction=last_usable_compaction,
+            compaction_resolved=compaction_resolved,
+            fetch_compaction_page=fetch_compaction,
         )
 
     items: list[_JsonObject] = []

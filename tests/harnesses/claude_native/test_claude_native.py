@@ -16438,6 +16438,50 @@ async def test_fork_history_review_findings_a_b_c() -> None:
         assert OMITTED_HISTORY_NOTE in res_c[1]["content"][0]["text"]
 
 
+def test_fork_history_keeps_agent_run_whose_only_recent_user_message_is_last() -> None:
+    """Bug: opening on a user message threw away a long agent run and kept only "go on"."""
+    from omnigent.harnesses.fork_history import build_fork_starting_history
+
+    def message(index: int, role: str, text: str) -> dict[str, Any]:
+        content = [{"type": "output_text", "text": text}]
+        return {"id": f"i{index}", "type": "message", "role": role, "content": content}
+
+    items = [message(i, "assistant", "x" * 2_000) for i in range(400)]
+    items.append(message(400, "user", "go on"))
+    result = build_fork_starting_history(None, items, max_bytes=300_000)
+    assert result[-1]["id"] == "i400"
+    assert len(json.dumps(result)) > 200_000
+
+
+def test_fork_history_never_cuts_signed_reasoning_or_inline_files() -> None:
+    """Bug: a cut thinking block or image makes the model API refuse the whole chat."""
+    from omnigent.harnesses.fork_history import build_fork_starting_history
+
+    image = {"type": "base64", "media_type": "image/png", "data": "A" * 200_000}
+    compaction = {
+        "id": "c",
+        "type": "compaction",
+        "compacted_messages": [
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "T" * 9, "signature": "S"}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": image},
+                    {"type": "text", "text": "summary " * 40_000},
+                ],
+            },
+        ],
+    }
+    result = build_fork_starting_history(compaction, [], max_bytes=300_000)
+    first, second = result[0]["compacted_messages"]
+    assert [block["type"] for block in first["content"]] == ["text"]
+    assert [block["type"] for block in second["content"]] == ["text", "text"]
+    assert second["content"][1]["text"].startswith("summary summary")
+
+
 @pytest.mark.asyncio
 async def test_fork_history_seeded_invariants() -> None:
     """Property test over seeded random histories, compactions, pairings, page sizes, and flags."""

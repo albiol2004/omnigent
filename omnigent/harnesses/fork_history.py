@@ -17,6 +17,11 @@ _BARE_SHORTENED_MARK = SHORTENED_MARK.strip()
 _ENVELOPE_KEYS = frozenset({"id", "response_id", "created_at", "status", "created_by", "object"})
 _NON_TRUNCATED_KEYS = frozenset({"type", "role", "id", "call_id", "name", "namespace", "object"})
 _TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
+_SIGNED_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+_FILE_BLOCK_TYPES = frozenset(
+    {"image", "document", "input_image", "input_file", "image_url", "file"}
+)
+REMOVED_FILE_MARK = "[file removed to fit the context window]"
 _MIN_HISTORY_BYTE_BUDGET = 16_384
 # Reserve headroom for system prompt, tool schemas, JSON framing, and model output.
 _BYTES_PER_CONTEXT_TOKEN = 1.5
@@ -160,6 +165,36 @@ def _cut_text(original: str, limit: int) -> str:
     return candidate if len(candidate) < len(original) else original
 
 
+def _is_embedded_file(block: dict[str, Any]) -> bool:
+    """Whether *block* carries file bytes inline (base64 source or ``data:`` URI)."""
+    if block.get("type") not in _FILE_BLOCK_TYPES:
+        return False
+    source = block.get("source")
+    if isinstance(source, dict) and isinstance(source.get("data"), str):
+        return True
+    return any(isinstance(v, str) and v.startswith("data:") for v in block.values())
+
+
+def _drop_uncuttable_blocks(obj: Any) -> None:
+    """Remove signed reasoning and inline files: a cut one makes the model API refuse the chat."""
+    for value in obj.values() if isinstance(obj, dict) else obj:
+        if isinstance(value, (dict, list)):
+            _drop_uncuttable_blocks(value)
+    if not isinstance(obj, list):
+        return
+    kept: list[Any] = []
+    for block in obj:
+        if isinstance(block, dict) and block.get("type") in _SIGNED_BLOCK_TYPES:
+            continue
+        if isinstance(block, dict) and _is_embedded_file(block):
+            text_type = "input_text" if block["type"].startswith("input_") else "text"
+            block = {"type": text_type, "text": REMOVED_FILE_MARK}
+        kept.append(block)
+    if obj and not kept:
+        kept = [{"type": "text", "text": _BARE_SHORTENED_MARK}]
+    obj[:] = kept
+
+
 def _iter_slots(obj: Any, *, skip_arguments: bool = False) -> Any:
     """Yield ``(container, key_or_index, value)`` for non-protected entries recursively."""
     if isinstance(obj, dict):
@@ -281,6 +316,10 @@ def _shorten_items_to_budget(items: Sequence[_JsonObject], budget: int) -> list[
         return list(items)
 
     work = copy.deepcopy(list(items))
+    for item in work:
+        _drop_uncuttable_blocks(item)
+    if _total_bytes(work) <= budget:
+        return work
     text_slots: list[tuple[Any, Any, str]] = []
     json_slots: list[tuple[_JsonObject, list[Any]]] = []
     for item in work:
@@ -372,10 +411,16 @@ def build_fork_starting_history(
         else:
             start = fit_start
             if fit_start > 0 or missing:
+                # Prefer opening on a user message, but not at the price of most of the
+                # context: long agent runs can have their only user message at the very end.
+                kept_bytes = acc
                 for idx in range(fit_start, len(units)):
+                    if kept_bytes * 2 < acc:
+                        break
                     if len(units[idx]) == 1 and is_user_message_item(units[idx][0]):
                         start = idx
                         break
+                    kept_bytes -= unit_sizes[idx]
             kept_units = units[start:]
 
     result = list(comp_out)

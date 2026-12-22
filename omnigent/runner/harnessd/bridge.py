@@ -23,6 +23,10 @@ from typing import Any, Literal, Protocol
 
 import httpx
 
+from omnigent.harnesses.cursor_native.bridge import (
+    FORK_HISTORY_OPEN_TAG,
+    strip_fork_preamble,
+)
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
@@ -304,6 +308,16 @@ def _stable_codex_message_source_id(
         if source_id.endswith(suffix) and len(source_id) > len(suffix):
             return source_id[: -len(suffix)]
     return source_id
+
+
+def _strip_leading_fork_preamble(text: str) -> str:
+    """Remove a leading fork-history block while leaving normal user text intact."""
+    if not text.startswith(FORK_HISTORY_OPEN_TAG):
+        return text
+    stripped = strip_fork_preamble(text)
+    if stripped.startswith("\n\n"):
+        return stripped[2:]
+    return stripped.lstrip("\r\n")
 
 
 def _normalize_codex_user_content(
@@ -752,13 +766,16 @@ def _normalize_turn_items_for_broker(
             normalized["response_id"] = response_id
         data = normalized
     elif kind == "user_message" or (item_type_tag == "text" and data.get("role") == "user"):
+        raw_text = data.get("text")
+        if isinstance(raw_text, str):
+            raw_text = _strip_leading_fork_preamble(raw_text)
         normalized = {
             "item_type": "message",
             "item_data": {
                 "role": "user",
                 "content": _normalize_codex_user_content(
                     data.get("content") or data.get("input_items"),
-                    raw_text=data.get("text"),
+                    raw_text=raw_text,
                 ),
             },
         }

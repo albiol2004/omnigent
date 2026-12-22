@@ -6492,3 +6492,725 @@ async def test_v2_fork_concurrent_messages_seed_only_once(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v2_agy_fork_delivers_preamble_once_and_strips_broker_user_item(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: v2 agy fork dropped history, leaked preamble to broker, or resent after restart."""
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_dir_for_bridge_id as agy_bridge_dir_for_bridge_id,
+    )
+    from omnigent.harnesses.cursor_native.bridge import (
+        FORK_HISTORY_CLOSE_TAG,
+        FORK_HISTORY_OPEN_TAG,
+    )
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.bridge import translate_session_events
+    from omnigent.runner.harnessd.fork_seed import is_agy_fork_preamble_delivered
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "agy")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-agy-fork-once"
+    bridge_dir = agy_bridge_dir_for_bridge_id(session_id)
+    fork_items_fetches = 0
+    captured_turns: list[dict[str, Any]] = []
+    captured_user_items: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fork_items_fetches
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                        "omnigent.side_chat": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            items = [
+                _fork_user_item("i1", "remember apricot"),
+                _fork_assistant_item("i2", "noted"),
+                _fork_user_item("i3", "what was the word?"),
+            ]
+            if request.url.params.get("include_tail_meta") == "1":
+                fork_items_fetches += 1
+            if request.url.params.get("order") == "desc":
+                items = list(reversed(items))
+            return httpx.Response(
+                200,
+                json={"data": items, "has_more": False, "last_id": items[-1]["id"]},
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:agy"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": None,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    seq_counter = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq_counter
+        captured_turns.append(params)
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        seq_counter += 1
+        user_event = {
+            "type": "turn.item",
+            "turn_id": tid,
+            "source_id": f"acp:{tid}:user:0",
+            "item": {
+                "kind": "user_message",
+                "role": "user",
+                "text": params["prompt"],
+                **({"input_items": params["input_items"]} if params.get("input_items") else {}),
+            },
+        }
+        await server.emit_session_event(sid, seq_counter, user_event, writer=writer)
+        captured_user_items.extend(
+            translate_session_events(
+                SessionEventEnvelope(
+                    session_id=sid,
+                    seq=seq_counter,
+                    ts_ms=0,
+                    event=user_event,
+                ),
+                harness="agy",
+            )
+        )
+        seq_counter += 1
+        await server.emit_session_event(
+            sid,
+            seq_counter,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"edge-{tid}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+        ):
+            # Turn 1 on first runner instance.
+            async with HarnessdClient(
+                socket_path=server.socket_path, token_path=server.token_path
+            ) as client1:
+                bridge1 = HarnessdSessionBridge(
+                    client1, dispatcher, clock=clock, sleep=clock.sleep
+                )
+                runner1 = HarnessdV2SessionRunner(bridge1)
+                app1 = create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner1,
+                )
+                try:
+                    async with httpx.AsyncClient(
+                        base_url="http://runner.test",
+                        transport=httpx.ASGITransport(app=app1),
+                    ) as http_client:
+                        r1 = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "what was the word?"}],
+                            },
+                        )
+                    assert r1.status_code == 200
+                    assert _sse_events(r1.text)[-1]["type"] == "response.completed"
+                finally:
+                    runner1.close()
+
+            assert fork_items_fetches == 1
+            first_prompt = captured_turns[0]["prompt"]
+            assert first_prompt.startswith(FORK_HISTORY_OPEN_TAG)
+            assert "You: remember apricot" in first_prompt
+            assert "Assistant: noted" in first_prompt
+            assert SIDE_REFERENCE_ONLY_INSTRUCTIONS in first_prompt
+            head, tail = first_prompt.split(FORK_HISTORY_CLOSE_TAG, 1)
+            assert "what was the word?" not in head
+            assert tail == "\n\nwhat was the word?"
+            assert captured_user_items[0]["data"]["item_data"]["content"] == [
+                {"type": "input_text", "text": "what was the word?"}
+            ]
+            assert is_agy_fork_preamble_delivered(bridge_dir)
+            assert not (bridge_dir / "fork_preamble.txt").exists()
+
+            # Non-leading fork tag in normal user text stays intact.
+            mid_tag = f"explain {FORK_HISTORY_OPEN_TAG} please"
+            mid_items = translate_session_events(
+                SessionEventEnvelope(
+                    session_id=session_id,
+                    seq=99,
+                    ts_ms=0,
+                    event={
+                        "type": "turn.item",
+                        "turn_id": "t-mid",
+                        "source_id": "acp:t-mid:user:0",
+                        "item": {"kind": "user_message", "role": "user", "text": mid_tag},
+                    },
+                ),
+                harness="agy",
+            )
+            assert mid_items[0]["data"]["item_data"]["content"] == [
+                {"type": "input_text", "text": mid_tag}
+            ]
+
+            # Turn 2 on a fresh runner instance (simulated restart): no re-fetch, no preamble.
+            async with HarnessdClient(
+                socket_path=server.socket_path, token_path=server.token_path
+            ) as client2:
+                bridge2 = HarnessdSessionBridge(
+                    client2, dispatcher, clock=clock, sleep=clock.sleep
+                )
+                runner2 = HarnessdV2SessionRunner(bridge2)
+                app2 = create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner2,
+                )
+                try:
+                    async with httpx.AsyncClient(
+                        base_url="http://runner.test",
+                        transport=httpx.ASGITransport(app=app2),
+                    ) as http_client:
+                        r2 = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "follow up"}],
+                            },
+                        )
+                    assert r2.status_code == 200
+                    assert _sse_events(r2.text)[-1]["type"] == "response.completed"
+                finally:
+                    runner2.close()
+
+            assert fork_items_fetches == 1
+            assert captured_turns[1]["prompt"] == "follow up"
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_agy_fork_retries_preamble_after_failure_or_cancel_and_fetch_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: failed/cancelled first turn lost agy fork history or fetch error opened empty."""
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_dir_for_bridge_id as agy_bridge_dir_for_bridge_id,
+    )
+    from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_OPEN_TAG
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.fork_seed import is_agy_fork_preamble_delivered
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "agy")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-agy-fork-retry"
+    bridge_dir = agy_bridge_dir_for_bridge_id(session_id)
+    fail_fetch = True
+    fork_items_ok_fetches = 0
+    open_calls = 0
+    turn_outcomes = ["failed", "cancelled", "completed"]
+    captured_prompts: list[str] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fork_items_ok_fetches
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            if fail_fetch:
+                return httpx.Response(500, json={"error": "boom"})
+            if request.url.params.get("include_tail_meta") == "1":
+                fork_items_ok_fetches += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "saved context")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:agy"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal open_calls
+        open_calls += 1
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": None,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    retry_seq = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal retry_seq
+        captured_prompts.append(params["prompt"])
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        retry_seq += 1
+        outcome = turn_outcomes.pop(0) if turn_outcomes else "completed"
+        if outcome == "cancelled":
+            await server.emit_session_event(
+                sid,
+                retry_seq,
+                {
+                    "type": "turn.cancelled",
+                    "turn_id": tid,
+                    "turn_edge_id": f"edge-{tid}",
+                    "reason": "user",
+                },
+                writer=writer,
+            )
+        elif outcome == "failed":
+            await server.emit_session_event(
+                sid,
+                retry_seq,
+                {
+                    "type": "turn.done",
+                    "turn_id": tid,
+                    "turn_edge_id": f"edge-{tid}",
+                    "status": "failed",
+                    "error": {"code": "boom", "message": "failed"},
+                },
+                writer=writer,
+            )
+        else:
+            await server.emit_session_event(
+                sid,
+                retry_seq,
+                {
+                    "type": "turn.done",
+                    "turn_id": tid,
+                    "turn_edge_id": f"edge-{tid}",
+                    "status": "completed",
+                },
+                writer=writer,
+            )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with httpx.AsyncClient(
+            base_url="http://broker.test",
+            transport=httpx.MockTransport(broker_handler),
+        ) as broker:
+            async with HarnessdClient(
+                socket_path=server.socket_path, token_path=server.token_path
+            ) as client1:
+                bridge1 = HarnessdSessionBridge(
+                    client1, dispatcher, clock=clock, sleep=clock.sleep
+                )
+                runner1 = HarnessdV2SessionRunner(bridge1)
+                app1 = create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner1,
+                )
+                try:
+                    async with httpx.AsyncClient(
+                        base_url="http://runner.test",
+                        transport=httpx.ASGITransport(app=app1),
+                    ) as http_client:
+                        # 1) Fetch fails: return fork_history_unavailable without opening session.
+                        r_fetch_fail = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "first"}],
+                            },
+                        )
+                        fail_ev = _sse_events(r_fetch_fail.text)[-1]
+                        assert fail_ev["type"] == "response.failed"
+                        assert fail_ev["error"]["code"] == "fork_history_unavailable"
+                        assert open_calls == 0
+                        assert not is_agy_fork_preamble_delivered(bridge_dir)
+
+                        # 2) Turn fails: preamble stays persisted on disk.
+                        fail_fetch = False
+                        r_turn_fail = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "first"}],
+                            },
+                        )
+                        assert _sse_events(r_turn_fail.text)[-1]["type"] == "response.failed"
+                        assert (bridge_dir / "fork_preamble.txt").is_file()
+                        assert not is_agy_fork_preamble_delivered(bridge_dir)
+
+                        # 3) Already-open session cancelled: still carries preamble without
+                        # re-fetching.
+                        r_cancel = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "retry"}],
+                            },
+                        )
+                        assert _sse_events(r_cancel.text)[-1]["type"] == "response.cancelled"
+                        assert (bridge_dir / "fork_preamble.txt").is_file()
+                        assert not is_agy_fork_preamble_delivered(bridge_dir)
+                finally:
+                    runner1.close()
+
+            # 4) Runner restart before completion: next turn still carries preamble and marks done.
+            async with HarnessdClient(
+                socket_path=server.socket_path, token_path=server.token_path
+            ) as client2:
+                bridge2 = HarnessdSessionBridge(
+                    client2, dispatcher, clock=clock, sleep=clock.sleep
+                )
+                runner2 = HarnessdV2SessionRunner(bridge2)
+                app2 = create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner2,
+                )
+                try:
+                    async with httpx.AsyncClient(
+                        base_url="http://runner.test",
+                        transport=httpx.ASGITransport(app=app2),
+                    ) as http_client:
+                        r_ok = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "third"}],
+                            },
+                        )
+                        assert _sse_events(r_ok.text)[-1]["type"] == "response.completed"
+                        r_after = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "antigravity-native",
+                                "content": [{"type": "text", "text": "fourth"}],
+                            },
+                        )
+                        assert _sse_events(r_after.text)[-1]["type"] == "response.completed"
+                finally:
+                    runner2.close()
+
+            assert fork_items_ok_fetches == 1
+            assert len(captured_prompts) == 4
+            for prompt in captured_prompts[:3]:
+                assert prompt.startswith(FORK_HISTORY_OPEN_TAG)
+                assert "You: saved context" in prompt
+            assert captured_prompts[3] == "fourth"
+            assert is_agy_fork_preamble_delivered(bridge_dir)
+            assert not (bridge_dir / "fork_preamble.txt").exists()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_agy_fork_empty_history_slash_command_and_image_attachment(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: /compact was wrapped, image dropped, or empty fork treated turn 1 as history."""
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_dir_for_bridge_id as agy_bridge_dir_for_bridge_id,
+    )
+    from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_OPEN_TAG
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.bridge import translate_session_events
+    from omnigent.runner.harnessd.fork_seed import is_agy_fork_preamble_delivered
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "agy")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    sid_history = "sess-v2-agy-fork-slash-img"
+    sid_empty = "sess-v2-agy-fork-empty"
+    bridge_with_history = agy_bridge_dir_for_bridge_id(sid_history)
+    bridge_empty = agy_bridge_dir_for_bridge_id(sid_empty)
+    empty_items: list[dict[str, Any]] = []
+    captured_turns: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_history}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": sid_history,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_history}/items":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "prior note")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_empty}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": sid_empty,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_empty}/items":
+            return httpx.Response(
+                200,
+                json={"data": empty_items, "has_more": False, "last_id": None},
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:agy"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": None,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    slash_seq = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal slash_seq
+        captured_turns.append(params)
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        slash_seq += 1
+        await server.emit_session_event(
+            sid,
+            slash_seq,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"edge-{tid}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_slash = await http_client.post(
+                        f"/v1/sessions/{sid_history}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "antigravity-native",
+                            "content": [{"type": "text", "text": "/compact"}],
+                        },
+                    )
+                    assert _sse_events(r_slash.text)[-1]["type"] == "response.completed"
+                    assert captured_turns[0]["prompt"] == "/compact"
+                    assert not is_agy_fork_preamble_delivered(bridge_with_history)
+
+                    r_img = await http_client.post(
+                        f"/v1/sessions/{sid_history}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "antigravity-native",
+                            "content": [
+                                {"type": "text", "text": "describe this"},
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,AA==",
+                                },
+                            ],
+                        },
+                    )
+                    assert _sse_events(r_img.text)[-1]["type"] == "response.completed"
+                    img_turn = captured_turns[1]
+                    assert img_turn["prompt"].startswith(FORK_HISTORY_OPEN_TAG)
+                    assert "You: prior note" in img_turn["prompt"]
+                    assert img_turn["prompt"].endswith("describe this")
+                    assert img_turn["input_items"] == [
+                        {"type": "text", "text": "describe this"},
+                        {"type": "image", "data": "AA==", "mime_type": "image/png"},
+                    ]
+                    broker_items = translate_session_events(
+                        SessionEventEnvelope(
+                            session_id=sid_history,
+                            seq=10,
+                            ts_ms=0,
+                            event={
+                                "type": "turn.item",
+                                "turn_id": img_turn["turn_id"],
+                                "source_id": f"acp:{img_turn['turn_id']}:user:0",
+                                "item": {
+                                    "kind": "user_message",
+                                    "role": "user",
+                                    "text": img_turn["prompt"],
+                                    "input_items": img_turn["input_items"],
+                                },
+                            },
+                        ),
+                        harness="agy",
+                    )
+                    assert broker_items[0]["data"]["item_data"]["content"] == [
+                        {"type": "input_text", "text": "describe this"},
+                        {"type": "image", "data": "AA==", "mime_type": "image/png"},
+                    ]
+                    assert is_agy_fork_preamble_delivered(bridge_with_history)
+
+                    r_empty_1 = await http_client.post(
+                        f"/v1/sessions/{sid_empty}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "antigravity-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                    assert _sse_events(r_empty_1.text)[-1]["type"] == "response.completed"
+                    assert captured_turns[2]["prompt"] == "hello"
+                    assert is_agy_fork_preamble_delivered(bridge_empty)
+
+                    empty_items.append(_fork_user_item("turn1", "hello"))
+                    r_empty_2 = await http_client.post(
+                        f"/v1/sessions/{sid_empty}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "antigravity-native",
+                            "content": [{"type": "text", "text": "next"}],
+                        },
+                    )
+                    assert _sse_events(r_empty_2.text)[-1]["type"] == "response.completed"
+                    assert captured_turns[3]["prompt"] == "next"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

@@ -129,6 +129,7 @@ from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.config_resolver import (
     _merge_v2_spawn_env,
+    _resolve_plugins_and_setting_sources,
     extract_v2_prompt_and_input_items,
     resolve_v2_configs,
     resolve_v2_model,
@@ -2120,6 +2121,48 @@ def create_runner_app(
             return "stay_v2"
         return "error"
 
+    async def _pin_v1_fallback(
+        conv_id: str,
+        current_adapter: str | None,
+    ) -> tuple[bool, str | None, _AdapterResolutionError | None]:
+        """Durably pin *conv_id* to ``v1`` before fallback, failing closed on conflict/error."""
+        pin_status = await _pin_runner_adapter(conv_id, "v1", expected=None)
+        if pin_status == "conflict":
+            return (
+                False,
+                current_adapter,
+                _AdapterResolutionError(
+                    status_code=409,
+                    error_code="runner_adapter_conflict",
+                    detail=(
+                        f"Broker refused v1 fallback pin for session {conv_id}: "
+                        "already pinned to another adapter"
+                    ),
+                ),
+            )
+        if pin_status == "error":
+            return (
+                False,
+                current_adapter,
+                _AdapterResolutionError(
+                    status_code=503,
+                    error_code="runner_adapter_pin_failed",
+                    detail=(
+                        f"Could not durably confirm v1 fallback pin for session {conv_id} "
+                        "with the broker"
+                    ),
+                ),
+            )
+        if pin_status == "ok":
+            _session_adapter_broker_pinned.add(conv_id)
+            _session_broker_adapters[conv_id] = "v1"
+            _session_adapter_pins[conv_id] = "v1"
+            return False, "v1", None
+        # "unsupported": legacy broker lacks runner-adapter pin endpoint; allow fallback
+        # without recording a durable broker pin.
+        _session_adapter_pins[conv_id] = "v1"
+        return False, current_adapter, None
+
     async def _resolve_session_use_v2(
         conv_id: str,
         harness_name: str | None,
@@ -2175,10 +2218,15 @@ def create_runner_app(
                             ),
                         )
                 else:
-                    _log_v2_fallback(conv_id, harness_name or "", permission_refusal_reason)
                     if pin_before_v2_turn and server_client is not None:
-                        await _pin_runner_adapter(conv_id, "v1", expected=None)
-                        _session_adapter_broker_pinned.add(conv_id)
+                        fb_use_v2, fb_adapter, fb_err = await _pin_v1_fallback(
+                            conv_id, known_broker_adapter
+                        )
+                        if fb_err is not None:
+                            return fb_use_v2, fb_adapter, fb_err
+                        _log_v2_fallback(conv_id, harness_name or "", permission_refusal_reason)
+                        return fb_use_v2, fb_adapter, None
+                    _log_v2_fallback(conv_id, harness_name or "", permission_refusal_reason)
                     _session_adapter_pins[conv_id] = "v1"
                     return False, known_broker_adapter, None
             _session_adapter_pins[conv_id] = "v2"
@@ -2323,15 +2371,20 @@ def create_runner_app(
             if (
                 v2_reason is not None or permission_refusal_reason is not None
             ) and _should_delegate_harness_v2(harness_name):
-                _log_v2_fallback(conv_id, harness_name, fallback_reason)
                 if (
                     permission_refusal_reason is not None
                     and pin_before_v2_turn
                     and server_client is not None
                     and conv_id not in _session_adapter_broker_pinned
                 ):
-                    await _pin_runner_adapter(conv_id, "v1", expected=None)
-                    _session_adapter_broker_pinned.add(conv_id)
+                    fb_use_v2, fb_adapter, fb_err = await _pin_v1_fallback(
+                        conv_id, snapshot_adapter
+                    )
+                    if fb_err is not None:
+                        return fb_use_v2, fb_adapter, fb_err
+                    _log_v2_fallback(conv_id, harness_name, fallback_reason)
+                    return fb_use_v2, fb_adapter, None
+                _log_v2_fallback(conv_id, harness_name, fallback_reason)
             _session_adapter_pins[conv_id] = "v1"
             return False, snapshot_adapter, None
 
@@ -8756,6 +8809,9 @@ def create_runner_app(
                         user_login=_perm_user_login,
                     )
                     _perm_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
+                    _, _perm_setting_sources = _resolve_plugins_and_setting_sources(
+                        _canonical_for_perm, _perm_spec
+                    )
                     _permission_refusal_reason = v2_permission_refusal_reason(
                         _canonical_for_perm,
                         permission_mode=_pm,
@@ -8763,6 +8819,7 @@ def create_runner_app(
                         approval_policy=_ap,
                         cwd=_perm_cwd,
                         spawn_env=_perm_env,
+                        setting_sources=_perm_setting_sources,
                     )
                 except OmnigentError:
                     # Role policy violations continue to fail closed on v2 config resolution.

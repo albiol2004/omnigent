@@ -447,21 +447,43 @@ def resolve_v2_reasoning_effort(
 _CODEX_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
     {"full-access", "bypass", "bypassPermissions", "yolo", "never", "danger-full-access"}
 )
-_CODEX_DISALLOWED_APPROVAL_POLICIES: frozenset[str] = frozenset({"never", "untrusted"})
-_CODEX_DISALLOWED_SANDBOX_MODES: frozenset[str] = frozenset(
-    {"danger-full-access", ":danger-full-access"}
-)
+# Keep in exact sync with ts/harnessd/src/adapters/codex/launch.ts
+# ALLOWED_CODEX_APPROVAL_POLICIES and ALLOWED_CODEX_SANDBOX_MODES.
+ALLOWED_CODEX_APPROVAL_POLICIES: frozenset[str] = frozenset({"on-request"})
+ALLOWED_CODEX_SANDBOX_MODES: frozenset[str] = frozenset({"read-only", "workspace-write"})
 
 
-def _read_claude_user_default_permission_mode(claude_config_dir: str, cwd: str) -> str | None:
-    """Read effective ``permissions.defaultMode`` from user/project/local Claude settings."""
+def _map_codex_default_permissions_to_sandbox_mode(raw: str) -> str | None:
+    cleaned = raw.strip()
+    if cleaned in {":workspace", "workspace", "workspace-write"}:
+        return "workspace-write"
+    if cleaned in {":read-only", "read-only"}:
+        return "read-only"
+    if cleaned in {":danger-full-access", "danger-full-access"}:
+        return "danger-full-access"
+    return None
+
+
+def _read_claude_user_default_permission_mode(
+    claude_config_dir: str,
+    cwd: str,
+    setting_sources: Sequence[SettingSource] | None = None,
+) -> str | None:
+    """Read effective ``permissions.defaultMode`` from loaded Claude settings sources.
+
+    When *setting_sources* is explicitly provided (including an empty sequence),
+    only those sources are inspected.
+    """
+    source_set = set(setting_sources) if setting_sources is not None else None
     candidates = (
-        Path(claude_config_dir) / "settings.json",
-        Path(cwd) / ".claude" / "settings.json",
-        Path(cwd) / ".claude" / "settings.local.json",
+        ("user", Path(claude_config_dir) / "settings.json"),
+        ("project", Path(cwd) / ".claude" / "settings.json"),
+        ("local", Path(cwd) / ".claude" / "settings.local.json"),
     )
     effective: str | None = None
-    for path in candidates:
+    for source, path in candidates:
+        if source_set is not None and source not in source_set:
+            continue
         try:
             if not path.is_file():
                 continue
@@ -482,7 +504,7 @@ def _read_claude_user_default_permission_mode(claude_config_dir: str, cwd: str) 
 def _read_codex_user_permission_defaults(
     codex_home: str,
 ) -> tuple[str | None, str | None]:
-    """Read ``(approval_policy, sandbox_or_default_permissions)`` from user ``config.toml``."""
+    """Read ``(approval_policy, sandbox_mode)`` from user ``config.toml``."""
     config_path = Path(codex_home) / "config.toml"
     try:
         if not config_path.is_file():
@@ -510,7 +532,13 @@ def _read_codex_user_permission_defaults(
         return _non_empty_str(parsed.get(key))
 
     approval_policy = _pick("approval_policy")
-    sandbox_mode = _pick("sandbox_mode") or _pick("default_permissions")
+    sandbox_mode = _pick("sandbox_mode")
+    if sandbox_mode is None:
+        default_perms = _pick("default_permissions")
+        if default_perms is not None:
+            sandbox_mode = _map_codex_default_permissions_to_sandbox_mode(default_perms) or (
+                default_perms
+            )
     return approval_policy, sandbox_mode
 
 
@@ -522,13 +550,16 @@ def v2_permission_refusal_reason(
     approval_policy: str | None = None,
     cwd: str | None = None,
     spawn_env: Mapping[str, str] | None = None,
+    setting_sources: Sequence[SettingSource] | None = None,
 ) -> str | None:
     """Return a reason string when harnessd would refuse the session's permission config.
 
     Checks both explicit session picks (Claude ``bypassPermissions``, Codex
-    ``full-access`` / ``never`` / ``danger-full-access`` / ``untrusted``) and
-    user-login defaults from ``settings.json`` / ``config.toml`` when nothing
-    was explicitly picked.
+    disallowed permission modes, any ``approval_policy`` not in
+    ``ALLOWED_CODEX_APPROVAL_POLICIES`` — including ``"never"``, ``"untrusted"``,
+    and ``"on-failure"`` — and any ``sandbox_mode`` not in
+    ``ALLOWED_CODEX_SANDBOX_MODES``) and user-login defaults from loaded
+    ``settings.json`` / ``config.toml`` sources when nothing was explicitly picked.
     """
     env_map = spawn_env or {}
     if canonical_harness == "claude":
@@ -541,7 +572,11 @@ def v2_permission_refusal_reason(
                 or _non_empty_str(env_map.get("CLAUDE_CONFIG_DIR"))
             )
             if user_dir and not has_isolated:
-                default_mode = _read_claude_user_default_permission_mode(user_dir, cwd or ".")
+                default_mode = _read_claude_user_default_permission_mode(
+                    user_dir,
+                    cwd or ".",
+                    setting_sources=setting_sources,
+                )
                 if default_mode == "bypassPermissions":
                     return (
                         'Claude settings permissions.defaultMode "bypassPermissions" '
@@ -552,20 +587,34 @@ def v2_permission_refusal_reason(
     if canonical_harness == "codex":
         if permission_mode in _CODEX_DISALLOWED_PERMISSION_MODES:
             return f'Codex permission_mode "{permission_mode}" is refused by omg-harnessd'
-        if approval_policy in _CODEX_DISALLOWED_APPROVAL_POLICIES:
+        if (
+            approval_policy is not None
+            and approval_policy.strip() not in ALLOWED_CODEX_APPROVAL_POLICIES
+        ):
             return f'Codex approval_policy "{approval_policy}" is refused by omg-harnessd'
-        if sandbox_mode in _CODEX_DISALLOWED_SANDBOX_MODES:
+        if (
+            sandbox_mode is not None
+            and sandbox_mode.strip() not in ALLOWED_CODEX_SANDBOX_MODES
+        ):
             return f'Codex sandbox_mode "{sandbox_mode}" is refused by omg-harnessd'
         user_home = _non_empty_str(env_map.get(CODEX_USER_HOME_ENV_VAR))
         has_isolated = bool(_non_empty_str(env_map.get("OMNIGENT_CODEX_ACCOUNT_HOME")))
         if user_home and not has_isolated:
             cfg_approval, cfg_sandbox = _read_codex_user_permission_defaults(user_home)
-            if approval_policy is None and cfg_approval in _CODEX_DISALLOWED_APPROVAL_POLICIES:
+            if (
+                approval_policy is None
+                and cfg_approval is not None
+                and cfg_approval.strip() not in ALLOWED_CODEX_APPROVAL_POLICIES
+            ):
                 return (
                     f'Codex user config approval_policy "{cfg_approval}" '
                     "is refused by omg-harnessd"
                 )
-            if sandbox_mode is None and cfg_sandbox in _CODEX_DISALLOWED_SANDBOX_MODES:
+            if (
+                sandbox_mode is None
+                and cfg_sandbox is not None
+                and cfg_sandbox.strip() not in ALLOWED_CODEX_SANDBOX_MODES
+            ):
                 return (
                     f'Codex user config sandbox/default_permissions "{cfg_sandbox}" '
                     "is refused by omg-harnessd"
@@ -1042,6 +1091,8 @@ async def resolve_v2_configs(
 
 
 __all__ = [
+    "ALLOWED_CODEX_APPROVAL_POLICIES",
+    "ALLOWED_CODEX_SANDBOX_MODES",
     "_merge_v2_spawn_env",
     "extract_v2_prompt_and_input_items",
     "resolve_v2_configs",

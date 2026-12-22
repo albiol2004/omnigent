@@ -1877,6 +1877,7 @@ def _clone_codex_rollout(
     clone_codex_home: Path,
     clone_workspace: Path,
     clone_model: str | None = None,
+    source_codex_homes: Sequence[Path] | None = None,
 ) -> Path | None:
     """
     Clone a source Codex rollout into the clone's own ``CODEX_HOME``.
@@ -1926,9 +1927,20 @@ def _clone_codex_rollout(
         return None
     if not _CODEX_THREAD_ID_RE.fullmatch(target_thread_id):
         return None
-    source_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(source_session_id))
-    source = _find_codex_rollout(source_home, source_thread_id)
-    if source is None:
+    candidates = (
+        tuple(source_codex_homes)
+        if source_codex_homes is not None
+        else (codex_home_for_bridge_dir(bridge_dir_for_bridge_id(source_session_id)),)
+    )
+    source_home: Path | None = None
+    source: Path | None = None
+    for candidate_home in candidates:
+        found = _find_codex_rollout(candidate_home, source_thread_id)
+        if found is not None:
+            source_home = candidate_home
+            source = found
+            break
+    if source is None or source_home is None:
         return None
     if clone_model is not None:
         from omnigent.models.codex_model_vocabulary import comparable_model_id

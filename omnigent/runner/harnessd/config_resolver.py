@@ -1028,7 +1028,7 @@ async def _resolve_instructions(
     return explicit_system, append_prompt, instructions
 
 
-async def resolve_v2_configs(
+async def resolve_v2_configs_with_snapshot(
     *,
     session_id: str,
     turn_id: str,
@@ -1042,8 +1042,8 @@ async def resolve_v2_configs(
     remembered_effort: str | None = None,
     session_skills: Sequence[Any] | None = None,
     include_omnigent_mcp: bool = True,
-) -> tuple[SessionLaunchConfig, TurnRequestConfig]:
-    """Build typed ``SessionLaunchConfig`` and ``TurnRequestConfig`` using v1 resolvers."""
+) -> tuple[SessionLaunchConfig, TurnRequestConfig, dict[str, Any]]:
+    """Build typed v2 launch/turn configs and return the loaded session snapshot."""
     canonical = normalize_v2_harness_id(harness_name) or harness_name
     snapshot = await _load_session_snapshot(
         session_id,
@@ -1157,6 +1157,39 @@ async def resolve_v2_configs(
         permission_mode=permission_mode,
         idempotency_key=idempotency_key,
     )
+    return launch_config, turn_config, snapshot
+
+
+async def resolve_v2_configs(
+    *,
+    session_id: str,
+    turn_id: str,
+    harness_name: str,
+    cwd: str,
+    body: Mapping[str, object],
+    spec_entry: object | None = None,
+    spawn_env: Mapping[str, str] | None = None,
+    server_client: httpx.AsyncClient | None = None,
+    startup_envelope: RunnerSessionInitEnvelope | None = None,
+    remembered_effort: str | None = None,
+    session_skills: Sequence[Any] | None = None,
+    include_omnigent_mcp: bool = True,
+) -> tuple[SessionLaunchConfig, TurnRequestConfig]:
+    """Build typed ``SessionLaunchConfig`` and ``TurnRequestConfig`` using v1 resolvers."""
+    launch_config, turn_config, _snapshot = await resolve_v2_configs_with_snapshot(
+        session_id=session_id,
+        turn_id=turn_id,
+        harness_name=harness_name,
+        cwd=cwd,
+        body=body,
+        spec_entry=spec_entry,
+        spawn_env=spawn_env,
+        server_client=server_client,
+        startup_envelope=startup_envelope,
+        remembered_effort=remembered_effort,
+        session_skills=session_skills,
+        include_omnigent_mcp=include_omnigent_mcp,
+    )
     return launch_config, turn_config
 
 
@@ -1167,6 +1200,7 @@ __all__ = [
     "extract_v2_prompt_and_input_items",
     "resolve_v2_bridge_dir",
     "resolve_v2_configs",
+    "resolve_v2_configs_with_snapshot",
     "resolve_v2_mcp_config",
     "resolve_v2_model",
     "resolve_v2_permission_settings",

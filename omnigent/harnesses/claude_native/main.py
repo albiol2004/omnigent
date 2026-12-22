@@ -3112,6 +3112,7 @@ def _clone_claude_transcript(
     target_external_session_id: str,
     clone_workspace: Path,
     side_chat_boundary: _SideChatCloneBoundary | None = None,
+    claude_config_dir: Path | None = None,
 ) -> Path | None:
     """
     Clone a source Claude transcript into the clone's project dir.
@@ -3158,10 +3159,10 @@ def _clone_claude_transcript(
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(target_external_session_id):
         return None
-    source = _find_claude_transcript(source_external_session_id)
+    source = _find_claude_transcript(source_external_session_id, config_dir=claude_config_dir)
     if source is None:
         return None
-    target_dir = _claude_project_dir_for_cwd(clone_workspace)
+    target_dir = _claude_project_dir_for_cwd(clone_workspace, config_dir=claude_config_dir)
     target = target_dir / f"{target_external_session_id}.jsonl"
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = target.with_suffix(".jsonl.tmp")
@@ -3414,7 +3415,10 @@ class _SideChatCloneBoundaryScan:
 
 
 def _find_claude_transcript(
-    external_session_id: str, *, exclude: Path | None = None
+    external_session_id: str,
+    *,
+    exclude: Path | None = None,
+    config_dir: Path | None = None,
 ) -> Path | None:
     """
     Find a local Claude transcript by session id.
@@ -3423,11 +3427,12 @@ def _find_claude_transcript(
         e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
     :param exclude: Transcript path to ignore, e.g. the redirect
         target for the current cwd. ``None`` means include all matches.
+    :param config_dir: Optional explicit Claude config dir override.
     :returns: Transcript path, or ``None`` when absent.
     """
     if not _CLAUDE_SESSION_ID_RE.fullmatch(external_session_id):
         return None
-    projects_dir = _claude_projects_dir()
+    projects_dir = _claude_projects_dir(config_dir)
     if not projects_dir.is_dir():
         return None
     matches: list[Path] = []
@@ -3478,14 +3483,54 @@ def _claude_project_dir_for_cwd(cwd: Path, *, config_dir: Path | None = None) ->
     return _claude_projects_dir(config_dir) / _sanitize_claude_project_name(str(cwd))
 
 
+_CLAUDE_BUCKET_NAME_MAX_LENGTH = 200
+
+
+def _to_base36(value: int) -> str:
+    if value == 0:
+        return "0"
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out: list[str] = []
+    while value:
+        value, remainder = divmod(value, 36)
+        out.append(digits[remainder])
+    return "".join(reversed(out))
+
+
+def _claude_project_path_hash(text: str) -> str:
+    """Match Claude Code / harnessd JS 32-bit UTF-16 rolling hash in base 36."""
+    encoded_u16 = text.encode("utf-16-le")
+    digest = 0
+    for idx in range(0, len(encoded_u16), 2):
+        code_unit = encoded_u16[idx] | (encoded_u16[idx + 1] << 8)
+        digest = ((digest << 5) - digest + code_unit) & 0xFFFFFFFF
+    if digest >= 0x80000000:
+        digest -= 0x100000000
+    return _to_base36(abs(digest))
+
+
 def _sanitize_claude_project_name(path: str) -> str:
     """
     Sanitize an absolute path the way Claude names project dirs.
 
+    Matches ``encodeClaudeProjectDir`` in ``omg-harnessd`` (NFC normalization,
+    separator normalization, trailing-slash trim, and base-36 hash suffix when
+    the encoded name exceeds 200 characters).
+
     :param path: Absolute path, e.g. ``"/home/me/repo"``.
     :returns: Sanitized name, e.g. ``"-home-me-repo"``.
     """
-    return re.sub(r"[^A-Za-z0-9]", "-", path)
+    import unicodedata
+
+    normalized = unicodedata.normalize("NFC", path).replace("\\", "/")
+    if normalized == "/" or re.fullmatch(r"[A-Za-z]:/", normalized):
+        trimmed = normalized
+    else:
+        trimmed = normalized.rstrip("/")
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", trimmed)
+    if len(encoded) <= _CLAUDE_BUCKET_NAME_MAX_LENGTH:
+        return encoded
+    return f"{encoded[:_CLAUDE_BUCKET_NAME_MAX_LENGTH]}-{_claude_project_path_hash(trimmed)}"
 
 
 def _record_launch_for_fresh_session(session_id: str) -> None:

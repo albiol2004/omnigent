@@ -206,3 +206,53 @@ async def test_cancellation_during_backoff_stops_retrying(
             await codex_native._fetch_all_session_items_for_codex_resume(client, "conv_codex")
 
     assert calls == 1
+
+
+async def test_codex_fork_history_reads_newest_first_and_fits_context_window() -> None:
+    """Bug caught: Codex fork rebuild/relaunch fetched all items ascending and overflowed
+    context on uncompacted forks, or altered normal non-fork resume."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_NOTE,
+        estimate_item_content_bytes,
+        fork_history_byte_budget,
+    )
+
+    def _msg(item_id: str, role: str, text: str) -> dict[str, object]:
+        return {
+            "id": item_id,
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        }
+
+    page_desc = [
+        _msg("m3", "assistant", "latest " + "a" * 3000),
+        _msg("m2", "user", "recent user " + "u" * 3000),
+        _msg("m1", "assistant", "old " + "o" * 12000),
+        _msg("m0", "user", "ancient " + "x" * 12000),
+    ]
+    seen_orders: list[str | None] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        order = request.url.params.get("order")
+        seen_orders.append(order)
+        if order == "desc":
+            return httpx.Response(200, json={"data": page_desc, "has_more": True, "last_id": "m0"})
+        return httpx.Response(200, json={"data": list(reversed(page_desc)), "has_more": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        fork_items = await codex_native._fetch_all_session_items_for_codex_resume(
+            client, "conv_codex_fork", fork_history=True, context_window=10_000
+        )
+        normal_items = await codex_native._fetch_all_session_items_for_codex_resume(
+            client, "conv_codex_normal"
+        )
+
+    assert seen_orders == ["desc", "asc"]
+    assert OMITTED_HISTORY_NOTE in fork_items[0]["content"][0]["text"]
+    kept = fork_items[1:]
+    assert [it["id"] for it in kept] == ["m2", "m3"]
+    assert sum(estimate_item_content_bytes(it) for it in kept) <= fork_history_byte_budget(10_000)
+    assert [it["id"] for it in normal_items] == ["m0", "m1", "m2", "m3"]

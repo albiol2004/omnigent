@@ -15918,3 +15918,178 @@ def test_resolve_native_claude_config_spec_api_key_auth_skips_connect_broker(
     dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", "https://ws.example")
 
     assert claude_native.resolve_native_claude_config(spec=spec, refresh_models=False) is None
+
+
+@pytest.mark.asyncio
+async def test_fork_history_stops_at_last_usable_compaction_newest_first() -> None:
+    """Bug caught: fork launch fetched all items ascending before a usable compaction
+    item, or treated an empty compaction item as self-contained."""
+    from omnigent.harnesses.fork_history import OMITTED_HISTORY_NOTE
+
+    def _msg(item_id: str, role: str, text: str) -> dict[str, object]:
+        return {
+            "id": item_id,
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        }
+
+    # Chronological items: old (page 2 in desc) -> usable compaction -> recent (page 1 in desc)
+    page_desc_1 = [
+        _msg("m4", "assistant", "latest answer"),
+        _msg("m3", "user", "latest question"),
+        {
+            "id": "c_empty",
+            "type": "compaction",
+            "summary": "empty",
+            "compacted_messages": [],
+        },
+        {
+            "id": "c_usable",
+            "type": "compaction",
+            "summary": "ok",
+            "compacted_messages": [{"role": "user", "content": [{"type": "input_text", "text": "s"}]}],
+        },
+        _msg("m2", "user", "should not be kept"),
+    ]
+    seen_orders: list[str | None] = []
+    seen_afters: list[str | None] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen_orders.append(request.url.params.get("order"))
+        seen_afters.append(request.url.params.get("after"))
+        if request.url.params.get("after") is not None:
+            raise AssertionError("must stop at usable compaction before fetching older pages")
+        return httpx.Response(
+            200,
+            json={"data": page_desc_1, "has_more": True, "last_id": "m2"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        items = await claude_native._fetch_all_session_items_for_claude_resume(
+            client, "conv_fork", fork_history=True, context_window=128_000
+        )
+
+    assert seen_orders == ["desc"]
+    assert seen_afters == [None]
+    assert [it["id"] for it in items] == ["c_usable", "c_empty", "m3", "m4"]
+    assert all(OMITTED_HISTORY_NOTE not in json.dumps(it) for it in items)
+
+
+@pytest.mark.asyncio
+async def test_uncompacted_fork_larger_than_context_fits_starts_at_user_and_preserves_tool_pairs() -> None:
+    """Bug caught: an uncompacted fork larger than the target model's context carries
+    everything (context_length_exceeded), splits a tool call from its result, or omits
+    the leading note saying earlier history was left out."""
+    from omnigent.harnesses.fork_history import (
+        OMITTED_HISTORY_NOTE,
+        estimate_item_content_bytes,
+        fork_history_byte_budget,
+        select_fork_history_tail,
+    )
+
+    def _msg(item_id: str, role: str, text: str) -> dict[str, object]:
+        return {
+            "id": item_id,
+            "type": "message",
+            "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        }
+
+    # Build > 25 KB of uncompacted history (budget for context_window=10_000 is 16_384 B).
+    page_desc_1 = [
+        _msg("m_last", "assistant", "final " + "a" * 3000),
+        {"id": "out_1", "type": "function_call_output", "call_id": "call_1", "output": "r" * 4000},
+        {"id": "call_1", "type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+        _msg("m_user_keep", "user", "keep this turn " + "u" * 3000),
+        _msg("m_old_1", "assistant", "old " + "o" * 8000),
+        _msg("m_old_0", "user", "old user " + "x" * 8000),
+    ]
+    seen_afters: list[str | None] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.params.get("order") == "desc"
+        seen_afters.append(request.url.params.get("after"))
+        if request.url.params.get("after") is not None:
+            raise AssertionError("must stop once budget is exceeded without fetching ancient pages")
+        return httpx.Response(
+            200,
+            json={"data": page_desc_1, "has_more": True, "last_id": "m_old_0"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        items = await claude_native._fetch_all_session_items_for_claude_resume(
+            client, "conv_big_fork", fork_history=True, context_window=10_000
+        )
+
+    assert seen_afters == [None]
+    # Leading item must be the short omission note.
+    assert items[0]["type"] == "message"
+    assert items[0]["role"] == "user"
+    assert OMITTED_HISTORY_NOTE in items[0]["content"][0]["text"]
+    kept = items[1:]
+    assert kept[0]["id"] == "m_user_keep"
+    assert kept[0]["role"] == "user"
+    # Tool call and output stay paired.
+    kept_ids = [it["id"] for it in kept]
+    assert kept_ids == ["m_user_keep", "call_1", "out_1", "m_last"]
+    budget = fork_history_byte_budget(10_000)
+    assert sum(estimate_item_content_bytes(it) for it in kept) <= budget
+
+    # Also verify a tool pair straddling a tight byte limit is never split.
+    chron = [
+        _msg("u0", "user", "hi"),
+        {"id": "c1", "type": "function_call", "call_id": "cid1", "name": "read", "arguments": "x" * 200},
+        {"id": "o1", "type": "function_call_output", "call_id": "cid1", "output": "y" * 200},
+        _msg("a1", "assistant", "done"),
+    ]
+    selected, omitted = select_fork_history_tail(chron, max_bytes=300, truncated_before=False)
+    assert omitted is True
+    # Only the final assistant message fits without splitting (c1, o1).
+    assert [it["id"] for it in selected] == ["a1"]
+
+
+@pytest.mark.asyncio
+async def test_normal_non_fork_resume_still_fetches_ascending_unchanged() -> None:
+    """Bug caught: normal non-fork resume accidentally switched to fork tail loading."""
+    from omnigent.harnesses.fork_history import OMITTED_HISTORY_NOTE, is_fork_labels
+
+    assert not is_fork_labels({})
+    assert not is_fork_labels({"team": "eng"})
+    assert is_fork_labels({"omnigent.fork.source_id": "abc"})
+    assert is_fork_labels({"omnigent.fork.carry_history": "1"})
+
+    seen_orders: list[str | None] = []
+    asc_items = [
+        {
+            "id": "m1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "first"}],
+        },
+        {
+            "id": "m2",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "second"}],
+        },
+    ]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen_orders.append(request.url.params.get("order"))
+        return httpx.Response(200, json={"data": asc_items, "has_more": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        items = await claude_native._fetch_all_session_items_for_claude_resume(
+            client, "conv_normal"
+        )
+
+    assert seen_orders == ["asc"]
+    assert [it["id"] for it in items] == ["m1", "m2"]
+    assert all(OMITTED_HISTORY_NOTE not in json.dumps(it) for it in items)

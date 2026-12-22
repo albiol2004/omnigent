@@ -5006,9 +5006,13 @@ async def _auto_create_cursor_terminal(
             from omnigent.harnesses.claude_native.main import (
                 _fetch_all_session_items_for_claude_resume,
             )
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
 
             fork_items = await _fetch_all_session_items_for_claude_resume(
-                server_client, session_id
+                server_client,
+                session_id,
+                fork_history=True,
+                context_window=resolve_fork_context_window(model=launch_config.model_override),
             )
             write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
         except Exception:  # context carry-over is best-effort
@@ -6038,9 +6042,15 @@ async def _auto_create_devin_terminal(
             from omnigent.harnesses.claude_native.main import (
                 _fetch_all_session_items_for_claude_resume,
             )
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
 
             carried_items = await _fetch_all_session_items_for_claude_resume(
-                server_client, session_id
+                server_client,
+                session_id,
+                fork_history=bool(
+                    launch_config.fork_carry_history or launch_config.fork_source_id
+                ),
+                context_window=resolve_fork_context_window(model=launch_config.model_override),
             )
             if launch_config.fork_carry_history or _devin_has_replayable_history(carried_items):
                 write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(carried_items))
@@ -7662,6 +7672,8 @@ async def _auto_create_codex_terminal(
         target_thread_id = _mint_codex_thread_id()
         clone_workspace = Path(workspace).resolve()
         try:
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
+
             built_rollout = await _ensure_local_codex_resume_rollout(
                 server_client,
                 session_id=session_id,
@@ -7671,6 +7683,8 @@ async def _auto_create_codex_terminal(
                 model_provider=_session_meta_provider,
                 codex_path=_codex_cli_path,
                 terminal_launch_args=launch_config.terminal_launch_args,
+                fork_history=True,
+                context_window=resolve_fork_context_window(model=launch_config.model_override),
             )
         except Exception:  # best-effort unless the source's rollout was declined
             if fork_rebuild_required:
@@ -7715,6 +7729,8 @@ async def _auto_create_codex_terminal(
 
         if server_client is None:
             raise RuntimeError("server_client is required for Codex cold resume.")
+        from omnigent.harnesses.fork_history import resolve_fork_context_window
+
         await _ensure_local_codex_resume_rollout(
             server_client,
             session_id=session_id,
@@ -7724,6 +7740,10 @@ async def _auto_create_codex_terminal(
             model_provider=_session_meta_provider,
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
+            fork_history=bool(
+                launch_config.fork_carry_history or launch_config.fork_source_id
+            ),
+            context_window=resolve_fork_context_window(model=launch_config.model_override),
         )
     await _link_codex_framework_skills(
         session_id,
@@ -9103,9 +9123,13 @@ async def _auto_create_antigravity_terminal(
             from omnigent.harnesses.claude_native.main import (
                 _fetch_all_session_items_for_claude_resume,
             )
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
 
             fork_items = await _fetch_all_session_items_for_claude_resume(
-                server_client, session_id
+                server_client,
+                session_id,
+                fork_history=True,
+                context_window=resolve_fork_context_window(snapshot=snapshot, model=model),
             )
             write_fork_preamble(bridge_dir, _cursor_fork_history_preamble(fork_items))
         except Exception:
@@ -11258,6 +11282,7 @@ class _ClaudeSessionLaunchMetadata:
     external_session_id: str | None = None
     fork_source_external_id: str | None = None
     fork_carry_history: bool = False
+    is_fork: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
@@ -11336,6 +11361,10 @@ def _claude_launch_metadata_from_envelope(
             fork_source if isinstance(fork_source, str) and fork_source else None
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
+        is_fork=bool(
+            snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+            or snapshot.labels.get("omnigent.fork.source_id")
+        ),
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
@@ -11432,6 +11461,10 @@ async def _load_legacy_claude_launch_metadata(
             fork_source if isinstance(fork_source, str) and fork_source else None
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
+        is_fork=bool(
+            labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+            or labels.get("omnigent.fork.source_id")
+        ),
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
@@ -12080,6 +12113,8 @@ async def _auto_create_claude_terminal_impl(
                 resume_session_id = _claude_resume_session_id(
                     session_external_id, session_id=session_id
                 )
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
+
             _transcript = await _ensure_local_claude_resume_transcript(
                 server_client,
                 session_id=session_id,
@@ -12092,6 +12127,8 @@ async def _auto_create_claude_terminal_impl(
                 resume_cost_usd=None if cswap_account_changed else launch_metadata.resume_cost_usd,
                 reference_boundary=reference_boundary,
                 claude_config_dir=cswap_config_dir,
+                fork_history=launch_metadata.is_fork,
+                context_window=resolve_fork_context_window(model=session_model_override),
             )
             if _transcript is not None:
                 resume_external_session_id = resume_session_id
@@ -12200,6 +12237,8 @@ async def _auto_create_claude_terminal_impl(
         our_uuid = str(uuid.uuid4())
         _clone_workspace = Path(workspace).resolve()
         try:
+            from omnigent.harnesses.fork_history import resolve_fork_context_window
+
             _built = await _ensure_local_claude_resume_transcript(
                 server_client,
                 session_id=session_id,
@@ -12208,6 +12247,8 @@ async def _auto_create_claude_terminal_impl(
                 bridge_dir=bridge_dir,
                 reference_boundary=reference_boundary,
                 claude_config_dir=cswap_config_dir,
+                fork_history=True,
+                context_window=resolve_fork_context_window(model=session_model_override),
             )
         except Exception:  # best-effort; launch fresh on failure
             _built = None

@@ -1243,6 +1243,8 @@ async def _prepare_codex_terminal(
         _codex_launch = resolve_native_codex_launch(model=model, terminal_launch_args=codex_args)
         resume_rollout: Path | None = None
         if thread_id is not None:
+            from omnigent.harnesses.fork_history import is_fork_labels, resolve_fork_context_window
+
             resume_rollout = await _ensure_local_codex_resume_rollout(
                 client,
                 session_id=session_id,
@@ -1252,6 +1254,11 @@ async def _prepare_codex_terminal(
                 model_provider=codex_session_meta_model_provider(_codex_launch),
                 codex_path=command,
                 terminal_launch_args=codex_args,
+                fork_history=is_fork_labels(labels),
+                context_window=resolve_fork_context_window(
+                    snapshot=payload,
+                    model=_codex_launch.model or model,
+                ),
             )
         # Listen on a loopback WebSocket, mirroring the host-spawned
         # runner (``runner/app.py`` ``_auto_create_codex_terminal``).
@@ -1964,6 +1971,8 @@ async def _ensure_local_codex_resume_rollout(
     model_provider: str,
     codex_path: str | None,
     terminal_launch_args: Sequence[str] | None = None,
+    fork_history: bool = False,
+    context_window: int | None = None,
 ) -> Path:
     """
     Refresh Codex's local rollout JSONL for cold resume.
@@ -2017,7 +2026,12 @@ async def _ensure_local_codex_resume_rollout(
         )
     await _replay_dead_letters_before_resume(client, codex_home.parent)
     try:
-        items = await _fetch_all_session_items_for_codex_resume(client, session_id)
+        items = await _fetch_all_session_items_for_codex_resume(
+            client,
+            session_id,
+            fork_history=fork_history,
+            context_window=context_window,
+        )
     except _CodexResumeHistoryUnavailableError:
         existing = _find_codex_rollout(codex_home, external_session_id)
         if existing is not None and _is_resumable_codex_rollout(
@@ -2163,12 +2177,21 @@ async def _codex_history_retry_sleep(delay: float) -> None:
 async def _fetch_all_session_items_for_codex_resume(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    fork_history: bool = False,
+    context_window: int | None = None,
 ) -> list[_JsonObject]:
     """
     Fetch committed Omnigent session items in chronological order.
 
+    For normal (non-fork) resumes, fetches all items ascending unchanged.
+    When ``fork_history=True``, reads newest-first and stops at the last usable
+    compaction item or the target model's context budget.
+
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param fork_history: When ``True``, use bounded newest-first fork tail loading.
+    :param context_window: Target model's context window in tokens for fork sizing.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises _CodexResumeHistoryUnavailableError: If transport or server errors,
@@ -2176,10 +2199,12 @@ async def _fetch_all_session_items_for_codex_resume(
     :raises click.ClickException: If the server rejects the request or returns
         an invalid page.
     """
-    items: list[_JsonObject] = []
-    after: str | None = None
-    while True:
-        params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+    async def _fetch_page(
+        after: str | None,
+        *,
+        order: str,
+    ) -> tuple[list[_JsonObject], bool, str | None]:
+        params: dict[str, str | int] = {"limit": 1000, "order": order}
         if after is not None:
             params["after"] = after
         resp: httpx.Response | None = None
@@ -2238,20 +2263,43 @@ async def _fetch_all_session_items_for_codex_resume(
             raise click.ClickException(
                 f"History fetch for {session_id!r} returned an invalid item list."
             )
+        parsed: list[_JsonObject] = []
         for index, item in enumerate(data):
             if not isinstance(item, dict):
                 raise click.ClickException(
                     f"History fetch for {session_id!r} returned a non-object "
                     f"item at index {index}."
                 )
-            items.append(item)
-        if not payload.get("has_more"):
+            parsed.append(item)
+        has_more = bool(payload.get("has_more"))
+        last_id: str | None = None
+        if has_more:
+            raw_last = payload.get("last_id")
+            if not isinstance(raw_last, str) or not raw_last:
+                raise click.ClickException(
+                    f"History fetch for {session_id!r} set has_more without last_id."
+                )
+            last_id = raw_last
+        return parsed, has_more, last_id
+
+    if fork_history:
+        from omnigent.harnesses.fork_history import (
+            fetch_fork_history_tail,
+            fork_history_byte_budget,
+        )
+
+        return await fetch_fork_history_tail(
+            lambda after: _fetch_page(after, order="desc"),
+            max_bytes=fork_history_byte_budget(context_window),
+        )
+
+    items: list[_JsonObject] = []
+    after: str | None = None
+    while True:
+        page, has_more, last_id = await _fetch_page(after, order="asc")
+        items.extend(page)
+        if not has_more:
             return items
-        last_id = payload.get("last_id")
-        if not isinstance(last_id, str) or not last_id:
-            raise click.ClickException(
-                f"History fetch for {session_id!r} set has_more without last_id."
-            )
         after = last_id
 
 

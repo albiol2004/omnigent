@@ -197,9 +197,9 @@ ExternalSessionIdPoster = Callable[[str, str], Awaitable[bool | None]]
 
 _HTTP_RETRY_BASE_S = 1.0
 _HTTP_RETRY_MAX_S = 30.0
-_HTTP_MAX_RETRIES = 8
+# About 13 minutes of plain 5xx answers before one event is given up.
+_HTTP_MAX_RETRIES = 30
 _MAX_PENDING_HTTP_EVENTS = 4096
-_MAX_COMMITTED_ACK_RANGES = 1024
 _INDEFINITE_RETRY_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 502, 503, 504})
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 1.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 60.0
@@ -1327,17 +1327,11 @@ def translate_session_event(
 
 
 class AckFloorTracker:
-    """Tracks per-session monotonic ``seq`` commits with bounded coalesced ranges."""
+    """Tracks per-session monotonic ``seq`` commits as coalesced ranges."""
 
-    def __init__(
-        self,
-        initial_floor: int = 0,
-        *,
-        max_committed_ranges: int = _MAX_COMMITTED_ACK_RANGES,
-    ) -> None:
+    def __init__(self, initial_floor: int = 0) -> None:
         self.floor = initial_floor
         self.acked_floor = initial_floor
-        self._max_committed_ranges = max(1, max_committed_ranges)
         self._uncommitted: set[int] = set()
         # Sorted, disjoint, non-adjacent inclusive intervals strictly above floor + 1.
         self._committed_ranges: list[tuple[int, int]] = []
@@ -1373,8 +1367,6 @@ class AckFloorTracker:
         while end < len(ranges) and ranges[end][0] <= hi + 1:
             hi = max(hi, ranges[end][1])
             end += 1
-        if end == idx and len(ranges) >= self._max_committed_ranges and lo > self.floor + 1:
-            return
         ranges[idx:end] = [(lo, hi)]
         self._advance_floor()
 

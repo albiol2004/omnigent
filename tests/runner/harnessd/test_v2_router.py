@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -242,6 +243,10 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
             {"target": "shell", "command": "ls"},
         )
 
+    # The broker only accepts this id format; anything else is a 400.
+    elicitation_id = captured[0][1].pop("_omnigent_elicitation_id")
+    assert elicitation_id.startswith("elicit_evaluate_")
+    assert len(bytes.fromhex(elicitation_id.removeprefix("elicit_evaluate_"))) == 16
     assert captured == [
         (
             "/v1/sessions/sess-1/policies/evaluate",
@@ -258,6 +263,13 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
     assert verdict.action == POLICY_ACTION_ALLOW
     assert verdict.reason == "ok"
     assert verdict.data == {"sanitized": True}
+
+
+def _advancing_sleep(clock: Any) -> Callable[[float], Awaitable[None]]:
+    async def _sleep(seconds: float) -> None:
+        await clock.advance(seconds)
+
+    return _sleep
 
 
 @pytest.mark.parametrize("phase", ["PHASE_REQUEST", "PHASE_TOOL_CALL", "PHASE_TOOL_RESULT"])
@@ -280,10 +292,41 @@ async def test_broker_policy_evaluator_fails_closed_for_m2_phases(
         base_url="http://broker.test",
         transport=transport,
     ) as http_client:
-        evaluator = BrokerPolicyEvaluator(http_client)
+        clock = FakeClock()
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
         verdict = await evaluator("sess-fail", "eval-fail", phase, {"target": "bash"})
 
     assert verdict.action == POLICY_ACTION_DENY
+
+
+async def test_broker_policy_evaluator_waits_out_a_broker_restart() -> None:
+    """Real 25 s broker outage: every command was refused at the first failed connection."""
+    clock = FakeClock()
+    back_at = 25.0
+    seen_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_ids.append(json.loads(request.content)["_omnigent_elicitation_id"])
+        if clock() < back_at:
+            if len(seen_ids) % 2:
+                raise httpx.ConnectError("All connection attempts failed")
+            return httpx.Response(503)
+        return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test", transport=httpx.MockTransport(handler)
+    ) as http_client:
+        evaluator = BrokerPolicyEvaluator(http_client, clock=clock, sleep=_advancing_sleep(clock))
+        verdict = await evaluator("s", "e", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert verdict.action == POLICY_ACTION_ALLOW
+        # One id for all attempts, so a waiting approval card is re-attached, not doubled.
+        assert len(seen_ids) > 2 and len(set(seen_ids)) == 1
+
+        back_at = float("inf")
+        before = clock()
+        verdict = await evaluator("s", "e2", "PHASE_TOOL_CALL", {"tool_name": "Bash"})
+        assert verdict.action == POLICY_ACTION_DENY
+        assert 150.0 < clock() - before <= 180.0
 
 
 async def test_broker_policy_evaluator_fails_open_for_advisory_llm_request() -> None:
@@ -5376,10 +5419,6 @@ async def test_list_all_child_sessions_pages_past_20_and_flags_incomplete() -> N
         assert complete_listing.complete is True
         assert len(complete_listing.children) == total_children
         assert complete_listing.children[-1]["id"] == "child-2000"
-
-        capped_listing = await list_all_child_sessions(client, "parent-many", max_pages=2)
-        assert capped_listing.complete is False
-        assert len(capped_listing.children) == 200
 
     for bad_payload in (
         {"data": [], "has_more": True, "last_id": "child-0"},

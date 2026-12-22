@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,14 @@ from typing import Any
 
 import httpx
 
+from omnigent.native.native_policy_hook import (
+    _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
+    _EVALUATE_POLICY_MAX_RETRY_AFTER_S,
+    _EVALUATE_POLICY_RETRY_BUDGET_S,
+    _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
+    _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+    _UNREACHABLE_OR_TORN_ERRORS,
+)
 from omnigent.runner.harness_v2_config import (
     is_claude_account_switch_v2_enabled,
     is_dsh_acp_flag_enabled,
@@ -70,6 +79,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     HARNESS_V2_CAPABILITY_PREFIX,
     STRUCTURED_HARNESS_V1_CAPABILITY,
 )
+from omnigent.util.http_retry import bounded_retry_after_seconds
 
 _logger = logging.getLogger(__name__)
 
@@ -337,6 +347,11 @@ class BrokerPolicyEvaluator:
     Matches the ``omnigent/runner/policy_proxy.py`` request/response contract and
     fails closed via :func:`default_policy_verdict_for_phase` on HTTP errors,
     network failures, malformed JSON, missing verdicts, or timeouts.
+
+    For phases that fail closed, an unreachable broker (torn connection, 429, 499, 5xx)
+    is retried for ``retry_budget_s`` first, as the V1 hooks do, so a broker restart does
+    not refuse the agent's commands. Every attempt carries the same elicitation id, so a
+    waiting approval card is re-attached instead of shown twice.
     """
 
     def __init__(
@@ -344,9 +359,66 @@ class BrokerPolicyEvaluator:
         server_client: httpx.AsyncClient,
         *,
         timeout_s: float | None = _DEFAULT_POLICY_EVAL_TIMEOUT_S,
+        retry_budget_s: float = _EVALUATE_POLICY_RETRY_BUDGET_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._server_client = server_client
         self._timeout_s = timeout_s
+        self._retry_budget_s = retry_budget_s
+        self._clock = clock
+        self._sleep = sleep
+
+    async def _post_with_retry(
+        self,
+        session_id: str,
+        body: dict[str, Any],
+        timeout: float | httpx.Timeout | None,
+        *,
+        retry: bool,
+    ) -> httpx.Response:
+        """POST the evaluation; return the last response or raise the last error."""
+        backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+        deadline = self._clock() + self._retry_budget_s
+        while True:
+            started = self._clock()
+            response: httpx.Response | None = None
+            error: Exception | None = None
+            delay_s = backoff_s
+            try:
+                response = await self._server_client.post(
+                    f"/v1/sessions/{session_id}/policies/evaluate", json=body, timeout=timeout
+                )
+            except _UNREACHABLE_OR_TORN_ERRORS as exc:
+                error = exc
+            else:
+                status = response.status_code
+                if status not in (429, 499) and status < 500:
+                    return response
+                if status == 429:
+                    delay_s = bounded_retry_after_seconds(
+                        response,
+                        fallback=backoff_s,
+                        max_delay=_EVALUATE_POLICY_MAX_RETRY_AFTER_S,
+                    )
+            now = self._clock()
+            if now - started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
+                # The broker was holding an approval: the outage starts now, not before it.
+                deadline = now + self._retry_budget_s
+                delay_s = backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+            if not retry or now + delay_s > deadline:
+                if error is not None:
+                    raise error
+                assert response is not None
+                return response
+            _logger.warning(
+                "Broker policy evaluation unavailable for session=%s (%s); retrying in %.1fs",
+                session_id,
+                error if error is not None else f"HTTP {response.status_code}",  # type: ignore[union-attr]
+                delay_s,
+            )
+            await self._sleep(delay_s)
+            backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
 
     async def __call__(
         self,
@@ -357,15 +429,23 @@ class BrokerPolicyEvaluator:
     ) -> PolicyVerdict:
         event_payload = build_broker_policy_event(phase, data)
         req_timeout: float | httpx.Timeout | None = (
-            httpx.Timeout(self._timeout_s, connect=min(30.0, self._timeout_s))
+            httpx.Timeout(self._timeout_s, connect=min(5.0, self._timeout_s))
             if isinstance(self._timeout_s, (int, float))
             else self._timeout_s
         )
+        elicitation_key = json.dumps(
+            [session_id, evaluation_id, event_payload], sort_keys=True, default=str
+        )
+        elicitation_id = (
+            "elicit_evaluate_" + hashlib.sha256(elicitation_key.encode()).hexdigest()[:32]
+        )
+        fails_closed = default_policy_verdict_for_phase(phase).action != "POLICY_ACTION_ALLOW"
         try:
-            response = await self._server_client.post(
-                f"/v1/sessions/{session_id}/policies/evaluate",
-                json={"event": event_payload},
-                timeout=req_timeout,
+            response = await self._post_with_retry(
+                session_id,
+                {"event": event_payload, "_omnigent_elicitation_id": elicitation_id},
+                req_timeout,
+                retry=fails_closed,
             )
         except asyncio.CancelledError:
             raise
@@ -1704,22 +1784,16 @@ class HarnessdV2Lifecycle:
             await self.client.close()
 
 
-_MAX_CHILD_SESSION_PAGES = 200
-
-
 async def list_all_child_sessions(
     server_client: httpx.AsyncClient,
     session_id: str,
-    *,
-    max_pages: int = _MAX_CHILD_SESSION_PAGES,
 ) -> ChildSessionsListing:
     """Page through all child sessions, flagging incomplete enumeration instead of truncating."""
     children: list[dict[str, Any]] = []
     after: str | None = None
     seen_cursors: set[str] = set()
     encoded = urllib.parse.quote(session_id, safe="")
-    page_limit = max(1, max_pages)
-    for _ in range(page_limit):
+    while True:  # ends: every page needs a cursor not seen before
         params: dict[str, Any] = {"limit": 100}
         if after is not None:
             params["after"] = after
@@ -1756,7 +1830,6 @@ async def list_all_child_sessions(
             return ChildSessionsListing(children, complete=False)
         seen_cursors.add(last_id)
         after = last_id
-    return ChildSessionsListing(children, complete=False)
 
 
 async def create_and_start_harnessd_v2_runner(

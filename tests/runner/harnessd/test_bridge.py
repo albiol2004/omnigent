@@ -4443,6 +4443,12 @@ async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound(
                     state.ack_tracker.register(committed_seq)
                     state.ack_tracker.mark_committed(committed_seq)
                 assert len(state.ack_tracker._committed_ranges) == 1
+                # Many gaps at once: no delivered event may be forgotten.
+                gappy = AckFloorTracker()
+                for committed_seq in (*range(2, 6001, 2), *range(1, 6001, 2)):
+                    gappy.register(committed_seq)
+                    gappy.mark_committed(committed_seq)
+                assert gappy.floor == 6000
                 # A reopen closes journal gaps; events refused by the full queue are not gaps.
                 state.ack_tracker.mark_internal_gap(7, 1020)
                 assert state.ack_tracker.floor == 6

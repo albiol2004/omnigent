@@ -132,7 +132,7 @@ from omnigent.runner.harnessd.config_resolver import (
     _resolve_plugins_and_setting_sources,
     extract_v2_prompt_and_input_items,
     resolve_v2_bridge_dir,
-    resolve_v2_configs,
+    resolve_v2_configs_with_snapshot,
     resolve_v2_model,
     resolve_v2_permission_settings,
     resolve_v2_reasoning_effort,
@@ -155,6 +155,12 @@ from omnigent.runner.harnessd.errors import (
     HarnessdSocketSecurityError,
     HarnessdTurnStateError,
     is_dead_session_or_turn_error,
+)
+from omnigent.runner.harnessd.fork_seed import (
+    ForkSeedError,
+    extract_session_labels,
+    seed_v2_fork_history,
+    should_seed_v2_fork,
 )
 from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
@@ -1995,6 +2001,29 @@ def create_runner_app(
     _v2_session_applied_model: dict[str, str | None] = {}
     _v2_session_applied_effort: dict[str, str | None] = {}
     _v2_turn_started_sessions: set[str] = set()
+    _v2_fork_seed_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @contextlib.asynccontextmanager
+    async def _hold_v2_fork_seed_lock(session_id: str) -> AsyncIterator[None]:
+        entry = _v2_fork_seed_locks.get(session_id)
+        if entry is None:
+            lock = asyncio.Lock()
+            _v2_fork_seed_locks[session_id] = (lock, 1)
+        else:
+            lock, waiters = entry
+            _v2_fork_seed_locks[session_id] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            current = _v2_fork_seed_locks.get(session_id)
+            if current is not None:
+                cur_lock, cur_waiters = current
+                if cur_waiters <= 1:
+                    _v2_fork_seed_locks.pop(session_id, None)
+                else:
+                    _v2_fork_seed_locks[session_id] = (cur_lock, cur_waiters - 1)
+
     _session_adapter_pins: dict[str, Literal["v1", "v2"]] = {}
     _session_adapter_broker_pinned: set[str] = set()
     _session_broker_adapters: dict[str, Literal["v1", "v2"]] = {}
@@ -9221,7 +9250,11 @@ def create_runner_app(
                 with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError):
                     _v2_skills = await _resolve_session_skills(conv_id)
             try:
-                _v2_launch_config, _v2_turn_config = await resolve_v2_configs(
+                (
+                    _v2_launch_config,
+                    _v2_turn_config,
+                    _v2_snapshot,
+                ) = await resolve_v2_configs_with_snapshot(
                     session_id=conv_id,
                     turn_id=_v2_turn_id,
                     harness_name=_v2_harness,
@@ -9374,6 +9407,19 @@ def create_runner_app(
                 interrupt_task: asyncio.Task[bool] | None = None
                 _fell_back_to_v1 = False
                 try:
+                    _v2_labels = extract_session_labels(_v2_snapshot)
+                    _pre_v2_state = v2_runner.bridge.get_session(conv_id)
+                    _harness_switched = (
+                        _pre_v2_state is not None
+                        and _pre_v2_state.harness is not None
+                        and normalize_v2_harness_id(_pre_v2_state.harness)
+                        != normalize_v2_harness_id(_v2_launch_config.harness)
+                    )
+                    if _harness_switched:
+                        v2_runner.mark_session_closed(conv_id)
+                        v2_runner.bridge.reset_session_external_ids(conv_id)
+                        _v2_session_applied_model.pop(conv_id, None)
+                        _v2_session_applied_effort.pop(conv_id, None)
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
                         and v2_runner.bridge.get_session(conv_id) is None
@@ -9382,75 +9428,135 @@ def create_runner_app(
                         _existing_v2_state = v2_runner.bridge.get_session(conv_id)
                         _effective_launch_config = _v2_launch_config
                         _resume_ext_id = (
-                            _existing_v2_state.resume_external_session_id()
-                            if _existing_v2_state is not None
-                            else None
-                        )
-                        if _resume_ext_id and not _effective_launch_config.external_session_id:
-                            import dataclasses
-
-                            _effective_launch_config = dataclasses.replace(
-                                _effective_launch_config,
-                                external_session_id=_resume_ext_id,
+                            None
+                            if _harness_switched
+                            else (
+                                _existing_v2_state.resume_external_session_id()
+                                if _existing_v2_state is not None
+                                else None
                             )
-                        _v2_labels = (
-                            startup_envelope.snapshot.labels
-                            if startup_envelope is not None
-                            else None
                         )
-                        _prepared_env = await _prepare_v2_mcp_bridge_and_relay(
-                            conv_id,
-                            harness_name=_v2_harness,
-                            cwd=_v2_cwd,
-                            launch_config=_effective_launch_config,
-                            spec_entry=_v2_spec_entry,
-                            labels=_v2_labels,
+                        _needs_fork_seed = should_seed_v2_fork(
+                            _v2_launch_config.harness,
+                            _v2_labels,
+                            _v2_launch_config.external_session_id,
+                            _resume_ext_id,
                         )
-                        if _prepared_env:
-                            import dataclasses
-
-                            _merged_env = dict(_effective_launch_config.env or {})
-                            _merged_env.update(_prepared_env)
-                            _effective_launch_config = dataclasses.replace(
-                                _effective_launch_config,
-                                env=_merged_env,
-                            )
-                        try:
-                            await v2_runner.open_session_config(_effective_launch_config)
-                        except Exception as exc:
-                            if (
-                                _can_fallback_on_open
-                                and _is_daemon_unavailable_or_unsupported_harness_error(exc)
+                        async with (
+                            _hold_v2_fork_seed_lock(conv_id)
+                            if _needs_fork_seed
+                            else contextlib.nullcontext()
+                        ):
+                            if not (
+                                _needs_fork_seed and not v2_runner.needs_session_open(conv_id)
                             ):
-                                if _turn_snapshot_adapter == "v2":
-                                    decision = await _confirm_v2_to_v1_fallback(conv_id)
-                                    if decision != "allow":
-                                        raise RuntimeError(
-                                            f"omg-harnessd v2 unavailable ({exc}) and broker "
-                                            f"did not allow fallback to v1 for session {conv_id} "
-                                            f"({decision})"
-                                        ) from exc
-                                elif server_client is not None:
-                                    _fb_use_v2, _fb_adapter, fb_err = await _pin_v1_fallback(
-                                        conv_id, _turn_snapshot_adapter
+                                if _needs_fork_seed:
+                                    _existing_v2_state = v2_runner.bridge.get_session(conv_id)
+                                    _resume_ext_id = (
+                                        None
+                                        if _harness_switched
+                                        else (
+                                            _existing_v2_state.resume_external_session_id()
+                                            if _existing_v2_state is not None
+                                            else None
+                                        )
                                     )
-                                    if fb_err is not None:
-                                        raise RuntimeError(
-                                            f"omg-harnessd v2 unavailable ({exc}) and broker "
-                                            f"refused fallback to v1 for session {conv_id}: "
-                                            f"{fb_err.detail}"
-                                        ) from exc
+                                    try:
+                                        _seeded_ext_id = await seed_v2_fork_history(
+                                            session_id=conv_id,
+                                            harness=_v2_launch_config.harness,
+                                            cwd=_v2_cwd,
+                                            launch_config=_effective_launch_config,
+                                            snapshot=_v2_snapshot,
+                                            labels=_v2_labels,
+                                            existing_external_session_id=_resume_ext_id,
+                                            server_client=server_client,
+                                        )
+                                    except ForkSeedError as exc:
+                                        error_obj = {
+                                            "code": "fork_history_unavailable",
+                                            "message": str(exc),
+                                        }
+                                        failed_payload = _response_failed_payload(
+                                            error_obj,
+                                            source="harness",
+                                            input_identity=_v2_identity,
+                                        )
+                                        _publish_event(conv_id, failed_payload)
+                                        _on_proxy_stream_end(conv_id, error=error_obj)
+                                        yield _encode_sse_event(failed_payload)
+                                        return
+                                    if _seeded_ext_id:
+                                        import dataclasses
+
+                                        _effective_launch_config = dataclasses.replace(
+                                            _effective_launch_config,
+                                            external_session_id=_seeded_ext_id,
+                                        )
+                                if (
+                                    _resume_ext_id
+                                    and not _effective_launch_config.external_session_id
+                                ):
+                                    import dataclasses
+
+                                    _effective_launch_config = dataclasses.replace(
+                                        _effective_launch_config,
+                                        external_session_id=_resume_ext_id,
+                                    )
+                                _prepared_env = await _prepare_v2_mcp_bridge_and_relay(
+                                    conv_id,
+                                    harness_name=_v2_harness,
+                                    cwd=_v2_cwd,
+                                    launch_config=_effective_launch_config,
+                                    spec_entry=_v2_spec_entry,
+                                    labels=_v2_labels or None,
+                                )
+                                if _prepared_env:
+                                    import dataclasses
+
+                                    _merged_env = dict(_effective_launch_config.env or {})
+                                    _merged_env.update(_prepared_env)
+                                    _effective_launch_config = dataclasses.replace(
+                                        _effective_launch_config,
+                                        env=_merged_env,
+                                    )
+                                try:
+                                    await v2_runner.open_session_config(_effective_launch_config)
+                                except Exception as exc:
+                                    if _can_fallback_on_open and (
+                                        _is_daemon_unavailable_or_unsupported_harness_error(exc)
+                                    ):
+                                        if _turn_snapshot_adapter == "v2":
+                                            decision = await _confirm_v2_to_v1_fallback(conv_id)
+                                            if decision != "allow":
+                                                raise RuntimeError(
+                                                    f"omg-harnessd v2 unavailable ({exc}) and "
+                                                    "broker did not allow fallback to v1 for "
+                                                    f"session {conv_id} ({decision})"
+                                                ) from exc
+                                        elif server_client is not None:
+                                            _fb_use_v2, _fb_adapter, fb_err = (
+                                                await _pin_v1_fallback(
+                                                    conv_id, _turn_snapshot_adapter
+                                                )
+                                            )
+                                            if fb_err is not None:
+                                                raise RuntimeError(
+                                                    f"omg-harnessd v2 unavailable ({exc}) and "
+                                                    "broker refused fallback to v1 for "
+                                                    f"session {conv_id}: {fb_err.detail}"
+                                                ) from exc
+                                        else:
+                                            _session_adapter_pins[conv_id] = "v1"
+                                        _log_v2_fallback(conv_id, harness_name, str(exc))
+                                        _fell_back_to_v1 = True
+                                    else:
+                                        raise
                                 else:
-                                    _session_adapter_pins[conv_id] = "v1"
-                                _log_v2_fallback(conv_id, harness_name, str(exc))
-                                _fell_back_to_v1 = True
-                            else:
-                                raise
-                        else:
-                            _v2_session_applied_model[conv_id] = _v2_launch_config.model
-                            _v2_session_applied_effort[conv_id] = (
-                                _v2_launch_config.reasoning_effort
-                            )
+                                    _v2_session_applied_model[conv_id] = _v2_launch_config.model
+                                    _v2_session_applied_effort[conv_id] = (
+                                        _v2_launch_config.reasoning_effort
+                                    )
 
                     if _fell_back_to_v1:
                         unregister()
@@ -13038,6 +13144,12 @@ def create_runner_app(
         _clear_session_agent_caches(session_id)
         if process_manager is not None:
             await process_manager.release(session_id)
+        v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
+        if v2_runner is not None:
+            v2_runner.mark_session_closed(session_id)
+            v2_runner.bridge.reset_session_external_ids(session_id)
+            _v2_session_applied_model.pop(session_id, None)
+            _v2_session_applied_effort.pop(session_id, None)
 
     async def _sync_session_agent(
         session_id: str, agent_id: str | None, revision: str | None

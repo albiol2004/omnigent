@@ -1802,6 +1802,19 @@ class HarnessdSessionBridge:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
+    def reset_session_external_ids(self, session_id: str) -> None:
+        """Clear cached external session ids after an in-place agent or harness switch."""
+        state = self._sessions.get(session_id)
+        if state is None:
+            return
+        state.external_session_id = None
+        state.reported_external_session_id = None
+        state.observed_external_session_id = None
+        state.pending_external_session_id = None
+        state.rejected_external_session_ids.clear()
+        state.external_session_id_failures = 0
+        state.external_session_id_retry_at = 0.0
+
     def rebind_session(self, session_id: str) -> int:
         """Clear local and dispatcher terminal halts after a session is rebound."""
         state = self._ensure_session(session_id)
@@ -1864,6 +1877,8 @@ class HarnessdSessionBridge:
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
         state = self._ensure_session(session_id)
+        if state.harness is not None and state.harness != harness:
+            self.reset_session_external_ids(session_id)
         state.harness = harness
         state.cwd = cwd
         baseline_snap: UsageSnapshot | None = None

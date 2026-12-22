@@ -3478,14 +3478,54 @@ def _claude_project_dir_for_cwd(cwd: Path, *, config_dir: Path | None = None) ->
     return _claude_projects_dir(config_dir) / _sanitize_claude_project_name(str(cwd))
 
 
+_CLAUDE_BUCKET_NAME_MAX_LENGTH = 200
+
+
+def _to_base36(value: int) -> str:
+    if value == 0:
+        return "0"
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out: list[str] = []
+    while value:
+        value, remainder = divmod(value, 36)
+        out.append(digits[remainder])
+    return "".join(reversed(out))
+
+
+def _claude_project_path_hash(text: str) -> str:
+    """Match Claude Code / harnessd JS 32-bit UTF-16 rolling hash in base 36."""
+    encoded_u16 = text.encode("utf-16-le")
+    digest = 0
+    for idx in range(0, len(encoded_u16), 2):
+        code_unit = encoded_u16[idx] | (encoded_u16[idx + 1] << 8)
+        digest = ((digest << 5) - digest + code_unit) & 0xFFFFFFFF
+    if digest >= 0x80000000:
+        digest -= 0x100000000
+    return _to_base36(abs(digest))
+
+
 def _sanitize_claude_project_name(path: str) -> str:
     """
     Sanitize an absolute path the way Claude names project dirs.
 
+    Matches ``encodeClaudeProjectDir`` in ``omg-harnessd`` (NFC normalization,
+    separator normalization, trailing-slash trim, and base-36 hash suffix when
+    the encoded name exceeds 200 characters).
+
     :param path: Absolute path, e.g. ``"/home/me/repo"``.
     :returns: Sanitized name, e.g. ``"-home-me-repo"``.
     """
-    return re.sub(r"[^A-Za-z0-9]", "-", path)
+    import unicodedata
+
+    normalized = unicodedata.normalize("NFC", path).replace("\\", "/")
+    if normalized == "/" or re.fullmatch(r"[A-Za-z]:/", normalized):
+        trimmed = normalized
+    else:
+        trimmed = normalized.rstrip("/")
+    encoded = re.sub(r"[^A-Za-z0-9]", "-", trimmed)
+    if len(encoded) <= _CLAUDE_BUCKET_NAME_MAX_LENGTH:
+        return encoded
+    return f"{encoded[:_CLAUDE_BUCKET_NAME_MAX_LENGTH]}-{_claude_project_path_hash(trimmed)}"
 
 
 def _record_launch_for_fresh_session(session_id: str) -> None:

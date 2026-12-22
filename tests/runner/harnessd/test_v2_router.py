@@ -695,6 +695,9 @@ class _NoV1ProcessManager:
     def registered_client(self, _session_id: str) -> None:
         return None
 
+    async def release(self, _session_id: str) -> None:
+        pass
+
     async def get_client(self, *_args: Any, **_kwargs: Any) -> Any:
         self.get_client_calls += 1
         raise AssertionError("v1 process_manager.get_client must not be called for v2 turns")
@@ -5463,3 +5466,1029 @@ async def test_list_all_child_sessions_pages_past_20_and_flags_incomplete() -> N
     ) as loop_client:
         loop_listing = await list_all_child_sessions(loop_client, "parent-loop")
         assert loop_listing.complete is False
+
+
+def _make_turn_done_handler(server: FakeHarnessdServer) -> Any:
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        await server.emit_session_event(
+            sid,
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "status": "completed",
+                "turn_edge_id": f"edge-{tid}",
+            },
+            writer=writer,
+        )
+        return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
+
+    return handle_turn_start
+
+
+def _fork_user_item(item_id: str, text: str) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _fork_assistant_item(item_id: str, text: str) -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+def _sse_events(body: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in body.splitlines()
+        if line.startswith("data: ")
+    ]
+
+
+async def test_v2_claude_fork_rebuild_seeds_transcript_and_opens_with_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: v2 Claude fork opened an empty session instead of rebuilding history."""
+    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    claude_dir.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-claude-fork-rebuild"
+    patched_ids: list[str] = []
+    opened_params: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        _fork_user_item("item-1", "remember the magic word: apricot"),
+                        _fork_assistant_item("item-2", "I will remember apricot."),
+                    ],
+                    "has_more": False,
+                    "last_id": "item-2",
+                },
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{session_id}":
+            body = json.loads(request.content.decode("utf-8"))
+            if isinstance(body.get("external_session_id"), str):
+                patched_ids.append(body["external_session_id"])
+            return httpx.Response(200, json={"id": session_id, **body})
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _make_turn_done_handler(server)
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_params.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id"),
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "what was the word?"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                events = _sse_events(resp.text)
+                assert events[-1]["type"] == "response.completed"
+                assert len(opened_params) == 1
+                seeded_id = opened_params[0]["external_session_id"]
+                assert isinstance(seeded_id, str) and seeded_id
+                assert patched_ids == [seeded_id]
+                transcript = (
+                    claude_dir
+                    / "projects"
+                    / _sanitize_claude_project_name(str(workspace.resolve()))
+                    / f"{seeded_id}.jsonl"
+                )
+                assert transcript.is_file()
+                assert "apricot" in transcript.read_text(encoding="utf-8")
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_codex_fork_rebuild_seeds_rollout_and_provider_and_opens_with_id(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: v2 Codex fork opened empty or wrote wrong CODEX_HOME/model_provider."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.fork_seed import resolve_codex_model_provider
+
+    assert resolve_codex_model_provider(None) == "openai"
+    assert resolve_codex_model_provider({"OMNIGENT_CODEX_MODEL_PROVIDER": "ignored"}) == "openai"
+    assert (
+        resolve_codex_model_provider({"OMNIGENT_CODEX_GATEWAY_URL": "https://gw.example"})
+        == "omnigent_gateway"
+    )
+    assert (
+        resolve_codex_model_provider(
+            {
+                "OMNIGENT_CODEX_GATEWAY_URL": "https://gw.example",
+                "OMNIGENT_CODEX_MODEL_PROVIDER": "custom_gw",
+            }
+        )
+        == "custom_gw"
+    )
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    codex_user_home = tmp_path / "user-codex"
+    codex_user_home.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_user_home))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.delenv("OMNIGENT_CODEX_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("OMNIGENT_CODEX_MODEL_PROVIDER", raising=False)
+
+    session_id = "sess-v2-codex-fork-rebuild"
+    patched_ids: list[str] = []
+    opened_params: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        _fork_user_item("item-1", "remember the magic word: cedar"),
+                        _fork_assistant_item("item-2", "I will remember cedar."),
+                    ],
+                    "has_more": False,
+                    "last_id": "item-2",
+                },
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{session_id}":
+            body = json.loads(request.content.decode("utf-8"))
+            if isinstance(body.get("external_session_id"), str):
+                patched_ids.append(body["external_session_id"])
+            return httpx.Response(200, json={"id": session_id, **body})
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _make_turn_done_handler(server)
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_params.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id"),
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "what was the word?"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                events = _sse_events(resp.text)
+                assert events[-1]["type"] == "response.completed"
+                assert len(opened_params) == 1
+                seeded_id = opened_params[0]["external_session_id"]
+                assert isinstance(seeded_id, str) and seeded_id
+                assert patched_ids == [seeded_id]
+                codex_home = state_dir / "sessions" / session_id / "codex-home"
+                assert (codex_home.stat().st_mode & 0o777) == 0o700
+                matches = list((codex_home / "sessions").glob(f"**/rollout-*-{seeded_id}.jsonl"))
+                assert len(matches) == 1
+                lines = [
+                    json.loads(line)
+                    for line in matches[0].read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                assert lines[0]["type"] == "session_meta"
+                assert lines[0]["payload"]["id"] == seeded_id
+                assert lines[0]["payload"]["model_provider"] == "openai"
+                assert any("cedar" in json.dumps(row) for row in lines[1:])
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_fork_never_reads_the_source_chats_native_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: the source's file leaked turns the fork was cut before, or added since."""
+    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+    from omnigent.runner.harnessd.fork_seed import seed_v2_fork_history
+    from omnigent.runner.harnessd.protocol import SessionLaunchConfig
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    source_ext_claude = "11111111-1111-4111-8111-111111111111"
+    src_project = claude_dir / "projects" / _sanitize_claude_project_name(str(workspace.resolve()))
+    src_project.mkdir(parents=True)
+    (src_project / f"{source_ext_claude}.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": None,
+                "sessionId": source_ext_claude,
+                "cwd": str(workspace.resolve()),
+                "timestamp": "2026-12-01T00:00:00Z",
+                "message": {"role": "user", "content": "turn the fork must not see"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/items"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "copied turn")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        seeded_id = await seed_v2_fork_history(
+            session_id="sess-cl-fork",
+            harness="claude",
+            cwd=str(workspace),
+            launch_config=SessionLaunchConfig(
+                session_id="sess-cl-fork",
+                harness="claude",
+                cwd=str(workspace),
+                env={"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(claude_dir)},
+            ),
+            snapshot={},
+            labels={
+                "omnigent.fork.carry_history": "1",
+                "omnigent.fork.source_external_session_id": source_ext_claude,
+            },
+            server_client=broker,
+            state_dir=state_dir,
+        )
+        assert seeded_id is not None
+        transcript = (src_project / f"{seeded_id}.jsonl").read_text(encoding="utf-8")
+        assert "copied turn" in transcript
+        assert "must not see" not in transcript
+
+
+async def test_v2_fork_skips_reseed_when_external_id_exists_and_non_fork_unchanged(
+    tmp_path: Path,
+) -> None:
+    """Bug caught: existing external_session_id was reseeded or non-fork sessions were touched."""
+    from omnigent.runner.harnessd.fork_seed import seed_v2_fork_history
+    from omnigent.runner.harnessd.protocol import SessionLaunchConfig
+
+    requests_seen: list[str] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(f"{request.method} {request.url.path}")
+        return httpx.Response(500, json={"error": "should not be called"})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        # Existing launch external_session_id.
+        res_launch = await seed_v2_fork_history(
+            session_id="s1",
+            harness="claude",
+            cwd=str(tmp_path),
+            launch_config=SessionLaunchConfig(
+                session_id="s1",
+                harness="claude",
+                cwd=str(tmp_path),
+                external_session_id="22222222-2222-4222-8222-222222222222",
+            ),
+            snapshot={},
+            labels={"omnigent.fork.carry_history": "1"},
+            server_client=broker,
+            state_dir=tmp_path / "state",
+        )
+        # Existing live bridge external_session_id.
+        res_bridge = await seed_v2_fork_history(
+            session_id="s2",
+            harness="codex",
+            cwd=str(tmp_path),
+            launch_config=SessionLaunchConfig(session_id="s2", harness="codex", cwd=str(tmp_path)),
+            snapshot={},
+            labels={"omnigent.fork.carry_history": "1"},
+            existing_external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+            server_client=broker,
+            state_dir=tmp_path / "state",
+        )
+        # Non-fork session.
+        res_non_fork = await seed_v2_fork_history(
+            session_id="s3",
+            harness="claude",
+            cwd=str(tmp_path),
+            launch_config=SessionLaunchConfig(
+                session_id="s3", harness="claude", cwd=str(tmp_path)
+            ),
+            snapshot={},
+            labels={},
+            server_client=broker,
+            state_dir=tmp_path / "state",
+        )
+    assert res_launch is None
+    assert res_bridge is None
+    assert res_non_fork is None
+    assert requests_seen == []
+
+
+async def test_v2_fork_fetch_failure_aborts_open_and_retry_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: fetch failure opened an empty session instead of failing so retry can seed."""
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    claude_dir.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-fork-retry"
+    fail_items = True
+    opened_params: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            if fail_items:
+                return httpx.Response(500, json={"error": "boom"})
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "recovered history")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _make_turn_done_handler(server)
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_params.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id"),
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp_fail = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert resp_fail.status_code == 200
+                    fail_events = _sse_events(resp_fail.text)
+                    assert fail_events[-1]["type"] == "response.failed"
+                    assert fail_events[-1]["error"]["code"] == "fork_history_unavailable"
+                    assert "try again" in fail_events[-1]["error"]["message"].lower()
+                    assert opened_params == []
+
+                    fail_items = False
+                    resp_ok = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hi again"}],
+                        },
+                    )
+                    assert resp_ok.status_code == 200
+                    ok_events = _sse_events(resp_ok.text)
+                    assert ok_events[-1]["type"] == "response.completed"
+                    assert len(opened_params) == 1
+                    assert opened_params[0]["external_session_id"]
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_side_chat_fork_carries_reference_boundary_claude_and_codex(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: side chat forks resumed inherited history unfenced without boundary."""
+    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+    from omnigent.runner.harnessd.fork_seed import seed_v2_fork_history
+    from omnigent.runner.harnessd.protocol import SessionLaunchConfig
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    source_ext_claude = "33333333-3333-4333-8333-333333333333"
+    src_project = claude_dir / "projects" / _sanitize_claude_project_name(str(workspace.resolve()))
+    src_project.mkdir(parents=True)
+    (src_project / f"{source_ext_claude}.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": None,
+                "sessionId": source_ext_claude,
+                "cwd": str(workspace.resolve()),
+                "timestamp": "2026-12-01T00:00:00Z",
+                "message": {"role": "user", "content": "parent context"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/items"):
+            # A side chat's copied items carry an id that starts like its own.
+            prefix = request.url.path.split("/")[3][:SIDE_CHAT_COPY_ID_PREFIX_LEN]
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        _fork_user_item(f"{prefix}1", "parent prompt"),
+                        _fork_assistant_item(f"{prefix}2", "parent reply"),
+                    ],
+                    "has_more": False,
+                    "last_id": f"{prefix}2",
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        claude_side_id = await seed_v2_fork_history(
+            session_id="sess-cl-side",
+            harness="claude",
+            cwd=str(workspace),
+            launch_config=SessionLaunchConfig(
+                session_id="sess-cl-side",
+                harness="claude",
+                cwd=str(workspace),
+                env={"OMNIGENT_CLAUDE_USER_CONFIG_DIR": str(claude_dir)},
+            ),
+            snapshot={},
+            labels={
+                "omnigent.fork.carry_history": "1",
+                "omnigent.fork.source_external_session_id": source_ext_claude,
+                "omnigent.side_chat": "1",
+            },
+            server_client=broker,
+            state_dir=state_dir,
+        )
+        assert claude_side_id is not None
+        claude_text = (src_project / f"{claude_side_id}.jsonl").read_text(encoding="utf-8")
+        assert SIDE_REFERENCE_ONLY_INSTRUCTIONS in claude_text
+
+        codex_side_id = await seed_v2_fork_history(
+            session_id="sess-cx-side",
+            harness="codex",
+            cwd=str(workspace),
+            launch_config=SessionLaunchConfig(
+                session_id="sess-cx-side",
+                harness="codex",
+                cwd=str(workspace),
+            ),
+            snapshot={},
+            labels={
+                "omnigent.fork.carry_history": "1",
+                "omnigent.side_chat": "1",
+            },
+            server_client=broker,
+            state_dir=state_dir,
+        )
+        assert codex_side_id is not None
+        codex_home = state_dir / "sessions" / "sess-cx-side" / "codex-home"
+        matches = list((codex_home / "sessions").glob(f"**/rollout-*-{codex_side_id}.jsonl"))
+        assert len(matches) == 1
+        rows = [
+            json.loads(line)
+            for line in matches[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        boundary_indices = [
+            idx
+            for idx, row in enumerate(rows)
+            if row.get("type") == "response_item"
+            and row.get("payload", {}).get("role") == "developer"
+            and SIDE_REFERENCE_ONLY_INSTRUCTIONS in json.dumps(row)
+        ]
+        assert len(boundary_indices) == 1
+        # Boundary sits before any trailing token_count event.
+        assert boundary_indices[0] < len(rows) - 1
+
+
+def test_v2_claude_long_path_and_nfc_project_dir_match_harnessd() -> None:
+    """Bug caught: _sanitize_claude_project_name lacked NFC normalization and 200-char hash."""
+    import unicodedata
+
+    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+
+    nfd_path = "/tmp/" + unicodedata.normalize("NFD", "café")
+    nfc_path = "/tmp/" + unicodedata.normalize("NFC", "café")
+    assert _sanitize_claude_project_name(nfd_path) == _sanitize_claude_project_name(nfc_path)
+
+    long_path = "/tmp/" + "/".join(["segment"] * 40)
+    encoded = _sanitize_claude_project_name(long_path)
+    assert len(encoded) > 201
+    assert encoded[200] == "-"
+    suffix = encoded[201:]
+    assert suffix and all(ch in "0123456789abcdefghijklmnopqrstuvwxyz" for ch in suffix)
+
+
+async def test_v2_agent_switch_clears_stale_harness_state_and_carries_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: in-place switch resumed stale id from previous harness instead of seeding."""
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    claude_dir.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-agent-switch"
+    stale_codex_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    switched = False
+    opened_params: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            if not switched:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": session_id,
+                        "workspace": str(workspace),
+                        "external_session_id": stale_codex_id,
+                        "labels": {"omnigent.runner.adapter": "v2"},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "history from codex")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _make_turn_done_handler(server)
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_params.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id"),
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "agent_id": "agent-codex",
+                            "content": [{"type": "text", "text": "first"}],
+                        },
+                    )
+                    assert r1.status_code == 200
+                    assert _sse_events(r1.text)[-1]["type"] == "response.completed"
+
+                    switched = True
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "agent_id": "agent-claude",
+                            "content": [{"type": "text", "text": "after switch"}],
+                        },
+                    )
+                    assert r2.status_code == 200
+                    assert _sse_events(r2.text)[-1]["type"] == "response.completed"
+
+                assert len(opened_params) == 2
+                assert opened_params[0]["harness"] == "codex"
+                assert opened_params[0]["external_session_id"] == stale_codex_id
+                assert opened_params[1]["harness"] == "claude"
+                assert opened_params[1]["external_session_id"] is not None
+                assert opened_params[1]["external_session_id"] != stale_codex_id
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_fork_concurrent_messages_seed_only_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug caught: two messages arriving together seeded and opened a fork twice."""
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    state_dir = tmp_path / "harnessd-state"
+    claude_dir = tmp_path / "user-claude"
+    claude_dir.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-fork-concurrent"
+    items_calls = 0
+    seed_calls = 0
+    opened_params: list[dict[str, Any]] = []
+    release_items = asyncio.Event()
+    first_items_entered = asyncio.Event()
+
+    import omnigent.runner.app as app_module
+
+    orig_seed = app_module.seed_v2_fork_history
+
+    async def counting_seed(*args: Any, **kwargs: Any) -> str | None:
+        nonlocal seed_calls
+        seed_calls += 1
+        return await orig_seed(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "seed_v2_fork_history", counting_seed)
+
+    async def broker_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal items_calls
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": None,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            items_calls += 1
+            if items_calls == 1:
+                first_items_entered.set()
+                await release_items.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "data": [_fork_user_item("i1", "shared fork history")],
+                    "has_more": False,
+                    "last_id": "i1",
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server.custom_handlers["turn.start"] = _make_turn_done_handler(server)
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        opened_params.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id"),
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    t1 = asyncio.create_task(
+                        http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "claude-native",
+                                "content": [{"type": "text", "text": "one"}],
+                            },
+                        )
+                    )
+                    await first_items_entered.wait()
+                    t2 = asyncio.create_task(
+                        http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "claude-native",
+                                "content": [{"type": "text", "text": "two"}],
+                            },
+                        )
+                    )
+                    # Yield once so t2 reaches the seed lock before releasing t1.
+                    await asyncio.sleep(0)
+                    release_items.set()
+                    r1, r2 = await asyncio.gather(t1, t2)
+                assert r1.status_code == 200
+                assert r2.status_code in (200, 202)
+                assert seed_calls == 1
+                assert len(opened_params) == 1
+                assert opened_params[0]["external_session_id"]
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

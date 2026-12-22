@@ -1667,3 +1667,63 @@ async def test_non_v2_harnesses_skip_broker_snapshot_on_init_and_turn(
     assert len(pm.client.stream_calls) == 1
     assert pin_calls == []
     assert not any("Broker snapshot unavailable" in rec.message for rec in caplog.records)
+
+
+# Regression 8: Cold turns for non-v2-capable harnesses (no prior POST /v1/sessions,
+# no live v1 client, no in-memory pin) skip the broker snapshot via app.py's harness check.
+@pytest.mark.parametrize("snapshot_mode", ["http_503", "network_error"])
+@pytest.mark.parametrize("harness", [None, "runner-test-default"])
+async def test_non_v2_harnesses_skip_broker_snapshot_on_cold_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str,
+    harness: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="non-v2 cold v1 ok")
+    snapshot_requests: list[tuple[str, str]] = []
+    pin_calls: list[dict[str, Any]] = []
+    session_id = f"sess-non-v2-cold-{snapshot_mode}-{harness or 'none'}"
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == f"/v1/sessions/{session_id}":
+            snapshot_requests.append((req.method, req.url.path))
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+        if snapshot_mode == "http_503":
+            return httpx.Response(503, json={"error": "broker unavailable"})
+        raise httpx.ConnectError("broker unreachable", request=req)
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            with caplog.at_level(logging.WARNING):
+                body: dict[str, Any] = {
+                    "type": "message",
+                    "content": [{"type": "text", "text": "hello"}],
+                }
+                if harness is not None:
+                    body["harness"] = harness
+                assert pm.get_client_calls == []
+                r_turn = await http_client.post(
+                    f"/v1/sessions/{session_id}/events?stream=true",
+                    json=body,
+                )
+    assert r_turn.status_code == 200, r_turn.text
+    assert any(e.get("delta") == "non-v2 cold v1 ok" for e in _parse_sse_events(r_turn.text))
+    if harness is not None:
+        assert snapshot_requests == []
+    assert pin_calls == []
+    assert len(pm.get_client_calls) == 1
+    assert len(pm.client.stream_calls) == 1
+    assert not any("Broker snapshot unavailable" in rec.message for rec in caplog.records)

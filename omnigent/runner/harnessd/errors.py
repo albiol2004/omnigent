@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 # Standard JSON-RPC error codes from the M1 binding IPC wire contract.
+RPC_ERR_INVALID_PARAMS = -32602
 RPC_ERR_UNAUTHORIZED = -32001
 RPC_ERR_ENDPOINT_LOST = -32002
 RPC_ERR_SESSION_NOT_FOUND = -32003
@@ -128,112 +130,121 @@ def is_dead_session_or_turn_error(exc: BaseException) -> bool:
     return False
 
 
-_SAFE_MODEL_TOKEN = r"[A-Za-z0-9._:/@+-]{1,128}"
-_SAFE_EFFORT_TOKEN = r"[A-Za-z0-9._+-]{1,64}"
-_SAFE_OFFERED_TOKEN = r"[A-Za-z0-9._+,\s-]{1,128}"
-
-_MODEL_NOT_OFFERED_RE = re.compile(
-    rf'doesn\'t offer the model "({_SAFE_MODEL_TOKEN})"'
-    rf'(?: \(stayed on "({_SAFE_MODEL_TOKEN})"\))?\.'
-)
-_NO_EFFORT_SETTING_RE = re.compile(
-    rf'model "({_SAFE_MODEL_TOKEN})" doesn\'t have a reasoning effort setting\.'
-)
-_EFFORT_NOT_SUPPORTED_RE = re.compile(
-    rf'model "({_SAFE_MODEL_TOKEN})" doesn\'t support reasoning effort '
-    rf'"({_SAFE_EFFORT_TOKEN})" \(available: ({_SAFE_OFFERED_TOKEN})\)\.'
-)
-_EFFORT_KEPT_RE = re.compile(
-    rf'kept reasoning effort "({_SAFE_EFFORT_TOKEN})" instead of "({_SAFE_EFFORT_TOKEN})"\.'
-)
-_EFFORT_REFUSAL_RE = re.compile(
-    rf'Unsupported reasoning_effort "({_SAFE_EFFORT_TOKEN})"'
-    rf'(?: for model "({_SAFE_MODEL_TOKEN})")?'
-    rf"(?: \(offered: ({_SAFE_OFFERED_TOKEN})\))?"
-)
-_MODEL_UNAVAILABLE_RE = re.compile(rf'Model "({_SAFE_MODEL_TOKEN})" is not available')
-_MODEL_REMAINED_RE = re.compile(
-    rf'Requested model "({_SAFE_MODEL_TOKEN})" could not be applied; '
-    rf'[^"]{{0,64}}remained on "({_SAFE_MODEL_TOKEN})"'
-)
+_MAX_DISPLAY_LABEL_LEN = 80
+_SAFE_OFFERED_RE = re.compile(r"\(available: ([A-Za-z0-9._+,\s-]{1,128})\)\.")
 
 
-def classify_v2_settings_refusal(exc: BaseException) -> tuple[str, str] | None:
-    """Return ``(code, message)`` for a recognized model/effort refusal without internals."""
+def _sanitize_display_value(
+    value: str | None, *, max_len: int = _MAX_DISPLAY_LABEL_LEN
+) -> str | None:
+    """Strip control characters, collapse whitespace, and cap length for display."""
+    if not isinstance(value, str):
+        return None
+    stripped = "".join(ch for ch in value if unicodedata.category(ch)[0] != "C")
+    collapsed = " ".join(stripped.split())
+    if not collapsed:
+        return None
+    if len(collapsed) > max_len:
+        return f"{collapsed[: max_len - 1]}…"
+    return collapsed
+
+
+def classify_v2_settings_refusal(
+    exc: BaseException,
+    *,
+    requested_model: str | None = None,
+    requested_effort: str | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(code, message)`` for a model/effort refusal using our own request values.
+
+    Matches on the JSON-RPC code (``-32602``) and fixed sentence phrases rather than
+    parsing free-form names out of daemon error text, so spaces, quotes, brackets,
+    unicode, or long names are handled safely without leaking internal details.
+    """
     if not isinstance(exc, HarnessdRpcError):
         return None
     msg = exc.message
-    not_offered = _MODEL_NOT_OFFERED_RE.search(msg)
-    if not_offered:
-        requested, stayed_on = not_offered.groups()
-        if stayed_on:
-            return (
-                "model_switch_refused",
-                f'Could not switch to model "{requested}"; the harness stayed on "{stayed_on}".',
+    model_label = _sanitize_display_value(requested_model)
+    effort_label = _sanitize_display_value(requested_effort)
+
+    if exc.code == RPC_ERR_INVALID_PARAMS:
+        if "doesn't offer the model " in msg:
+            if " (stayed on " in msg:
+                detail = (
+                    f'Could not switch to model "{model_label}"; '
+                    "the harness stayed on the previous model."
+                    if model_label
+                    else "Could not switch to the requested model; "
+                    "the harness stayed on the previous model."
+                )
+                return ("model_switch_refused", detail)
+            detail = (
+                f'Model "{model_label}" is not available for this harness.'
+                if model_label
+                else "The requested model is not available for this harness."
             )
-        return (
-            "unsupported_model",
-            f'Model "{requested}" is not available for this harness.',
-        )
-    no_effort = _NO_EFFORT_SETTING_RE.search(msg)
-    if no_effort:
-        return (
-            "unsupported_reasoning_effort",
-            f'Model "{no_effort.group(1)}" does not support a reasoning effort setting.',
-        )
-    not_supported = _EFFORT_NOT_SUPPORTED_RE.search(msg)
-    if not_supported:
-        model, effort, offered = not_supported.groups()
-        offered_clean = offered.strip()
-        if offered_clean == "none":
+            return ("unsupported_model", detail)
+        if "doesn't have a reasoning effort setting." in msg:
+            detail = (
+                f'Model "{model_label}" does not support a reasoning effort setting.'
+                if model_label
+                else "This model does not support a reasoning effort setting."
+            )
+            return ("unsupported_reasoning_effort", detail)
+        if "doesn't support reasoning effort " in msg and "(available: " in msg:
+            offered_match = _SAFE_OFFERED_RE.search(msg)
+            offered_clean = offered_match.group(1).strip() if offered_match else None
+            target = f'model "{model_label}"' if model_label else "this model"
+            effort_part = f'"{effort_label}"' if effort_label else "that level"
+            if offered_clean and offered_clean != "none":
+                return (
+                    "unsupported_reasoning_effort",
+                    f"Reasoning effort {effort_part} is not supported for {target}. "
+                    f"Offered levels: {offered_clean}.",
+                )
             return (
                 "unsupported_reasoning_effort",
-                f'Model "{model}" does not support reasoning effort "{effort}".',
+                f"Reasoning effort {effort_part} is not supported for {target}.",
             )
-        return (
-            "unsupported_reasoning_effort",
-            f'Reasoning effort "{effort}" is not supported for model "{model}". '
-            f"Offered levels: {offered_clean}.",
-        )
-    kept_match = _EFFORT_KEPT_RE.search(msg)
-    if kept_match:
-        kept, requested = kept_match.groups()
-        return (
-            "unsupported_reasoning_effort",
-            f'Could not set reasoning effort to "{requested}"; the harness kept "{kept}".',
-        )
+        if "kept reasoning effort " in msg and " instead of " in msg:
+            detail = (
+                f'Could not set reasoning effort to "{effort_label}"; '
+                "the harness kept the previous setting."
+                if effort_label
+                else "Could not set reasoning effort; the harness kept the previous setting."
+            )
+            return ("unsupported_reasoning_effort", detail)
+
     if "does not advertise a reasoning/effort config option" in msg:
+        detail = (
+            f'Model "{model_label}" does not support a reasoning effort setting.'
+            if model_label
+            else "This model does not support a reasoning effort setting."
+        )
+        return ("unsupported_reasoning_effort", detail)
+    if "Unsupported reasoning_effort " in msg:
+        target = f'model "{model_label}"' if model_label else "this model"
+        effort_part = f'"{effort_label}"' if effort_label else "that level"
         return (
             "unsupported_reasoning_effort",
-            "This model does not support a reasoning effort setting.",
+            f"Reasoning effort {effort_part} is not supported for {target}.",
         )
-    effort_match = _EFFORT_REFUSAL_RE.search(msg)
-    if effort_match:
-        effort, model, offered = effort_match.groups()
-        target = f'model "{model}"' if model else "this model"
-        if offered:
-            return (
-                "unsupported_reasoning_effort",
-                f'Reasoning effort "{effort}" is not supported for {target}. '
-                f"Offered levels: {offered.strip()}.",
-            )
-        return (
-            "unsupported_reasoning_effort",
-            f'Reasoning effort "{effort}" is not supported for {target}.',
+    if "is not available in " in msg and "model catalog" in msg:
+        detail = (
+            f'Model "{model_label}" is not available for this harness.'
+            if model_label
+            else "The requested model is not available for this harness."
         )
-    catalog_match = _MODEL_UNAVAILABLE_RE.search(msg)
-    if catalog_match:
-        return (
-            "unsupported_model",
-            f'Model "{catalog_match.group(1)}" is not available for this harness.',
+        return ("unsupported_model", detail)
+    if "could not be applied;" in msg and "remained on " in msg:
+        detail = (
+            f'Could not switch to model "{model_label}"; '
+            "the harness stayed on the previous model."
+            if model_label
+            else "Could not switch to the requested model; "
+            "the harness stayed on the previous model."
         )
-    remained_match = _MODEL_REMAINED_RE.search(msg)
-    if remained_match:
-        requested, current = remained_match.groups()
-        return (
-            "model_switch_refused",
-            f'Could not switch to model "{requested}"; the harness stayed on "{current}".',
-        )
+        return ("model_switch_refused", detail)
     return None
 
 
@@ -242,6 +253,7 @@ __all__ = [
     "DAEMON_UNAVAILABLE_MESSAGE",
     "RPC_ERR_ELICITATION",
     "RPC_ERR_ENDPOINT_LOST",
+    "RPC_ERR_INVALID_PARAMS",
     "RPC_ERR_POLICY_EVALUATION_NOT_FOUND",
     "RPC_ERR_PROCESS_LOSS_LIMIT_EXCEEDED",
     "RPC_ERR_RESEND_LIMIT_EXCEEDED",

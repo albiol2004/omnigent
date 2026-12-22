@@ -9726,6 +9726,8 @@ def create_runner_app(
                     yield _encode_sse_event(created_event)
 
                     if v2_runner.bridge.get_session(conv_id) is not None:
+                        _setting_model_for_err = _effective_turn_config.model
+                        _setting_effort_for_err = _effective_turn_config.reasoning_effort
                         try:
                             if (
                                 _effective_turn_config.model is not None
@@ -9744,14 +9746,26 @@ def create_runner_app(
                                 and _effective_turn_config.reasoning_effort
                                 != _v2_session_applied_effort.get(conv_id)
                             ):
+                                _setting_model_for_err = _v2_session_applied_model.get(conv_id)
                                 await v2_runner.set_effort(
                                     conv_id, _effective_turn_config.reasoning_effort
                                 )
                                 _v2_session_applied_effort[conv_id] = (
                                     _effective_turn_config.reasoning_effort
                                 )
-                        except HarnessdRpcError as exc:
-                            refusal = classify_v2_settings_refusal(exc)
+                        except Exception as exc:
+                            # Save the user's message once on any pre-turn settings failure.
+                            await v2_runner.bridge.persist_turn_user_message(
+                                conv_id,
+                                _v2_turn_id,
+                                _v2_turn_config.prompt,
+                                input_items=_v2_turn_config.input_items,
+                            )
+                            refusal = classify_v2_settings_refusal(
+                                exc,
+                                requested_model=_setting_model_for_err,
+                                requested_effort=_setting_effort_for_err,
+                            )
                             if refusal is None:
                                 raise
                             code, message = refusal
@@ -9760,12 +9774,6 @@ def create_runner_app(
                                 conv_id,
                                 exc,
                                 extra={"session_id": conv_id},
-                            )
-                            await v2_runner.bridge.persist_turn_user_message(
-                                conv_id,
-                                _v2_turn_id,
-                                _v2_turn_config.prompt,
-                                input_items=_v2_turn_config.input_items,
                             )
                             error_obj = {"code": code, "message": message}
                             failed_payload = _response_failed_payload(
@@ -12042,7 +12050,11 @@ def create_runner_app(
                     _clear_v2_effort_caches(conversation_id)
                     return Response(status_code=204)
                 except HarnessdError as exc:
-                    refusal = classify_v2_settings_refusal(exc)
+                    refusal = classify_v2_settings_refusal(
+                        exc,
+                        requested_model=_v2_session_applied_model.get(conversation_id),
+                        requested_effort=validated_effort,
+                    )
                     if refusal is not None:
                         code, message = refusal
                         _logger.warning(
@@ -12207,7 +12219,15 @@ def create_runner_app(
                         else:
                             _clear_v2_effort_caches(conversation_id)
                 except HarnessdError as exc:
-                    refusal = classify_v2_settings_refusal(exc)
+                    refusal = classify_v2_settings_refusal(
+                        exc,
+                        requested_model=(
+                            normalized_model
+                            if normalized_model is not None
+                            else _v2_session_applied_model.get(conversation_id)
+                        ),
+                        requested_effort=validated_effort,
+                    )
                     if refusal is not None:
                         code, message = refusal
                         _logger.warning(

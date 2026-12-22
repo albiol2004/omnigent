@@ -1083,6 +1083,42 @@ async def test_real_broker_v2_transcript_parity_contract(
                 for it in items_with_cmp
             ), items_with_cmp
 
+            # Parity2 item 5: title, permission mode, reasoning effort, and background work.
+            for ev_payload in (
+                {
+                    "type": "external_session_title",
+                    "data": {"title": "Parity2 Real Title"},
+                },
+                {
+                    "type": "external_permission_mode_change",
+                    "data": {"permission_mode": "auto", "initial_observation": True},
+                },
+                {
+                    "type": "external_reasoning_effort_change",
+                    "data": {"reasoning_effort": "high"},
+                },
+                {
+                    "type": "external_background_work",
+                    "data": {
+                        "running": True,
+                        "background_task_count": 1,
+                        "background_tasks": [
+                            {
+                                "id": "bg-1",
+                                "type": "local_bash",
+                                "status": "running",
+                                "description": "contract bg",
+                            }
+                        ],
+                    },
+                },
+            ):
+                ev_resp = await http.post(f"/v1/sessions/{session_id}/events", json=ev_payload)
+                assert ev_resp.status_code in (200, 201, 202), f"{ev_payload}: {ev_resp.text}"
+            snap_meta = (await http.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_meta.get("title") == "Parity2 Real Title", snap_meta
+            assert snap_meta.get("reasoning_effort") == "high", snap_meta
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

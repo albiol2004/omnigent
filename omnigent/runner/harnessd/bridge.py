@@ -2071,9 +2071,71 @@ class HarnessdSessionBridge:
 
         if event_type == "session.settings_applied":
             state.ack_tracker.register(envelope.seq)
+            model = envelope.event.get("model")
+            effort = envelope.event.get("reasoning_effort")
+            perm_mode = envelope.event.get("permission_mode")
+            approval_mode = envelope.event.get("approval_mode")
+            initial_obs = envelope.event.get("initial_observation")
+            if self._session_event_poster is not None:
+                try:
+                    if isinstance(perm_mode, str) and perm_mode in {
+                        "acceptEdits",
+                        "auto",
+                        "bypassPermissions",
+                        "default",
+                        "dontAsk",
+                        "plan",
+                    }:
+                        await self._session_event_poster(
+                            session_id,
+                            {
+                                "type": "external_permission_mode_change",
+                                "data": {
+                                    "permission_mode": perm_mode,
+                                    "initial_observation": (
+                                        bool(initial_obs) if initial_obs is not None else True
+                                    ),
+                                },
+                            },
+                        )
+                    if isinstance(approval_mode, str) and approval_mode in {
+                        "approve-for-me",
+                        "ask-for-approval",
+                        "full-access",
+                        "read-only",
+                    }:
+                        await self._session_event_poster(
+                            session_id,
+                            {
+                                "type": "external_codex_approval_mode_change",
+                                "data": {"approval_mode": approval_mode},
+                            },
+                        )
+                    if isinstance(effort, str) and effort in {
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                    }:
+                        await self._session_event_poster(
+                            session_id,
+                            {
+                                "type": "external_reasoning_effort_change",
+                                "data": {"reasoning_effort": effort},
+                            },
+                        )
+                except Exception:
+                    _logger.warning(
+                        "Failed to post settings update for session=%s",
+                        session_id,
+                        exc_info=True,
+                    )
+                    return
             if self._on_settings_applied is not None:
-                model = envelope.event.get("model")
-                effort = envelope.event.get("reasoning_effort")
                 maybe_awaitable = self._on_settings_applied(
                     session_id,
                     model if isinstance(model, str) else None,
@@ -2081,6 +2143,58 @@ class HarnessdSessionBridge:
                 )
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
+            self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "session.title":
+            state.ack_tracker.register(envelope.seq)
+            raw_title = envelope.event.get("title")
+            if (
+                not isinstance(raw_title, str)
+                or not raw_title.strip()
+                or self._session_event_poster is None
+            ):
+                self._commit_local_seq(state, envelope.seq)
+                return
+            try:
+                await self._session_event_poster(
+                    session_id,
+                    {"type": "external_session_title", "data": {"title": raw_title.strip()}},
+                )
+            except Exception:
+                _logger.warning(
+                    "Failed to post external_session_title for session=%s",
+                    session_id,
+                    exc_info=True,
+                )
+                return
+            self._commit_local_seq(state, envelope.seq)
+            return
+
+        if event_type == "session.background_work":
+            state.ack_tracker.register(envelope.seq)
+            if self._session_event_poster is None:
+                self._commit_local_seq(state, envelope.seq)
+                return
+            bg_data: dict[str, Any] = {
+                "running": bool(envelope.event.get("running", False)),
+                "background_task_count": int(envelope.event.get("background_task_count", 0)),
+            }
+            raw_tasks = envelope.event.get("background_tasks")
+            if isinstance(raw_tasks, list):
+                bg_data["background_tasks"] = raw_tasks
+            try:
+                await self._session_event_poster(
+                    session_id,
+                    {"type": "external_background_work", "data": bg_data},
+                )
+            except Exception:
+                _logger.warning(
+                    "Failed to post external_background_work for session=%s",
+                    session_id,
+                    exc_info=True,
+                )
+                return
             self._commit_local_seq(state, envelope.seq)
             return
 

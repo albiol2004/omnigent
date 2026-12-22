@@ -3650,3 +3650,93 @@ async def test_compaction_status_posts_status_and_durable_compaction_item() -> N
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_title_settings_and_background_work_post_to_broker() -> None:
+    """Bug caught: V2 dropped title, mode, effort, and background-work signals."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        http_posts.append((sid, payload))
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-meta", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-meta", 1, {"type": "session.title", "title": "My Session"}
+                )
+                await server.emit_session_event(
+                    "sess-meta",
+                    2,
+                    {
+                        "type": "session.settings_applied",
+                        "permission_mode": "auto",
+                        "initial_observation": True,
+                        "reasoning_effort": "high",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-meta",
+                    3,
+                    {
+                        "type": "session.background_work",
+                        "running": True,
+                        "background_task_count": 1,
+                        "background_tasks": [{"id": "bg1", "status": "running"}],
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert http_posts == [
+                    (
+                        "sess-meta",
+                        {"type": "external_session_title", "data": {"title": "My Session"}},
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_permission_mode_change",
+                            "data": {"permission_mode": "auto", "initial_observation": True},
+                        },
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_reasoning_effort_change",
+                            "data": {"reasoning_effort": "high"},
+                        },
+                    ),
+                    (
+                        "sess-meta",
+                        {
+                            "type": "external_background_work",
+                            "data": {
+                                "running": True,
+                                "background_task_count": 1,
+                                "background_tasks": [{"id": "bg1", "status": "running"}],
+                            },
+                        },
+                    ),
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

@@ -8089,3 +8089,377 @@ def test_v2_cursor_launch_settings_resolve_permission_model_effort_and_bridge_di
     merged_env = _merge_v2_spawn_env({}, canonical_harness="cursor")
     assert merged_env is not None
     assert merged_env["OMNIGENT_CURSOR_PATH"] == "/custom/cursor-agent"
+
+
+async def test_v2_cursor_explicit_permission_mode_beats_launch_args_and_unknown_fails_strict(
+    tmp_path: Path,
+) -> None:
+    """Bug: --auto-review launch arg overrode later explicit plan/ask/default/dontAsk picks."""
+    from omnigent.runner.harnessd.config_resolver import (
+        resolve_v2_configs_with_snapshot,
+        resolve_v2_permission_settings,
+    )
+
+    auto_snapshot = {"terminal_launch_args": ["--auto-review"]}
+    for requested in ("plan", "ask", "default", "dontAsk"):
+        assert resolve_v2_permission_settings(
+            "cursor", {"permission_mode": requested}, auto_snapshot, None
+        ) == (requested, None, None)
+
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--auto-review"], "permission_mode": "plan"}, None
+    ) == ("plan", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {"permission_mode": "auto"}, {"terminal_launch_args": ["--mode", "plan"]}, None
+    ) == ("auto-review", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {"permission_mode": "bogus"}, auto_snapshot, None
+    ) == ("default", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {"permission_mode": "bogus"}, {"terminal_launch_args": ["--mode", "plan"]}, None
+    ) == ("plan", None, None)
+    assert resolve_v2_permission_settings(
+        "agy", {"permission_mode": "default"}, {"permission_mode": "skip"}, None
+    ) == ("default", None, None)
+
+    def broker_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "sess-cursor-perm",
+                "workspace": str(tmp_path),
+                "terminal_launch_args": ["--auto-review"],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        _launch_cfg, turn_cfg, _snap = await resolve_v2_configs_with_snapshot(
+            session_id="sess-cursor-perm",
+            turn_id="turn-1",
+            harness_name="cursor-native",
+            cwd=str(tmp_path),
+            body={"input": "hi", "permission_mode": "plan"},
+            server_client=broker,
+        )
+    assert turn_cfg.permission_mode == "plan"
+
+
+async def test_v2_cursor_model_override_reaches_first_turn_and_mid_chat_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: model_override 'grok-4.7-low' never triggered set_model on Cursor's first turn."""
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-cursor-model"
+    snapshot_model = "grok-4.7-low"
+    open_calls: list[dict[str, Any]] = []
+    set_model_calls: list[dict[str, Any]] = []
+    turn_calls: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "model_override": snapshot_model,
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        open_calls.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": "cursor-ext-model",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_set_model(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        set_model_calls.append(params)
+        return {"ok": True}
+
+    seq_counter = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq_counter
+        turn_calls.append(params)
+        seq_counter += 1
+        await server.emit_session_event(
+            params["session_id"],
+            seq_counter,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "turn_edge_id": f"edge-{params['turn_id']}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"turn_id": params["turn_id"]}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.set_model"] = handle_set_model
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "first"}],
+                        },
+                    )
+                    assert r1.status_code == 200
+                    assert _sse_events(r1.text)[-1]["type"] == "response.completed"
+
+                    snapshot_model = "grok-4.7-high"
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "model_override": "grok-4.7-high",
+                            "content": [{"type": "text", "text": "second"}],
+                        },
+                    )
+                    assert r2.status_code == 200
+                    assert _sse_events(r2.text)[-1]["type"] == "response.completed"
+
+                    r3 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "third"}],
+                        },
+                    )
+                    assert r3.status_code == 200
+                    assert _sse_events(r3.text)[-1]["type"] == "response.completed"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert [c.get("model") for c in open_calls] == ["grok-4.7-low"]
+    assert [c.get("model") for c in set_model_calls] == ["grok-4.7-low", "grok-4.7-high"]
+    assert [c.get("model") for c in turn_calls] == [
+        "grok-4.7-low",
+        "grok-4.7-high",
+        "grok-4.7-high",
+    ]
+
+
+async def test_v2_cursor_user_message_posted_once_without_preamble_or_sse_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: Cursor user_message leaked preamble in input_items and echoed raw item on SSE."""
+    from omnigent.harnesses.cursor_native.bridge import (
+        FORK_HISTORY_CLOSE_TAG,
+        FORK_HISTORY_OPEN_TAG,
+    )
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-cursor-user-once"
+    forwarded_user_items: list[dict[str, Any]] = []
+    preamble_block = (
+        f"{FORK_HISTORY_OPEN_TAG}\nprior history\n{FORK_HISTORY_CLOSE_TAG}\n\n"
+    )
+    wrapped_text = f"{preamble_block}clean question"
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    user_forwarded = asyncio.Event()
+
+    class _CapturingDispatcher(RunnerEventDispatcher):
+        async def submit(self, session_id: str, events: list[dict[str, Any]]) -> Any:
+            from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+            for ev in events:
+                if ev.get("type") == "external_conversation_item":
+                    data = ev.get("data", {})
+                    if data.get("item_data", {}).get("role") == "user":
+                        forwarded_user_items.append(data)
+                        user_forwarded.set()
+            return EventAckFrame(id="ack-1", applied=len(events))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": "cursor-ext-u1",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        user_event = {
+            "type": "turn.item",
+            "turn_id": tid,
+            "source_id": f"acp:{tid}:user:0",
+            "item": {
+                "kind": "user_message",
+                "role": "user",
+                "text": wrapped_text,
+                "input_items": [
+                    {"type": "text", "text": preamble_block},
+                    {"type": "text", "text": wrapped_text},
+                    {"type": "image", "data": "AA==", "mime_type": "image/png"},
+                ],
+            },
+        }
+        # Emit same seq twice to verify single posting.
+        await server.emit_session_event(sid, 1, user_event, writer=writer)
+        await server.emit_session_event(sid, 1, user_event, writer=writer)
+        await server.emit_session_event(
+            sid,
+            2,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"edge-{tid}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"turn_id": tid}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _CapturingDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "clean question"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                    sse_events = _sse_events(resp.text)
+                    assert sse_events[-1]["type"] == "response.completed"
+                    assert not any(
+                        ev.get("type") == "response.output_item.done"
+                        and ev.get("item", {}).get("kind") == "user_message"
+                        for ev in sse_events
+                    )
+                    await user_forwarded.wait()
+                    await bridge.close()
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert len(forwarded_user_items) == 1
+    assert forwarded_user_items[0]["source_id"].endswith(":user:0")
+    assert forwarded_user_items[0]["item_data"]["content"] == [
+        {"type": "input_text", "text": "clean question"},
+        {"type": "image", "data": "AA==", "mime_type": "image/png"},
+    ]

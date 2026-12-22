@@ -1554,13 +1554,14 @@ class BrokerApprovalProxy:
             if response is not None:
                 if response.status_code == 200:
                     break
-                if response.status_code == 429:
+                if response.status_code in (408, 429):
                     retry_after_s = _parse_retry_after_seconds(
                         response.headers.get("retry-after")
                     )
                     _logger.warning(
-                        "Broker approval request rate limited (HTTP 429) for "
-                        "session=%s elicitation=%s; retrying",
+                        "Broker approval request transient HTTP %d for "
+                        "session=%s elicitation=%s; retrying with same elicitation_id",
+                        response.status_code,
                         session_id,
                         elicitation_id,
                     )

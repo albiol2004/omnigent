@@ -2268,7 +2268,10 @@ def create_runner_app(
                             ),
                         ),
                     )
-                _session_adapter_broker_pinned.add(conv_id)
+                if pin_status == "ok":
+                    _session_adapter_broker_pinned.add(conv_id)
+                    _session_broker_adapters[conv_id] = "v2"
+                    known_broker_adapter = "v2"
             return True, known_broker_adapter, None
 
         # Non-v2-capable harnesses cannot route to v2, so skip the broker snapshot.
@@ -2425,7 +2428,10 @@ def create_runner_app(
                         ),
                     ),
                 )
-            _session_adapter_broker_pinned.add(conv_id)
+            if pin_status == "ok":
+                _session_adapter_broker_pinned.add(conv_id)
+                _session_broker_adapters[conv_id] = "v2"
+                snapshot_adapter = "v2"
         _session_adapter_pins[conv_id] = "v2"
         return True, snapshot_adapter, None
 
@@ -7557,7 +7563,8 @@ def create_runner_app(
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
         effective_spec_entry: _SpecEntry | None = None,
-    ) -> None:
+        verify_bridge_files: bool = False,
+    ) -> bool:
         import json as _json
 
         from omnigent.harnesses.claude_native.bridge import (
@@ -7588,7 +7595,7 @@ def create_runner_app(
             # from the stored one and the relay rebuilds then.
             binding = _session_comment_relays.get(session_id)
             if binding is not None and binding.workflows_enabled == workflows_enabled:
-                return
+                return True
             spec_entry = binding.spec_entry if binding is not None else None
 
         # The bridge dir, when the caller pinned it down or handed over the
@@ -7628,7 +7635,7 @@ def create_runner_app(
             and current.host_chrome == host_chrome
             and known_bridge_dir is None
         ):
-            return
+            return True
 
         bridge_dir = known_bridge_dir
         if bridge_dir is None:
@@ -7652,7 +7659,27 @@ def create_runner_app(
             and current.host_chrome == host_chrome
             and current.bridge_dir == bridge_dir
         ):
-            return
+            if not verify_bridge_files:
+                return True
+            if current.relay.is_reachable():
+                if not current.relay.matches_advertisement(session_id=session_id):
+                    try:
+                        await asyncio.to_thread(current.relay.write_advertisement)
+                    except OSError:
+                        _logger.warning(
+                            "Failed to rewrite relay advertisement for session=%s",
+                            session_id,
+                            exc_info=True,
+                            extra={"session_id": session_id},
+                        )
+                        return False
+                return True
+            _logger.warning(
+                "Comment relay for session=%s at %s is unreachable; restarting",
+                session_id,
+                bridge_dir,
+                extra={"session_id": session_id},
+            )
 
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
@@ -7704,7 +7731,7 @@ def create_runner_app(
                 and current.host_chrome == host_chrome
                 and current.bridge_dir == bridge_dir
             ):
-                return
+                return True
 
         _captured_session_id = session_id
         # ponytail: one lock per relay; split by path only if recovery contention matters.
@@ -7821,11 +7848,30 @@ def create_runner_app(
 
         try:
             if current is not None and current.bridge_dir == bridge_dir:
-                # Native policy hooks can cache the relay URL/token at startup.
-                relay = current.relay
-                relay.update_tools(
-                    relay_schemas, _relay_tool_executor, managed_memory_tools=managed_memory_tools
-                )
+                if not verify_bridge_files or current.relay.is_reachable():
+                    # Native policy hooks can cache the relay URL/token at startup.
+                    relay = current.relay
+                    relay.update_tools(
+                        relay_schemas,
+                        _relay_tool_executor,
+                        managed_memory_tools=managed_memory_tools,
+                    )
+                    if verify_bridge_files and not relay.matches_advertisement(
+                        session_id=session_id
+                    ):
+                        await asyncio.to_thread(relay.write_advertisement)
+                else:
+                    with scheduled_run_scope(None, session_id=session_id):
+                        relay = start_tool_relay(
+                            bridge_dir=bridge_dir,
+                            tools=relay_schemas,
+                            managed_memory_tools=managed_memory_tools,
+                            tool_executor=_relay_tool_executor,
+                            loop=asyncio.get_running_loop(),
+                            policy_client=server_client,
+                            session_id=session_id,
+                            file_change_observer=_observe_native_file_changes,
+                        )
             else:
                 with scheduled_run_scope(None, session_id=session_id):
                     relay = start_tool_relay(
@@ -7845,7 +7891,7 @@ def create_runner_app(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-            return
+            return False
         superseded = _session_comment_relays.get(session_id)
         _session_comment_relays[session_id] = _CommentRelayBinding(
             relay=relay,
@@ -7904,6 +7950,7 @@ def create_runner_app(
                 )
             _background_tasks.add(_notify_task)
             _notify_task.add_done_callback(_background_tasks.discard)
+        return True
 
     async def _run_turn_bg(
         msg_body: _JsonObject,
@@ -8630,27 +8677,35 @@ def create_runner_app(
             if existing_config is not None
             else None
         )
-        if isinstance(existing_owner, str) and existing_owner and existing_owner != conv_id:
-            _logger.warning(
-                "Skipping v2 bridge dir preparation for %s: %s belongs to live session %s",
+        existing_relay_owner: str | None = None
+        with contextlib.suppress(OSError, ValueError):
+            parsed_relay = json.loads((bridge_dir / "tool_relay.json").read_text(encoding="utf-8"))
+            if isinstance(parsed_relay, dict):
+                raw_relay_owner = parsed_relay.get("session_id")
+                if isinstance(raw_relay_owner, str) and raw_relay_owner:
+                    existing_relay_owner = raw_relay_owner
+        foreign_owner = (
+            existing_owner
+            if isinstance(existing_owner, str) and existing_owner and existing_owner != conv_id
+            else existing_relay_owner
+            if existing_relay_owner is not None and existing_relay_owner != conv_id
+            else None
+        )
+        if foreign_owner is not None:
+            _logger.error(
+                "Refusing v2 bridge launch for %s: %s belongs to session %s",
                 conv_id,
                 bridge_dir,
-                existing_owner,
+                foreign_owner,
                 extra={"session_id": conv_id},
             )
-            return
+            raise RuntimeError(
+                f"Refusing to launch v2 session {conv_id}: bridge directory "
+                f"{bridge_dir} belongs to session {foreign_owner}"
+            )
 
         if canonical == "claude":
-            current_relay = _session_comment_relays.get(conv_id)
-            has_existing_live_files = any(
-                (bridge_dir / fname).exists()
-                for fname in ("state.json", "server.json", "tmux.json")
-            )
-            if (
-                not has_valid_token
-                and not (current_relay is not None and current_relay.bridge_dir == bridge_dir)
-                and not has_existing_live_files
-            ):
+            if not has_valid_token:
                 from omnigent.harnesses.claude_native.bridge import (
                     BRIDGE_ID_LABEL_KEY,
                 )
@@ -8693,13 +8748,52 @@ def create_runner_app(
             await asyncio.to_thread(prepare_opencode_bridge_dir, opencode_bridge_id)
             await asyncio.to_thread(write_opencode_relay_bridge_config, bridge_dir)
 
-        await _ensure_comment_relay_started(
+        relay_ready = await _ensure_comment_relay_started(
             conv_id,
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
             session_labels=label_map or None,
             effective_spec_entry=spec_entry,
+            verify_bridge_files=True,
         )
+        if not relay_ready:
+            warning = (
+                "Omnigent tools are unavailable for this session because the local "
+                "tool relay failed to start."
+            )
+            _logger.error(
+                "v2 tool relay failed to start for session=%s (bridge_dir=%s)",
+                conv_id,
+                bridge_dir,
+                extra={"session_id": conv_id},
+            )
+            if server_client is not None:
+                from urllib.parse import quote as _url_quote
+
+                try:
+                    resp = await server_client.post(
+                        f"/v1/sessions/{_url_quote(conv_id, safe='')}/events",
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "error",
+                                "item_data": {
+                                    "source": "execution",
+                                    "code": "tool_relay_start_failed",
+                                    "message": warning,
+                                },
+                            },
+                        },
+                        timeout=30.0,
+                    )
+                    resp.raise_for_status()
+                except httpx.HTTPError:
+                    _logger.warning(
+                        "Failed to post tool relay warning for session=%s",
+                        conv_id,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
 
     async def _stream_message_to_harness(
         body: _JsonObject,
@@ -9178,6 +9272,16 @@ def create_runner_app(
                                             f"omg-harnessd v2 unavailable ({exc}) and broker "
                                             f"did not allow fallback to v1 for session {conv_id} "
                                             f"({decision})"
+                                        ) from exc
+                                elif server_client is not None:
+                                    _fb_use_v2, _fb_adapter, fb_err = await _pin_v1_fallback(
+                                        conv_id, _turn_snapshot_adapter
+                                    )
+                                    if fb_err is not None:
+                                        raise RuntimeError(
+                                            f"omg-harnessd v2 unavailable ({exc}) and broker "
+                                            f"refused fallback to v1 for session {conv_id}: "
+                                            f"{fb_err.detail}"
                                         ) from exc
                                 else:
                                     _session_adapter_pins[conv_id] = "v1"

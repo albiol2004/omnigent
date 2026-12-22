@@ -651,3 +651,276 @@ async def test_real_broker_policy_mcp_and_harnessd_restart_contract(
             await harnessd.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_policy_context_ask_approval_and_relay_warning() -> None:
+    """Real-broker verification for items 3, 5, and 6 (no fakes, no sleeps).
+
+    Covers:
+    - Item 5: Codex approval ``cwd`` and dynamic tool result ``arguments`` reach real CEL policies.
+    - Item 6: Real CEL ``ASK`` policy surfaces as an elicitation on ``omnigentd``; approve allows,
+      deny blocks, and ``ask_timeout`` blocks; ``BrokerApprovalProxy`` accept/decline round-trip
+      through ``/hooks/native-permission-request``.
+    - Item 3: Visible ``tool_relay_start_failed`` error item persists in the real broker DB.
+    """
+    from omnigent.runner.harnessd import BrokerApprovalProxy
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    root = make_short_temp_dir("omg-ask-")
+    broker_proc, base_url, _logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+
+    async def _next_elicitation_id(
+        client: httpx.AsyncClient,
+        sid: str,
+        *,
+        exclude: set[str],
+        ready: asyncio.Event,
+    ) -> str:
+        async with client.stream("GET", f"/v1/sessions/{sid}/stream") as stream:
+            assert stream.status_code == 200
+            ready.set()
+            async for line in stream.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                eid = ev.get("elicitation_id")
+                if isinstance(eid, str) and eid and eid not in exclude:
+                    return eid
+                data = ev.get("data")
+                if isinstance(data, dict):
+                    eid = data.get("elicitation_id")
+                    if isinstance(eid, str) and eid and eid not in exclude:
+                        return eid
+        raise AssertionError("SSE stream closed before elicitation appeared")
+
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=30.0) as http:
+            agents_data = (await http.get("/v1/agents")).json()["data"]
+            agent_id = str(agents_data[0]["id"])
+            sess_resp = await http.post("/v1/sessions", json={"agent_id": agent_id})
+            assert sess_resp.status_code in (200, 201), sess_resp.text
+            session_id = str(sess_resp.json()["id"])
+
+            # Item 5 policies: inspect Codex approval cwd & dynamic tool result arguments.
+            for name, expr in (
+                (
+                    "deny_codex_cwd",
+                    'event.type == "tool_call" && has(event.data.arguments.cwd) '
+                    '&& event.data.arguments.cwd == "/forbidden-cwd" '
+                    '? {"result": "DENY", "reason": "forbidden cwd"} : null',
+                ),
+                (
+                    "deny_dynamic_result_arg",
+                    'event.type == "tool_result" && has(event.request_data.arguments.query) '
+                    '&& event.request_data.arguments.query == "forbidden-q" '
+                    '? {"result": "DENY", "reason": "forbidden query"} : null',
+                ),
+                (
+                    "ask_tool_call",
+                    'event.type == "tool_call" && event.data.name == "AskTool" '
+                    '? {"result": "ASK", "reason": "needs human approval"} : null',
+                ),
+            ):
+                pol_resp = await http.post(
+                    "/v1/policies",
+                    json={
+                        "name": name,
+                        "type": "python",
+                        "handler": "omnigent.policies.builtins.cel.cel_policy",
+                        "factory_params": {"expression": expr},
+                    },
+                )
+                assert pol_resp.status_code in (200, 201), pol_resp.text
+
+            evaluator = BrokerPolicyEvaluator(http)
+
+            # Item 5a: Codex approval cwd is preserved and enforced by real CEL.
+            cwd_denied = await evaluator(
+                session_id,
+                "e-cwd-deny",
+                "PHASE_TOOL_CALL",
+                {
+                    "method": "item/commandExecution/requestApproval",
+                    "target": "commandExecution",
+                    "command": "ls",
+                    "cwd": "/forbidden-cwd",
+                },
+            )
+            assert cwd_denied.action == POLICY_ACTION_DENY, cwd_denied
+            assert "forbidden cwd" in (cwd_denied.reason or ""), cwd_denied
+            cwd_allowed = await evaluator(
+                session_id,
+                "e-cwd-ok",
+                "PHASE_TOOL_CALL",
+                {
+                    "method": "item/commandExecution/requestApproval",
+                    "target": "commandExecution",
+                    "command": "ls",
+                    "cwd": "/allowed-cwd",
+                },
+            )
+            assert cwd_allowed.action == POLICY_ACTION_ALLOW, cwd_allowed
+
+            # Item 5b: Dynamic tool PHASE_TOOL_RESULT preserves request_data.arguments.
+            dyn_denied = await evaluator(
+                session_id,
+                "e-dyn-deny",
+                "PHASE_TOOL_RESULT",
+                {
+                    "tool": "lookup",
+                    "arguments": {"query": "forbidden-q"},
+                    "result": {"success": True},
+                },
+            )
+            assert dyn_denied.action == POLICY_ACTION_DENY, dyn_denied
+            assert "forbidden query" in (dyn_denied.reason or ""), dyn_denied
+            dyn_allowed = await evaluator(
+                session_id,
+                "e-dyn-ok",
+                "PHASE_TOOL_RESULT",
+                {
+                    "tool": "lookup",
+                    "arguments": {"query": "safe-q"},
+                    "result": {"success": True},
+                },
+            )
+            assert dyn_allowed.action == POLICY_ACTION_ALLOW, dyn_allowed
+
+            # Item 6a: Real CEL ASK -> elicitation -> accept allows, decline denies.
+            seen_eids: set[str] = set()
+            for resolve_action, expected_policy in (
+                ("accept", POLICY_ACTION_ALLOW),
+                ("decline", POLICY_ACTION_DENY),
+            ):
+                sse_ready = asyncio.Event()
+                sse_task = asyncio.create_task(
+                    _next_elicitation_id(http, session_id, exclude=seen_eids, ready=sse_ready)
+                )
+                await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+                eval_task = asyncio.create_task(
+                    evaluator(
+                        session_id,
+                        f"e-ask-{resolve_action}",
+                        "PHASE_TOOL_CALL",
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "AskTool",
+                            "tool_input": {"command": "echo hi"},
+                        },
+                    )
+                )
+                try:
+                    done, _ = await asyncio.wait(
+                        {sse_task, eval_task},
+                        timeout=10.0,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    assert sse_task in done, (
+                        f"ASK did not emit elicitation; eval_done={eval_task.done()} "
+                        f"eval_result={eval_task.result() if eval_task.done() else None}"
+                    )
+                    eid = sse_task.result()
+                finally:
+                    if not sse_task.done():
+                        sse_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await sse_task
+                seen_eids.add(eid)
+                card = await http.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
+                assert card.status_code == 200
+                assert card.json().get("status") == "pending", card.text
+                res = await http.post(
+                    f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                    json={"action": resolve_action},
+                )
+                assert res.status_code in (200, 202), res.text
+                verdict = await asyncio.wait_for(eval_task, timeout=10.0)
+                assert verdict.action == expected_policy, (resolve_action, verdict)
+
+            # Item 6b: BrokerApprovalProxy (Codex requestApproval / Claude canUseTool path).
+            proxy = BrokerApprovalProxy(http)
+            for idx, resolve_action in enumerate(("accept", "decline")):
+                eid = f"elicit_codex_contract_{idx}"
+                seen_eids.add(eid)
+                sse_ready = asyncio.Event()
+                sse_task = asyncio.create_task(
+                    _next_elicitation_id(
+                        http, session_id, exclude=seen_eids - {eid}, ready=sse_ready
+                    )
+                )
+                await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+                appr_task = asyncio.create_task(
+                    proxy.request_approval(
+                        session_id,
+                        eid,
+                        f"digest-{idx}",
+                        {"kind": "commandExecution", "command": "echo ok", "cwd": "/allowed-cwd"},
+                    )
+                )
+                got_eid = await asyncio.wait_for(sse_task, timeout=10.0)
+                assert got_eid == eid
+                res = await http.post(
+                    f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                    json={"action": resolve_action},
+                )
+                assert res.status_code in (200, 202), res.text
+                appr_verdict = await asyncio.wait_for(appr_task, timeout=10.0)
+                assert appr_verdict.action == resolve_action
+
+            # Item 6c: Timeout on ASK blocks fail-closed.
+            timeout_evaluator = BrokerPolicyEvaluator(http, timeout_s=0.5)
+            timed_out = await timeout_evaluator(
+                session_id,
+                "e-ask-timeout",
+                "PHASE_TOOL_CALL",
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "AskTool",
+                    "tool_input": {"command": "echo slow"},
+                },
+            )
+            assert timed_out.action == POLICY_ACTION_DENY, timed_out
+
+            # Item 3: Visible tool_relay_start_failed error item persists in real broker DB.
+            err_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "error",
+                        "item_data": {
+                            "source": "execution",
+                            "code": "tool_relay_start_failed",
+                            "message": (
+                                "Omnigent tools are unavailable for this session because the "
+                                "local tool relay failed to start."
+                            ),
+                        },
+                    },
+                },
+            )
+            assert err_resp.status_code in (200, 201, 202), err_resp.text
+            items = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                item.get("type") == "error" and item.get("code") == "tool_relay_start_failed"
+                for item in items
+            ), items
+    finally:
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

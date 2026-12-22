@@ -7432,3 +7432,111 @@ async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passt
     assert multi_verdict.content == {"tags": ["a", "b"], "note": "ship it"}
     assert broker_requests[1][0] == f"/v1/sessions/{session_id}/hooks/native-permission-request"
     assert generic_verdict.action == "accept"
+
+
+async def test_v2_agy_approval_decline_skips_interrupt_and_keeps_legacy_behavior(
+    tmp_path: Path,
+) -> None:
+    """Bug: declining a v2 agy approval interrupted the turn instead of letting agy continue."""
+    from omnigent.runner import create_runner_app
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
+    from tests.runner.helpers import NullServerClient
+
+    v2_agy_session = "sess-v2-agy-decline"
+    legacy_agy_session = "sess-legacy-agy-decline"
+    v2_codex_session = "sess-v2-codex-decline"
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:agy"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            await bridge.open_session(v2_agy_session, "agy", str(tmp_path))
+            await bridge.open_session(v2_codex_session, "codex", str(tmp_path))
+            harness_client = _ScriptedHarnessClient([])
+            app = create_runner_app(
+                process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+                server_client=NullServerClient(),  # type: ignore[arg-type]
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    cases = [
+                        (v2_agy_session, "elicit_agy_" + "a" * 32, ["approval"]),
+                        (v2_agy_session, "elicit_agy_tui_" + "b" * 32, ["interrupt", "approval"]),
+                        (v2_codex_session, "elicit_agy_" + "c" * 32, ["interrupt", "approval"]),
+                        (legacy_agy_session, "elicit_agy_" + "d" * 32, ["interrupt", "approval"]),
+                    ]
+                    for sid, elicit_id, expected_types in cases:
+                        harness_client.patched_events.clear()
+                        resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events",
+                            json={
+                                "type": "approval",
+                                "data": {"elicitation_id": elicit_id, "action": "decline"},
+                            },
+                        )
+                        assert resp.status_code in (200, 204)
+                        assert [e["type"] for e in harness_client.patched_events] == expected_types
+                        assert harness_client.patched_events[-1]["action"] == "decline"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_approval_card_uses_params_message_and_title_fallback() -> None:
+    """Bug: out-of-workspace edit approvals hid the path behind 'run write_file'."""
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    messages_sent: list[str] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        messages_sent.append(body["message"])
+        return httpx.Response(200, json={"action": "accept", "content": None})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        await proxy.request_approval(
+            "sess-1",
+            "elicit-1",
+            "digest-1",
+            {
+                "tool_name": "write_file",
+                "title": "Edit outside workspace: /tmp/outside.txt",
+                "message": "Allow write_file on /tmp/outside.txt (outside workspace)?",
+            },
+        )
+        await proxy.request_approval(
+            "sess-1",
+            "elicit-2",
+            "digest-2",
+            {
+                "tool_name": "write_file",
+                "title": "Edit outside workspace (target path unknown)",
+            },
+        )
+        await proxy.request_approval(
+            "sess-1",
+            "elicit-3",
+            "digest-3",
+            {"tool_name": "write_file"},
+        )
+
+    assert messages_sent == [
+        "Allow write_file on /tmp/outside.txt (outside workspace)?",
+        "Edit outside workspace (target path unknown)",
+        "Harness wants approval to run write_file",
+    ]

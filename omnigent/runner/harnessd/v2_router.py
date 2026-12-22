@@ -1786,10 +1786,18 @@ class BrokerApprovalProxy:
             url = f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
         else:
             tool = str(params.get("tool_name") or params.get("tool") or "tool")
+            raw_message = params.get("message")
+            raw_title = params.get("title")
+            if isinstance(raw_message, str) and raw_message.strip():
+                message = raw_message.strip()
+            elif isinstance(raw_title, str) and raw_title.strip():
+                message = raw_title.strip()
+            else:
+                message = f"Harness wants approval to run {tool}"
             body = {
                 "elicitation_id": elicitation_id,
                 "agent": "Harness",
-                "message": f"Harness wants approval to run {tool}",
+                "message": message,
                 "policy_name": "native_permission",
                 "content_preview": json.dumps(
                     {"request_digest": request_digest, "params": params},

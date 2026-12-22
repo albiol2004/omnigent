@@ -12533,11 +12533,29 @@ def create_runner_app(
                 _elicit_action == "accept",
                 _elicit_content if isinstance(_elicit_content, dict) else None,
             )
+            _elicit_id = str(_data.get("elicitation_id", ""))
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
-            pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            pi_dialog = _elicit_id.startswith("elicit_pi_")
+            # V2 agy turns continue after a denied approval/question; interrupting kills the turn.
+            # Keep old-runner ids (elicit_agy_tui_*, and non-v2 sessions) unchanged.
+            _v2_runner_approval: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            _v2_approval_state = (
+                _v2_runner_approval.bridge.get_session(conversation_id)
+                if _v2_runner_approval is not None
+                else None
+            )
+            _v2_agy_approval = (
+                _v2_approval_state is not None
+                and normalize_v2_harness_id(_v2_approval_state.harness or "") == "agy"
+                and _elicit_id.startswith("elicit_agy_")
+                and not _elicit_id.startswith("elicit_agy_tui_")
+            )
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
+                and not _v2_agy_approval
                 and (runner_owned_approval or not pi_dialog)
             ):
                 try:

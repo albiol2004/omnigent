@@ -1821,6 +1821,9 @@ class BrokerApprovalProxy:
                 ),
             }
             url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
+        if elicitation_id.startswith("elicit_agy_"):
+            # agy is told "no" (or "skipped") and carries on, so a decline must not stop the turn.
+            body["interrupt_on_decline"] = False
         req_timeout = httpx.Timeout(
             self._timeout_s,
             connect=min(self._connect_timeout_s, self._timeout_s),

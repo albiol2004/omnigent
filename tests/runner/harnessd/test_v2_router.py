@@ -7308,7 +7308,7 @@ async def test_v2_agy_ask_question_single_select_free_text_and_decline() -> None
                     idx,
                     {
                         "type": "approval.request",
-                        "elicitation_id": f"elicit-q-{idx}",
+                        "elicitation_id": f"elicit_agy_q_{idx}",
                         "request_digest": f"digest-{idx}",
                         "params": question_params,
                     },
@@ -7324,7 +7324,8 @@ async def test_v2_agy_ask_question_single_select_free_text_and_decline() -> None
     for idx, (path, body) in enumerate(broker_requests, start=1):
         assert path == f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
         assert body == {
-            "elicitation_id": f"elicit-q-{idx}",
+            "elicitation_id": f"elicit_agy_q_{idx}",
+            "interrupt_on_decline": False,
             "params": {
                 "mode": "form",
                 "message": "Antigravity needs your input",
@@ -7504,14 +7505,16 @@ async def test_v2_agy_approval_decline_skips_interrupt_and_keeps_legacy_behavior
 
 
 async def test_v2_approval_card_uses_params_message_and_title_fallback() -> None:
-    """Bug: out-of-workspace edit approvals hid the path behind 'run write_file'."""
+    """Bug: agy edit approvals hid the path, or declining one stopped the whole turn."""
     from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
 
     messages_sent: list[str] = []
+    keeps_going: list[bool] = []
 
     def broker_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         messages_sent.append(body["message"])
+        keeps_going.append(body.get("interrupt_on_decline") is False)
         return httpx.Response(200, json={"action": "accept", "content": None})
 
     async with httpx.AsyncClient(
@@ -7521,7 +7524,7 @@ async def test_v2_approval_card_uses_params_message_and_title_fallback() -> None
         proxy = BrokerApprovalProxy(broker)
         await proxy.request_approval(
             "sess-1",
-            "elicit-1",
+            "elicit_agy_1",
             "digest-1",
             {
                 "tool_name": "write_file",
@@ -7550,3 +7553,5 @@ async def test_v2_approval_card_uses_params_message_and_title_fallback() -> None
         "Edit outside workspace (target path unknown)",
         "Harness wants approval to run write_file",
     ]
+    # Only agy carries on after a decline.
+    assert keeps_going == [True, False, False]

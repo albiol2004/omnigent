@@ -1628,7 +1628,7 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        if result.action == "decline" and payload.get("interrupt_on_decline") is not False:
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(
@@ -1882,6 +1882,7 @@ def register_hooks_routes(
         if (
             result.action == "decline"
             and native_delivery is None
+            and payload.get("interrupt_on_decline") is not False
             and policy_name != "native_terminal_prompt"
         ):
             # Explicit user decline: interrupt the native harness before

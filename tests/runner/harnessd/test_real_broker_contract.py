@@ -1275,9 +1275,11 @@ async def test_real_broker_claude_resume_with_broker_baseline_and_sigkill_mid_to
     2. Restarts the runner (fresh runner opening an existing V2 session with the broker's
        exact ``native_usage_baseline``) and confirms the next turn succeeds.
     3. Sends ``SIGKILL`` to ``omg-harnessd`` in the middle of a tool call (paused on
-       ``wait_cancel`` after emitting ``tool_use``), restarts ``omg-harnessd``, redelivers
-       the same ``idempotency_key``, and asserts a clear ``turn_interrupted`` error, no
-       second tool execution, and that the next new message succeeds.
+       ``wait_cancel`` after emitting a Claude ``tool_use`` or Codex ``commandExecution``
+       item) with a pending approval card on the real broker, restarts ``omg-harnessd``,
+       and verifies the card closed, the dead turn settled with the plain restart message,
+       and a brand-new message sent through ``POST /v1/sessions/{id}/events`` succeeds
+       without rerunning the killed tool call.
     """
     broker_bin = _find_broker_bin()
     if broker_bin is None:
@@ -1537,107 +1539,332 @@ async def test_real_broker_claude_resume_with_broker_baseline_and_sigkill_mid_to
             assert "" not in (snap_after_resume.get("usage_by_model") or {}), snap_after_resume
             assert "claude-haiku-5-5" in (snap_after_resume.get("usage_by_model") or {})
 
-            # 3. SIGKILL omg-harnessd in the middle of a tool call.
-            mid_tool_script = {
-                "steps": [
-                    {
-                        "op": "item",
-                        "source_id": "claude:r4:assistant:m4:tool_use:toolu_sigkill_1",
-                        "item": {
-                            "type": "tool_use",
-                            "role": "assistant",
-                            "tool_use_id": "toolu_sigkill_1",
-                            "name": "Bash",
-                            "input": {"command": "echo once-only"},
-                            "item_id": "toolu_sigkill_1",
-                            "message_id": "m4",
-                        },
-                    },
-                    {"op": "wait_cancel"},
-                    {
-                        "op": "item",
-                        "source_id": "claude:r4:assistant:m4:text:after",
-                        "item": {
-                            "type": "text",
-                            "role": "assistant",
-                            "text": "TOOL-RAN-TWICE",
-                        },
-                    },
-                ]
-            }
-            disc2 = asyncio.Event()
-            unreg2 = lc2.client.register_disconnect_listener(lambda _err: disc2.set())
-            turn_task = asyncio.create_task(
-                lc2.runner.run_turn(
-                    session_id,
-                    "r4-sigkill",
-                    json.dumps(mid_tool_script),
-                    idempotency_key="sigkill-tool-idem-1",
+            # 3. SIGKILL omg-harnessd mid-tool-call (Claude + Codex) with a pending approval
+            # card, restart omg-harnessd, and send a brand-new message through
+            # POST /v1/sessions/{id}/events on the real broker right after the crash.
+            from omnigent.runner.harnessd.errors import DAEMON_RESTARTED_MESSAGE
+
+            applied_statuses: list[tuple[str, dict[str, Any]]] = []
+            status_idle_events: dict[str, asyncio.Event] = {}
+            status_failed_events: dict[str, asyncio.Event] = {}
+
+            async def _track_applied_status(
+                sid: str,
+                _batch_id: str,
+                events: list[dict[str, Any]],
+                ack: Any,
+            ) -> None:
+                if ack.outcome != "applied":
+                    return
+                for ev in events:
+                    if ev.get("type") != "external_session_status":
+                        continue
+                    data = ev.get("data")
+                    if not isinstance(data, dict):
+                        continue
+                    applied_statuses.append((sid, data))
+                    if data.get("status") == "idle" and sid in status_idle_events:
+                        status_idle_events[sid].set()
+                    if data.get("status") == "failed" and sid in status_failed_events:
+                        status_failed_events[sid].set()
+
+            lc2.bridge.dispatcher.register_applied_listener(_track_applied_status)
+
+            # Route runner reopens triggered by POST /v1/sessions/{id}/events through fake child.
+            orig_open_cfg = lc2.runner.open_session_config
+
+            async def _open_fake_cfg(cfg: Any) -> Any:
+                import dataclasses
+
+                return await orig_open_cfg(dataclasses.replace(cfg, harness="fake"))
+
+            monkeypatch.setattr(lc2.runner, "open_session_config", _open_fake_cfg)
+
+            codex_agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if a.get("name") == "codex-native-ui"),
+                    agent_id,
                 )
             )
-            try:
-                await asyncio.wait_for(tool_seen.wait(), timeout=10.0)
-                os.kill(harnessd.pid, signal.SIGKILL)
-                await asyncio.wait_for(disc2.wait(), timeout=5.0)
-            finally:
-                unreg2()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(turn_task, timeout=5.0)
-
-            await harnessd.stop()
-            await harnessd.start()
-            assert await lc2.runner.ensure_connected()
-
-            retry_done = await lc2.runner.run_turn(
-                session_id,
-                "r4-sigkill-retry",
-                json.dumps(mid_tool_script),
-                idempotency_key="sigkill-tool-idem-1",
+            codex_resp = await http.post("/v1/sessions", json={"agent_id": codex_agent_id})
+            assert codex_resp.status_code in (200, 201), codex_resp.text
+            codex_session_id = str(codex_resp.json()["id"])
+            codex_bind = await http.patch(
+                f"/v1/sessions/{codex_session_id}", json={"runner_id": runner_id}
             )
-            assert retry_done.event_type == "turn.done"
-            assert retry_done.event.get("status") == "failed", retry_done.event
-            assert retry_done.event.get("error", {}).get("code") == "turn_interrupted", (
-                retry_done.event
-            )
-            await lc2.bridge.flush()
+            assert codex_bind.status_code == 200, codex_bind.text
+            await lc2.runner.open_session(codex_session_id, "fake", str(work_dir))
 
-            idle2.clear()
-            done5 = await lc2.runner.run_turn(
-                session_id,
-                "r5-after-sigkill",
-                json.dumps(
+            cases = [
+                (
+                    "claude",
+                    session_id,
+                    "r4-claude-sigkill",
+                    "toolu_sigkill_1",
                     {
                         "steps": [
                             {
                                 "op": "item",
-                                "source_id": "claude:r5:assistant:m5:text:0",
+                                "source_id": (
+                                    "claude:r4:assistant:msg_sigkill_1:tool_use:toolu_sigkill_1"
+                                ),
+                                "item": {
+                                    "type": "tool_use",
+                                    "role": "assistant",
+                                    "tool_use_id": "toolu_sigkill_1",
+                                    "name": "Bash",
+                                    "input": {
+                                        "command": "echo once-only",
+                                        "description": "Run once-only command",
+                                    },
+                                    "item_id": "toolu_sigkill_1",
+                                    "message_id": "msg_sigkill_1",
+                                },
+                            },
+                            {"op": "wait_cancel"},
+                            {
+                                "op": "item",
+                                "source_id": "claude:r4:assistant:msg_sigkill_1:text:after",
                                 "item": {
                                     "type": "text",
                                     "role": "assistant",
-                                    "text": "after-sigkill-ok",
+                                    "text": "TOOL-RAN-TWICE",
+                                },
+                            },
+                        ]
+                    },
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "claude:r5:assistant:msg_after_1:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "claude-after-sigkill-ok",
                                 },
                             }
                         ]
-                    }
+                    },
+                    "claude-after-sigkill-ok",
+                    "elicit_sigkill_claude_1",
                 ),
-            )
-            assert done5.event_type == "turn.done"
-            assert done5.event.get("status") == "completed", done5.event
-            await lc2.bridge.flush()
-            await asyncio.wait_for(idle2.wait(), timeout=10.0)
-
-            items = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-            raw_items = json.dumps(items)
-            assert "after-daemon-restart-ok" in raw_items
-            assert "fresh-runner-ok" in raw_items
-            assert "after-sigkill-ok" in raw_items
-            assert "TOOL-RAN-TWICE" not in raw_items
-            sigkill_calls = [
-                it
-                for it in items
-                if it.get("type") == "function_call" and it.get("call_id") == "toolu_sigkill_1"
+                (
+                    "codex",
+                    codex_session_id,
+                    "r4-codex-sigkill",
+                    "exec-sigkill-1",
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "codex:r4:commandExecution:exec-sigkill-1:started",
+                                "item": {
+                                    "id": "exec-sigkill-1",
+                                    "command": "/bin/bash -lc 'echo once-only'",
+                                    "commandActions": [
+                                        {"command": "echo once-only", "type": "unknown"}
+                                    ],
+                                    "cwd": str(work_dir),
+                                    "durationMs": None,
+                                    "exitCode": None,
+                                    "processId": "90001",
+                                    "source": "unifiedExecStartup",
+                                    "status": "inProgress",
+                                    "type": "commandExecution",
+                                },
+                            },
+                            {"op": "wait_cancel"},
+                            {
+                                "op": "item",
+                                "source_id": "codex:r4:assistant:msg_after:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "TOOL-RAN-TWICE",
+                                },
+                            },
+                        ]
+                    },
+                    {
+                        "steps": [
+                            {
+                                "op": "item",
+                                "source_id": "codex:r5:assistant:msg_after_1:text:0",
+                                "item": {
+                                    "type": "text",
+                                    "role": "assistant",
+                                    "text": "codex-after-sigkill-ok",
+                                },
+                            }
+                        ]
+                    },
+                    "codex-after-sigkill-ok",
+                    "elicit_sigkill_codex_1",
+                ),
             ]
-            assert len(sigkill_calls) <= 1, sigkill_calls
+
+            for (
+                label,
+                case_sid,
+                dead_turn_id,
+                call_id,
+                mid_tool_script,
+                followup_script,
+                expected_text,
+                elicit_id,
+            ) in cases:
+                item_seen = asyncio.Event()
+                status_failed_events[case_sid] = asyncio.Event()
+                status_idle_events[case_sid] = asyncio.Event()
+
+                def _on_item(
+                    env: Any,
+                    _sid: str = case_sid,
+                    _ev: asyncio.Event = item_seen,
+                ) -> None:
+                    if env.session_id == _sid and env.event_type == "turn.item":
+                        _ev.set()
+
+                unreg_item = lc2.client.register_event_listener(_on_item)
+                disc_case = asyncio.Event()
+
+                def _on_disc(_err: Any, _ev: asyncio.Event = disc_case) -> None:
+                    _ev.set()
+
+                unreg_disc = lc2.client.register_disconnect_listener(_on_disc)
+
+                # Open a real pending approval card on omnigentd for this dead turn
+                # and wait via SSE (no sleep) until the broker parks it.
+                from omnigent.runner.harnessd.protocol import ApprovalRequestPayload
+
+                sse_ready = asyncio.Event()
+                card_parked = asyncio.Event()
+
+                async def _watch_card_parked(
+                    _sid: str = case_sid,
+                    _eid: str = elicit_id,
+                    _ready: asyncio.Event = sse_ready,
+                    _parked: asyncio.Event = card_parked,
+                ) -> None:
+                    async with http.stream("GET", f"/v1/sessions/{_sid}/stream") as stream:
+                        assert stream.status_code == 200
+                        _ready.set()
+                        async for line in stream.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw:
+                                continue
+                            try:
+                                ev = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            data = ev.get("data")
+                            seen_eid = ev.get("elicitation_id") or (
+                                data.get("elicitation_id") if isinstance(data, dict) else None
+                            )
+                            if seen_eid == _eid:
+                                _parked.set()
+                                return
+
+                sse_task = asyncio.create_task(_watch_card_parked())
+                await asyncio.wait_for(sse_ready.wait(), timeout=5.0)
+                lc2.bridge._dispatch_approval_request(
+                    case_sid,
+                    ApprovalRequestPayload(
+                        elicitation_id=elicit_id,
+                        request_digest=f"digest-{elicit_id}",
+                        params={"tool_name": "Bash", "command": "echo once-only"},
+                        turn_id=dead_turn_id,
+                    ),
+                    seq=None,
+                )
+                try:
+                    await asyncio.wait_for(card_parked.wait(), timeout=5.0)
+                finally:
+                    if not sse_task.done():
+                        sse_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await sse_task
+
+                turn_task = asyncio.create_task(
+                    lc2.runner.run_turn(
+                        case_sid,
+                        dead_turn_id,
+                        json.dumps(mid_tool_script),
+                        idempotency_key=f"sigkill-idem-{label}",
+                    )
+                )
+                try:
+                    await asyncio.wait_for(item_seen.wait(), timeout=10.0)
+                    os.kill(harnessd.pid, signal.SIGKILL)
+                    await asyncio.wait_for(disc_case.wait(), timeout=5.0)
+                finally:
+                    unreg_disc()
+                    unreg_item()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(turn_task, timeout=5.0)
+
+                # Verify the dead turn settled as failed with the plain restart message
+                # and the pending approval card closed on the real broker.
+                await asyncio.wait_for(status_failed_events[case_sid].wait(), timeout=10.0)
+                failed_for_case = [
+                    data
+                    for s, data in applied_statuses
+                    if s == case_sid and data.get("status") == "failed"
+                ]
+                assert failed_for_case, f"{label}: broker did not receive failed status"
+                assert failed_for_case[-1].get("error", {}).get("message") == (
+                    DAEMON_RESTARTED_MESSAGE
+                ), failed_for_case[-1]
+                assert "Request failed on the runner" not in json.dumps(failed_for_case[-1])
+
+                card_after = await http.get(f"/v1/sessions/{case_sid}/elicitations/{elicit_id}")
+                assert card_after.status_code == 200, card_after.text
+                assert card_after.json().get("status") == "resolved", card_after.text
+
+                # Restart omg-harnessd and send a BRAND-NEW message through
+                # POST /v1/sessions/{id}/events on the real broker (NO old idempotency_key).
+                await harnessd.stop()
+                await harnessd.start()
+                assert await lc2.runner.ensure_connected()
+
+                status_idle_events[case_sid].clear()
+                new_msg_resp = await http.post(
+                    f"/v1/sessions/{case_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": json.dumps(followup_script)}
+                            ],
+                        },
+                    },
+                )
+                assert new_msg_resp.status_code in (200, 201, 202), (
+                    f"{label}: brand-new message after SIGKILL failed: "
+                    f"{new_msg_resp.status_code} {new_msg_resp.text}"
+                )
+                await asyncio.wait_for(status_idle_events[case_sid].wait(), timeout=15.0)
+                await lc2.bridge.flush()
+
+                items = (await http.get(f"/v1/sessions/{case_sid}/items")).json()["data"]
+                raw_items = json.dumps(items)
+                assert expected_text in raw_items, (label, raw_items)
+                assert "TOOL-RAN-TWICE" not in raw_items, (label, raw_items)
+                sigkill_calls = [
+                    it
+                    for it in items
+                    if it.get("type") == "function_call" and it.get("call_id") == call_id
+                ]
+                assert len(sigkill_calls) <= 1, (label, sigkill_calls)
+                if label == "claude":
+                    assert "after-daemon-restart-ok" in raw_items
+                    assert "fresh-runner-ok" in raw_items
     finally:
         if cm2 is not None and t_task2 is not None:
             await _stop_runner(cm2, t_task2)

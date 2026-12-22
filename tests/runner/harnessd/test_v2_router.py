@@ -4577,3 +4577,130 @@ async def test_v2_pin_returns_pinned_adapter_and_cas_before_v1_fallback(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v2_queued_message_waits_bounded_and_cancel_approval_closes_card() -> None:
+    """Bug: queued messages fail immediately during restart; approvals stay open forever."""
+    from omnigent.runner.harnessd.errors import (
+        DAEMON_UNAVAILABLE_MESSAGE,
+        HarnessdDisconnectedError,
+    )
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    resolved_posts: list[tuple[str, dict[str, Any]]] = []
+
+    def _broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/resolve"):
+            resolved_posts.append((req.url.path, json.loads(req.content.decode("utf-8"))))
+            return httpx.Response(202, json={"queued": False})
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_broker_handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        await proxy.cancel_approval("sess-ap-1", "elicit-1", reason="daemon_lost")
+    assert resolved_posts == [
+        ("/v1/sessions/sess-ap-1/elicitations/elicit-1/resolve", {"action": "cancel"})
+    ]
+
+    server1 = FakeHarnessdServer(capabilities=_V2_CAPS)
+
+    def _make_turn_handler(srv: FakeHarnessdServer) -> Any:
+        async def _handle(
+            _method: str,
+            params: dict[str, Any],
+            writer: asyncio.StreamWriter,
+        ) -> dict[str, Any]:
+            await srv.emit_session_event(
+                params["session_id"],
+                1,
+                {
+                    "type": "turn.done",
+                    "turn_id": params["turn_id"],
+                    "status": "completed",
+                    "turn_edge_id": f"edge-{params['turn_id']}",
+                },
+                writer=writer,
+            )
+            return {
+                "session_id": params["session_id"],
+                "turn_id": params["turn_id"],
+                "accepted": True,
+                "resend_count": 0,
+            }
+
+        return _handle
+
+    server1.custom_handlers["turn.start"] = _make_turn_handler(server1)
+    await server1.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    server2: FakeHarnessdServer | None = None
+    try:
+        client = HarnessdClient(
+            socket_path=server1.socket_path,
+            token_path=server1.token_path,
+        )
+        await client.connect()
+        bridge = HarnessdSessionBridge(
+            client,
+            dispatcher,
+            clock=clock,
+            sleep=clock.sleep,
+            auto_handle_disconnect=True,
+        )
+        attempts = 0
+        restart_server: list[FakeHarnessdServer] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            nonlocal attempts
+            attempts += 1
+            await clock.advance(delay)
+            if attempts == 2 and restart_server:
+                await restart_server[0].start()
+
+        runner = HarnessdV2SessionRunner(
+            bridge,
+            reconnect_initial_delay_s=0.05,
+            reconnect_max_delay_s=0.1,
+            reconnect_backoff_factor=2.0,
+            reconnect_wait_timeout_s=0.3,
+            clock=clock,
+            sleep=_fake_sleep,
+        )
+        try:
+            await runner.open_session("sess-q-1", "claude", "/tmp/work")
+            disc = asyncio.Event()
+            unreg = client.register_disconnect_listener(lambda _err: disc.set())
+            try:
+                await server1.stop()
+                await asyncio.wait_for(disc.wait(), timeout=5.0)
+            finally:
+                unreg()
+
+            # Stays down past bounded wait -> clear user-facing unavailable error.
+            with pytest.raises(HarnessdDisconnectedError, match=DAEMON_UNAVAILABLE_MESSAGE):
+                await runner.run_turn("sess-q-1", "t-timeout", "queued-while-down")
+            assert attempts >= 1
+
+            # Comes back during bounded wait -> queued message runs once.
+            attempts = 0
+            server2 = FakeHarnessdServer(
+                runtime_dir=server1.runtime_dir,
+                capabilities=_V2_CAPS,
+            )
+            server2.custom_handlers["turn.start"] = _make_turn_handler(server2)
+            restart_server.append(server2)
+            done = await runner.run_turn("sess-q-1", "t-back", "queued-after-back")
+            assert done.event_type == "turn.done"
+            assert done.event.get("status") == "completed"
+        finally:
+            runner.close()
+            await bridge.close()
+            await client.close()
+    finally:
+        if server2 is not None:
+            await server2.stop()
+        await _shutdown_dispatcher(dispatcher)

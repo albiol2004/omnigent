@@ -23,9 +23,11 @@ from typing import Any, Literal, Protocol
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
+    DAEMON_RESTARTED_MESSAGE,
     HarnessdDisconnectedError,
     HarnessdError,
     HarnessdTurnStateError,
+    is_dead_session_or_turn_error,
 )
 from omnigent.runner.harnessd.protocol import (
     CANCEL_HARD_DEADLINE_S,
@@ -1316,6 +1318,7 @@ class SessionBridgeState:
     active_turn_id: str | None = None
     pending_start_turn_ids: set[str] = field(default_factory=set)
     settled_before_start_turn_ids: set[str] = field(default_factory=set)
+    settled_lost_turn_ids: deque[str] = field(default_factory=lambda: deque(maxlen=16))
     status: str = "idle"
     process_loss_count: int = 0
     latest_seq: int = 0
@@ -1507,6 +1510,13 @@ class HarnessdSessionBridge:
         """Return tracked state for *session_id*, if registered."""
         return self._sessions.get(session_id)
 
+    def was_turn_loss_settled(self, session_id: str, turn_id: str | None) -> bool:
+        """Return whether *turn_id* was already settled as lost/failed by the bridge."""
+        if not turn_id:
+            return False
+        state = self._sessions.get(session_id)
+        return bool(state is not None and turn_id in state.settled_lost_turn_ids)
+
     def _ensure_session(self, session_id: str) -> SessionBridgeState:
         state = self._sessions.get(session_id)
         if state is None:
@@ -1595,6 +1605,7 @@ class HarnessdSessionBridge:
 
         state.open_in_flight += 1
         open_released = False
+        lost_turn_to_settle: tuple[bool, str | None] = (False, None)
         try:
             result = await self._client.session_open(
                 session_id,
@@ -1627,6 +1638,9 @@ class HarnessdSessionBridge:
                 state.submitted_by_id.clear()
                 state.submitted_fifo.clear()
                 state.pending_forward_seqs.clear()
+                if state.active_turn_id is not None or state.status == "running":
+                    lost_turn_to_settle = (True, state.active_turn_id)
+                    state.status = "failed"
                 state.active_turn_id = None
                 if result.latest_seq < state.ack_tracker.floor:
                     # Fresh/ephemeral daemon journal restarted below our previous floor;
@@ -1662,6 +1676,16 @@ class HarnessdSessionBridge:
         finally:
             if not open_released:
                 state.open_in_flight = max(0, state.open_in_flight - 1)
+
+        if lost_turn_to_settle[0]:
+            await self._settle_session_loss(
+                state,
+                reason="session_not_reattached",
+                forced_lost_turn_id=lost_turn_to_settle[1],
+                emit_status=True,
+                increment_loss_count=True,
+                run_recovery=False,
+            )
 
         await self._drain_buffered_open_events(state)
 
@@ -1795,11 +1819,15 @@ class HarnessdSessionBridge:
                 idempotency_key=idempotency_key,
                 resend=resend,
             )
-        except BaseException:
+        except BaseException as exc:
             state.pending_start_turn_ids.discard(turn_id)
             already_settled = turn_id in state.settled_before_start_turn_ids
             state.settled_before_start_turn_ids.discard(turn_id)
-            if not already_settled and state.active_turn_id == turn_id:
+            if is_dead_session_or_turn_error(exc):
+                if state.active_turn_id == turn_id or state.active_turn_id == prior_active_turn_id:
+                    state.active_turn_id = None
+                    state.status = "failed"
+            elif not already_settled and state.active_turn_id == turn_id:
                 state.active_turn_id = prior_active_turn_id
                 state.status = prior_status
             raise
@@ -1974,24 +2002,11 @@ class HarnessdSessionBridge:
             state.active_turn_id = None
             state.status = "failed"
 
-            elicitations_to_cancel: list[str] = list(orphan.cancelled_elicitation_ids)
-            for sid, elicit_id in list(self._open_approvals):
-                if sid == orphan.session_id:
-                    open_entry = self._open_approvals.pop((sid, elicit_id), None)
-                    if open_entry is not None:
-                        if open_entry.task is not None and not open_entry.task.done():
-                            open_entry.task.cancel()
-                        self._settle_local_seqs(state, open_entry.pending_seqs)
-                    if elicit_id not in elicitations_to_cancel:
-                        elicitations_to_cancel.append(elicit_id)
-
-            if self._approval_proxy is not None:
-                for elicit_id in elicitations_to_cancel:
-                    await self._approval_proxy.cancel_approval(
-                        orphan.session_id,
-                        elicit_id,
-                        reason=orphan.reason or "reconcile_orphan",
-                    )
+            await self._cancel_open_approvals_and_policies(
+                state,
+                reason=orphan.reason or "reconcile_orphan",
+                extra_elicitations=orphan.cancelled_elicitation_ids,
+            )
 
             if not state.halted and not self._dispatcher.is_session_halted(orphan.session_id):
                 status_payload: dict[str, Any] = {
@@ -2000,6 +2015,7 @@ class HarnessdSessionBridge:
                         "status": "failed",
                         "turn_edge_id": f"reconcile-orphan:{orphan.session_id}",
                         "reason": orphan.reason,
+                        "error": {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE},
                     },
                 }
                 ack = await self._dispatcher.submit(orphan.session_id, [status_payload])
@@ -2007,58 +2023,92 @@ class HarnessdSessionBridge:
 
         return result
 
-    async def handle_daemon_lost(
+    async def _cancel_open_approvals_and_policies(
         self,
-        reason: str = "daemon_disconnected",
-    ) -> list[DaemonLossOutcome]:
-        """Settle all active turns, open approvals, and PTYs after daemon crash/disconnect.
-
-        Cancels open broker approval cards, emits terminal ``failed`` status for active
-        turns, enforces ``MAX_PROCESS_LOSS = 3``, queries ``admit_recovery`` for sessions
-        below the cap, and invokes ``cold_resume_handler`` when admitted.
-        """
-        await self._pty_proxy.handle_daemon_lost(reason)
-
-        # Cancel in-flight policy evaluator tasks so they cannot deliver to a dead daemon.
+        state: SessionBridgeState,
+        *,
+        reason: str,
+        extra_elicitations: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        session_id = state.session_id
         for key, open_policy in list(self._open_policies.items()):
+            if key[0] != session_id:
+                continue
             self._open_policies.pop(key, None)
             if open_policy.task is not None and not open_policy.task.done():
                 open_policy.task.cancel()
-            pol_state = self._sessions.get(key[0])
-            if pol_state is not None:
-                self._settle_local_seqs(pol_state, open_policy.pending_seqs)
+            self._settle_local_seqs(state, open_policy.pending_seqs)
 
-        outcomes: list[DaemonLossOutcome] = []
-        for session_id, state in list(self._sessions.items()):
-            cancelled_elicitations: list[str] = []
-            for sid, elicit_id in list(self._open_approvals):
-                if sid != session_id:
-                    continue
-                open_entry = self._open_approvals.pop((sid, elicit_id), None)
-                if open_entry is not None:
-                    if open_entry.task is not None and not open_entry.task.done():
-                        open_entry.task.cancel()
-                    self._settle_local_seqs(state, open_entry.pending_seqs)
+        cancelled_elicitations: list[str] = list(extra_elicitations)
+        for sid, elicit_id in list(self._open_approvals):
+            if sid != session_id:
+                continue
+            self._resolved_approvals.add((sid, elicit_id))
+            open_entry = self._open_approvals.pop((sid, elicit_id), None)
+            if open_entry is not None:
+                if open_entry.task is not None and not open_entry.task.done():
+                    open_entry.task.cancel()
+                self._settle_local_seqs(state, open_entry.pending_seqs)
+            if elicit_id not in cancelled_elicitations:
                 cancelled_elicitations.append(elicit_id)
-                if self._approval_proxy is not None:
-                    await self._approval_proxy.cancel_approval(
-                        session_id,
-                        elicit_id,
-                        reason=reason,
-                    )
 
+        if self._approval_proxy is not None:
+            for elicit_id in cancelled_elicitations:
+                await self._approval_proxy.cancel_approval(
+                    session_id,
+                    elicit_id,
+                    reason=reason,
+                )
+        return tuple(cancelled_elicitations)
+
+    async def _settle_session_loss(
+        self,
+        state: SessionBridgeState,
+        *,
+        reason: str,
+        expected_turn_id: str | None = None,
+        forced_lost_turn_id: str | None = None,
+        emit_status: bool = True,
+        increment_loss_count: bool = True,
+        run_recovery: bool = False,
+    ) -> DaemonLossOutcome:
+        session_id = state.session_id
+        cancelled_elicitations = await self._cancel_open_approvals_and_policies(
+            state,
+            reason=reason,
+        )
+
+        if forced_lost_turn_id is not None or (
+            expected_turn_id is not None and state.active_turn_id == expected_turn_id
+        ):
+            had_active_turn = True
+            failed_turn_id = (
+                forced_lost_turn_id if forced_lost_turn_id is not None else state.active_turn_id
+            )
+        elif expected_turn_id is not None:
+            had_active_turn = False
+            failed_turn_id = None
+        else:
             had_active_turn = state.active_turn_id is not None or state.status == "running"
             failed_turn_id = state.active_turn_id
-            limit_exceeded = False
-            recovery_admitted = False
-            cold_resume_id: str | None = None
 
-            if had_active_turn:
+        limit_exceeded = False
+        recovery_admitted = False
+        cold_resume_id: str | None = None
+
+        if had_active_turn:
+            already_settled = (
+                failed_turn_id is not None and failed_turn_id in state.settled_lost_turn_ids
+            )
+            if increment_loss_count and not already_settled:
                 state.process_loss_count += 1
-                state.active_turn_id = None
-                state.status = "failed"
-                self._signal_turn_unwound(state, failed_turn_id)
+            state.active_turn_id = None
+            state.status = "failed"
+            self._signal_turn_unwound(state, failed_turn_id)
 
+            if emit_status and not already_settled:
+                if failed_turn_id is not None:
+                    state.settled_lost_turn_ids.append(failed_turn_id)
                 if not state.halted and not self._dispatcher.is_session_halted(session_id):
                     fail_payload: dict[str, Any] = {
                         "type": "external_session_status",
@@ -2069,12 +2119,17 @@ class HarnessdSessionBridge:
                                 f"daemon-loss:{failed_turn_id or session_id}:"
                                 f"{state.process_loss_count}"
                             ),
-                            "error": {"code": "daemon_lost", "message": reason},
+                            "reason": reason,
+                            "error": {
+                                "code": "daemon_lost",
+                                "message": DAEMON_RESTARTED_MESSAGE,
+                            },
                         },
                     }
                     ack = await self._dispatcher.submit(session_id, [fail_payload])
                     self._check_terminal_ack(state, ack)
 
+            if run_recovery:
                 if state.process_loss_count >= MAX_PROCESS_LOSS:
                     limit_exceeded = True
                 elif self._admit_recovery is not None:
@@ -2099,15 +2154,67 @@ class HarnessdSessionBridge:
                         if self._cold_resume_handler is not None:
                             await self._cold_resume_handler(session_id, cold_resume_id)
 
+        return DaemonLossOutcome(
+            session_id=session_id,
+            cancelled_elicitation_ids=cancelled_elicitations,
+            emitted_failed_turn_id=failed_turn_id if had_active_turn else None,
+            process_loss_count=state.process_loss_count,
+            limit_exceeded=limit_exceeded,
+            recovery_admitted=recovery_admitted,
+            cold_resume_external_session_id=cold_resume_id,
+        )
+
+    async def settle_stale_turn(
+        self,
+        session_id: str,
+        *,
+        expected_turn_id: str | None = None,
+        reason: str = "daemon_lost",
+        emit_status: bool = True,
+    ) -> DaemonLossOutcome | None:
+        """Clear a dead turn on *session_id*, cancel its approvals, and settle status once."""
+        state = self._sessions.get(session_id)
+        if state is None:
+            return None
+        return await self._settle_session_loss(
+            state,
+            reason=reason,
+            expected_turn_id=expected_turn_id,
+            emit_status=emit_status,
+            increment_loss_count=True,
+            run_recovery=False,
+        )
+
+    async def handle_daemon_lost(
+        self,
+        reason: str = "daemon_disconnected",
+    ) -> list[DaemonLossOutcome]:
+        """Settle all active turns, open approvals, and PTYs after daemon crash/disconnect.
+
+        Cancels open broker approval cards, emits terminal ``failed`` status for active
+        turns, enforces ``MAX_PROCESS_LOSS = 3``, queries ``admit_recovery`` for sessions
+        below the cap, and invokes ``cold_resume_handler`` when admitted.
+        """
+        await self._pty_proxy.handle_daemon_lost(reason)
+
+        # Cancel in-flight policy evaluator tasks so they cannot deliver to a dead daemon.
+        for key, open_policy in list(self._open_policies.items()):
+            self._open_policies.pop(key, None)
+            if open_policy.task is not None and not open_policy.task.done():
+                open_policy.task.cancel()
+            pol_state = self._sessions.get(key[0])
+            if pol_state is not None:
+                self._settle_local_seqs(pol_state, open_policy.pending_seqs)
+
+        outcomes: list[DaemonLossOutcome] = []
+        for state in list(self._sessions.values()):
             outcomes.append(
-                DaemonLossOutcome(
-                    session_id=session_id,
-                    cancelled_elicitation_ids=tuple(cancelled_elicitations),
-                    emitted_failed_turn_id=failed_turn_id if had_active_turn else None,
-                    process_loss_count=state.process_loss_count,
-                    limit_exceeded=limit_exceeded,
-                    recovery_admitted=recovery_admitted,
-                    cold_resume_external_session_id=cold_resume_id,
+                await self._settle_session_loss(
+                    state,
+                    reason=reason,
+                    emit_status=True,
+                    increment_loss_count=True,
+                    run_recovery=True,
                 )
             )
         return outcomes

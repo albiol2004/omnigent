@@ -30,10 +30,12 @@ import logging
 import os
 import re
 import resource
+import secrets
 import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 from collections import OrderedDict
@@ -65,6 +67,28 @@ _CODEX_TITLE_CONFIG_OVERRIDES: tuple[str, ...] = (
     "features.plugins=false",
     "features.tool_search=false",
 )
+
+
+def _live_group_members(pgid: int, *, exclude_pid: int) -> list[Any]:
+    """Snapshot live non-leader members of *pgid* before signaling the group."""
+    import psutil  # type: ignore[import-untyped]
+
+    members: list[Any] = []
+    for proc in psutil.process_iter(["pid"]):
+        pid = proc.info.get("pid")
+        if not isinstance(pid, int) or pid <= 1 or pid == exclude_pid:
+            continue
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            if os.getpgid(pid) == pgid:
+                members.append(proc)
+    return members
+
+
+def _wait_processes_gone(members: list[Any], timeout_s: float) -> None:
+    """Wait (bounded) for snapshotted group members to finish exiting."""
+    import psutil  # type: ignore[import-untyped]
+
+    _gone, _alive = psutil.wait_procs(members, timeout=timeout_s)
 
 
 def _canonical_title_harness(raw_harness: str | None) -> str | None:
@@ -219,22 +243,50 @@ class _DirectBackgroundTitleRunner:
                 model=model,
                 output_path=output_path,
             )
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
+            # Use subprocess.Popen rather than asyncio.create_subprocess_exec so no
+            # asyncio child watcher reaps the leader before finally kills the group.
+            process = subprocess.Popen(
+                cmd,
                 cwd=str(temp_root),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 **proc_mod.spawn_kwargs(),
             )
+            proc_mod.remember_process_group(process)
+            pgid = process.pid
+            verified_pgid: int | None = None
+            if os.name == "posix" and pgid is not None and pgid > 1:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    if os.getpgid(pgid) == pgid and pgid != os.getpgid(0):
+                        verified_pgid = pgid
+            assert process.stdout is not None and process.stderr is not None
             try:
-                stdout, _stderr = await process.communicate()
-            except BaseException:
-                if process.returncode is None:
-                    proc_mod.kill_tree(process)
+                stdout, _stderr = await asyncio.gather(
+                    asyncio.to_thread(process.stdout.read),
+                    asyncio.to_thread(process.stderr.read),
+                )
+            finally:
+                # Kill the whole process group and wait for live members before
+                # reaping the leader so the PGID cannot be reused prematurely.
+                group_members: list[Any] = []
+                if verified_pgid is not None and verified_pgid > 1:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        if os.getpgid(
+                            verified_pgid
+                        ) == verified_pgid and verified_pgid != os.getpgid(0):
+                            group_members = _live_group_members(
+                                verified_pgid, exclude_pid=verified_pgid
+                            )
+                            os.killpg(verified_pgid, signal.SIGKILL)
+                proc_mod.kill_tree(process)
+                if group_members:
+                    await asyncio.to_thread(_wait_processes_gone, group_members, 1.0)
                 with contextlib.suppress(Exception):
-                    await process.wait()
-                raise
+                    await asyncio.to_thread(process.wait)
+                for pipe in (process.stdout, process.stderr):
+                    with contextlib.suppress(Exception):
+                        pipe.close()
             if process.returncode != 0:
                 _logger.warning(
                     "direct_tools background title failed harness=%s returncode=%s",
@@ -568,6 +620,7 @@ class DirectToolsServer:
         self._bg_send_tasks: set[asyncio.Task[None]] = set()
         self._shutdown_event = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
+        self._socket_identity: tuple[int, int] | None = None
         self._resource_proxy = _PerSessionResourceRegistry(self)
         self._fs_proxy = _PerSessionFilesystemRegistry(self)
         self._terminal_registry: Any = None
@@ -983,17 +1036,62 @@ class DirectToolsServer:
 
     async def start(self) -> None:
         _verify_socket_dir(self._socket_path.parent)
-        if self._socket_path.exists() or self._socket_path.is_symlink():
+        try:
             info = os.lstat(self._socket_path)
+        except FileNotFoundError:
+            info = None
+        if info is not None:
             if info.st_uid != os.getuid():
                 raise RuntimeError(f"Refusing to replace foreign socket: {self._socket_path}")
-            self._socket_path.unlink(missing_ok=True)
-        self._server = await asyncio.start_unix_server(
-            self._handle_client,
-            path=str(self._socket_path),
-            limit=MAX_LINE_BYTES,
-        )
-        os.chmod(self._socket_path, 0o600)
+            if not stat.S_ISSOCK(info.st_mode):
+                raise RuntimeError(f"Refusing to replace non-socket path: {self._socket_path}")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.setblocking(False)
+                probe.connect(str(self._socket_path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                pass
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Direct tools socket already in use: {self._socket_path}"
+                ) from exc
+            else:
+                raise RuntimeError(
+                    f"Direct tools socket already has a live listener: {self._socket_path}"
+                )
+            finally:
+                probe.close()
+
+        # Keep temp socket name shorter than typical "tools.sock" to stay under AF_UNIX limits.
+        tmp_path = self._socket_path.with_name(f".{secrets.token_hex(3)}")
+        for _ in range(8):
+            if not tmp_path.exists() and not tmp_path.is_symlink():
+                break
+            tmp_path = self._socket_path.with_name(f".{secrets.token_hex(3)}")
+        else:
+            raise RuntimeError(f"Could not allocate temp socket near {self._socket_path}")
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        server: asyncio.AbstractServer | None = None
+        try:
+            server = await asyncio.start_unix_server(
+                self._handle_client,
+                path=str(tmp_path),
+                limit=MAX_LINE_BYTES,
+            )
+            os.chmod(tmp_path, 0o600)
+            tmp_info = os.lstat(tmp_path)
+            os.replace(tmp_path, self._socket_path)
+            self._server = server
+            self._socket_identity = (tmp_info.st_dev, tmp_info.st_ino)
+        except BaseException:
+            if server is not None:
+                server.close()
+                with contextlib.suppress(Exception):
+                    await server.wait_closed()
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -1016,8 +1114,13 @@ class DirectToolsServer:
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
-        with contextlib.suppress(OSError):
-            self._socket_path.unlink(missing_ok=True)
+        identity = self._socket_identity
+        self._socket_identity = None
+        if identity is not None:
+            with contextlib.suppress(OSError):
+                info = os.lstat(self._socket_path)
+                if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == identity:
+                    self._socket_path.unlink(missing_ok=True)
 
     async def _send(
         self, writer: asyncio.StreamWriter, write_lock: asyncio.Lock, payload: dict[str, Any]

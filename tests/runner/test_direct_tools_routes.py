@@ -1290,3 +1290,112 @@ time.sleep(30)
     finally:
         server._shutdown_event.set()
         await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_socket_ownership_refuses_live_listener_and_preserves_replacement(
+    tmp_path: Path,
+) -> None:
+    """Bug caught: closing an old helper removes a replacement helper's socket."""
+    sock_path = tmp_path / "dt" / "tools.sock"
+    server_a = DirectToolsServer(sock_path, "tok-a")
+    server_b = DirectToolsServer(sock_path, "tok-b")
+    await server_a.start()
+    try:
+        # Starting a second helper against a live listener is refused instead of unlinking it.
+        with pytest.raises(RuntimeError, match="live listener"):
+            await server_b.start()
+
+        # Simulate a dead socket file replaced atomically by B while A still shuts down later.
+        stale_sock = tmp_path / "dt" / "tools-b.sock"
+        b_server = await asyncio.start_unix_server(lambda _r, _w: None, path=str(stale_sock))
+        try:
+            os.replace(stale_sock, sock_path)
+            b_ino = os.lstat(sock_path).st_ino
+            await server_a.close()
+            assert sock_path.exists()
+            assert os.lstat(sock_path).st_ino == b_ino
+        finally:
+            b_server.close()
+            await b_server.wait_closed()
+
+        # A dead socket (ECONNREFUSED) IS atomically replaced by a fresh start().
+        dead_ino = os.lstat(sock_path).st_ino
+        server_c = DirectToolsServer(sock_path, "tok-c")
+        await server_c.start()
+        try:
+            assert os.lstat(sock_path).st_ino != dead_ino
+            c_ino = os.lstat(sock_path).st_ino
+            await server_c.close()
+            assert not sock_path.exists()
+            assert c_ino != dead_ino
+        finally:
+            await server_c.close()
+    finally:
+        await server_a.close()
+
+
+@pytest.mark.asyncio
+async def test_background_title_kills_descendant_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: CLI prints a title and exits 0 while leaving a redirected descendant alive."""
+    from omnigent.inner._proc import process_alive
+
+    pid_file = tmp_path / "descendant.pid"
+    fake_bin = tmp_path / "desc-bin"
+    fake_bin.mkdir()
+    claude_stub = fake_bin / "claude"
+    claude_stub.write_text(
+        f"""#!{os.sys.executable}
+import subprocess, sys
+from pathlib import Path
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import signal; signal.pause()"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+print("Clean Title")
+""",
+        encoding="utf-8",
+    )
+    claude_stub.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "title-desc-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    desc_pid: int | None = None
+    try:
+        st, _h, body = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-desc/background-title",
+            body=json.dumps({"prompt": "Check descendant cleanup"}).encode("utf-8"),
+            context={"harness": "claude"},
+            req_id="desc-1",
+        )
+        assert st == 200, body
+        assert json.loads(body) == {"status": "generated", "title": "Clean Title"}
+        desc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert not process_alive(desc_pid)
+    finally:
+        if (
+            desc_pid is not None
+            and desc_pid > 1
+            and desc_pid != os.getpid()
+            and process_alive(desc_pid)
+        ):
+            import contextlib
+            import signal
+
+            with contextlib.suppress(OSError):
+                os.kill(desc_pid, signal.SIGKILL)
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)

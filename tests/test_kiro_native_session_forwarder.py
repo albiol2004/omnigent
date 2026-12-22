@@ -786,11 +786,13 @@ async def test_forward_kiro_session_mirrors_current_model_once(
         model_id="claude-haiku-4.5",
     )
     monkeypatch.setattr(forwarder, "kiro_cli_sessions_dir", lambda: sessions_dir)
-    models: list[tuple[str, str]] = []
+    models: list[tuple[str, str, bool]] = []
 
-    async def _fake_post_model(client: httpx.AsyncClient, *, session_id: str, model: str) -> None:
+    async def _fake_post_model(
+        client: httpx.AsyncClient, *, session_id: str, model: str, switched: bool = False
+    ) -> None:
         del client
-        models.append((session_id, model))
+        models.append((session_id, model, switched))
 
     async def _noop_message(
         client: httpx.AsyncClient,
@@ -830,4 +832,4 @@ async def test_forward_kiro_session_mirrors_current_model_once(
         )
 
     # Mirrored once; the unchanged second poll does not re-post.
-    assert models == [("conv_kiro", "claude-haiku-4.5")]
+    assert models == [("conv_kiro", "claude-haiku-4.5", False)]

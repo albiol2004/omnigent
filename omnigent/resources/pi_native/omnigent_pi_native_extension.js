@@ -1744,6 +1744,7 @@ module.exports = function (pi) {
   // agent_start, before turn_start) would look idle by activeResponseId yet the
   // loop is genuinely running — agentRunning arms it correctly. See F18.
   let agentRunning = false;
+  let postedModel = null;
   let compacting = false;
   let latestContext = null;
   // Input waits for ordered model/effort changes, including Pi's async auth check.
@@ -2465,10 +2466,16 @@ module.exports = function (pi) {
     // ``model_select`` handler, but for the startup value ``ctx.model``.
     const startupModel = modelReference(ctx ? ctx.model : undefined);
     if (startupModel) {
-      await postEvent(config, {
-        type: "external_model_change",
-        data: { model: startupModel },
-      });
+      const switched = postedModel !== null;
+      try {
+        await postEventChecked(config, {
+          type: "external_model_change",
+          data: { model: startupModel, switched },
+        });
+        postedModel = startupModel;
+      } catch (_err) {
+        // Keep Pi responsive even if Omnigent is temporarily unavailable.
+      }
     }
     // Publish readiness before usage so a hung POST cannot delay input handling.
     await postSessionUsage();
@@ -2496,10 +2503,16 @@ module.exports = function (pi) {
     const model = event && event.model ? event.model : undefined;
     const selectedModel = modelReference(model);
     if (!selectedModel) return;
-    await postEvent(config, {
-      type: "external_model_change",
-      data: { model: selectedModel },
-    });
+    const switched = postedModel !== null;
+    try {
+      await postEventChecked(config, {
+        type: "external_model_change",
+        data: { model: selectedModel, switched },
+      });
+      postedModel = selectedModel;
+    } catch (_err) {
+      // Keep Pi responsive even if Omnigent is temporarily unavailable.
+    }
   });
 
   pi.on("agent_start", async (_event, ctx) => {

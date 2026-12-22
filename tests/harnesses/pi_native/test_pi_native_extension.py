@@ -4539,6 +4539,7 @@ def test_model_select_mirrors_to_external_model_change(tmp_path: Path) -> None:
   const startupChanges = posted.filter((e) => e.type === "external_model_change");
   assert.equal(startupChanges.length, 1, JSON.stringify(posted));
   assert.equal(startupChanges[0].data.model, "omnigent/databricks-claude-sonnet-4-6");
+  assert.equal(startupChanges[0].data.switched, false);
 
   // A genuine user switch mirrors back.
   await handlers.model_select(
@@ -4555,6 +4556,7 @@ def test_model_select_mirrors_to_external_model_change(tmp_path: Path) -> None:
   // Two total: the startup mirror + the one user switch (restore ignored).
   assert.equal(changes.length, 2, JSON.stringify(posted));
   assert.equal(changes[1].data.model, "omnigent/databricks-claude-opus-4-1");
+  assert.equal(changes[1].data.switched, true);
   finish();
 })().catch((error) => {
   finish();

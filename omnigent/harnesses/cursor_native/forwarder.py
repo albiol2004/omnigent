@@ -865,10 +865,14 @@ async def _post_model_change_if_new(
         state.observed = model
     if state.observed is None or state.observed == state.posted:
         return
+    switched = state.posted is not None
     try:
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": "external_model_change", "data": {"model": state.observed}},
+            json={
+                "type": "external_model_change",
+                "data": {"model": state.observed, "switched": switched},
+            },
         )
         resp.raise_for_status()
         state.posted = state.observed

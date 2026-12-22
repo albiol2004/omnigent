@@ -455,6 +455,7 @@ async def _post_external_model_change(
     *,
     session_id: str,
     model: str,
+    switched: bool = False,
 ) -> None:
     """Mirror kiro's current model to the web as ``external_model_change``.
 
@@ -465,7 +466,7 @@ async def _post_external_model_change(
     """
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
-        json={"type": "external_model_change", "data": {"model": model}},
+        json={"type": "external_model_change", "data": {"model": model, "switched": switched}},
     )
     resp.raise_for_status()
 
@@ -601,7 +602,10 @@ async def forward_kiro_session_to_omnigent(
                     )
                     if current_model is not None and current_model != last_posted_model:
                         await _post_external_model_change(
-                            client, session_id=session_id, model=current_model
+                            client,
+                            session_id=session_id,
+                            model=current_model,
+                            switched=last_posted_model is not None,
                         )
                         last_posted_model = current_model
             except asyncio.CancelledError:

@@ -772,7 +772,10 @@ class TestUsageSync:
         assert client.posts == [
             (
                 "http://ap/v1/sessions/conv_k/events",
-                {"type": "external_model_change", "data": {"model": "system.ai.kimi-k3"}},
+                {
+                    "type": "external_model_change",
+                    "data": {"model": "system.ai.kimi-k3", "switched": False},
+                },
             )
         ]
 
@@ -786,9 +789,9 @@ class TestUsageSync:
         sync.note_model("system.ai.kimi-k3-mini")
         await sync.sync(client)
 
-        assert [b["data"]["model"] for b in _model_posts(client)] == [
-            "system.ai.kimi-k3",
-            "system.ai.kimi-k3-mini",
+        assert [(b["data"]["model"], b["data"]["switched"]) for b in _model_posts(client)] == [
+            ("system.ai.kimi-k3", False),
+            ("system.ai.kimi-k3-mini", True),
         ]
 
     @pytest.mark.asyncio

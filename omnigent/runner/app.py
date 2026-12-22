@@ -126,6 +126,7 @@ from omnigent.runner.bounded_queue import (
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.config_resolver import (
     extract_v2_prompt_and_input_items,
     resolve_v2_configs,
@@ -2122,11 +2123,14 @@ def create_runner_app(
         harness_name: str | None,
         *,
         pin_before_v2_turn: bool = False,
-    ) -> tuple[bool, str | None, _AdapterResolutionError | None]:
+        defer_on_snapshot_error: bool = False,
+    ) -> tuple[bool | None, str | None, _AdapterResolutionError | None]:
         """Resolve whether *conv_id* routes to v2 or v1.
 
-        Returns ``(use_v2, snapshot_adapter, error)``. When ``error`` is
-        non-None, the caller must fail closed with its status code and error
+        Returns ``(use_v2, snapshot_adapter, error)`` where ``use_v2`` is
+        ``True`` for v2, ``False`` for v1, or ``None`` when snapshot
+        unavailability deferred resolution during session init. When ``error``
+        is non-None, the caller must fail closed with its status code and error
         body and never execute the session on the conflicting adapter.
         """
         v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
@@ -2183,6 +2187,10 @@ def create_runner_app(
                 _session_adapter_broker_pinned.add(conv_id)
             return True, known_broker_adapter, None
 
+        # Non-v2-capable harnesses cannot route to v2, so skip the broker snapshot.
+        if not harness_name or normalize_v2_harness_id(harness_name) is None:
+            return False, known_broker_adapter, None
+
         # 4. Broker snapshot check.
         snapshot_adapter: str | None = known_broker_adapter
         if server_client is not None:
@@ -2201,6 +2209,15 @@ def create_runner_app(
                     _session_adapter_pins[conv_id] = "v1"
                     return False, snapshot_adapter, None
             elif snapshot.status_code != 404:
+                if defer_on_snapshot_error:
+                    _logger.warning(
+                        "Broker snapshot unavailable during session init for %s "
+                        "(status=%s); deferring runner adapter resolution until first turn",
+                        conv_id,
+                        snapshot.status_code,
+                        extra={"session_id": conv_id},
+                    )
+                    return None, snapshot_adapter, None
                 _logger.warning(
                     "Broker snapshot unavailable for session %s (status=%s); failing closed",
                     conv_id,
@@ -4423,6 +4440,7 @@ def create_runner_app(
         _init_use_v2, _, _init_pin_error = await _resolve_session_use_v2(
             session_id,
             harness_name,
+            defer_on_snapshot_error=True,
         )
         if _init_pin_error is not None:
             return JSONResponse(
@@ -4432,7 +4450,7 @@ def create_runner_app(
                     "detail": _init_pin_error.detail,
                 },
             )
-        if not _init_use_v2:
+        if _init_use_v2 is False:
             try:
                 await process_manager.get_client(
                     session_id,
@@ -4500,7 +4518,7 @@ def create_runner_app(
         terminal_ready: bool | None = None
 
         _native_agent = native_coding_agent_for_harness(harness_name)
-        if _native_agent is not None and not _init_use_v2:
+        if _native_agent is not None and _init_use_v2 is False:
             # Each native harness contributes only its launch parameters here;
             # a single _launch_native_terminal call at the end runs them. The
             # 8 uniform harnesses differ only in their lock dict and whether

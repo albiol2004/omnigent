@@ -1362,3 +1362,308 @@ async def test_unavailable_broker_snapshot_with_offline_daemon_fails_closed_with
     assert r2.json()["error"] == "harness_v2_unavailable"
     assert pin_calls == [{"adapter": "v1", "expected": "v2"}]
     assert pm.get_client_calls == []
+
+
+# Regression 6: Unreadable broker snapshot during session init defers route resolution
+# without spawning v1 or calling CAS; the first turn fails closed while unreadable, and
+# once the broker recovers returning "v2" the session resolves cleanly on v2 (or fails
+# closed with 503 harness_v2_unavailable when omg-harnessd is offline).
+@pytest.mark.parametrize("snapshot_mode", ["http_503", "network_error"])
+async def test_deferred_init_on_unavailable_snapshot_fails_first_turn_then_recovers_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT SPAWN V1")
+    pin_calls: list[dict[str, Any]] = []
+    broker_healthy = False
+    session_id = f"sess-defer-init-offline-{snapshot_mode}"
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="defer-init-agent",
+        description="Test agent",
+        instructions="Test.",
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(409, json={"error": "session already committed on v2"})
+        if req.url.path == "/v1/server/version":
+            return httpx.Response(200, json={"version": "0.1.0"})
+        if not broker_healthy:
+            if snapshot_mode == "http_503":
+                return httpx.Response(503, json={"error": "broker temporarily unavailable"})
+            raise httpx.ConnectError("broker unreachable", request=req)
+        return httpx.Response(
+            200,
+            json={
+                "id": session_id,
+                "agent_id": "agent-defer",
+                "labels": {"omnigent.runner.adapter": "v2"},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            spec_resolver=_spec_resolver,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            with caplog.at_level(logging.WARNING):
+                r_init = await http_client.post(
+                    "/v1/sessions",
+                    json={"session_id": session_id, "agent_id": "agent-defer"},
+                )
+            assert r_init.status_code == 201, r_init.text
+            assert pm.get_client_calls == []
+            assert pin_calls == []
+            assert any(
+                "deferring runner adapter resolution until first turn" in rec.message
+                for rec in caplog.records
+            )
+
+            r_first = await http_client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            )
+            assert r_first.status_code == 503
+            assert r_first.json()["error"] == "runner_adapter_snapshot_unavailable"
+            assert pm.get_client_calls == []
+            assert pin_calls == []
+
+            broker_healthy = True
+            r_recovered = await http_client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "harness": "claude-native",
+                    "content": [{"type": "text", "text": "retry"}],
+                },
+            )
+    assert r_recovered.status_code == 503
+    assert r_recovered.json()["error"] == "harness_v2_unavailable"
+    assert pin_calls == [{"adapter": "v1", "expected": "v2"}]
+    assert pm.get_client_calls == []
+
+
+@pytest.mark.parametrize("snapshot_mode", ["http_503", "network_error"])
+async def test_deferred_init_on_unavailable_snapshot_recovers_onto_online_v2_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str,
+) -> None:
+    from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    server = FakeHarnessdServer(capabilities=_ALL_DEFAULT_CAPS)
+    server.custom_handlers["turn.start"] = _complete_turn_handler(server, text="recovered on v2")
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    pm = _RecordingV1ProcessManager(reply="MUST NOT SPAWN V1")
+    pin_calls: list[dict[str, Any]] = []
+    broker_healthy = False
+    session_id = f"sess-defer-init-online-{snapshot_mode}"
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="defer-init-online-agent",
+        description="Test agent",
+        instructions="Test.",
+        skills_filter="none",
+        tool_groups=ToolGroupsConfig(
+            browser=False,
+            scheduled_tasks=False,
+            comments=False,
+            policies=False,
+            agent_discovery=False,
+            journal=False,
+            projects=False,
+            user_inbox=False,
+            memory=False,
+            spaces=False,
+            worktree_config=False,
+            os=False,
+        ),
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="test-model",
+            config={"harness": "claude-native"},
+        ),
+    )
+
+    async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
+        return spec
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            payload = json.loads(req.content.decode("utf-8"))
+            pin_calls.append(payload)
+            return httpx.Response(200, json={"adapter": payload["adapter"]})
+        if req.url.path == "/v1/server/version":
+            return httpx.Response(200, json={"version": "0.1.0"})
+        if not broker_healthy:
+            if snapshot_mode == "http_503":
+                return httpx.Response(503, json={"error": "broker temporarily unavailable"})
+            raise httpx.ConnectError("broker unreachable", request=req)
+        return httpx.Response(
+            200,
+            json={
+                "id": session_id,
+                "agent_id": "agent-defer-online",
+                "labels": {"omnigent.runner.adapter": "v2"},
+            },
+        )
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=pm,  # type: ignore[arg-type]
+                server_client=broker,
+                spec_resolver=_spec_resolver,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r_init = await http_client.post(
+                        "/v1/sessions",
+                        json={"session_id": session_id, "agent_id": "agent-defer-online"},
+                    )
+                    assert r_init.status_code == 201, r_init.text
+                    assert pm.get_client_calls == []
+                    assert pin_calls == []
+
+                    r_first = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                    assert r_first.status_code == 503
+                    assert r_first.json()["error"] == "runner_adapter_snapshot_unavailable"
+                    assert pm.get_client_calls == []
+                    assert pin_calls == []
+
+                    broker_healthy = True
+                    r_recovered = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "retry"}],
+                        },
+                    )
+                assert r_recovered.status_code == 200
+                events = _parse_sse_events(r_recovered.text)
+                assert any(e.get("delta") == "recovered on v2" for e in events)
+                assert pin_calls == [{"adapter": "v2", "expected": "v2"}]
+                assert pm.get_client_calls == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+# Regression 7: Non-v2-capable harnesses skip the broker snapshot completely during both
+# session init and turns, so broker 503 / network errors never block v1 execution.
+@pytest.mark.parametrize("snapshot_mode", ["http_503", "network_error"])
+@pytest.mark.parametrize("turn_harness", [None, "runner-test-default"])
+async def test_non_v2_harnesses_skip_broker_snapshot_on_init_and_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    snapshot_mode: str,
+    turn_harness: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv(HARNESS_V2_ENV_VAR, raising=False)
+    pm = _RecordingV1ProcessManager(reply="non-v2 v1 ok")
+    pin_calls: list[dict[str, Any]] = []
+    session_id = f"sess-non-v2-{snapshot_mode}-{turn_harness or 'none'}"
+
+    def broker_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/runner-adapter"):
+            pin_calls.append(json.loads(req.content.decode("utf-8")))
+        if snapshot_mode == "http_503":
+            return httpx.Response(503, json={"error": "broker unavailable"})
+        raise httpx.ConnectError("broker unreachable", request=req)
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=broker,
+            harnessd_v2_runner=None,
+        )
+        async with httpx.AsyncClient(
+            base_url="http://runner.test",
+            transport=httpx.ASGITransport(app=app),
+        ) as http_client:
+            with caplog.at_level(logging.WARNING):
+                r_init = await http_client.post(
+                    "/v1/sessions",
+                    json={"session_id": session_id, "agent_id": "agent-non-v2"},
+                )
+                assert r_init.status_code == 201, r_init.text
+
+                body: dict[str, Any] = {
+                    "type": "message",
+                    "content": [{"type": "text", "text": "hello"}],
+                }
+                if turn_harness is not None:
+                    body["harness"] = turn_harness
+                r_turn = await http_client.post(
+                    f"/v1/sessions/{session_id}/events?stream=true",
+                    json=body,
+                )
+    assert r_turn.status_code == 200, r_turn.text
+    assert any(e.get("delta") == "non-v2 v1 ok" for e in _parse_sse_events(r_turn.text))
+    assert pm.get_client_calls == [
+        (session_id, "runner-test-default"),
+        (session_id, "runner-test-default"),
+    ]
+    assert len(pm.client.stream_calls) == 1
+    assert pin_calls == []
+    assert not any("Broker snapshot unavailable" in rec.message for rec in caplog.records)

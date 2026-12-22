@@ -9702,9 +9702,11 @@ def create_runner_app(
                                         code, message = refusal
                                         _logger.warning(
                                             "omg-harnessd v2 session.open refused "
-                                            "for session=%s: %s",
+                                            "for session=%s exc_type=%s code=%s message=%s",
                                             conv_id,
-                                            exc,
+                                            type(exc).__name__,
+                                            code,
+                                            message,
                                             extra={"session_id": conv_id},
                                         )
                                         error_obj = {"code": code, "message": message}
@@ -9809,9 +9811,12 @@ def create_runner_app(
                                 raise
                             code, message = refusal
                             _logger.warning(
-                                "omg-harnessd v2 settings refused for session=%s: %s",
+                                "omg-harnessd v2 settings refused "
+                                "for session=%s exc_type=%s code=%s message=%s",
                                 conv_id,
-                                exc,
+                                type(exc).__name__,
+                                code,
+                                message,
                                 extra={"session_id": conv_id},
                             )
                             error_obj = {"code": code, "message": message}
@@ -12097,9 +12102,12 @@ def create_runner_app(
                     if refusal is not None:
                         code, message = refusal
                         _logger.warning(
-                            "omg-harnessd v2 effort change refused for session=%s: %s",
+                            "omg-harnessd v2 effort change refused "
+                            "for session=%s exc_type=%s code=%s message=%s",
                             conversation_id,
-                            exc,
+                            type(exc).__name__,
+                            code,
+                            message,
                             extra={"session_id": conversation_id},
                         )
                         return JSONResponse(
@@ -12270,9 +12278,12 @@ def create_runner_app(
                     if refusal is not None:
                         code, message = refusal
                         _logger.warning(
-                            "omg-harnessd v2 model change refused for session=%s: %s",
+                            "omg-harnessd v2 model change refused "
+                            "for session=%s exc_type=%s code=%s message=%s",
                             conversation_id,
-                            exc,
+                            type(exc).__name__,
+                            code,
+                            message,
                             extra={"session_id": conversation_id},
                         )
                         return JSONResponse(

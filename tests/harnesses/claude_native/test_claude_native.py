@@ -16494,6 +16494,20 @@ async def test_fork_history_shortening_keeps_tool_calls_valid() -> None:
     assert sum(map(estimate_item_content_bytes, result)) <= 16_384
     assert [item["call_id"] for item in result] == ["x", "x"]
 
+    # Tool input that looks like a content block is data, not a block to clean up.
+    schema = {"columns": [{"name": "notes", "type": ["string", "null"]}, {"type": "thinking"}]}
+    claude["compacted_messages"][0]["content"][0]["input"] = schema
+    claude["compacted_messages"][1]["content"][0]["content"] = "z" * 310_000
+    result = build_fork_starting_history(claude, [], max_bytes=300_000)
+    assert result[0]["compacted_messages"][0]["content"][0]["input"] == schema
+
+    # Uncuttable reasoning forces the plain-text fallback, which must fit as well.
+    sealed = {"type": "reasoning", "encrypted_content": "A" * 12_000, "summary": []}
+    imported = {**compaction(sealed), "summary": "s" * 16_384}
+    result = build_fork_starting_history(imported, [], max_bytes=16_384)
+    assert sum(map(estimate_item_content_bytes, result)) <= 16_384
+    assert "sss" in result[0]["compacted_messages"][0]["content"][0]["text"]
+
     pages = [([{**output, "output": "z" * 1_200_000}], True, "b"), ([call({})], False, None)]
 
     async def fetch(_after: str | None) -> tuple[list[dict[str, Any]], bool, str | None]:

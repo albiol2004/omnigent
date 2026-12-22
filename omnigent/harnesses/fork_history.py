@@ -178,7 +178,7 @@ def _cut_text(original: str, limit: int) -> str:
 
 def _is_embedded_file(block: dict[str, Any]) -> bool:
     """Whether *block* carries file bytes inline (base64 source or ``data:`` URI)."""
-    if block.get("type") not in _FILE_BLOCK_TYPES:
+    if str(block.get("type")) not in _FILE_BLOCK_TYPES:
         return False
     source = block.get("source")
     if isinstance(source, dict) and isinstance(source.get("data"), str):
@@ -188,14 +188,18 @@ def _is_embedded_file(block: dict[str, Any]) -> bool:
 
 def _drop_uncuttable_blocks(obj: Any) -> None:
     """Remove signed reasoning and inline files: a cut one makes the model API refuse the chat."""
-    for value in obj.values() if isinstance(obj, dict) else obj:
-        if isinstance(value, (dict, list)):
-            _drop_uncuttable_blocks(value)
+    if isinstance(obj, dict):
+        # Tool inputs are free-form data, never content blocks.
+        for key in _TEXT_KEYS:
+            _drop_uncuttable_blocks(obj.get(key))
+        return
     if not isinstance(obj, list):
         return
+    for value in obj:
+        _drop_uncuttable_blocks(value)
     kept: list[Any] = []
     for block in obj:
-        if isinstance(block, dict) and block.get("type") in _SIGNED_BLOCK_TYPES:
+        if isinstance(block, dict) and str(block.get("type")) in _SIGNED_BLOCK_TYPES:
             continue
         if isinstance(block, dict) and _is_embedded_file(block):
             text_type = "input_text" if block["type"].startswith("input_") else "text"
@@ -273,7 +277,9 @@ def _as_plain_message(items: Sequence[_JsonObject], budget: int) -> list[_JsonOb
             ],
         }
         if is_compaction:
-            return {**newest, "compacted_messages": [message]}
+            # The message already holds the summary's text.
+            slim = {k: v for k, v in newest.items() if k != "summary"}
+            return {**slim, "compacted_messages": [message]}
         return {**{k: v for k, v in newest.items() if k in _ENVELOPE_KEYS}, **message}
 
     limit = _largest_fitting(0, len(text), lambda n: _total_bytes([build(n)]) <= budget)

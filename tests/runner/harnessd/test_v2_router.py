@@ -8309,8 +8309,8 @@ async def test_v2_cursor_user_message_posted_once_without_preamble_or_sse_duplic
 ) -> None:
     """Bug: Cursor user_message leaked preamble in input_items and echoed raw item on SSE."""
     from omnigent.harnesses.cursor_native.bridge import (
-        FORK_HISTORY_CLOSE_TAG,
         FORK_HISTORY_OPEN_TAG,
+        wrap_fork_preamble,
     )
     from omnigent.runner.app import create_runner_app
 
@@ -8322,10 +8322,9 @@ async def test_v2_cursor_user_message_posted_once_without_preamble_or_sse_duplic
 
     session_id = "sess-v2-cursor-user-once"
     forwarded_user_items: list[dict[str, Any]] = []
-    preamble_block = (
-        f"{FORK_HISTORY_OPEN_TAG}\nprior history\n{FORK_HISTORY_CLOSE_TAG}\n\n"
-    )
-    wrapped_text = f"{preamble_block}clean question"
+    preamble_block = wrap_fork_preamble("prior history", "")
+    wrapped_text = wrap_fork_preamble("prior history", "clean question")
+    user_lookalike = f"{FORK_HISTORY_OPEN_TAG} unclosed user text"
 
     def broker_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
@@ -8387,7 +8386,7 @@ async def test_v2_cursor_user_message_posted_once_without_preamble_or_sse_duplic
                 "text": wrapped_text,
                 "input_items": [
                     {"type": "text", "text": preamble_block},
-                    {"type": "text", "text": wrapped_text},
+                    {"type": "text", "text": user_lookalike},
                     {"type": "image", "data": "AA==", "mime_type": "image/png"},
                 ],
             },
@@ -8460,6 +8459,387 @@ async def test_v2_cursor_user_message_posted_once_without_preamble_or_sse_duplic
     assert len(forwarded_user_items) == 1
     assert forwarded_user_items[0]["source_id"].endswith(":user:0")
     assert forwarded_user_items[0]["item_data"]["content"] == [
-        {"type": "input_text", "text": "clean question"},
+        {"type": "input_text", "text": user_lookalike},
         {"type": "image", "data": "AA==", "mime_type": "image/png"},
     ]
+
+    # Direct check: unclosed or headerless user text is never dropped.
+    from omnigent.runner.harnessd.bridge import translate_session_events
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+
+    for raw_user in (
+        f"{FORK_HISTORY_OPEN_TAG}\nunclosed",
+        f"{FORK_HISTORY_OPEN_TAG}\nmy note\n</omnigent_fork_history>\n\nhi",
+    ):
+        translated = translate_session_events(
+            SessionEventEnvelope(
+                session_id=session_id,
+                seq=9,
+                ts_ms=0,
+                event={
+                    "type": "turn.item",
+                    "turn_id": "t-keep",
+                    "source_id": "acp:t-keep:user:0",
+                    "item": {"kind": "user_message", "role": "user", "text": raw_user},
+                },
+            ),
+            harness="cursor",
+        )
+        assert translated[0]["data"]["item_data"]["content"] == [
+            {"type": "input_text", "text": raw_user}
+        ]
+
+
+async def test_v2_cursor_model_change_clears_old_effort_and_suppresses_stale_snapshot_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: switching grok-4.7-low -> composer-2.5 resent stale effort 'low' and failed turn."""
+    from omnigent.runner.app import create_runner_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-cursor-effort-clear"
+    snapshot_model = "grok-4.7-low"
+    set_model_calls: list[str] = []
+    set_effort_calls: list[str] = []
+    turn_calls: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "model_override": snapshot_model,
+                    "reasoning_effort": "low",
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": "cursor-ext-eff",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_set_model(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        set_model_calls.append(params["model"])
+        return {"ok": True}
+
+    async def handle_set_effort(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        set_effort_calls.append(params["reasoning_effort"])
+        return {"ok": True}
+
+    seq_counter = 0
+
+    async def handle_turn_start(
+        _method: str, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        nonlocal seq_counter
+        turn_calls.append(params)
+        seq_counter += 1
+        await server.emit_session_event(
+            params["session_id"],
+            seq_counter,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "turn_edge_id": f"edge-{params['turn_id']}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"turn_id": params["turn_id"]}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.set_model"] = handle_set_model
+    server.custom_handlers["session.set_effort"] = handle_set_effort
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "reasoning_effort": "low",
+                            "content": [{"type": "text", "text": "one"}],
+                        },
+                    )
+                    assert _sse_events(r1.text)[-1]["type"] == "response.completed"
+
+                    # Switch to composer-2.5 with no effort while snapshot still says "low".
+                    snapshot_model = "composer-2.5"
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "model_override": "composer-2.5",
+                            "content": [{"type": "text", "text": "two"}],
+                        },
+                    )
+                    assert _sse_events(r2.text)[-1]["type"] == "response.completed"
+
+                    # Next turn on composer-2.5 must still not pull stale snapshot effort "low".
+                    r3 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "three"}],
+                        },
+                    )
+                    assert _sse_events(r3.text)[-1]["type"] == "response.completed"
+
+                    # Switching via model_change without effort also suppresses stale effort.
+                    snapshot_model = "gpt-5.2"
+                    mc = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "gpt-5.2"},
+                    )
+                    assert mc.status_code == 204
+                    r4 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "four"}],
+                        },
+                    )
+                    assert _sse_events(r4.text)[-1]["type"] == "response.completed"
+
+                    # Explicit effort pick for the new model is sent normally.
+                    r5 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "reasoning_effort": "high",
+                            "content": [{"type": "text", "text": "five"}],
+                        },
+                    )
+                    assert _sse_events(r5.text)[-1]["type"] == "response.completed"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert set_model_calls == ["grok-4.7-low", "composer-2.5", "gpt-5.2"]
+    assert set_effort_calls == ["high"]
+    assert [c.get("reasoning_effort") for c in turn_calls] == ["low", None, None, None, "high"]
+
+
+async def test_v2_settings_refusal_returns_clear_code_and_message_without_leaking_internals(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: refused model/effort surfaced generic 'see the runner log' instead of a clear error."""
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.errors import HarnessdRpcError, classify_v2_settings_refusal
+
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(
+            -32000,
+            'Unsupported reasoning_effort "low" for model "grok-4.7" (offered: high, xhigh)',
+        )
+    ) == (
+        "unsupported_reasoning_effort",
+        'Reasoning effort "low" is not supported for model "grok-4.7". '
+        "Offered levels: high, xhigh.",
+    )
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(-32000, 'Model "nope-1" is not available in cursor\'s model catalog')
+    ) == ("unsupported_model", 'Model "nope-1" is not available for this harness.')
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(
+            -32000,
+            'Requested model "m-new" could not be applied; cursor remained on "m-old"',
+        )
+    ) == (
+        "model_switch_refused",
+        'Could not switch to model "m-new"; the harness stayed on "m-old".',
+    )
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(-32000, "ENOENT: /home/secret/internal.sock")
+    ) is None
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+
+    session_id = "sess-v2-cursor-refuse"
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "model_override": "composer-2.5",
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": "cursor-ext-ref",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+    async def handle_set_model(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        if params["model"] == "bad-model":
+            raise _RpcErrorSignal(
+                -32000,
+                'Model "bad-model" is not available in cursor\'s model catalog',
+            )
+        return {"ok": True}
+
+    async def handle_set_effort(
+        _method: str, _params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        raise _RpcErrorSignal(
+            -32000,
+            f"ACP session {session_id} (cursor) "
+            "does not advertise a reasoning/effort config option",
+        )
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["session.set_model"] = handle_set_model
+    server.custom_handlers["session.set_effort"] = handle_set_effort
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            await runner.open_session(session_id, "cursor", str(workspace))
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    mc = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "model_change", "model": "bad-model"},
+                    )
+                    assert mc.status_code == 400
+                    assert mc.json() == {
+                        "error": "unsupported_model",
+                        "detail": 'Model "bad-model" is not available for this harness.',
+                    }
+
+                    ec = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "effort_change", "effort": "high"},
+                    )
+                    assert ec.status_code == 400
+                    assert ec.json()["error"] == "invalid_input"
+                    assert session_id not in ec.text
+
+                    # Verify HTTP effort_change refusal on a v2 harness with effort support.
+                    agy_sid = "sess-v2-agy-refuse"
+                    await runner.open_session(agy_sid, "agy", str(workspace))
+                    ec_agy = await http_client.post(
+                        f"/v1/sessions/{agy_sid}/events",
+                        json={"type": "effort_change", "effort": "high"},
+                    )
+                    assert ec_agy.status_code == 400
+                    assert ec_agy.json() == {
+                        "error": "unsupported_reasoning_effort",
+                        "detail": "This model does not support a reasoning effort setting.",
+                    }
+                    assert agy_sid not in ec_agy.text
+
+                    turn_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "reasoning_effort": "high",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert turn_resp.status_code == 200
+                    failed = _sse_events(turn_resp.text)[-1]
+                    assert failed["type"] == "response.failed"
+                    assert failed["response"]["error"] == {
+                        "code": "unsupported_reasoning_effort",
+                        "message": "This model does not support a reasoning effort setting.",
+                    }
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

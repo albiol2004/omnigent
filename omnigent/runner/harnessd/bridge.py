@@ -1384,6 +1384,7 @@ def _extract_subagent_id_from_child_summary(child: Mapping[str, Any]) -> str | N
     for key in (
         "omnigent.claude_native.subagent_id",
         "omnigent.codex_native.subagent_thread_id",
+        "omnigent.antigravity_native.subagent_cascade_id",
     ):
         value = labels.get(key)
         if isinstance(value, str) and value:
@@ -2998,6 +2999,17 @@ class HarnessdSessionBridge:
                 if isinstance(val, str) and val:
                     data[field_name] = val
             return {"type": "external_codex_subagent_start", "data": data}
+        if harness == "agy":
+            data = {"cascade_id": subagent_id}
+            for source, target in (
+                ("tool_call_id", "tool_call_id"),
+                ("agent_role", "role"),
+                ("agent_type", "agent_type"),
+            ):
+                val = event.get(source)
+                if isinstance(val, str) and val:
+                    data[target] = val
+            return {"type": "external_antigravity_subagent_start", "data": data}
         return None
 
     def _handle_subagent_started(

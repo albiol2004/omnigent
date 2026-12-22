@@ -3324,7 +3324,7 @@ async def test_subagent_lifecycle_routes_child_transcript_and_status() -> None:
 
     async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         http_posts.append((sid, payload))
-        if payload["type"] in ("external_subagent_start", "external_codex_subagent_start"):
+        if payload["type"].endswith("subagent_start"):
             return {"queued": False, "child_session_id": f"child-{sid}"}
         return {"queued": False}
 
@@ -3456,6 +3456,35 @@ async def test_subagent_lifecycle_routes_child_transcript_and_status() -> None:
                 assert tunnel_events[-1] == (
                     "child-parent-codex",
                     {"type": "external_session_status", "data": {"status": "running"}},
+                )
+
+                # Real Antigravity sub-agents were dropped: no start payload for "agy".
+                await bridge.open_session("parent-agy", "agy", "/tmp/work")
+                await server.emit_session_event(
+                    "parent-agy",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "agy",
+                        "subagent_id": "cascade-1",
+                        "tool_call_id": "call-1",
+                        "agent_role": "Scout",
+                        "agent_type": "explorer",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert http_posts[-1] == (
+                    "parent-agy",
+                    {
+                        "type": "external_antigravity_subagent_start",
+                        "data": {
+                            "cascade_id": "cascade-1",
+                            "tool_call_id": "call-1",
+                            "role": "Scout",
+                            "agent_type": "explorer",
+                        },
+                    },
                 )
             finally:
                 await bridge.close()

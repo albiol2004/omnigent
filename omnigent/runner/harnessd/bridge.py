@@ -15,10 +15,13 @@ import inspect
 import json
 import logging
 import time
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
+
+import httpx
 
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
@@ -158,13 +161,46 @@ ColdResumeHandler = Callable[[str, str | None], Awaitable[None]]
 SettingsAppliedHandler = Callable[[str, str | None, str | None], Awaitable[None] | None]
 ModelReportPoster = Callable[[str, dict[str, Any]], Awaitable[None]]
 SessionEventPoster = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
-ChildSessionsLister = Callable[[str], Awaitable[Sequence[Mapping[str, Any]]]]
+
+
+def _is_child_turn_status_event(event: Mapping[str, Any]) -> bool:
+    """Return True if a ``turn.status`` event carries child/subagent attribution."""
+    subagent_id = event.get("subagent_id")
+    if isinstance(subagent_id, str) and subagent_id:
+        return True
+    detail = event.get("detail")
+    if isinstance(detail, Mapping):
+        child_session_id = detail.get("child_session_id")
+        if isinstance(child_session_id, str) and child_session_id:
+            return True
+    raw_status = event.get("status")
+    return isinstance(raw_status, str) and raw_status.startswith("child_")
+
+
+@dataclass(frozen=True)
+class ChildSessionsListing:
+    """Result of enumerating a parent session's child sessions."""
+
+    children: Sequence[Mapping[str, Any]]
+    complete: bool = True
+
+
+class _IncompleteChildListingError(RuntimeError):
+    """Raised when child-session enumeration did not complete authoritatively."""
+
+
+ChildSessionsLister = Callable[
+    [str],
+    Awaitable[ChildSessionsListing | Sequence[Mapping[str, Any]]],
+]
 ExternalSessionIdPoster = Callable[[str, str], Awaitable[bool | None]]
 
 _HTTP_RETRY_BASE_S = 1.0
-_HTTP_RETRY_MAX_S = 60.0
+_HTTP_RETRY_MAX_S = 30.0
 _HTTP_MAX_RETRIES = 8
 _MAX_PENDING_HTTP_EVENTS = 256
+_MAX_COMMITTED_ACK_RANGES = 1024
+_INDEFINITE_RETRY_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 502, 503, 504})
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 1.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 60.0
 _EXTERNAL_SESSION_ID_EVENT_TYPES: frozenset[str] = frozenset(
@@ -1122,6 +1158,12 @@ def translate_session_events(
         return [{"type": "external_output_text_delta", "data": delta_data}]
 
     if event_type == "turn.status":
+        raw_subagent_id = event.get("subagent_id")
+        if (
+            not (isinstance(raw_subagent_id, str) and raw_subagent_id)
+            and _is_child_turn_status_event(event)
+        ):
+            return []
         raw_status = str(event.get("status", "running"))
         normalized = _normalize_turn_status(raw_status, event.get("turn_id"))
         status_data: dict[str, Any] = {"status": normalized}
@@ -1285,12 +1327,56 @@ def translate_session_event(
 
 
 class AckFloorTracker:
-    """Tracks per-session monotonic ``seq`` commits without skipping uncommitted gaps."""
+    """Tracks per-session monotonic ``seq`` commits with bounded coalesced ranges."""
 
-    def __init__(self, initial_floor: int = 0) -> None:
+    def __init__(
+        self,
+        initial_floor: int = 0,
+        *,
+        max_committed_ranges: int = _MAX_COMMITTED_ACK_RANGES,
+    ) -> None:
         self.floor = initial_floor
         self.acked_floor = initial_floor
-        self._entries: dict[int, bool] = {}
+        self._max_committed_ranges = max(1, max_committed_ranges)
+        self._uncommitted: set[int] = set()
+        # Sorted, disjoint, non-adjacent inclusive intervals strictly above floor + 1.
+        self._committed_ranges: list[tuple[int, int]] = []
+
+    def _is_in_committed_ranges(self, seq: int) -> bool:
+        ranges = self._committed_ranges
+        idx = bisect_right(ranges, seq, key=lambda item: item[0]) - 1
+        return idx >= 0 and ranges[idx][0] <= seq <= ranges[idx][1]
+
+    def _advance_floor(self) -> None:
+        while self._committed_ranges and self._committed_ranges[0][0] <= self.floor + 1:
+            _, hi = self._committed_ranges.pop(0)
+            if hi > self.floor:
+                self.floor = hi
+                self._uncommitted = {seq for seq in self._uncommitted if seq > self.floor}
+
+    def _add_committed_range(self, lo: int, hi: int) -> None:
+        if hi <= self.floor:
+            return
+        if lo <= self.floor:
+            lo = self.floor + 1
+        if lo > hi:
+            return
+        ranges = self._committed_ranges
+        idx = bisect_left(ranges, lo, key=lambda item: item[0])
+        if idx > 0 and ranges[idx - 1][1] + 1 >= lo:
+            idx -= 1
+            lo = ranges[idx][0]
+            hi = max(hi, ranges[idx][1])
+            end = idx + 1
+        else:
+            end = idx
+        while end < len(ranges) and ranges[end][0] <= hi + 1:
+            hi = max(hi, ranges[end][1])
+            end += 1
+        if end == idx and len(ranges) >= self._max_committed_ranges and lo > self.floor + 1:
+            return
+        ranges[idx:end] = [(lo, hi)]
+        self._advance_floor()
 
     def seed_floor(self, ack_floor: int) -> None:
         """Raise the known durable floor after ``session.open`` or ``session.attach``."""
@@ -1298,27 +1384,26 @@ class AckFloorTracker:
             self.floor = ack_floor
         if ack_floor > self.acked_floor:
             self.acked_floor = ack_floor
-        for seq in [candidate for candidate in self._entries if candidate <= self.floor]:
-            del self._entries[seq]
-        while self._entries.get(self.floor + 1) is True:
-            self.floor += 1
-            del self._entries[self.floor]
+        self._uncommitted = {seq for seq in self._uncommitted if seq > self.floor}
+        self._advance_floor()
 
     def register(self, seq: int) -> bool:
         """Track *seq* as uncommitted if it is strictly above the current committed floor."""
-        if seq <= self.floor:
+        if seq <= self.floor or self._is_in_committed_ranges(seq):
             return False
-        self._entries.setdefault(seq, False)
+        self._uncommitted.add(seq)
         return True
+
+    def unregister(self, seq: int) -> None:
+        """Drop an uncommitted registration when an event is refused for backpressure."""
+        self._uncommitted.discard(seq)
 
     def mark_committed(self, seq: int) -> int:
         """Mark *seq* committed and return the highest contiguous committed floor."""
         if seq <= self.floor:
             return self.floor
-        self._entries[seq] = True
-        while self._entries.get(self.floor + 1) is True:
-            self.floor += 1
-            del self._entries[self.floor]
+        self._uncommitted.discard(seq)
+        self._add_committed_range(seq, seq)
         return self.floor
 
     def mark_internal_gap(
@@ -1333,27 +1418,32 @@ class AckFloorTracker:
         ``omg-harnessd`` allocates monotonic ``seq`` numbers for internal-only journal
         records (``approval.verdict``, ``approval.cancel``, ``policy.verdict``) that are
         never emitted as UDS ``session.event`` notifications. Only sequences absent from
-        ``_entries`` and strictly above ``blocked_until`` are closed, so neither earlier
+        ``_uncommitted`` and strictly above ``blocked_until`` are closed, so neither earlier
         uncommitted stream events nor an unreplayed reopen tail can ever be skipped.
         """
         if blocked_until > self.floor:
             return self.floor
         lower = max(start_seq, self.floor + 1, blocked_until + 1)
-        for gap_seq in range(lower, end_seq):
-            if gap_seq not in self._entries:
-                self._entries[gap_seq] = True
-        while self._entries.get(self.floor + 1) is True:
-            self.floor += 1
-            del self._entries[self.floor]
+        upper = end_seq - 1
+        if lower > upper:
+            return self.floor
+        blockers = sorted(seq for seq in self._uncommitted if lower <= seq <= upper)
+        cursor = lower
+        for blocker in blockers:
+            if cursor < blocker:
+                self._add_committed_range(cursor, blocker - 1)
+            cursor = blocker + 1
+        if cursor <= upper:
+            self._add_committed_range(cursor, upper)
         return self.floor
 
     def is_committed(self, seq: int) -> bool:
         """Return whether *seq* is already committed at or above the contiguous floor."""
-        return seq <= self.floor or self._entries.get(seq) is True
+        return seq <= self.floor or self._is_in_committed_ranges(seq)
 
     def has_uncommitted(self) -> bool:
         """Return whether any tracked ``seq`` above ``floor`` is still uncommitted."""
-        return bool(self._entries)
+        return bool(self._uncommitted or self._committed_ranges)
 
 
 @dataclass
@@ -1374,6 +1464,16 @@ def _is_permanent_http_error(exc: BaseException) -> bool:
     """Return True for non-retryable 4xx HTTP errors (excluding 408 and 429)."""
     status = _http_status_code(exc)
     return status is not None and 400 <= status < 500 and status not in (408, 429)
+
+
+def _is_indefinite_retry_http_error(exc: BaseException) -> bool:
+    """Return True for network/timeout errors, 408/429/502/503/504, and incomplete listings."""
+    if isinstance(exc, (TimeoutError, ConnectionError, _IncompleteChildListingError)):
+        return True
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return True
+    status = _http_status_code(exc)
+    return status in _INDEFINITE_RETRY_HTTP_STATUSES
 
 
 def _extract_subagent_id_from_child_summary(child: Mapping[str, Any]) -> str | None:
@@ -1467,7 +1567,6 @@ class SessionBridgeState:
     slash_commands: list[dict[str, Any]] = field(default_factory=list)
     http_queue: deque[_PendingHttpEvent] = field(default_factory=deque)
     http_queued_seqs: set[int] = field(default_factory=set)
-    parked_http_events: dict[int, _PendingHttpEvent] = field(default_factory=dict)
     http_queue_overflowed: bool = False
     http_task: asyncio.Task[None] | None = None
     http_wake: asyncio.Event = field(default_factory=asyncio.Event)
@@ -2579,6 +2678,13 @@ class HarnessdSessionBridge:
         if state.ack_tracker.is_committed(envelope.seq):
             return
 
+        if event_type == "turn.status" and self._is_non_parent_turn_status(state, envelope.event):
+            raw_subagent_id = envelope.event.get("subagent_id")
+            if not (isinstance(raw_subagent_id, str) and raw_subagent_id):
+                state.ack_tracker.register(envelope.seq)
+                self._commit_local_seq(state, envelope.seq)
+                return
+
         self._update_session_state_from_envelope(state, envelope)
         self._maybe_report_external_session_id_from_envelope(state, envelope)
 
@@ -3111,6 +3217,23 @@ class HarnessdSessionBridge:
                 name=f"harnessd-forward-{state.session_id}",
             )
 
+    def _is_non_parent_turn_status(
+        self,
+        state: SessionBridgeState,
+        event: Mapping[str, Any],
+    ) -> bool:
+        if _is_child_turn_status_event(event):
+            return True
+        turn_id = event.get("turn_id")
+        return (
+            state.active_turn_id is not None
+            and isinstance(turn_id, str)
+            and bool(turn_id)
+            and turn_id != "unassigned"
+            and turn_id != state.active_turn_id
+            and turn_id not in state.pending_start_turn_ids
+        )
+
     def _update_session_state_from_envelope(
         self,
         state: SessionBridgeState,
@@ -3119,6 +3242,8 @@ class HarnessdSessionBridge:
         event = envelope.event
         event_type = envelope.event_type
         if event_type == "turn.status":
+            if self._is_non_parent_turn_status(state, event):
+                return
             raw_status = str(event.get("status", ""))
             turn_id = event.get("turn_id")
             if raw_status == "running":
@@ -3233,20 +3358,15 @@ class HarnessdSessionBridge:
                 state.forward_queue.task_done()
 
     def _pending_http_count(self, state: SessionBridgeState) -> int:
-        return len(state.http_queue) + len(state.parked_http_events)
+        return len(state.http_queue)
 
     def _pending_child_event_count(self, state: SessionBridgeState) -> int:
         return sum(len(entries) for entries in state.pending_child_events.values())
 
     def _has_pending_subagent_start(self, state: SessionBridgeState, subagent_id: str) -> bool:
-        if any(
-            item.kind == "subagent.started" and item.subagent_id == subagent_id
-            for item in state.http_queue
-        ):
-            return True
         return any(
             item.kind == "subagent.started" and item.subagent_id == subagent_id
-            for item in state.parked_http_events.values()
+            for item in state.http_queue
         )
 
     def _hold_child_event(
@@ -3255,9 +3375,8 @@ class HarnessdSessionBridge:
         subagent_id: str,
         envelope: SessionEventEnvelope,
     ) -> None:
-        state.ack_tracker.register(envelope.seq)
-        bucket = state.pending_child_events.setdefault(subagent_id, deque())
-        if any(existing.seq == envelope.seq for existing in bucket):
+        bucket = state.pending_child_events.get(subagent_id)
+        if bucket is not None and any(existing.seq == envelope.seq for existing in bucket):
             return
         if self._pending_child_event_count(state) >= self._max_pending_http_events:
             if not state.child_events_overflowed:
@@ -3270,6 +3389,10 @@ class HarnessdSessionBridge:
                     envelope.seq,
                 )
             return
+        state.ack_tracker.register(envelope.seq)
+        if bucket is None:
+            bucket = deque()
+            state.pending_child_events[subagent_id] = bucket
         bucket.append(envelope)
         if not self._has_pending_subagent_start(state, subagent_id):
             self._schedule_subagent_resolve(state)
@@ -3325,46 +3448,52 @@ class HarnessdSessionBridge:
         state.http_resolve_inflight = True
 
         async def _resolve_children() -> bool:
-            try:
-                children = await lister(state.session_id)
-                resolved_pairs: list[tuple[str, str]] = []
-                for child in children:
-                    if not isinstance(child, Mapping):
-                        continue
-                    child_id = child.get("id")
-                    native_id = _extract_subagent_id_from_child_summary(child)
-                    if (
-                        isinstance(child_id, str)
-                        and child_id
-                        and isinstance(native_id, str)
-                        and native_id
-                    ):
-                        state.subagent_child_ids[native_id] = child_id
-                        self._child_to_parent_session[child_id] = state.session_id
-                        resolved_pairs.append((native_id, child_id))
-                for native_id, child_id in resolved_pairs:
-                    await self._drain_pending_child_events(state, native_id, child_id)
-                unresolved = [
-                    sid
-                    for sid, bucket in state.pending_child_events.items()
-                    if bucket and not self._has_pending_subagent_start(state, sid)
-                ]
-                if unresolved and not (
-                    state.http_queue_overflowed or state.child_events_overflowed
+            listing = await lister(state.session_id)
+            if isinstance(listing, ChildSessionsListing):
+                children: Sequence[Mapping[str, Any]] = listing.children
+                complete = listing.complete
+            else:
+                children = listing
+                complete = True
+            resolved_pairs: list[tuple[str, str]] = []
+            for child in children:
+                if not isinstance(child, Mapping):
+                    continue
+                child_id = child.get("id")
+                native_id = _extract_subagent_id_from_child_summary(child)
+                if (
+                    isinstance(child_id, str)
+                    and child_id
+                    and isinstance(native_id, str)
+                    and native_id
                 ):
-                    # The broker answered and no start is waiting, so no child will appear.
-                    # Retrying would hold up every later event of this session.
-                    for sid in unresolved:
-                        self._drop_pending_child_events(state, sid, reason="no such child session")
-                    unresolved = []
-                if unresolved:
-                    raise RuntimeError(
-                        f"Child sessions still unresolved for session={state.session_id}: "
-                        f"{', '.join(unresolved)}"
-                    )
-                return True
-            finally:
-                state.http_resolve_inflight = False
+                    state.subagent_child_ids[native_id] = child_id
+                    self._child_to_parent_session[child_id] = state.session_id
+                    resolved_pairs.append((native_id, child_id))
+            for native_id, child_id in resolved_pairs:
+                await self._drain_pending_child_events(state, native_id, child_id)
+            unresolved = [
+                sid
+                for sid, bucket in state.pending_child_events.items()
+                if bucket and not self._has_pending_subagent_start(state, sid)
+            ]
+            if (
+                unresolved
+                and complete
+                and not (state.http_queue_overflowed or state.child_events_overflowed)
+            ):
+                # Authoritative complete listing with no pending start: child does not exist.
+                for sid in unresolved:
+                    self._drop_pending_child_events(state, sid, reason="no such child session")
+                unresolved = []
+            if unresolved:
+                reason = "listing incomplete" if not complete else "pending buffer overflowed"
+                raise _IncompleteChildListingError(
+                    f"Child sessions still unresolved for session={state.session_id} "
+                    f"({reason}): {', '.join(unresolved)}"
+                )
+            state.http_resolve_inflight = False
+            return True
 
         async def _on_resolve_dropped() -> None:
             state.http_resolve_inflight = False
@@ -3400,9 +3529,9 @@ class HarnessdSessionBridge:
         if seq is not None:
             if state.ack_tracker.is_committed(seq) or seq in state.http_queued_seqs:
                 return False
-            if seq in state.parked_http_events:
-                return False
         if not bypass_bound and self._pending_http_count(state) >= self._max_pending_http_events:
+            if seq is not None:
+                state.ack_tracker.unregister(seq)
             if not state.http_queue_overflowed:
                 state.http_queue_overflowed = True
                 _logger.warning(
@@ -3425,8 +3554,9 @@ class HarnessdSessionBridge:
         state.http_queue.append(item)
         if seq is not None:
             state.http_queued_seqs.add(seq)
-        state.http_idle.clear()
-        state.http_wake.set()
+        if not state.http_retry_active:
+            state.http_idle.clear()
+            state.http_wake.set()
         self._ensure_http_worker(state)
         return True
 
@@ -3466,6 +3596,36 @@ class HarnessdSessionBridge:
                     task.cancel()
             await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
 
+    async def _drop_http_head_item(
+        self,
+        state: SessionBridgeState,
+        item: _PendingHttpEvent,
+        *,
+        previous_floor: int,
+        message: str,
+        exc: BaseException,
+    ) -> None:
+        _logger.warning(
+            "%s %s for session=%s seq=%s (status=%s): %s",
+            message,
+            item.kind,
+            state.session_id,
+            item.seq,
+            _http_status_code(exc),
+            exc,
+        )
+        if state.http_queue and state.http_queue[0] is item:
+            state.http_queue.popleft()
+        if item.seq is not None:
+            state.http_queued_seqs.discard(item.seq)
+            self._commit_local_seq(state, item.seq)
+        if item.on_permanent_drop is not None:
+            await item.on_permanent_drop()
+        if self._pending_http_count(state) < self._max_pending_http_events:
+            state.http_queue_overflowed = False
+        if state.ack_tracker.floor > previous_floor:
+            await self._send_ack_floor_if_advanced(state)
+
     async def _session_http_loop(self, state: SessionBridgeState) -> None:
         try:
             while True:
@@ -3479,67 +3639,50 @@ class HarnessdSessionBridge:
                     should_commit = await item.run()
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001 - classify permanent 4xx vs transient retry
+                except Exception as exc:  # noqa: BLE001 - classify permanent 4xx vs retryable
                     if _is_permanent_http_error(exc):
-                        _logger.warning(
-                            "Broker permanently rejected %s for session=%s seq=%s "
-                            "(status=%s); dropping and committing seq: %s",
-                            item.kind,
-                            state.session_id,
-                            item.seq,
-                            _http_status_code(exc),
-                            exc,
+                        await self._drop_http_head_item(
+                            state,
+                            item,
+                            previous_floor=previous_floor,
+                            message="Broker permanently rejected",
+                            exc=exc,
                         )
-                        if state.http_queue and state.http_queue[0] is item:
-                            state.http_queue.popleft()
-                        if item.seq is not None:
-                            state.http_queued_seqs.discard(item.seq)
-                            self._commit_local_seq(state, item.seq)
-                        if item.on_permanent_drop is not None:
-                            await item.on_permanent_drop()
-                        if self._pending_http_count(state) < self._max_pending_http_events:
-                            state.http_queue_overflowed = False
-                        if state.ack_tracker.floor > previous_floor:
-                            await self._send_ack_floor_if_advanced(state)
                         continue
 
                     item.attempts += 1
-                    if item.attempts < self._http_max_retries:
+                    indefinite = _is_indefinite_retry_http_error(exc)
+                    if indefinite or item.attempts < self._http_max_retries:
                         delay = min(
                             self._http_retry_base_s * 2 ** min(item.attempts - 1, 16),
                             self._http_retry_max_s,
                         )
                         item.next_retry_at = self._clock() + delay
+                        attempt_label = (
+                            f"attempt {item.attempts}"
+                            if indefinite
+                            else f"attempt {item.attempts}/{self._http_max_retries}"
+                        )
                         _logger.warning(
                             "Transient error posting %s for session=%s seq=%s "
-                            "(attempt %d/%d); retrying in %.1fs: %s",
+                            "(%s); retrying in %.1fs: %s",
                             item.kind,
                             state.session_id,
                             item.seq,
-                            item.attempts,
-                            self._http_max_retries,
+                            attempt_label,
                             delay,
                             exc,
                         )
                         await self._wait_http_retry(state, delay)
                         continue
 
-                    _logger.error(
-                        "Exhausted %d retries posting %s for session=%s seq=%s; "
-                        "holding uncommitted for replay and advancing to later events: %s",
-                        self._http_max_retries,
-                        item.kind,
-                        state.session_id,
-                        item.seq,
-                        exc,
+                    await self._drop_http_head_item(
+                        state,
+                        item,
+                        previous_floor=previous_floor,
+                        message=f"Exhausted {self._http_max_retries} retries posting",
+                        exc=exc,
                     )
-                    if state.http_queue and state.http_queue[0] is item:
-                        state.http_queue.popleft()
-                    if item.seq is not None:
-                        state.http_queued_seqs.discard(item.seq)
-                        state.parked_http_events[item.seq] = item
-                    if item.kind == "subagent.resolve":
-                        state.http_resolve_inflight = False
                     continue
 
                 if state.http_queue and state.http_queue[0] is item:
@@ -4242,6 +4385,7 @@ __all__ = [
     "ApprovalProxy",
     "ApprovalVerdict",
     "CancelTurnResult",
+    "ChildSessionsListing",
     "ColdResumeHandler",
     "DaemonLossOutcome",
     "ExternalSessionIdPoster",

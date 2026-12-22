@@ -34,6 +34,7 @@ from omnigent.runner.harness_v2_config import (
 from omnigent.runner.harnessd.bridge import (
     ApprovalVerdict,
     CancelTurnResult,
+    ChildSessionsListing,
     HarnessdSessionBridge,
     PolicyVerdict,
     default_policy_verdict_for_phase,
@@ -1702,6 +1703,61 @@ class HarnessdV2Lifecycle:
             await self.client.close()
 
 
+_MAX_CHILD_SESSION_PAGES = 200
+
+
+async def list_all_child_sessions(
+    server_client: httpx.AsyncClient,
+    session_id: str,
+    *,
+    max_pages: int = _MAX_CHILD_SESSION_PAGES,
+) -> ChildSessionsListing:
+    """Page through all child sessions, flagging incomplete enumeration instead of truncating."""
+    children: list[dict[str, Any]] = []
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    encoded = urllib.parse.quote(session_id, safe="")
+    page_limit = max(1, max_pages)
+    for _ in range(page_limit):
+        params: dict[str, Any] = {"limit": 100}
+        if after is not None:
+            params["after"] = after
+        response = await server_client.get(
+            f"/v1/sessions/{encoded}/child_sessions",
+            params=params,
+            timeout=10.0,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, Mapping):
+            return ChildSessionsListing(children, complete=False)
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return ChildSessionsListing(children, complete=False)
+        for item in data:
+            if isinstance(item, Mapping):
+                children.append(dict(item))
+        has_more = payload.get("has_more")
+        if has_more is False:
+            return ChildSessionsListing(children, complete=True)
+        if has_more is not True or not data:
+            return ChildSessionsListing(children, complete=False)
+        last_id = payload.get("last_id")
+        if not isinstance(last_id, str) or not last_id:
+            last_item = data[-1]
+            last_id = last_item.get("id") if isinstance(last_item, Mapping) else None
+        if (
+            not isinstance(last_id, str)
+            or not last_id
+            or last_id == after
+            or last_id in seen_cursors
+        ):
+            return ChildSessionsListing(children, complete=False)
+        seen_cursors.add(last_id)
+        after = last_id
+    return ChildSessionsListing(children, complete=False)
+
+
 async def create_and_start_harnessd_v2_runner(
     *,
     server_client: httpx.AsyncClient,
@@ -1750,37 +1806,8 @@ async def create_and_start_harnessd_v2_runner(
             parsed = response.json()
             return dict(parsed) if isinstance(parsed, Mapping) else None
 
-        async def _list_child_sessions(session_id: str) -> list[dict[str, Any]]:
-            children: list[dict[str, Any]] = []
-            after: str | None = None
-            encoded = urllib.parse.quote(session_id, safe="")
-            for _ in range(20):
-                params: dict[str, Any] = {"limit": 100}
-                if after is not None:
-                    params["after"] = after
-                response = await server_client.get(
-                    f"/v1/sessions/{encoded}/child_sessions",
-                    params=params,
-                    timeout=10.0,
-                )
-                response.raise_for_status()
-                payload = response.json()
-                data = payload.get("data") if isinstance(payload, Mapping) else None
-                if not isinstance(data, list) or not data:
-                    break
-                for item in data:
-                    if isinstance(item, Mapping):
-                        children.append(dict(item))
-                if not (isinstance(payload, Mapping) and payload.get("has_more") is True):
-                    break
-                last_id = payload.get("last_id")
-                if not isinstance(last_id, str) or not last_id:
-                    last_item = data[-1]
-                    last_id = last_item.get("id") if isinstance(last_item, Mapping) else None
-                if not isinstance(last_id, str) or not last_id or last_id == after:
-                    break
-                after = last_id
-            return children
+        async def _list_child_sessions(session_id: str) -> ChildSessionsListing:
+            return await list_all_child_sessions(server_client, session_id)
 
         async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
             await _post_session_event(session_id, event_payload)
@@ -1848,5 +1875,6 @@ __all__ = [
     "build_broker_policy_event",
     "create_and_start_harnessd_v2_runner",
     "has_routable_v2_harnesses",
+    "list_all_child_sessions",
     "should_route_harness_v2",
 ]

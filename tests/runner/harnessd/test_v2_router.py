@@ -5336,3 +5336,70 @@ async def test_gating_defects_1_5_6_9_proxy_evaluator_and_pending_mode() -> None
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_list_all_child_sessions_pages_past_20_and_flags_incomplete() -> None:
+    """Finding 2: pages past 20 pages; truncated, capped, or stuck pages stay incomplete."""
+    from omnigent.runner.harnessd.v2_router import list_all_child_sessions
+
+    total_children = 2001
+    all_rows = [
+        {
+            "id": f"child-{idx}",
+            "labels": {"omnigent.claude_native.subagent_id": f"sub-{idx}"},
+        }
+        for idx in range(total_children)
+    ]
+
+    def _paginated_handler(request: httpx.Request) -> httpx.Response:
+        after = request.url.params.get("after")
+        start = 0
+        if after is not None:
+            start = int(after.removeprefix("child-")) + 1
+        page = all_rows[start : start + 100]
+        has_more = start + 100 < len(all_rows)
+        last_id = page[-1]["id"] if page else None
+        return httpx.Response(
+            200,
+            json={"data": page, "has_more": has_more, "last_id": last_id},
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.example",
+        transport=httpx.MockTransport(_paginated_handler),
+    ) as client:
+        complete_listing = await list_all_child_sessions(client, "parent-many")
+        assert complete_listing.complete is True
+        assert len(complete_listing.children) == total_children
+        assert complete_listing.children[-1]["id"] == "child-2000"
+
+        capped_listing = await list_all_child_sessions(client, "parent-many", max_pages=2)
+        assert capped_listing.complete is False
+        assert len(capped_listing.children) == 200
+
+    for bad_payload in (
+        {"data": [], "has_more": True, "last_id": "child-0"},
+        {"data": [{"id": "child-0"}]},
+        {"data": [{"id": "child-0"}], "has_more": True, "last_id": None},
+    ):
+        async with httpx.AsyncClient(
+            base_url="http://broker.example",
+            transport=httpx.MockTransport(
+                lambda _req, body=bad_payload: httpx.Response(200, json=body)
+            ),
+        ) as bad_client:
+            listing = await list_all_child_sessions(bad_client, "parent-bad")
+            assert listing.complete is False
+
+    # Stuck cursor (same last_id repeated across pages) must be treated as incomplete.
+    async with httpx.AsyncClient(
+        base_url="http://broker.example",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"data": [{"id": "child-loop"}], "has_more": True, "last_id": "child-loop"},
+            )
+        ),
+    ) as loop_client:
+        loop_listing = await list_all_child_sessions(loop_client, "parent-loop")
+        assert loop_listing.complete is False

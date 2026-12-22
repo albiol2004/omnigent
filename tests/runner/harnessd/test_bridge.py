@@ -4227,29 +4227,48 @@ async def test_finding2_concurrent_model_report_flush_sends_each_once() -> None:
         await server.stop()
 
 
-async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound() -> None:
-    """Finding 3: failed HTTP events stalled ack floor, never retried, or grew unbounded."""
+async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Finding 1/3: ordered HTTP queue retries transient errors forever with capped backoff,
+    drops permanent 4xx immediately and other 5xx after bounded attempts, keeps replay
+    idempotent, isolates sessions, and bounds bookkeeping while the broker is away."""
+    import logging
+
+    from omnigent.runner.harnessd.bridge import ChildSessionsListing
+
     server = FakeHarnessdServer()
     await server.start()
     clock = FakeClock()
     dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
     attempts: dict[str, int] = {}
-    delivered: list[str] = []
+    delivered: list[tuple[str, str]] = []
+    fail_503_remaining = 4
+    fail_500_always = True
+    fail_child_start_500 = True
     fail_compaction_once = True
 
-    async def _post_event(_sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-        nonlocal fail_compaction_once
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal fail_compaction_once, fail_503_remaining
         kind = str(payload["type"])
-        attempts[kind] = attempts.get(kind, 0) + 1
+        key = f"{sid}:{kind}"
+        attempts[key] = attempts.get(key, 0) + 1
         if kind == "external_compaction_status" and fail_compaction_once:
             fail_compaction_once = False
             raise _FakeHttpError(503)
         if kind == "external_session_todos":
             raise _FakeHttpError(422)
-        if kind == "external_session_title" and payload["data"]["title"] == "always-503":
-            raise _FakeHttpError(503)
+        if kind == "external_session_title" and payload["data"]["title"] == "retry-503":
+            if fail_503_remaining > 0:
+                fail_503_remaining -= 1
+                raise _FakeHttpError(503)
+        if kind == "external_session_title" and payload["data"]["title"] == "always-500":
+            if fail_500_always:
+                raise _FakeHttpError(500)
+        if kind == "external_subagent_start" and fail_child_start_500:
+            raise _FakeHttpError(500)
         delivered.append(
-            f"{kind}:{payload['data'].get('title', payload['data'].get('status', ''))}"
+            (sid, f"{kind}:{payload['data'].get('title', payload['data'].get('status', ''))}")
         )
         return {"queued": False}
 
@@ -4267,12 +4286,16 @@ async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound() -> Non
                 http_retry_base_s=1.0,
                 http_retry_max_s=4.0,
                 http_max_retries=2,
-                max_pending_http_events=3,
+                max_pending_http_events=4,
             )
             try:
                 await bridge.open_session("sess-f3", "claude", "/tmp/work")
+                await bridge.open_session("sess-other", "claude", "/tmp/work")
                 state = bridge.get_session("sess-f3")
+                other = bridge.get_session("sess-other")
                 assert state is not None
+                assert other is not None
+                assert not hasattr(state, "parked_http_events")
 
                 # (a) Transient 503 retries autonomously on injected clock with no new event.
                 await server.emit_session_event(
@@ -4287,37 +4310,120 @@ async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound() -> Non
                 assert state.ack_tracker.is_committed(1) is True
                 assert state.ack_tracker.floor == 1
 
-                # (b) Permanent 422 drops with log, commits seq, and advances floor.
-                await server.emit_session_event(
-                    "sess-f3",
-                    2,
-                    {"type": "session.todos", "todos": [{"content": "x", "status": "pending"}]},
-                )
-                await client.ping()
-                await bridge.flush()
+                # (b) Permanent 422 drops immediately with one warning and advances floor.
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    await server.emit_session_event(
+                        "sess-f3",
+                        2,
+                        {
+                            "type": "session.todos",
+                            "todos": [{"content": "x", "status": "pending"}],
+                        },
+                    )
+                    await client.ping()
+                    await bridge.flush()
+                drop_warnings = [r for r in caplog.records if "session.todos" in r.getMessage()]
+                assert len(drop_warnings) == 1
                 assert state.ack_tracker.is_committed(2) is True
                 assert state.ack_tracker.floor == 2
 
-                # (c) Exhausted transient 503 at seq 3 parks uncommitted while seq 4 delivers.
+                # (c) 503 stays at head past http_max_retries=2 with capped backoff (max 4s),
+                # preserves order (seq 4 waits behind seq 3), replay is a no-op, and another
+                # session is never delayed.
                 await server.emit_session_event(
-                    "sess-f3", 3, {"type": "session.title", "title": "always-503"}
+                    "sess-f3", 3, {"type": "session.title", "title": "retry-503"}
                 )
                 await server.emit_session_event(
-                    "sess-f3", 4, {"type": "session.title", "title": "after-broken"}
+                    "sess-f3", 4, {"type": "session.title", "title": "after-503"}
                 )
                 await client.ping()
                 await clock.wait_until_sleeping()
-                await clock.advance(1.0)
-                await bridge.flush()
+                # Replay of queued seq 3 is a no-op and does not enqueue a duplicate.
+                assert (
+                    bridge._enqueue_http_event(
+                        state,
+                        3,
+                        "session.title",
+                        lambda: _post_event(
+                            "sess-f3",
+                            {"type": "session.title", "data": {"title": "retry-503"}},
+                        ),
+                    )
+                    is False
+                )
+                assert len(state.http_queue) == 2
+                # Other session delivers immediately while sess-f3 is backed off.
+                await server.emit_session_event(
+                    "sess-other", 1, {"type": "session.title", "title": "independent"}
+                )
+                await client.ping()
+                await bridge._flush_http_queue(other)
+                assert ("sess-other", "external_session_title:independent") in delivered
                 assert state.ack_tracker.is_committed(3) is False
-                assert 3 in state.parked_http_events
-                assert state.ack_tracker.is_committed(4) is True
-                assert "external_session_title:after-broken" in delivered
-                assert state.ack_tracker.floor == 2
+                assert state.ack_tracker.is_committed(4) is False
 
-                # (d) Memory stays bounded; overflow seqs remain uncommitted for daemon replay.
-                # seq 3 is parked (count=1); 2 more fit, 3rd+4th overflow.
-                for seq in (5, 6, 7, 8):
+                # Advance through 4 failed attempts (backoff: 1, 2, 4, 4 -> capped at 4s).
+                for expected_delay in (1.0, 2.0, 4.0, 4.0):
+                    await clock.wait_until_sleeping()
+                    await clock.advance(expected_delay)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(3) is True
+                assert state.ack_tracker.is_committed(4) is True
+                assert state.ack_tracker.floor == 4
+                f3_titles = [
+                    entry for sid, entry in delivered if sid == "sess-f3" and "title:" in entry
+                ]
+                assert f3_titles == [
+                    "external_session_title:retry-503",
+                    "external_session_title:after-503",
+                ]
+
+                # (d) Other 5xx (500) drops after bounded attempts with one warning, runs
+                # on_permanent_drop, drops waiting child output, and advances ack floor.
+                caplog.clear()
+                with caplog.at_level(logging.WARNING):
+                    await server.emit_session_event(
+                        "sess-f3",
+                        5,
+                        {
+                            "type": "subagent.started",
+                            "harness": "claude",
+                            "subagent_id": "sub-drop-500",
+                            "agent_type": "Explore",
+                            "description": "fail 500",
+                        },
+                    )
+                    await server.emit_session_event(
+                        "sess-f3",
+                        6,
+                        {
+                            "type": "turn.item",
+                            "turn_id": "t-1",
+                            "subagent_id": "sub-drop-500",
+                            "source_id": "claude:sub-drop-500:1",
+                            "item": {"type": "text", "role": "assistant", "text": "waiting"},
+                        },
+                    )
+                    await client.ping()
+                    await clock.wait_until_sleeping()
+                    await clock.advance(1.0)
+                    await bridge.flush()
+                exhaust_warnings = [
+                    r
+                    for r in caplog.records
+                    if "Exhausted 2 retries" in r.getMessage()
+                    and "subagent.started" in r.getMessage()
+                ]
+                assert len(exhaust_warnings) == 1
+                assert state.ack_tracker.is_committed(5) is True
+                assert state.ack_tracker.is_committed(6) is True
+                assert "sub-drop-500" not in state.pending_child_events
+                assert state.ack_tracker.floor == 6
+
+                # (e) Bookkeeping stays bounded while broker is away (both queue overflow and
+                # 1000 out-of-order commits behind a blocked head).
+                for seq in range(7, 20):
                     state.ack_tracker.register(seq)
                     bridge._enqueue_http_event(
                         state,
@@ -4325,12 +4431,256 @@ async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound() -> Non
                         "session.title",
                         lambda: _post_event(
                             "sess-f3",
-                            {"type": "session.title", "data": {"title": "always-503"}},
+                            {"type": "session.title", "data": {"title": "always-500"}},
                         ),
                     )
-                assert len(state.http_queue) + len(state.parked_http_events) <= 3
+                assert len(state.http_queue) <= 4
+                assert len(state.http_queued_seqs) <= 4
                 assert state.http_queue_overflowed is True
-                assert state.ack_tracker.is_committed(8) is False
+                assert state.ack_tracker.is_committed(19) is False
+                # Out-of-order commits past seq 7 coalesce into O(1) range storage.
+                for committed_seq in range(20, 1020):
+                    state.ack_tracker.register(committed_seq)
+                    state.ack_tracker.mark_committed(committed_seq)
+                assert len(state.ack_tracker._committed_ranges) == 1
+                assert len(state.ack_tracker._uncommitted) <= 4
+                # Sanity check default retry cap is 30s and error classification matrix.
+                import httpx
+
+                from omnigent.runner.harnessd.bridge import (
+                    _HTTP_RETRY_MAX_S,
+                    _is_indefinite_retry_http_error,
+                    _is_permanent_http_error,
+                )
+
+                assert _HTTP_RETRY_MAX_S == 30.0
+                for status in (408, 429, 502, 503, 504):
+                    assert _is_indefinite_retry_http_error(_FakeHttpError(status)) is True
+                    assert _is_permanent_http_error(_FakeHttpError(status)) is False
+                for exc in (
+                    ConnectionError("reset"),
+                    TimeoutError("timed out"),
+                    httpx.ConnectTimeout("connect timeout"),
+                    httpx.ConnectError("connect error"),
+                ):
+                    assert _is_indefinite_retry_http_error(exc) is True
+                assert _is_indefinite_retry_http_error(_FakeHttpError(500)) is False
+                assert _is_permanent_http_error(_FakeHttpError(500)) is False
+                assert _is_permanent_http_error(_FakeHttpError(422)) is True
+                assert ChildSessionsListing([], complete=True).complete is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding2_incomplete_child_listing_retries_without_discarding() -> None:
+    """Finding 2: incomplete child listing must never discard pending child output."""
+    from omnigent.runner.harnessd.bridge import ChildSessionsListing
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    forwarded: list[tuple[str, dict[str, Any]]] = []
+    list_calls = 0
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            forwarded.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    async def _list_children(_sid: str) -> ChildSessionsListing:
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 1:
+            # Cut short / hit safety cap without oldest child present.
+            return ChildSessionsListing(
+                children=[
+                    {
+                        "id": "child-newer",
+                        "labels": {"omnigent.claude_native.subagent_id": "sub-newer"},
+                    }
+                ],
+                complete=False,
+            )
+        return ChildSessionsListing(
+            children=[
+                {
+                    "id": "child-oldest",
+                    "labels": {"omnigent.claude_native.subagent_id": "sub-oldest"},
+                }
+            ],
+            complete=True,
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                child_sessions_lister=_list_children,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=1,
+            )
+            try:
+                await bridge.open_session("sess-f2-child", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f2-child")
+                assert state is not None
+                await server.emit_session_event(
+                    "sess-f2-child",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-oldest",
+                        "source_id": "claude:oldest:1",
+                        "item": {"type": "text", "role": "assistant", "text": "oldest output"},
+                    },
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                # First listing was incomplete: output MUST stay held, uncommitted, and single
+                # resolve remains inflight even if another child event arrives.
+                assert list_calls == 1
+                assert state.ack_tracker.is_committed(1) is False
+                assert "sub-oldest" in state.pending_child_events
+                assert state.http_resolve_inflight is True
+                await server.emit_session_event(
+                    "sess-f2-child",
+                    2,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-oldest",
+                        "source_id": "claude:oldest:2",
+                        "item": {"type": "text", "role": "assistant", "text": "second output"},
+                    },
+                )
+                await client.ping()
+                assert len(state.http_queue) == 1
+
+                await clock.advance(1.0)
+                await bridge.flush()
+                await bridge.flush()
+                assert list_calls == 2
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.http_resolve_inflight is False
+                child_texts = [
+                    ev["data"]["item_data"]["content"][0]["text"]
+                    for sid, ev in forwarded
+                    if sid == "child-oldest"
+                ]
+                assert child_texts == ["oldest output", "second output"]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding3_agy_child_turn_status_ignored_on_parent() -> None:
+    """Finding 3: child/foreign turn.status must not flip parent running or overwrite turn_id."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            sent_events.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("parent-agy", "agy", "/tmp/work")
+                state = bridge.get_session("parent-agy")
+                assert state is not None
+                child_uuid = "11111111-2222-3333-4444-555555555555"
+
+                # (a) Direct translation ignores legacy untagged child turn.status.
+                legacy_child_done = SessionEventEnvelope(
+                    session_id="parent-agy",
+                    seq=1,
+                    ts_ms=1_700_000_000_000,
+                    event={
+                        "type": "turn.status",
+                        "turn_id": child_uuid,
+                        "status": "child_completed",
+                        "detail": {
+                            "child_session_id": child_uuid,
+                            "root_session_id": "parent-agy",
+                        },
+                    },
+                )
+                assert translate_session_events(legacy_child_done) == []
+
+                # (b) Late child completion after parent finished leaves parent idle.
+                await server.emit_session_event("parent-agy", 1, legacy_child_done.event)
+                await client.ping()
+                await bridge.flush()
+                assert state.status == "idle"
+                assert state.active_turn_id is None
+                assert state.ack_tracker.is_committed(1) is True
+                assert sent_events == []
+
+                # (c) While parent turn is active, child/foreign turn.status cannot hijack turn_id.
+                await server.emit_session_event(
+                    "parent-agy",
+                    2,
+                    {"type": "turn.status", "turn_id": "t-parent", "status": "running"},
+                )
+                await server.emit_session_event(
+                    "parent-agy",
+                    3,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "other-child-turn",
+                        "status": "running",
+                    },
+                )
+                await server.emit_session_event(
+                    "parent-agy",
+                    4,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "t-parent",
+                        "subagent_id": child_uuid,
+                        "status": "idle",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.status == "running"
+                assert state.active_turn_id == "t-parent"
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.ack_tracker.is_committed(3) is True
+                assert len(sent_events) == 1
+                assert sent_events[0][1]["data"]["turn_id"] == "t-parent"
             finally:
                 await bridge.close()
     finally:

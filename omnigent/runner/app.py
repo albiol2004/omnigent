@@ -9365,9 +9365,17 @@ def create_runner_app(
                     nonlocal _agy_preamble_text
                     if _agy_preamble_text and _agy_preamble_bridge_dir is not None:
                         _agy_preamble_text = None
-                        await asyncio.to_thread(
-                            mark_agy_fork_preamble_delivered, _agy_preamble_bridge_dir
-                        )
+                        try:
+                            await asyncio.to_thread(
+                                mark_agy_fork_preamble_delivered, _agy_preamble_bridge_dir
+                            )
+                        except OSError:
+                            # Worst case agy reads the history twice; don't fail its answer.
+                            _logger.warning(
+                                "Could not record the fork history as delivered for session=%s",
+                                conv_id,
+                                exc_info=True,
+                            )
 
                 def _on_v2_event(envelope: SessionEventEnvelope) -> None:
                     if envelope.event_type not in ("turn.delta", "turn.item"):

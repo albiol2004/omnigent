@@ -3107,7 +3107,7 @@ async def test_real_broker_agy_v2_parity_and_fail_closed_contract(
     mock_agy = Path(
         os.environ.get(
             "OMG_MOCK_AGY_PATH",
-            "/home/coder/personal/omnigent-rs-worktrees/m7-agy/ts/harnessd/test/agy/mock-agy-stdio.mjs",
+            harnessd_entry.parent.parent / "test" / "agy" / "mock-agy-stdio.mjs",
         )
     )
     if not mock_agy.is_file():

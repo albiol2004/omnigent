@@ -69,6 +69,9 @@ from omnigent.harnesses.cursor_native.bridge import (
 from omnigent.harnesses.cursor_native.bridge import (
     bridge_dir_for_session_id as cursor_bridge_dir_for_session_id,
 )
+from omnigent.harnesses.cursor_native.bridge import (
+    build_mcp_config as build_cursor_mcp_config,
+)
 from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
 from omnigent.harnesses.opencode_native.bridge import (
     OPENCODE_NATIVE_BRIDGE_DIR_ENV_VAR,
@@ -446,6 +449,18 @@ def resolve_v2_mcp_config(
                     if isinstance(entry, Mapping):
                         agy_servers[str(name)] = dict(entry)
         return {"mcpServers": agy_servers} if agy_servers else None
+
+    if canonical == "cursor":
+        # User global/project servers keep coming from Cursor itself; send only spec + relay.
+        cursor_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
+        if include_omnigent_mcp and bridge_dir is not None:
+            omnigent_cfg = build_cursor_mcp_config(bridge_dir)
+            raw_servers = omnigent_cfg.get("mcpServers")
+            if isinstance(raw_servers, Mapping):
+                for name, entry in raw_servers.items():
+                    if isinstance(entry, Mapping):
+                        cursor_servers[str(name)] = dict(entry)
+        return {"mcpServers": cursor_servers} if cursor_servers else None
 
     fallback_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
     return {"mcpServers": fallback_servers} if fallback_servers else None

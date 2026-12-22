@@ -405,6 +405,7 @@ def write_mcp_bridge_config(bridge_dir: Path) -> None:
     payload = {"token": secrets.token_urlsafe(32)}
     tmp = bridge_dir / (_BRIDGE_CONFIG_FILE + ".tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
     os.replace(tmp, config_path)
 
 

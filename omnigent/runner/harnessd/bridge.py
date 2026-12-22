@@ -24,8 +24,10 @@ from typing import Any, Literal, Protocol
 import httpx
 
 from omnigent.harnesses.cursor_native.bridge import (
+    _FORK_HISTORY_FOOTER,
+    _FORK_HISTORY_HEADER,
+    FORK_HISTORY_CLOSE_TAG,
     FORK_HISTORY_OPEN_TAG,
-    strip_fork_preamble,
 )
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
@@ -310,14 +312,25 @@ def _stable_codex_message_source_id(
     return source_id
 
 
-def _strip_leading_fork_preamble(text: str) -> str:
-    """Remove a leading fork-history block while leaving normal user text intact."""
-    if not text.startswith(FORK_HISTORY_OPEN_TAG):
-        return text
-    stripped = strip_fork_preamble(text)
-    if stripped.startswith("\n\n"):
-        return stripped[2:]
-    return stripped.lstrip("\r\n")
+_FORK_PREAMBLE_PREFIX = f"{FORK_HISTORY_OPEN_TAG}\n{_FORK_HISTORY_HEADER}\n\n"
+_FORK_PREAMBLE_END = f"\n\n{_FORK_HISTORY_FOOTER}\n{FORK_HISTORY_CLOSE_TAG}"
+
+
+def _strip_leading_fork_preamble(text: str) -> tuple[str, bool]:
+    """Remove a complete, framework-authored leading fork-history block."""
+    if not text.startswith(_FORK_PREAMBLE_PREFIX):
+        return text, False
+    end_idx = text.find(_FORK_PREAMBLE_END, len(_FORK_PREAMBLE_PREFIX))
+    if end_idx == -1:
+        return text, False
+    tail = text[end_idx + len(_FORK_PREAMBLE_END) :]
+    if tail == "":
+        return "", True
+    if tail.startswith(("\n\n", "\r\n")):
+        return tail[2:], True
+    if tail.startswith("\n"):
+        return tail[1:], True
+    return text, False
 
 
 def _normalize_codex_user_content(
@@ -327,15 +340,22 @@ def _normalize_codex_user_content(
 ) -> list[dict[str, Any]]:
     """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
     blocks: list[dict[str, Any]] = []
+    checked_first_text = False
     if isinstance(raw_content, list):
         for block in raw_content:
             if not isinstance(block, Mapping):
                 continue
             btype = block.get("type")
             if btype in ("text", "input_text") and isinstance(block.get("text"), str):
-                text = _strip_leading_fork_preamble(block["text"])
-                if text or not block["text"].startswith(FORK_HISTORY_OPEN_TAG):
-                    blocks.append({"type": "input_text", "text": text})
+                raw_block_text = block["text"]
+                if not checked_first_text:
+                    checked_first_text = True
+                    text, did_strip = _strip_leading_fork_preamble(raw_block_text)
+                    if did_strip and not text:
+                        continue
+                else:
+                    text = raw_block_text
+                blocks.append({"type": "input_text", "text": text})
             elif isinstance(btype, str):
                 blocks.append(dict(block))
     if not blocks and isinstance(raw_text, str) and raw_text:
@@ -770,7 +790,7 @@ def _normalize_turn_items_for_broker(
     elif kind == "user_message" or (item_type_tag == "text" and data.get("role") == "user"):
         raw_text = data.get("text")
         if isinstance(raw_text, str):
-            raw_text = _strip_leading_fork_preamble(raw_text)
+            raw_text, _did_strip = _strip_leading_fork_preamble(raw_text)
         normalized = {
             "item_type": "message",
             "item_data": {

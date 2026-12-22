@@ -6079,6 +6079,7 @@ async def test_v2_side_chat_fork_carries_reference_boundary_claude_and_codex(
     from omnigent.runner.harnessd.fork_seed import seed_v2_fork_history
     from omnigent.runner.harnessd.protocol import SessionLaunchConfig
     from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_COPY_ID_PREFIX_LEN
 
     workspace = tmp_path / "repo"
     workspace.mkdir()
@@ -6106,15 +6107,17 @@ async def test_v2_side_chat_fork_carries_reference_boundary_claude_and_codex(
 
     def broker_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.endswith("/items"):
+            # A side chat's copied items carry an id that starts like its own.
+            prefix = request.url.path.split("/")[3][:SIDE_CHAT_COPY_ID_PREFIX_LEN]
             return httpx.Response(
                 200,
                 json={
                     "data": [
-                        _fork_user_item("p1", "parent prompt"),
-                        _fork_assistant_item("p2", "parent reply"),
+                        _fork_user_item(f"{prefix}1", "parent prompt"),
+                        _fork_assistant_item(f"{prefix}2", "parent reply"),
                     ],
                     "has_more": False,
-                    "last_id": "p2",
+                    "last_id": f"{prefix}2",
                 },
             )
         return httpx.Response(200, json={"ok": True})

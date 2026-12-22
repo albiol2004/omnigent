@@ -3067,3 +3067,268 @@ async def test_real_broker_four_signal_bugs_contract(
         await fake_daemon.stop()
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_real_broker_agy_v2_parity_and_fail_closed_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify V2 agy parity and fail-closed hook gating against real omnigentd + omg-harnessd.
+
+    Bugs covered:
+    1. agy stays OFF by default in DEFAULT_V2_HARNESSES.
+    2. resolve_v2_mcp_config/bridge_dir for agy include both the user's own MCP
+       servers and the Omnigent relay (reusing V1's antigravity_native bridge).
+    3. Real omg-harnessd refuses to start an agy turn when no policy hook is
+       installed (no AGY_GEMINI_DIR), storing policy_hook_missing on the broker.
+    4. With an isolated AGY_GEMINI_DIR, a real agy session stores user_message
+       once, paired function_call/function_call_output (normalized execute),
+       last_total_tokens and context_window, title, verbatim model_options,
+       and external_session_id in the real broker SQLite store.
+    """
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.runner.harness_v2_config import DEFAULT_V2_HARNESSES
+    from omnigent.runner.harnessd.config_resolver import (
+        resolve_v2_bridge_dir,
+        resolve_v2_mcp_config,
+    )
+
+    assert "agy" not in DEFAULT_V2_HARNESSES
+
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    harnessd_entry = _find_harnessd_entry()
+    if harnessd_entry is None:
+        pytest.skip("Real omg-harnessd bundle not available (set OMG_HARNESSD_ENTRY).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available (set OMG_POLICY_PACKAGE).")
+
+    mock_agy = Path(
+        os.environ.get(
+            "OMG_MOCK_AGY_PATH",
+            "/home/coder/personal/omnigent-rs-worktrees/m7-agy/ts/harnessd/test/agy/mock-agy-stdio.mjs",
+        )
+    )
+    if not mock_agy.is_file():
+        pytest.skip(f"mock-agy-stdio.mjs not found at {mock_agy}")
+
+    root = make_short_temp_dir("omg-agy-")
+    fake_home = root / "home"
+    user_mcp_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+    user_mcp_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_mcp_cfg.write_text(
+        json.dumps({"mcpServers": {"user_tool": {"url": "http://127.0.0.1:9/mcp"}}}),
+        encoding="utf-8",
+    )
+    harnessd_root = root / "hd"
+    harnessd_root.mkdir(mode=0o700)
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    iso_gemini = root / "iso-gemini"
+    iso_gemini.mkdir(mode=0o700)
+    agy_bridge_root = root / "agy-bridges"
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,agy")
+    monkeypatch.setenv("OMNIGENT_AGY_PATH", str(mock_agy))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+    monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", agy_bridge_root)
+
+    # 2. Verify agy MCP config merges user servers + Omnigent relay.
+    resolved_dir = resolve_v2_bridge_dir("agy", "sess-mcp-check")
+    assert resolved_dir == agy_bridge.bridge_dir_for_bridge_id("sess-mcp-check")
+    mcp_cfg = resolve_v2_mcp_config("agy", "sess-mcp-check")
+    assert mcp_cfg is not None
+    servers = mcp_cfg["mcpServers"]
+    assert "user_tool" in servers
+    assert "omnigent" in servers
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    harnessd = HarnessdProcess(harnessd_root, harnessd_entry=harnessd_entry)
+    tunnel_connected = asyncio.Event()
+    idle_ack_applied = asyncio.Event()
+
+    class _SignalingDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _SignalingDispatcher()
+
+    async def _on_ack_applied(
+        _sid: str,
+        _batch_id: str,
+        events: list[dict[str, Any]],
+        ack: Any,
+    ) -> None:
+        if ack.outcome != "applied":
+            return
+        if any(
+            ev.get("type") == "external_session_status"
+            and isinstance(ev.get("data"), dict)
+            and ev["data"].get("status") in ("idle", "failed")
+            for ev in events
+        ):
+            idle_ack_applied.set()
+
+    dispatcher.register_applied_listener(_on_ack_applied)
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            agents_resp = await http.get("/v1/agents")
+            assert agents_resp.status_code == 200, agents_resp.text
+            agents_data = agents_resp.json()["data"]
+            agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if "antigravity" in str(a.get("name", ""))),
+                    agents_data[0]["id"],
+                )
+            )
+            no_hook_sid = str(
+                (await http.post("/v1/sessions", json={"agent_id": agent_id})).json()["id"]
+            )
+            ok_sid = str(
+                (await http.post("/v1/sessions", json={"agent_id": agent_id})).json()["id"]
+            )
+
+            await harnessd.start()
+            runner_token = "agy-contract-token"
+            runner_id = token_bound_runner_id(runner_token)
+            monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+            monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+            monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+            monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(harnessd.socket_path))
+            monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(harnessd.token_path))
+
+            shutdown_event = asyncio.Event()
+            runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+            runner_app.state.runner_event_dispatcher = dispatcher
+            lifespan_cm = runner_app.router.lifespan_context(runner_app)
+            await lifespan_cm.__aenter__()
+            lifecycle: HarnessdV2Lifecycle = runner_app.state.harnessd_v2_lifecycle
+            bridge = lifecycle.bridge
+            runner = lifecycle.runner
+            tunnel_task = asyncio.create_task(
+                serve_tunnel(
+                    runner_app,
+                    server_url=base_url,
+                    runner_id=runner_id,
+                    runner_version="0.25.0",
+                    tunnel_token=runner_token,
+                    event_dispatcher=dispatcher,
+                    shutdown_event=shutdown_event,
+                )
+            )
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=10.0)
+
+            for sid in (no_hook_sid, ok_sid):
+                bind_resp = await http.patch(f"/v1/sessions/{sid}", json={"runner_id": runner_id})
+                assert bind_resp.status_code == 200, bind_resp.text
+
+            # 3. Fail-closed: session with NO AGY_GEMINI_DIR refuses to run a turn.
+            from omnigent.runner.harnessd.protocol import SessionLaunchConfig
+
+            await runner.open_session_config(
+                SessionLaunchConfig(
+                    session_id=no_hook_sid,
+                    harness="agy",
+                    cwd=str(work_dir),
+                    env={"OMNIGENT_AGY_PATH": str(mock_agy)},
+                )
+            )
+            idle_ack_applied.clear()
+            refused = await runner.run_turn(no_hook_sid, "t-no-hook", "[DIAG]")
+            assert refused.event_type == "turn.done"
+            assert refused.event.get("status") == "failed"
+            assert refused.event.get("error", {}).get("code") == "policy_hook_missing"
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            no_hook_snap = (await http.get(f"/v1/sessions/{no_hook_sid}")).json()
+            assert no_hook_snap["status"] == "failed", no_hook_snap
+            no_hook_err = no_hook_snap.get("last_task_error") or {}
+            assert "refusing to run agy without an active policy hook" in str(
+                no_hook_err.get("message", "")
+            ), no_hook_err
+
+            # 4. Isolated AGY_GEMINI_DIR: full parity against real broker SQLite store.
+            await runner.open_session_config(
+                SessionLaunchConfig(
+                    session_id=ok_sid,
+                    harness="agy",
+                    cwd=str(work_dir),
+                    env={
+                        "OMNIGENT_AGY_PATH": str(mock_agy),
+                        "AGY_GEMINI_DIR": str(iso_gemini),
+                    },
+                )
+            )
+            # Hooks merged into isolated <geminiDir>/config/hooks.json, never real ~/.gemini.
+            assert (iso_gemini / "config" / "hooks.json").is_file()
+            assert not (fake_home / ".gemini" / "config" / "hooks.json").exists()
+
+            idle_ack_applied.clear()
+            t1 = await runner.run_turn(ok_sid, "t-agy-1", "[RUN_COMMAND]")
+            assert t1.event_type == "turn.done"
+            assert t1.event.get("status") == "completed", t1.event
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            idle_ack_applied.clear()
+            t2 = await runner.run_turn(ok_sid, "t-agy-2", "[HIGH_CACHE_USAGE]")
+            assert t2.event_type == "turn.done"
+            assert t2.event.get("status") == "completed", t2.event
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            snap = (await http.get(f"/v1/sessions/{ok_sid}")).json()
+            assert snap["external_session_id"] == "agy-session-001", snap
+            assert snap["title"] == "Real Wire Shape Check", snap
+            assert snap["last_total_tokens"] == 13918, snap
+            assert snap["context_window"] == 1048576, snap
+            # Note: omg-broker/src/routes/external.rs rejects external_model_options
+            # for wrapper="antigravity-native-ui", so verify bridge cached the
+            # exact verbatim catalog reported by agy acp without stalling ack_floor.
+            bridge_state = bridge.get_session(ok_sid)
+            assert bridge_state is not None
+            model_ids = [m["id"] for m in bridge_state.model_options]
+            assert model_ids == [
+                "gemini-3-pro:low",
+                "gemini-3-pro:high",
+                "claude-sonnet-4-low",
+                "claude-sonnet-4-high",
+            ], bridge_state.model_options
+
+            items = (await http.get(f"/v1/sessions/{ok_sid}/items")).json()["data"]
+            user_texts = [
+                b.get("text")
+                for it in items
+                if it.get("type") == "message" and it.get("role") == "user"
+                for b in (it.get("content") or [])
+                if isinstance(b, dict)
+            ]
+            assert user_texts.count("[RUN_COMMAND]") == 1, items
+            assert user_texts.count("[HIGH_CACHE_USAGE]") == 1, items
+            fn_calls = [it for it in items if it.get("type") == "function_call"]
+            fn_outs = [it for it in items if it.get("type") == "function_call_output"]
+            assert any(it.get("name") == "execute" for it in fn_calls), items
+            assert len(fn_outs) >= 1, items
+    finally:
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        if tunnel_task is not None and not tunnel_task.done():
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        with contextlib.suppress(Exception):
+            await harnessd.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)
+

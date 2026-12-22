@@ -2596,7 +2596,7 @@ class HarnessdSessionBridge:
                 if (
                     self._session_event_poster is not None
                     and state.model_options
-                    and canonical not in ("claude", "codex")
+                    and canonical not in ("claude", "codex", "agy")
                 ):
                     try:
                         await self._session_event_poster(

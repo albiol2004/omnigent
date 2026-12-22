@@ -8676,10 +8676,10 @@ def create_runner_app(
         launch_config: Any,
         spec_entry: Any,
         labels: Mapping[str, str] | None,
-    ) -> None:
+    ) -> dict[str, str] | None:
         mcp_config = getattr(launch_config, "mcp_config", None)
         if not isinstance(mcp_config, Mapping):
-            return
+            return None
         canonical = normalize_v2_harness_id(harness_name) or harness_name
         omnigent_entry: Mapping[str, Any] | None = None
         for key in ("mcpServers", "mcp_servers"):
@@ -8690,7 +8690,7 @@ def create_runner_app(
         if omnigent_entry is None and isinstance(mcp_config.get("omnigent"), Mapping):
             omnigent_entry = mcp_config["omnigent"]
         if omnigent_entry is None:
-            return
+            return None
         bridge_dir: Path | None = None
         raw_args = omnigent_entry.get("args")
         if not isinstance(raw_args, (list, tuple)):
@@ -8710,7 +8710,7 @@ def create_runner_app(
                 labels=labels,
             )
         if bridge_dir is None:
-            return
+            return None
         if _has_live_v1_client(conv_id):
             _logger.warning(
                 "Skipping v2 bridge dir preparation for %s: live v1 client owns %s",
@@ -8718,7 +8718,7 @@ def create_runner_app(
                 bridge_dir,
                 extra={"session_id": conv_id},
             )
-            return
+            return None
 
         label_map = dict(labels) if isinstance(labels, Mapping) else {}
         existing_config: dict[str, Any] | None = None
@@ -8764,6 +8764,7 @@ def create_runner_app(
                 f"{bridge_dir} belongs to session {foreign_owner}"
             )
 
+        extra_env: dict[str, str] | None = None
         if canonical == "claude":
             if not has_valid_token:
                 from omnigent.harnesses.claude_native.bridge import (
@@ -8807,6 +8808,45 @@ def create_runner_app(
             opencode_bridge_id = label_map.get("omnigent.opencode_native.bridge_id") or conv_id
             await asyncio.to_thread(prepare_opencode_bridge_dir, opencode_bridge_id)
             await asyncio.to_thread(write_opencode_relay_bridge_config, bridge_dir)
+        elif canonical == "agy":
+            from omnigent.harnesses.antigravity_native.bridge import (
+                ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+                agy_gemini_dir,
+                ensure_agy_feedback_survey_disabled,
+                seed_isolated_agy_home,
+                write_agent_instructions,
+                write_mcp_config,
+            )
+            from omnigent.harnesses.antigravity_native.bridge import (
+                prepare_bridge_dir as prepare_agy_bridge_dir,
+            )
+
+            agy_bridge_id = label_map.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or conv_id
+            prepared_bridge_dir = await asyncio.to_thread(prepare_agy_bridge_dir, agy_bridge_id)
+            bridge_dir = prepared_bridge_dir
+            await asyncio.to_thread(write_mcp_config, bridge_dir)
+            agy_env = await asyncio.to_thread(
+                seed_isolated_agy_home,
+                bridge_dir,
+                trusted_workspace=cwd,
+            )
+            raw_instructions = getattr(launch_config, "instructions", None)
+            if raw_instructions:
+                joined_instructions = "\n\n".join(
+                    s for s in raw_instructions if isinstance(s, str) and s.strip()
+                )
+                if joined_instructions:
+                    await asyncio.to_thread(
+                        write_agent_instructions,
+                        bridge_dir,
+                        joined_instructions,
+                    )
+            iso_gemini = await asyncio.to_thread(agy_gemini_dir, bridge_dir)
+            await asyncio.to_thread(
+                ensure_agy_feedback_survey_disabled,
+                iso_gemini.parent,
+            )
+            extra_env = {**(agy_env or {}), "AGY_GEMINI_DIR": str(iso_gemini)}
 
         relay_ready = await _ensure_comment_relay_started(
             conv_id,
@@ -8854,6 +8894,7 @@ def create_runner_app(
                         exc_info=True,
                         extra={"session_id": conv_id},
                     )
+        return extra_env
 
     async def _stream_message_to_harness(
         body: _JsonObject,
@@ -9356,7 +9397,7 @@ def create_runner_app(
                             if startup_envelope is not None
                             else None
                         )
-                        await _prepare_v2_mcp_bridge_and_relay(
+                        _prepared_env = await _prepare_v2_mcp_bridge_and_relay(
                             conv_id,
                             harness_name=_v2_harness,
                             cwd=_v2_cwd,
@@ -9364,6 +9405,15 @@ def create_runner_app(
                             spec_entry=_v2_spec_entry,
                             labels=_v2_labels,
                         )
+                        if _prepared_env:
+                            import dataclasses
+
+                            _merged_env = dict(_effective_launch_config.env or {})
+                            _merged_env.update(_prepared_env)
+                            _effective_launch_config = dataclasses.replace(
+                                _effective_launch_config,
+                                env=_merged_env,
+                            )
                         try:
                             await v2_runner.open_session_config(_effective_launch_config)
                         except Exception as exc:

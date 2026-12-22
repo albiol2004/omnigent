@@ -23,6 +23,19 @@ from omnigent.codex_approval_modes import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
+from omnigent.harnesses.antigravity_native.bridge import (
+    ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
+    ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+)
+from omnigent.harnesses.antigravity_native.bridge import (
+    _load_user_mcp_servers as _load_user_agy_mcp_servers,
+)
+from omnigent.harnesses.antigravity_native.bridge import (
+    bridge_dir_for_bridge_id as agy_bridge_dir_for_bridge_id,
+)
+from omnigent.harnesses.antigravity_native.bridge import (
+    build_mcp_config as build_agy_mcp_config,
+)
 from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_bridge_id as claude_bridge_dir_for_bridge_id,
 )
@@ -98,6 +111,7 @@ _V2_ENV_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
     "OMNIGENT_OPENCODE_",
     "OMNIGENT_CODEX_",
     "OMNIGENT_CLAUDE_",
+    "OMNIGENT_AGY_",
 )
 CLAUDE_USER_CONFIG_DIR_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR"
 CLAUDE_USER_CONFIG_DIR_UNSET_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"
@@ -339,6 +353,12 @@ def _resolve_bridge_dir_for_harness(
         if bridge_id:
             return claude_bridge_dir_for_bridge_id(bridge_id)
         return claude_bridge_dir_for_conversation_id(session_id)
+    if canonical_harness == "agy":
+        env_dir = env_map.get(ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR)
+        if env_dir:
+            return Path(env_dir)
+        bridge_id = label_map.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
+        return agy_bridge_dir_for_bridge_id(bridge_id)
     return None
 
 
@@ -400,6 +420,18 @@ def resolve_v2_mcp_config(
             overrides = codex_mcp_config_overrides(bridge_dir)
             codex_servers.update(_parse_codex_mcp_overrides(overrides))
         return {"mcp_servers": codex_servers} if codex_servers else None
+
+    if canonical == "agy":
+        agy_servers: dict[str, Any] = dict(_load_user_agy_mcp_servers(Path.home()))
+        agy_servers.update(_spec_mcp_servers_to_standard_dict(spec_servers))
+        if include_omnigent_mcp and bridge_dir is not None:
+            omnigent_cfg = build_agy_mcp_config(bridge_dir)
+            raw_servers = omnigent_cfg.get("mcpServers")
+            if isinstance(raw_servers, Mapping):
+                for name, entry in raw_servers.items():
+                    if isinstance(entry, Mapping):
+                        agy_servers[str(name)] = dict(entry)
+        return {"mcpServers": agy_servers} if agy_servers else None
 
     fallback_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
     return {"mcpServers": fallback_servers} if fallback_servers else None

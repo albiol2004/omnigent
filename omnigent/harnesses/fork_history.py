@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 _JsonObject = dict[str, Any]
@@ -15,7 +15,15 @@ SHORTENED_MARK = " [shortened]"
 _BARE_SHORTENED_MARK = SHORTENED_MARK.strip()
 
 _ENVELOPE_KEYS = frozenset({"id", "response_id", "created_at", "status", "created_by", "object"})
-_NON_TRUNCATED_KEYS = frozenset({"type", "role", "id", "call_id", "name", "namespace", "object"})
+# The only places shortening may touch.
+_TEXT_KEYS = ("text", "output", "content", "summary", "compacted_messages")
+_TOOL_INPUT_KEYS = {
+    "function_call": "arguments",
+    "custom_tool_call": "input",
+    "tool_use": "input",
+    "server_tool_use": "input",
+    "mcp_tool_use": "input",
+}
 _TOOL_ITEM_TYPES = frozenset({"function_call", "function_call_output"})
 _SIGNED_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 _FILE_BLOCK_TYPES = frozenset(
@@ -28,6 +36,7 @@ _BYTES_PER_CONTEXT_TOKEN = 1.5
 # Allow scanning past max_bytes only to finish an open tool-call/result pair or locate
 # the enclosing user turn without walking hundreds of megabytes of uncompacted history.
 _MAX_SCAN_MULTIPLIER = 4
+_MAX_ITEMS_TO_CLOSE_PAIR = 2_000
 
 
 def is_fork_labels(labels: Mapping[str, object] | None) -> bool:
@@ -159,10 +168,12 @@ def _build_units(items: Sequence[_JsonObject]) -> tuple[list[list[_JsonObject]],
 
 
 def _cut_text(original: str, limit: int) -> str:
-    if len(original) <= limit:
+    """*original* cut to about *limit* characters, keeping its start and its end."""
+    if len(original) <= limit + len(SHORTENED_MARK):
         return original
-    candidate = _BARE_SHORTENED_MARK if limit <= 0 else original[:limit] + SHORTENED_MARK
-    return candidate if len(candidate) < len(original) else original
+    head = (limit + 1) // 2
+    tail = limit - head
+    return original[:head] + SHORTENED_MARK + (original[-tail:] if tail else "")
 
 
 def _is_embedded_file(block: dict[str, Any]) -> bool:
@@ -195,176 +206,100 @@ def _drop_uncuttable_blocks(obj: Any) -> None:
     obj[:] = kept
 
 
-def _iter_slots(obj: Any, *, skip_arguments: bool = False) -> Any:
-    """Yield ``(container, key_or_index, value)`` for non-protected entries recursively."""
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            if (
-                key in _NON_TRUNCATED_KEYS
-                or key in _ENVELOPE_KEYS
-                or (skip_arguments and key == "arguments")
-            ):
-                continue
-            yield obj, key, value
-            if isinstance(value, (dict, list)):
-                yield from _iter_slots(value)
-    elif isinstance(obj, list):
-        for idx, value in enumerate(obj):
-            yield obj, idx, value
-            if isinstance(value, (dict, list)):
-                yield from _iter_slots(value)
+def _cuttable_slots(obj: Any) -> Iterator[tuple[dict[str, Any], str]]:
+    """Yield the ``(container, key)`` places holding plain text or a tool call's input.
+
+    Everything else (ids, names, signatures, encrypted state) is left alone on purpose:
+    a cut one makes the harness or the model API refuse the chat.
+    """
+    if isinstance(obj, list):
+        for entry in obj:
+            yield from _cuttable_slots(entry)
+    elif isinstance(obj, dict):
+        for key in _TEXT_KEYS:
+            value = obj.get(key)
+            if isinstance(value, str):
+                yield obj, key
+            else:
+                yield from _cuttable_slots(value)
+        input_key = _TOOL_INPUT_KEYS.get(str(obj.get("type")))
+        if input_key is not None and isinstance(obj.get(input_key), (str, dict)):
+            yield obj, input_key
 
 
-def _bisect_drop(length: int, fits: Callable[[int], bool]) -> int:
-    """Return the smallest prefix drop in ``1..length-1`` that satisfies ``fits``."""
-    lo, hi = 1, length - 1
-    best = hi
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if fits(mid):
-            best = mid
-            hi = mid - 1
+def _cut_slot(container: dict[str, Any], key: str, original: Any, limit: int) -> Any:
+    """The slot's value at *limit*; an oversized tool input is replaced whole to stay valid."""
+    if key in _TEXT_KEYS or container.get("type") == "custom_tool_call":
+        return _cut_text(original, limit) if isinstance(original, str) else original
+    text = original if isinstance(original, str) else json.dumps(original)
+    if len(text) <= limit + len(SHORTENED_MARK):
+        return original
+    replacement = {"shortened": _cut_text(text, limit)}
+    return json.dumps(replacement) if isinstance(original, str) else replacement
+
+
+def _largest_fitting(low: int, high: int, fits: Callable[[int], bool]) -> int | None:
+    """The largest value in ``low..high`` found to satisfy *fits*, or ``None``."""
+    best: int | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(middle):
+            best, low = middle, middle + 1
         else:
-            lo = mid + 1
+            high = middle - 1
     return best
 
 
-def _drop_oldest_entries(
-    work: list[_JsonObject],
-    budget: int,
-    json_slots: list[tuple[_JsonObject, list[Any]]],
-    sync_json: Callable[[], None],
-) -> None:
-    while _total_bytes(work) > budget:
-        lists: list[list[Any]] = []
-        dicts: list[dict[str, Any]] = []
-        for _, wrapper in json_slots:
-            root = wrapper[0]
-            if isinstance(root, list) and len(root) > 1:
-                lists.append(root)
-            elif isinstance(root, dict) and len(root) > 1:
-                dicts.append(root)
-            for _, _, value in _iter_slots(root):
-                if isinstance(value, list) and len(value) > 1:
-                    lists.append(value)
-                elif isinstance(value, dict) and len(value) > 1:
-                    dicts.append(value)
-        for item in work:
-            for _, _, value in _iter_slots(item):
-                if isinstance(value, list) and len(value) > 1:
-                    lists.append(value)
-                elif isinstance(value, dict) and len(value) > 1:
-                    dicts.append(value)
-        containers = lists or dicts
-        if not containers:
-            break
-        target = max(containers, key=len)
-        if isinstance(target, list):
-            orig_list = list(target)
+def _as_plain_message(items: Sequence[_JsonObject], budget: int) -> list[_JsonObject]:
+    """Last resort: the readable text of *items* as one message, which is always valid."""
+    newest = items[-1]
+    text = "\n\n".join(
+        value if isinstance(value, str) else json.dumps(value)
+        for value in (container[key] for container, key in _cuttable_slots(list(items)))
+        if value
+    )
+    is_compaction = newest.get("type") == "compaction"
+    is_assistant = not is_compaction and newest.get("role") != "user"
+    block_type = "output_text" if is_assistant else "input_text"
+    if is_compaction and "_text" not in json.dumps(newest["compacted_messages"][:20]):
+        block_type = "text"  # Claude's own block shape
 
-            def _apply_list(count: int, _t: list[Any] = target, _o: list[Any] = orig_list) -> bool:
-                _t[:] = _o[count:]
-                sync_json()
-                return _total_bytes(work) <= budget
+    def build(limit: int) -> _JsonObject:
+        message = {
+            "type": "message",
+            "role": "assistant" if is_assistant else "user",
+            "content": [
+                {"type": block_type, "text": _cut_text(text, limit) or OMITTED_HISTORY_NOTE}
+            ],
+        }
+        if is_compaction:
+            return {**newest, "compacted_messages": [message]}
+        return {**{k: v for k, v in newest.items() if k in _ENVELOPE_KEYS}, **message}
 
-            _apply_list(_bisect_drop(len(target), _apply_list))
-        else:
-            orig_items = list(target.items())
-
-            def _apply_dict(
-                count: int,
-                _t: dict[str, Any] = target,
-                _o: list[tuple[str, Any]] = orig_items,
-            ) -> bool:
-                _t.clear()
-                _t.update(_o[count:])
-                sync_json()
-                return _total_bytes(work) <= budget
-
-            _apply_dict(_bisect_drop(len(target), _apply_dict))
-
-    # Multi-item unit still oversized (e.g. many interleaved parallel tool pairs):
-    # drop the oldest item (and its matching call_id partner), never the newest item.
-    while _total_bytes(work) > budget and len(work) > 1:
-        newest = work[-1]
-        newest_cid = _call_id(newest) if newest.get("type") in _TOOL_ITEM_TYPES else None
-        drop_idx = next(
-            (
-                i
-                for i, it in enumerate(work[:-1])
-                if newest_cid is None or _call_id(it) != newest_cid
-            ),
-            None,
-        )
-        if drop_idx is None:
-            break
-        drop_it = work[drop_idx]
-        drop_cid = _call_id(drop_it) if drop_it.get("type") in _TOOL_ITEM_TYPES else None
-        if drop_cid is not None:
-            work[:] = [
-                it
-                for it in work
-                if not (it.get("type") in _TOOL_ITEM_TYPES and _call_id(it) == drop_cid)
-            ]
-        else:
-            del work[drop_idx]
+    limit = _largest_fitting(0, len(text), lambda n: _total_bytes([build(n)]) <= budget)
+    return [build(limit or 0)]
 
 
 def _shorten_items_to_budget(items: Sequence[_JsonObject], budget: int) -> list[_JsonObject]:
-    """Shorten ``items`` to fit ``budget`` by binary-searching one per-string limit."""
+    """Fit *items* in *budget* by cutting every long text to one common length."""
     if _total_bytes(items) <= budget:
         return list(items)
-
     work = copy.deepcopy(list(items))
     for item in work:
         _drop_uncuttable_blocks(item)
     if _total_bytes(work) <= budget:
         return work
-    text_slots: list[tuple[Any, Any, str]] = []
-    json_slots: list[tuple[_JsonObject, list[Any]]] = []
-    for item in work:
-        parsed: list[Any] | None = None
-        if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
-            try:
-                parsed = [json.loads(item["arguments"])]
-            except (ValueError, TypeError):
-                parsed = None
-        if parsed is not None:
-            json_slots.append((item, parsed))
-            text_slots.extend((c, k, v) for c, k, v in _iter_slots(parsed) if isinstance(v, str))
-        text_slots.extend(
-            (c, k, v)
-            for c, k, v in _iter_slots(item, skip_arguments=parsed is not None)
-            if isinstance(v, str)
-        )
+    slots = [(container, key, container[key]) for container, key in _cuttable_slots(work)]
 
-    def _sync_json() -> None:
-        for item, wrapper in json_slots:
-            item["arguments"] = json.dumps(wrapper[0], separators=(",", ":"))
+    def fits(limit: int) -> bool:
+        for container, key, original in slots:
+            container[key] = _cut_slot(container, key, original, limit)
+        return _total_bytes(work) <= budget
 
-    def _apply_limit(limit: int) -> None:
-        for container, key, original in text_slots:
-            container[key] = _cut_text(original, limit)
-        _sync_json()
-
-    if text_slots:
-        max_len = max(len(original) for _, _, original in text_slots)
-        _apply_limit(0)
-        if _total_bytes(work) <= budget:
-            best = 0
-            lo, hi = 1, max_len - 1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                _apply_limit(mid)
-                if _total_bytes(work) <= budget:
-                    best = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            _apply_limit(best)
-            return work
-    if _total_bytes(work) > budget:
-        _drop_oldest_entries(work, budget, json_slots, _sync_json)
+    limit = _largest_fitting(0, budget, fits)
+    if limit is None:
+        return _as_plain_message(items, budget)
+    fits(limit)
     return work
 
 
@@ -484,6 +419,7 @@ async def fetch_fork_history_tail(
     open_call_ids: set[str] = set()
     has_user_msg = False
     tail_done = False
+    scan_full_at: int | None = None
     skipped_any = False
     after: str | None = None
     max_scan_bytes = max_bytes * _MAX_SCAN_MULTIPLIER
@@ -529,7 +465,13 @@ async def fetch_fork_history_tail(
             if compaction_resolved:
                 skipped_any = True
             break
-        if not tail_done and seen_bytes >= max_scan_bytes:
+        if seen_bytes >= max_scan_bytes and scan_full_at is None:
+            scan_full_at = len(items_desc)
+        # A huge tool result at the end of a page still needs its call from the next one.
+        pair_open = bool(open_call_ids) and (
+            scan_full_at is None or len(items_desc) - scan_full_at < _MAX_ITEMS_TO_CLOSE_PAIR
+        )
+        if not tail_done and seen_bytes >= max_scan_bytes and not pair_open:
             if compaction_resolved:
                 skipped_any = True
                 break

@@ -16125,7 +16125,7 @@ async def test_fork_history_never_orphans_tool_result_or_call() -> None:
 
     max_bytes = 300_000
 
-    # Case 1: oversized tool result whose call is beyond the scan cap (not fetched).
+    # Case 1: oversized tool result whose call is nowhere in the history.
     orphan_output = {
         "id": "o_big",
         "type": "function_call_output",
@@ -16143,8 +16143,6 @@ async def test_fork_history_never_orphans_tool_result_or_call() -> None:
     async def fetch_orphan(after: str | None) -> tuple[list[dict[str, object]], bool, str | None]:
         if after is None:
             return [orphan_output], True, "o_big"
-        if after == "o_big":
-            return [matching_call], False, None
         return [], False, None
 
     res1 = await fetch_fork_history_tail(
@@ -16451,6 +16449,58 @@ def test_fork_history_keeps_agent_run_whose_only_recent_user_message_is_last() -
     result = build_fork_starting_history(None, items, max_bytes=300_000)
     assert result[-1]["id"] == "i400"
     assert len(json.dumps(result)) > 200_000
+
+
+async def test_fork_history_shortening_keeps_tool_calls_valid() -> None:
+    """Bug: cutting inside a compaction broke tool arguments and ids, or lost the newest result."""
+    from omnigent.harnesses.fork_history import (
+        build_fork_starting_history,
+        estimate_item_content_bytes,
+        fetch_fork_history_tail,
+    )
+
+    def compaction(*messages: dict[str, Any]) -> dict[str, Any]:
+        return {"id": "c", "type": "compaction", "compacted_messages": list(messages)}
+
+    def call(arguments: dict[str, Any]) -> dict[str, Any]:
+        encoded = json.dumps(arguments)
+        return {"type": "function_call", "name": "sh", "call_id": "x", "arguments": encoded}
+
+    output = {"type": "function_call_output", "call_id": "x", "output": "ok"}
+    codex = compaction(call({"command": "a" * 300_000}), output)
+    result = build_fork_starting_history(codex, [], max_bytes=300_000)
+    assert json.loads(result[0]["compacted_messages"][0]["arguments"])
+
+    tool_id = "toolu_" + "a" * 24
+    use = {"type": "tool_use", "id": tool_id, "name": "Read", "input": {"file_path": "a"}}
+    text = [{"type": "text", "text": "a" * 200}] * 171
+    answer = {"type": "tool_result", "tool_use_id": tool_id, "content": text}
+    claude = compaction(
+        {"type": "message", "role": "assistant", "content": [use]},
+        {"type": "message", "role": "user", "content": [answer]},
+    )
+    result = build_fork_starting_history(claude, [], max_bytes=16_384)
+    assert estimate_item_content_bytes(result[0]) <= 16_384
+    ids = [
+        block.get("id") or block.get("tool_use_id")
+        for message in result[0]["compacted_messages"]
+        for block in message["content"]
+    ]
+    assert ids in ([tool_id, tool_id], [None])
+
+    result = build_fork_starting_history(
+        None, [call({"name": "x" * 20_000}), output], max_bytes=16_384
+    )
+    assert sum(map(estimate_item_content_bytes, result)) <= 16_384
+    assert [item["call_id"] for item in result] == ["x", "x"]
+
+    pages = [([{**output, "output": "z" * 1_200_000}], True, "b"), ([call({})], False, None)]
+
+    async def fetch(_after: str | None) -> tuple[list[dict[str, Any]], bool, str | None]:
+        return pages.pop(0)
+
+    result = await fetch_fork_history_tail(fetch, max_bytes=300_000, compaction_resolved=True)
+    assert [item["type"] for item in result] == ["function_call", "function_call_output"]
 
 
 def test_fork_history_never_cuts_signed_reasoning_or_inline_files() -> None:

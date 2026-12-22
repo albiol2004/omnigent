@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import PurePosixPath
 from typing import Any
 
 # Standard JSON-RPC error codes from the M1 binding IPC wire contract.
@@ -132,6 +133,19 @@ def is_dead_session_or_turn_error(exc: BaseException) -> bool:
 
 _MAX_DISPLAY_LABEL_LEN = 80
 _SAFE_OFFERED_RE = re.compile(r"\(available: ([A-Za-z0-9._+,\s-]{1,128})\)\.")
+_CURSOR_SETTINGS_UNREADABLE_RE = re.compile(
+    r"Cursor's settings file ([^\r\n]{1,512}?) can't be read"
+)
+_CURSOR_CONFIG_UNREADABLE_RE = re.compile(
+    r'Cannot (?:read|parse) Cursor config file "([^"]{1,512})"'
+)
+
+
+def _sanitize_basename(raw_path: str) -> str | None:
+    """Return a sanitized filename with any directory path and control chars removed."""
+    cleaned = raw_path.strip().strip("\"'")
+    name = PurePosixPath(cleaned.replace("\\", "/")).name
+    return _sanitize_display_value(name, max_len=64)
 
 
 def _sanitize_display_value(
@@ -214,6 +228,17 @@ def classify_v2_settings_refusal(
                 else "Could not set reasoning effort; the harness kept the previous setting."
             )
             return ("unsupported_reasoning_effort", detail)
+        settings_match = _CURSOR_SETTINGS_UNREADABLE_RE.search(
+            msg
+        ) or _CURSOR_CONFIG_UNREADABLE_RE.search(msg)
+        if settings_match:
+            filename = _sanitize_basename(settings_match.group(1))
+            detail = (
+                f"Cursor's settings file {filename} can't be read."
+                if filename
+                else "Cursor's settings file can't be read."
+            )
+            return ("cursor_config_unreadable", detail)
 
     if "does not advertise a reasoning/effort config option" in msg:
         detail = (

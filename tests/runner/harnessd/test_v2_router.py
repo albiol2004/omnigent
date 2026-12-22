@@ -9118,3 +9118,591 @@ async def test_v2_settings_refusal_returns_clear_code_and_message_without_leakin
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v2_cursor_mcp_config_and_relay_prepare_without_touching_workspace_or_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: v2 cursor opened session/new with mcpServers=[] and no Omnigent relay tools."""
+    import stat
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.cursor_native.bridge import (
+        _CURSOR_AUTO_APPROVE_TOOLS,
+    )
+    from omnigent.harnesses.cursor_native.bridge import (
+        bridge_dir_for_session_id as cursor_bridge_dir_for_session_id,
+    )
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.config_resolver import resolve_v2_mcp_config
+    from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+    from omnigent.spec.types import MCPServerConfig
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    fake_home = tmp_path / "home"
+    fake_cursor = fake_home / ".cursor"
+    fake_cursor.mkdir(parents=True)
+    user_mcp_path = fake_cursor / "mcp.json"
+    user_mcp_path.write_text(
+        json.dumps({"mcpServers": {"user_global": {"command": "echo", "args": ["hi"]}}}),
+        encoding="utf-8",
+    )
+    user_mcp_before = user_mcp_path.read_text(encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    bridge_root = tmp_path / "cursor-native"
+    bridge_root.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        "omnigent.harnesses.cursor_native.bridge._BRIDGE_ROOT",
+        bridge_root,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT",
+        tmp_path / "claude-native",
+    )
+
+    session_id = "sess-v2-cursor-mcp"
+    bridge_dir = cursor_bridge_dir_for_session_id(session_id)
+    spec_server = MCPServerConfig(
+        name="spec_tool",
+        transport="stdio",
+        command="spec-mcp",
+        args=("--flag",),
+    )
+    spec = SimpleNamespace(
+        mcp_servers=(spec_server,),
+        executor=SimpleNamespace(harness="cursor-native", model=None, config={}),
+        skills=(),
+        instructions=None,
+        name="cursor-test",
+        description="",
+    )
+
+    # Resolver includes spec server + omnigent relay, never user's ~/.cursor/mcp.json.
+    resolved = resolve_v2_mcp_config("cursor", session_id, spec_entry=spec)
+    assert resolved is not None
+    servers = resolved["mcpServers"]
+    assert set(servers.keys()) == {"spec_tool", "omnigent"}
+    assert "user_global" not in servers
+    omni_entry = servers["omnigent"]
+    assert "serve-mcp" in omni_entry["args"]
+    assert ["--bridge-dir", str(bridge_dir)] == omni_entry["args"][-2:]
+    assert omni_entry["autoApprove"] == list(_CURSOR_AUTO_APPROVE_TOOLS)
+    assert "token" not in json.dumps(omni_entry).lower()
+    assert "TMPDIR" in omni_entry["env"]
+
+    # Tool schemas served by the relay match the v1 cursor-native relay path.
+    assert any(
+        schema["name"] == "list_comments" for schema in build_native_relay_tool_schemas(None)
+    )
+
+    open_calls: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str, params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        open_calls.append(params)
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": "cursor-ext-mcp",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    seq_counter = 0
+
+    async def handle_turn_start(
+        _method: str, params: dict[str, Any], writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        nonlocal seq_counter
+        seq_counter += 1
+        await server.emit_session_event(
+            params["session_id"],
+            seq_counter,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "turn_edge_id": f"edge-{params['turn_id']}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"turn_id": params["turn_id"]}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "list tools"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                    assert _sse_events(resp.text)[-1]["type"] == "response.completed"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert len(open_calls) == 1
+    assert set(open_calls[0]["mcp_config"]["mcpServers"].keys()) == {"omnigent"}
+    bridge_json = bridge_dir / "bridge.json"
+    assert bridge_json.is_file()
+    assert stat.S_IMODE(bridge_json.stat().st_mode) == 0o600
+    assert json.loads(bridge_json.read_text(encoding="utf-8"))["token"]
+    # Existing bridge.json with looser permissions is tightened to 0600 without rotating token.
+    from omnigent.harnesses.cursor_native.bridge import (
+        write_mcp_bridge_config as write_cursor_mcp_bridge_config,
+    )
+
+    token_before = json.loads(bridge_json.read_text(encoding="utf-8"))["token"]
+    bridge_json.chmod(0o644)
+    write_cursor_mcp_bridge_config(bridge_dir)
+    assert stat.S_IMODE(bridge_json.stat().st_mode) == 0o600
+    assert json.loads(bridge_json.read_text(encoding="utf-8"))["token"] == token_before
+    relay_json = bridge_dir / "tool_relay.json"
+    assert relay_json.is_file()
+    assert json.loads(relay_json.read_text(encoding="utf-8"))["session_id"] == session_id
+    # Nothing written into workspace or ~/.cursor.
+    assert not (workspace / ".cursor").exists()
+    assert user_mcp_path.read_text(encoding="utf-8") == user_mcp_before
+
+    # Foreign-owner guard refuses a bridge dir owned by a different session.
+    foreign_sid = "sess-v2-cursor-foreign"
+    foreign_bridge = cursor_bridge_dir_for_session_id(foreign_sid)
+    foreign_bridge.mkdir(mode=0o700, parents=True)
+    (foreign_bridge / "tool_relay.json").write_text(
+        json.dumps({"session_id": "someone-else"}), encoding="utf-8"
+    )
+    server2 = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server2.start()
+    dispatcher2 = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        json={
+                            "id": foreign_sid,
+                            "workspace": str(workspace),
+                            "labels": {"omnigent.runner.adapter": "v2"},
+                        },
+                    )
+                    if req.method == "GET" and req.url.path == f"/v1/sessions/{foreign_sid}"
+                    else httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker2,
+            HarnessdClient(
+                socket_path=server2.socket_path, token_path=server2.token_path
+            ) as client2,
+        ):
+            bridge2 = HarnessdSessionBridge(client2, dispatcher2, clock=clock, sleep=clock.sleep)
+            runner2 = HarnessdV2SessionRunner(bridge2)
+            app2 = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker2,
+                harnessd_v2_runner=runner2,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app2),
+                ) as http_client2:
+                    refused = await http_client2.post(
+                        f"/v1/sessions/{foreign_sid}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "hi"}],
+                        },
+                    )
+                    assert _sse_events(refused.text)[-1]["type"] == "response.failed"
+                    assert (
+                        json.loads((foreign_bridge / "tool_relay.json").read_text())["session_id"]
+                        == "someone-else"
+                    )
+            finally:
+                runner2.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher2)
+        await server2.stop()
+
+
+async def test_v2_cursor_session_open_failure_saves_message_once_and_hides_settings_path(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """Bug: session.open failure lost the user message and leaked full settings file paths."""
+    import logging
+
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.errors import HarnessdRpcError, classify_v2_settings_refusal
+    from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+    from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(
+            -32602,
+            "Cursor's settings file /home/alice/.cursor/cli-config.json "
+            "can't be read (malformed JSON).",
+        )
+    ) == ("cursor_config_unreadable", "Cursor's settings file cli-config.json can't be read.")
+    assert classify_v2_settings_refusal(
+        HarnessdRpcError(
+            -32602,
+            'Cannot parse Cursor config file "/home/alice/.cursor/cli-config.json": '
+            "Unexpected token. Refusing to start chat without your settings.",
+        )
+    ) == ("cursor_config_unreadable", "Cursor's settings file cli-config.json can't be read.")
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    bridge_root = tmp_path / "cursor-native"
+    bridge_root.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        "omnigent.harnesses.cursor_native.bridge._BRIDGE_ROOT",
+        bridge_root,
+    )
+
+    session_id = "sess-v2-cursor-open-fail"
+    open_errors = [
+        _RpcErrorSignal(
+            -32602,
+            "Cursor's settings file /home/alice/.cursor/cli-config.json "
+            "can't be read (malformed JSON).",
+        ),
+        _RpcErrorSignal(-32000, "EACCES: /home/secret/state"),
+    ]
+    persisted_user_items: list[dict[str, Any]] = []
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "labels": {"omnigent.runner.adapter": "v2"},
+                },
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    class _CapturingDispatcher(RunnerEventDispatcher):
+        async def submit(self, _sid: str, events: list[dict[str, Any]]) -> Any:
+            for ev in events:
+                if ev.get("type") == "external_conversation_item":
+                    data = ev.get("data", {})
+                    if data.get("item_data", {}).get("role") == "user":
+                        persisted_user_items.append(data)
+            return EventAckFrame(id="ack-1", applied=len(events))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str, _params: dict[str, Any], _writer: asyncio.StreamWriter
+    ) -> dict[str, Any]:
+        raise open_errors.pop(0)
+
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _CapturingDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    caplog.set_level(logging.WARNING)
+                    r1 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "broken config msg"}],
+                        },
+                    )
+                    ev1 = _sse_events(r1.text)[-1]
+                    assert ev1["type"] == "response.failed"
+                    assert ev1["response"]["error"] == {
+                        "code": "cursor_config_unreadable",
+                        "message": "Cursor's settings file cli-config.json can't be read.",
+                    }
+                    assert "/home/alice" not in r1.text
+                    assert "/home/alice" not in caplog.text
+                    assert "cursor_config_unreadable" in caplog.text
+                    assert "HarnessdRpcError" in caplog.text
+
+                    r2 = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "cursor-native",
+                            "content": [{"type": "text", "text": "unknown open fail"}],
+                        },
+                    )
+                    ev2 = _sse_events(r2.text)[-1]
+                    assert ev2["type"] == "response.failed"
+                    assert ev2["response"]["error"]["code"] == "harness_v2_error"
+                    assert "/home/secret" not in r2.text
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert [item["item_data"]["content"] for item in persisted_user_items] == [
+        [{"type": "input_text", "text": "broken config msg"}],
+        [{"type": "input_text", "text": "unknown open fail"}],
+    ]
+
+
+async def test_persist_turn_user_message_returns_bounded_and_finishes_in_background() -> None:
+    """Bug: persist_turn_user_message waited forever when the broker stopped answering."""
+    from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+    gate = asyncio.Event()
+    submitted: list[tuple[str, list[dict[str, Any]]]] = []
+
+    class _BlockedDispatcher(RunnerEventDispatcher):
+        async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+            await gate.wait()
+            submitted.append((session_id, events))
+            return EventAckFrame(id="ack-bg", applied=len(events))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _BlockedDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                # Returns False once bounded wait elapses instead of hanging on a stalled broker.
+                persisted_inline = await bridge.persist_turn_user_message(
+                    "sess-stalled-broker",
+                    "turn-1",
+                    "saved later",
+                    timeout_s=0.0,
+                )
+                assert persisted_inline is False
+                assert submitted == []
+
+                # Duplicate call while the background attempt is pending does not double-send.
+                dup = await bridge.persist_turn_user_message(
+                    "sess-stalled-broker",
+                    "turn-1",
+                    "saved later",
+                    timeout_s=0.0,
+                )
+                assert dup is False
+
+                # Once the broker answers, the background task finishes saving exactly once.
+                gate.set()
+                await bridge.flush()
+                assert len(submitted) == 1
+                assert submitted[0][0] == "sess-stalled-broker"
+                assert submitted[0][1][0]["data"]["item_data"]["content"] == [
+                    {"type": "input_text", "text": "saved later"}
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_persist_turn_user_message_retries_after_zero_applied_ack() -> None:
+    """Bug: applied=0 acks (e.g. session_moved) kept source_id marked saved and blocked retries."""
+    from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+    acks = [
+        EventAckFrame(
+            id="ack-moved", applied=0, error="session_moved", outcome="moved", status=409
+        ),
+        EventAckFrame(id="ack-ok", applied=1, outcome="applied"),
+    ]
+    submit_count = 0
+
+    class _SequenceDispatcher(RunnerEventDispatcher):
+        async def submit(self, _session_id: str, _events: list[dict[str, Any]]) -> EventAckFrame:
+            nonlocal submit_count
+            submit_count += 1
+            return acks.pop(0)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _SequenceDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                first = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (first, submit_count) == (False, 1)
+
+                second = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (second, submit_count) == (True, 2)
+
+                third = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (third, submit_count) == (False, 2)
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_session_settings_applied_forwards_explicit_effort_clear_once() -> None:
+    """Bug: explicit reasoning_effort=null from harnessd was dropped instead of clearing once."""
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def poster(sid: str, payload: dict[str, Any]) -> None:
+        http_posts.append((sid, payload))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-eff", "cursor", "/tmp/work")
+                for seq, event in enumerate(
+                    (
+                        {"type": "session.settings_applied", "reasoning_effort": "low"},
+                        # Absent field does nothing.
+                        {"type": "session.settings_applied", "model": "composer-2.5"},
+                        # Unrelated settings event carrying null must not clear the user's effort.
+                        {
+                            "type": "session.settings_applied",
+                            "permission_mode": "plan",
+                            "reasoning_effort": None,
+                        },
+                        {"type": "session.settings_applied", "reasoning_effort": None},
+                        # Repeated clear is sent only once.
+                        {"type": "session.settings_applied", "reasoning_effort": None},
+                        {"type": "session.settings_applied", "reasoning_effort": "high"},
+                        {
+                            "type": "session.settings_applied",
+                            "model": "composer-2.5",
+                            "reasoning_effort": None,
+                        },
+                    ),
+                    start=1,
+                ):
+                    await server.emit_session_event("sess-eff", seq, event)
+                await client.ping()
+                await bridge.flush()
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert http_posts == [
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": "low"}},
+        ),
+        (
+            "sess-eff",
+            {
+                "type": "external_permission_mode_change",
+                "data": {"permission_mode": "plan", "initial_observation": True},
+            },
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": None}},
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": "high"}},
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": None}},
+        ),
+    ]

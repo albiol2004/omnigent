@@ -53,7 +53,10 @@ from omnigent.runner.harnessd.protocol import (
     parse_usage_baseline,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyProxy
-from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    _is_applied_ack,
+)
 from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 
 _logger = logging.getLogger(__name__)
@@ -1568,6 +1571,7 @@ class SessionBridgeState:
     usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
     injected_fork_preambles: dict[str, str] = field(default_factory=dict)
     persisted_user_message_sources: set[str] = field(default_factory=set)
+    effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
     ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
@@ -1874,8 +1878,9 @@ class HarnessdSessionBridge:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        timeout_s: float = 0.5,
     ) -> bool:
-        """Persist a turn's user message once when pre-turn setup fails before ``turn.start``."""
+        """Persist a turn's user message once without blocking failure reporting."""
         content = _normalize_codex_user_content(input_items, raw_text=prompt)
         if not content:
             return False
@@ -1894,19 +1899,56 @@ class HarnessdSessionBridge:
                 "turn_id": turn_id,
             },
         }
+        state.persisted_user_message_sources.add(source_id)
+
+        async def _submit() -> bool:
+            try:
+                ack = await self._dispatcher.submit(session_id, [payload])
+            except asyncio.CancelledError:
+                state.persisted_user_message_sources.discard(source_id)
+                raise
+            except Exception:
+                state.persisted_user_message_sources.discard(source_id)
+                _logger.warning(
+                    "Could not persist user message for refused turn session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                return False
+            if not _is_applied_ack(ack, 1):
+                state.persisted_user_message_sources.discard(source_id)
+                _logger.warning(
+                    "Broker did not apply user message for refused turn "
+                    "session=%s turn=%s outcome=%s status=%s applied=%s",
+                    session_id,
+                    turn_id,
+                    ack.outcome,
+                    ack.status,
+                    ack.applied,
+                    extra={"session_id": session_id},
+                )
+                return False
+            return True
+
+        task = asyncio.create_task(
+            _submit(),
+            name=f"harnessd-persist-user-{session_id}-{turn_id}",
+        )
+        self._track_task(task)
         try:
-            await self._dispatcher.submit(session_id, [payload])
-        except Exception:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+        except TimeoutError:
             _logger.warning(
-                "Could not persist user message for refused turn session=%s turn=%s",
+                "Timed out waiting %.2fs to persist user message session=%s turn=%s; "
+                "continuing in background",
+                timeout_s,
                 session_id,
                 turn_id,
-                exc_info=True,
                 extra={"session_id": session_id},
             )
             return False
-        state.persisted_user_message_sources.add(source_id)
-        return True
 
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or reattach a session from a typed :class:`SessionLaunchConfig`."""
@@ -2839,6 +2881,7 @@ class HarnessdSessionBridge:
             initial_obs = envelope.event.get("initial_observation")
             poster = self._session_event_poster
             settings_payloads: list[dict[str, Any]] = []
+            effort_action: Literal["set", "clear"] | None = None
             if poster is not None:
                 if isinstance(perm_mode, str) and perm_mode in {
                     "acceptEdits",
@@ -2881,13 +2924,22 @@ class HarnessdSessionBridge:
                     "max",
                     "ultra",
                 }:
+                    effort_action = "set"
                     settings_payloads.append(
                         {
                             "type": "external_reasoning_effort_change",
                             "data": {"reasoning_effort": effort},
                         }
                     )
-            if settings_payloads and poster is not None:
+                elif (
+                    "reasoning_effort" in envelope.event
+                    and effort is None
+                    and perm_mode is None
+                    and approval_mode is None
+                    and initial_obs is None
+                ):
+                    effort_action = "clear"
+            if (settings_payloads or effort_action == "clear") and poster is not None:
                 posted_count = 0
 
                 async def _post_settings() -> bool:
@@ -2895,6 +2947,17 @@ class HarnessdSessionBridge:
                     while posted_count < len(settings_payloads):
                         await poster(session_id, settings_payloads[posted_count])
                         posted_count += 1
+                    if effort_action == "set":
+                        state.effort_cleared_reported = False
+                    elif effort_action == "clear" and not state.effort_cleared_reported:
+                        await poster(
+                            session_id,
+                            {
+                                "type": "external_reasoning_effort_change",
+                                "data": {"reasoning_effort": None},
+                            },
+                        )
+                        state.effort_cleared_reported = True
                     if self._on_settings_applied is not None:
                         maybe_awaitable = self._on_settings_applied(
                             session_id,

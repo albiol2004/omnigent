@@ -574,6 +574,36 @@ def resolve_v2_reasoning_effort(
 _CURSOR_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
     {"yolo", "bypassPermissions", "bypass", "full-access"}
 )
+_CURSOR_PERMISSION_STRICTNESS: dict[str, int] = {
+    "plan": 0,
+    "ask": 0,
+    "default": 1,
+    "dontAsk": 1,
+    "auto-review": 2,
+    "yolo": 3,
+}
+
+
+def _normalize_cursor_permission_mode(raw: str) -> str | None:
+    """Normalize a Cursor permission mode alias to its canonical name."""
+    if raw == "auto":
+        return "auto-review"
+    if raw in _CURSOR_PERMISSION_STRICTNESS:
+        return raw
+    return None
+
+
+def _stricter_cursor_permission_mode(first: str, second: str | None) -> str:
+    """Return the stricter of two canonical Cursor permission modes."""
+    if second is None:
+        return first
+    return (
+        first
+        if _CURSOR_PERMISSION_STRICTNESS[first] <= _CURSOR_PERMISSION_STRICTNESS[second]
+        else second
+    )
+
+
 _CODEX_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
     {"full-access", "bypass", "bypassPermissions", "yolo", "never", "danger-full-access"}
 )
@@ -822,12 +852,24 @@ def resolve_v2_permission_settings(
     )
 
     if canonical_harness == "cursor":
-        mode = _cursor_launch_permission_mode(launch_args)
-        if mode is None and explicit_mode is not None:
-            if explicit_mode == "auto":
-                mode = "auto-review"
-            elif explicit_mode in PERMISSION_LAUNCH_ARGS.get("cursor-native", {}):
-                mode = explicit_mode
+        launch_mode = _cursor_launch_permission_mode(launch_args)
+        # Explicit user choice (this turn, then persisted session) beats launch args.
+        later_choice = _non_empty_str(body.get("permission_mode")) or _non_empty_str(
+            snapshot.get("permission_mode")
+        )
+        if later_choice is not None:
+            normalized = _normalize_cursor_permission_mode(later_choice)
+            mode: str | None = (
+                normalized
+                if normalized is not None
+                else _stricter_cursor_permission_mode("default", launch_mode)
+            )
+        elif launch_mode is not None:
+            mode = launch_mode
+        elif spec_mode is not None:
+            mode = _normalize_cursor_permission_mode(spec_mode)
+        else:
+            mode = None
         if role_enforced and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
             raise OmnigentError(
                 "A Factory role's session can't use a mode that skips approval",

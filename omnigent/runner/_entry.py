@@ -2188,25 +2188,37 @@ def create_app(
                 _run_wake_sweeper(),
                 name="runner-parent-wake-sweeper",
             )
-        from omnigent.runner.harnessd.v2_router import (
-            create_and_start_harnessd_v2_runner,
-            has_routable_v2_harnesses,
-        )
-
-        if has_routable_v2_harnesses():
-            from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
-
-            _event_dispatcher = getattr(app.state, "runner_event_dispatcher", None)
-            if _event_dispatcher is None:
-                _event_dispatcher = RunnerEventDispatcher()
-                app.state.runner_event_dispatcher = _event_dispatcher
-            _v2_lifecycle = await create_and_start_harnessd_v2_runner(
-                server_client=server_client,
-                event_dispatcher=_event_dispatcher,
+        try:
+            from omnigent.runner.harnessd.v2_router import (
+                create_and_start_harnessd_v2_runner,
+                has_routable_v2_harnesses,
             )
-            if _v2_lifecycle is not None:
-                app.state.harnessd_v2_lifecycle = _v2_lifecycle
-                app.state.harnessd_v2_runner = _v2_lifecycle.runner
+
+            if has_routable_v2_harnesses():
+                from omnigent.runner.transports.ws_tunnel.event_delivery import (
+                    RunnerEventDispatcher,
+                )
+
+                _event_dispatcher = getattr(app.state, "runner_event_dispatcher", None)
+                if _event_dispatcher is None:
+                    _event_dispatcher = RunnerEventDispatcher()
+                    app.state.runner_event_dispatcher = _event_dispatcher
+                _v2_lifecycle = await create_and_start_harnessd_v2_runner(
+                    server_client=server_client,
+                    event_dispatcher=_event_dispatcher,
+                )
+                if _v2_lifecycle is not None:
+                    app.state.harnessd_v2_lifecycle = _v2_lifecycle
+                    app.state.harnessd_v2_runner = _v2_lifecycle.runner
+        except Exception as exc:  # noqa: BLE001 - isolate V2 init so V1 runner always starts
+            app.state.harnessd_v2_lifecycle = None
+            app.state.harnessd_v2_runner = None
+            _logger.warning(
+                "omg-harnessd v2 startup failed (%s: %s); "
+                "continuing with v1 runner only",
+                type(exc).__name__,
+                exc,
+            )
 
     async def _stop_pm() -> None:
         """Stop runner-owned resources for graceful process exit.

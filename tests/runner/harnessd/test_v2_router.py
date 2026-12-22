@@ -5101,3 +5101,62 @@ async def test_v2_queued_message_waits_bounded_and_cancel_approval_closes_card()
         if server2 is not None:
             await server2.stop()
         await _shutdown_dispatcher(dispatcher)
+
+
+@pytest.mark.parametrize("failure_mode", ["wrong_token", "missing_socket", "corrupt_token"])
+async def test_finding7_v2_startup_failure_preserves_v1_runner(
+    failure_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+) -> None:
+    """Finding 7: V2 init failures (bad/corrupt token, missing socket) preserve V1 startup."""
+    import logging
+
+    from omnigent.runner._entry import create_app as create_runner_entry_app
+    from omnigent.runner.harnessd.paths import SOCKET_PATH_ENV_VAR, TOKEN_FILE_ENV_VAR
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+
+    server: FakeHarnessdServer | None = None
+    if failure_mode == "missing_socket":
+        runtime_dir = tmp_path / "missing-rt"
+        runtime_dir.mkdir(mode=0o700)
+        token_path = runtime_dir / "daemon.token"
+        token_path.write_text("dummy-token", encoding="utf-8")
+        token_path.chmod(0o600)
+        socket_path = runtime_dir / "does-not-exist.sock"
+    elif failure_mode == "wrong_token":
+        server = FakeHarnessdServer(capabilities=_V2_CAPS)
+        await server.start()
+        bad_token = server.runtime_dir / "wrong.token"
+        bad_token.write_text("not-the-right-token", encoding="utf-8")
+        bad_token.chmod(0o600)
+        socket_path = server.socket_path
+        token_path = bad_token
+    else:
+        server = FakeHarnessdServer(capabilities=_V2_CAPS)
+        await server.start()
+        corrupt_token = server.runtime_dir / "corrupt.token"
+        corrupt_token.write_bytes(b"\xff\xfe\x00\x80")
+        corrupt_token.chmod(0o600)
+        socket_path = server.socket_path
+        token_path = corrupt_token
+
+    monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(socket_path))
+    monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(token_path))
+    caplog.set_level(logging.WARNING)
+    try:
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        async with runner_app.router.lifespan_context(runner_app):
+            assert getattr(runner_app.state, "harnessd_v2_runner", None) is None
+            assert getattr(runner_app.state, "harnessd_v2_lifecycle", None) is None
+        assert any(
+            "v2" in rec.message.lower() and "v1" in rec.message.lower()
+            for rec in caplog.records
+        )
+    finally:
+        if server is not None:
+            await server.stop()

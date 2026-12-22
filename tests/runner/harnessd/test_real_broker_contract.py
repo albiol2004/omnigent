@@ -3332,3 +3332,363 @@ async def test_real_broker_agy_v2_parity_and_fail_closed_contract(
         await _stop_proc(broker_proc, out_task, err_task)
         shutil.rmtree(root, ignore_errors=True)
 
+
+async def test_real_broker_review4_messages_subagent_recovery_and_ext_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real-broker contract for review4: single stored message, subagent restart recovery,
+    switched=False model safety, and write-once external_session_id rejection."""
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip("Real omnigentd binary not available (set OMG_BROKER_BIN).")
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip("omg_policy_sidecar package not available.")
+
+    from tests.runner.harnessd._fake_daemon import FakeHarnessdServer
+
+    root = make_short_temp_dir("omg-r4-")
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex")
+
+    broker_proc, base_url, _stderr_lines, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    fake_daemon = FakeHarnessdServer(
+        capabilities=(
+            "structured-harness-v1",
+            "event-ack-v2",
+            "harness-v2:claude",
+            "harness-v2:codex",
+        )
+    )
+    await fake_daemon.start()
+    dispatcher = RunnerEventDispatcher()
+    tunnel_connected = asyncio.Event()
+    claude_msg_acked = asyncio.Event()
+    codex_msg_acked = asyncio.Event()
+    child_msg_acked = asyncio.Event()
+    real_child_id_box: list[str] = []
+
+    def _on_ack(sid: str, _batch_id: str, events: list[dict[str, Any]], ack: Any) -> None:
+        if getattr(ack, "outcome", None) != "applied" or getattr(ack, "applied", 0) <= 0:
+            return
+        for ev in events[: ack.applied]:
+            if ev.get("type") != "external_conversation_item":
+                continue
+            item_data = ev.get("data", {}).get("item_data", {})
+            if item_data.get("role") != "assistant":
+                continue
+            content = item_data.get("content", [])
+            text = content[0].get("text", "") if content else ""
+            if text == "Final Claude answer.":
+                claude_msg_acked.set()
+            elif text == "Final Codex answer.":
+                codex_msg_acked.set()
+            elif real_child_id_box and sid == real_child_id_box[0]:
+                child_msg_acked.set()
+
+    dispatcher.register_applied_listener(_on_ack)
+
+    orig_ready = dispatcher.ready
+
+    def _track_ready(send: Any) -> Any:
+        tunnel_connected.set()
+        return orig_ready(send)
+
+    dispatcher.ready = _track_ready  # type: ignore[method-assign]
+
+    shutdown_event = asyncio.Event()
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    restarted_client: HarnessdClient | None = None
+    restarted_bridge: HarnessdSessionBridge | None = None
+    try:
+        runner_token = "review4-contract-token"
+        runner_id = token_bound_runner_id(runner_token)
+        monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+        monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+        monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(fake_daemon.socket_path))
+        monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(fake_daemon.token_path))
+
+        runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+        runner_app.state.runner_event_dispatcher = dispatcher
+        lifespan_cm = runner_app.router.lifespan_context(runner_app)
+        await lifespan_cm.__aenter__()
+        tunnel_task = asyncio.create_task(
+            serve_tunnel(
+                runner_app,
+                server_url=base_url,
+                runner_id=runner_id,
+                runner_version="0.25.0",
+                tunnel_token=runner_token,
+                event_dispatcher=dispatcher,
+                shutdown_event=shutdown_event,
+            )
+        )
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=15.0)
+            agents = (await http.get("/v1/agents")).json()["data"]
+            claude_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "claude-native-ui")
+            )
+            codex_agent_id = str(
+                next(a["id"] for a in agents if a.get("name") == "codex-native-ui")
+            )
+            claude_sid = str(
+                (await http.post("/v1/sessions", json={"agent_id": claude_agent_id})).json()["id"]
+            )
+            codex_sid = str(
+                (await http.post("/v1/sessions", json={"agent_id": codex_agent_id})).json()["id"]
+            )
+            for sid in (claude_sid, codex_sid):
+                bind = await http.patch(f"/v1/sessions/{sid}", json={"runner_id": runner_id})
+                assert bind.status_code == 200, bind.text
+
+            # Finding 5: seed model_override, send switched=False -> override untouched.
+            override_patch = await http.patch(
+                f"/v1/sessions/{claude_sid}", json={"model_override": "opus-picker-alias"}
+            )
+            assert override_patch.status_code == 200, override_patch.text
+
+            # Finding 6: seed write-once external_session_id on broker.
+            ext_patch = await http.patch(
+                f"/v1/sessions/{claude_sid}",
+                json={"external_session_id": "00000000-0000-4000-8000-00000000a111"},
+            )
+            assert ext_patch.status_code == 200, ext_patch.text
+
+            bridge = runner_app.state.harnessd_v2_runner.bridge
+            await bridge.open_session(
+                claude_sid,
+                "claude",
+                str(work_dir),
+                external_session_id="00000000-0000-4000-8000-00000000a111",
+            )
+            await bridge.open_session(codex_sid, "codex", str(work_dir))
+
+            # Evidence shape (sanitised): Claude tool_input deltas + text deltas + final text item.
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                1,
+                {
+                    "type": "session.model_reported",
+                    "model": "claude-opus-resolved",
+                    "switched": False,
+                },
+            )
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                2,
+                {
+                    "type": "turn.delta",
+                    "turn_id": "turn_c1",
+                    "item_id": "toolu_01",
+                    "delta": '{"command": "echo sample"}',
+                    "channel": "tool_input",
+                },
+            )
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                3,
+                {
+                    "type": "turn.delta",
+                    "turn_id": "turn_c1",
+                    "item_id": "block_0",
+                    "delta": "Final Claude answer.",
+                    "channel": "text",
+                },
+            )
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                4,
+                {
+                    "type": "turn.item",
+                    "turn_id": "turn_c1",
+                    "source_id": "claude:turn_c1:assistant:msg_1:text:0",
+                    "item": {
+                        "type": "text",
+                        "role": "assistant",
+                        "text": "Final Claude answer.",
+                        "item_id": "0",
+                        "message_id": "msg_1",
+                    },
+                },
+            )
+            # Finding 6: conflicting external_session_id rejected by real broker (400).
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                5,
+                {
+                    "type": "session.external_session_id",
+                    "external_session_id": "00000000-0000-4000-8000-00000000b222",
+                },
+            )
+            # Finding 4 setup: create real Claude subagent child session.
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                6,
+                {
+                    "type": "subagent.started",
+                    "harness": "claude",
+                    "subagent_id": "sub_real_restart_1",
+                    "agent_type": "Explore",
+                    "description": "restart test",
+                },
+            )
+            # Evidence shape (sanitised): Codex text deltas + single text item + turn.done.
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                1,
+                {
+                    "type": "turn.delta",
+                    "turn_id": "turn_x1",
+                    "item_id": "msg_x1",
+                    "delta": "Final Codex answer.",
+                    "channel": "text",
+                },
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                2,
+                {
+                    "type": "turn.item",
+                    "turn_id": "turn_x1",
+                    "source_id": "codex:turn_x1:assistant:msg_x1:text:0",
+                    "item": {
+                        "type": "text",
+                        "role": "assistant",
+                        "text": "Final Codex answer.",
+                        "item_id": "msg_x1",
+                    },
+                },
+            )
+            await fake_daemon.emit_session_event(
+                codex_sid,
+                3,
+                {
+                    "type": "turn.done",
+                    "turn_id": "turn_x1",
+                    "status": "completed",
+                    "turn_edge_id": "turn:turn_x1:done",
+                },
+            )
+            await bridge._client.ping()
+            await bridge.flush()
+
+            await asyncio.wait_for(claude_msg_acked.wait(), timeout=15.0)
+            await asyncio.wait_for(codex_msg_acked.wait(), timeout=15.0)
+            claude_items = (await http.get(f"/v1/sessions/{claude_sid}/items")).json()["data"]
+            codex_items = (await http.get(f"/v1/sessions/{codex_sid}/items")).json()["data"]
+
+            claude_msgs = [
+                it
+                for it in claude_items
+                if it.get("type") == "message" and it.get("role") == "assistant"
+            ]
+            assert len(claude_msgs) == 1, claude_msgs
+            assert claude_msgs[0]["content"][0]["text"] == "Final Claude answer."
+
+            codex_msgs = [
+                it
+                for it in codex_items
+                if it.get("type") == "message" and it.get("role") == "assistant"
+            ]
+            assert len(codex_msgs) == 1, codex_msgs
+            assert codex_msgs[0]["content"][0]["text"] == "Final Codex answer."
+
+            claude_snap = (await http.get(f"/v1/sessions/{claude_sid}")).json()
+            assert claude_snap.get("model_override") == "opus-picker-alias", claude_snap
+            assert (
+                claude_snap.get("external_session_id")
+                == "00000000-0000-4000-8000-00000000a111"
+            ), claude_snap
+            claude_state = bridge.get_session(claude_sid)
+            assert claude_state is not None
+            assert (
+                "00000000-0000-4000-8000-00000000b222"
+                in claude_state.rejected_external_session_ids
+            )
+            assert (
+                claude_state.resume_external_session_id("00000000-0000-4000-8000-00000000a111")
+                == "00000000-0000-4000-8000-00000000a111"
+            )
+
+            # Finding 4: simulate restarted runner with EMPTY in-memory subagent mapping.
+            children = (await http.get(f"/v1/sessions/{claude_sid}/child_sessions")).json()["data"]
+            assert len(children) == 1, children
+            real_child_id = str(children[0]["id"])
+            real_child_id_box.append(real_child_id)
+            await bridge.close()
+
+            async def _list_children(sid: str) -> list[dict[str, Any]]:
+                resp = await http.get(f"/v1/sessions/{sid}/child_sessions")
+                resp.raise_for_status()
+                return list(resp.json()["data"])
+
+            restarted_client = HarnessdClient(
+                socket_path=fake_daemon.socket_path,
+                token_path=fake_daemon.token_path,
+            )
+            await restarted_client.connect()
+            restarted_bridge = HarnessdSessionBridge(
+                restarted_client,
+                dispatcher,
+                child_sessions_lister=_list_children,
+            )
+            await restarted_bridge.open_session(claude_sid, "claude", str(work_dir))
+            await fake_daemon.emit_session_event(
+                claude_sid,
+                7,
+                {
+                    "type": "turn.item",
+                    "turn_id": "turn_c2",
+                    "subagent_id": "sub_real_restart_1",
+                    "source_id": "claude:sub_real_restart_1:assistant:m1:text:0",
+                    "item": {
+                        "type": "text",
+                        "role": "assistant",
+                        "text": "Recovered child output after restart.",
+                    },
+                },
+            )
+            await restarted_client.ping()
+            await restarted_bridge.flush()
+
+            await asyncio.wait_for(child_msg_acked.wait(), timeout=15.0)
+            child_items = (await http.get(f"/v1/sessions/{real_child_id}/items")).json()["data"]
+            child_msgs = [
+                it
+                for it in child_items
+                if it.get("type") == "message" and it.get("role") == "assistant"
+            ]
+            assert len(child_msgs) == 1, child_msgs
+            assert child_msgs[0]["content"][0]["text"] == "Recovered child output after restart."
+    finally:
+        if restarted_bridge is not None:
+            with contextlib.suppress(Exception):
+                await restarted_bridge.close()
+        if restarted_client is not None:
+            with contextlib.suppress(Exception):
+                await restarted_client.close()
+        shutdown_event.set()
+        if tunnel_task is not None:
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        for worker in list(dispatcher._workers):
+            worker.cancel()
+        if dispatcher._workers:
+            await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+        await fake_daemon.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

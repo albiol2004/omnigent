@@ -1613,7 +1613,7 @@ async def create_and_start_harnessd_v2_runner(
                 await client.close()
         _logger.warning(
             "omg-harnessd unavailable at startup (%s: %s); "
-            "new sessions will fall back to v1 adapter",
+            "new v2 sessions will fall back to the v1 adapter",
             type(exc).__name__,
             exc,
         )

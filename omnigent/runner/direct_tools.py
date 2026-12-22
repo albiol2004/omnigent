@@ -35,6 +35,7 @@ import socket
 import stat
 import struct
 import sys
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,7 +50,207 @@ DEFAULT_MAX_CONCURRENT_HTTP = 64
 HTTP_RESPONSE_CHUNK_BYTES = 256 * 1024  # 256 KiB per streamed frame
 MAX_STREAMED_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB cap per streamed request
 MAX_SEARCH_REGISTRIES_PER_SESSION = 8
+MAX_CONCURRENT_BACKGROUND_TITLES = 2
 _SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)(?:/|$)")
+_CODEX_TITLE_CONFIG_OVERRIDES: tuple[str, ...] = (
+    'approval_policy="never"',
+    "features.unified_exec=false",
+    "features.shell_tool=false",
+    'web_search="disabled"',
+    "features.apps=false",
+    "features.browser_use=false",
+    "features.computer_use=false",
+    "features.image_generation=false",
+    "features.multi_agent=false",
+    "features.plugins=false",
+    "features.tool_search=false",
+)
+
+
+def _canonical_title_harness(raw_harness: str | None) -> str | None:
+    """Map direct/native harness names onto the background-title CLI family."""
+    if not raw_harness:
+        return None
+    normalized = raw_harness.strip().lower()
+    if normalized in ("claude", "claude-native", "claude-sdk"):
+        return "claude-native"
+    if normalized in ("codex", "codex-native"):
+        return "codex-native"
+    return None
+
+
+def _build_title_command(
+    canonical_harness: str,
+    binary: str,
+    *,
+    instructions: str,
+    prompt: str,
+    model: str | None,
+    output_path: Path,
+) -> list[str]:
+    """Build an isolated, tool-free official CLI invocation using its own login."""
+    if canonical_harness == "claude-native":
+        args = [
+            binary,
+            "--safe-mode",
+            "--system-prompt",
+            instructions,
+            "-p",
+            f"<user_message>\n{prompt}\n</user_message>",
+            "--tools",
+            "",
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--effort",
+            "low",
+        ]
+        if model:
+            args.extend(("--model", model))
+        return args
+    args = [
+        binary,
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--output-last-message",
+        str(output_path),
+        "--color",
+        "never",
+    ]
+    for override in _CODEX_TITLE_CONFIG_OVERRIDES:
+        args.extend(("--config", override))
+    if model:
+        args.extend(("--model", model))
+    args.append(f"{instructions} Do not use tools.\n<user_message>\n{prompt}\n</user_message>")
+    return args
+
+
+class _DirectBackgroundTitleRunner:
+    """Lazily-created runner spawning short-lived official CLIs for chat titles.
+
+    Caps concurrency at ``MAX_CONCURRENT_BACKGROUND_TITLES``, runs inside a fresh
+    empty temp directory with ``stdin=DEVNULL``, uses each CLI's own login (never
+    reads or copies credentials), and tears down the full process tree on timeout,
+    cancel, or exit.
+    """
+
+    def __init__(self, *, max_concurrent: int = MAX_CONCURRENT_BACKGROUND_TITLES) -> None:
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self.active = 0
+
+    async def generate(
+        self,
+        *,
+        canonical_harness: str,
+        prompt: str,
+        additional_instructions: str | None,
+        model_override: str | None,
+    ) -> str | None:
+        from omnigent._platform import resolve_cli_binary
+        from omnigent.inner import _proc
+        from omnigent.runner.background_titles.service import (
+            BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS,
+            BACKGROUND_TITLE_MAX_PROMPT_CHARS,
+            background_title_model,
+            build_background_title_instructions,
+        )
+
+        binary_name = "claude" if canonical_harness == "claude-native" else "codex"
+        binary = resolve_cli_binary(binary_name)
+        if binary is None:
+            raise FileNotFoundError(f"CLI binary '{binary_name}' not found")
+
+        instructions = build_background_title_instructions(additional_instructions)
+        clipped_prompt = prompt[:BACKGROUND_TITLE_MAX_PROMPT_CHARS]
+        economy_model = background_title_model(canonical_harness)
+        fallback_model = (
+            model_override.strip()
+            if isinstance(model_override, str) and model_override.strip()
+            else None
+        )
+        candidates: list[str | None] = []
+        if economy_model is not None:
+            candidates.append(economy_model)
+        if not candidates or fallback_model != economy_model:
+            candidates.append(fallback_model)
+
+        async with asyncio.timeout(BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS):
+            async with self._semaphore:
+                self.active += 1
+                try:
+                    for model in candidates:
+                        title = await self._run_once(
+                            canonical_harness=canonical_harness,
+                            binary=binary,
+                            instructions=instructions,
+                            prompt=clipped_prompt,
+                            model=model,
+                            proc_mod=_proc,
+                        )
+                        if title:
+                            return title
+                    return None
+                finally:
+                    self.active -= 1
+
+    async def _run_once(
+        self,
+        *,
+        canonical_harness: str,
+        binary: str,
+        instructions: str,
+        prompt: str,
+        model: str | None,
+        proc_mod: Any,
+    ) -> str | None:
+        with tempfile.TemporaryDirectory(prefix="omnigent-direct-title-") as temp_dir:
+            temp_root = Path(temp_dir)
+            output_path = temp_root / "title.txt"
+            cmd = _build_title_command(
+                canonical_harness,
+                binary,
+                instructions=instructions,
+                prompt=prompt,
+                model=model,
+                output_path=output_path,
+            )
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(temp_root),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **proc_mod.spawn_kwargs(),
+            )
+            try:
+                stdout, _stderr = await process.communicate()
+            except BaseException:
+                if process.returncode is None:
+                    proc_mod.kill_tree(process)
+                with contextlib.suppress(Exception):
+                    await process.wait()
+                raise
+            if process.returncode != 0:
+                _logger.warning(
+                    "direct_tools background title failed harness=%s returncode=%s",
+                    canonical_harness,
+                    process.returncode,
+                )
+                return None
+            if canonical_harness == "codex-native":
+                if not output_path.is_file():
+                    return None
+                text = output_path.read_text(encoding="utf-8", errors="replace").strip()
+                return text or None
+            text = stdout.decode("utf-8", errors="replace").strip()
+            return text or None
+
+
 _current_http_client: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "direct_tools_http_client", default=None
 )
@@ -370,6 +571,7 @@ class DirectToolsServer:
         self._resource_proxy = _PerSessionResourceRegistry(self)
         self._fs_proxy = _PerSessionFilesystemRegistry(self)
         self._terminal_registry: Any = None
+        self._title_runner: _DirectBackgroundTitleRunner | None = None
         self._http_app: Any = None
         self._active_http_session: contextvars.ContextVar[str | None] = contextvars.ContextVar(
             "direct_tools_active_session", default=None
@@ -655,18 +857,76 @@ class DirectToolsServer:
                 },
             )
 
-        @app.post("/v1/sessions/{conversation_id}/background-title")
+        from omnigent.server.schemas import (
+            BackgroundSessionTitleRequest,
+            BackgroundSessionTitleResponse,
+        )
+
         async def generate_background_session_title(
             conversation_id: str,
+            body: BackgroundSessionTitleRequest,
         ) -> JSONResponse:
-            del conversation_id
+            sess = self._sessions.get(conversation_id)
+            raw_harness = body.harness_override or (sess.harness if sess is not None else None)
+            canonical = _canonical_title_harness(raw_harness)
+            if canonical is None:
+                return JSONResponse(
+                    status_code=200,
+                    content=BackgroundSessionTitleResponse(status="unsupported").model_dump(),
+                )
+            if self._title_runner is None:
+                self._title_runner = _DirectBackgroundTitleRunner()
+            try:
+                title = await self._title_runner.generate(
+                    canonical_harness=canonical,
+                    prompt=body.prompt,
+                    additional_instructions=body.additional_instructions,
+                    model_override=body.model_override,
+                )
+            except TimeoutError:
+                return JSONResponse(
+                    status_code=504,
+                    content={
+                        "error": "title_harness_timeout",
+                        "detail": "Harness title generation timed out.",
+                    },
+                )
+            except (ImportError, OSError, RuntimeError) as exc:
+                _logger.warning("direct_tools background title error: %s", type(exc).__name__)
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": "title_harness_failed",
+                        "detail": f"Title generation failed ({type(exc).__name__}).",
+                    },
+                )
+            if title is None:
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": "title_harness_failed",
+                        "detail": "Harness title generation returned no text.",
+                    },
+                )
             return JSONResponse(
-                status_code=501,
-                content={
-                    "error": "not_implemented",
-                    "detail": "Background titles require a HarnessProcessManager.",
-                },
+                status_code=200,
+                content=BackgroundSessionTitleResponse(
+                    status="generated",
+                    title=" ".join(title.split()),
+                ).model_dump(),
             )
+
+        # Resolve deferred annotations before FastAPI builds the Pydantic body validator.
+        generate_background_session_title.__annotations__.update(
+            {
+                "conversation_id": str,
+                "body": BackgroundSessionTitleRequest,
+                "return": JSONResponse,
+            }
+        )
+        app.post("/v1/sessions/{conversation_id}/background-title")(
+            generate_background_session_title
+        )
 
         self._http_app = app
         return app
@@ -701,10 +961,12 @@ class DirectToolsServer:
         )
         pending_inboxes = sum(s.inbox.qsize() for s in self._sessions.values())
         open_terminals = self._open_terminal_count()
+        active_titles = self._title_runner.active if self._title_runner is not None else 0
         idle_safe = (
             pending_async == 0
             and pending_inboxes == 0
             and open_terminals == 0
+            and active_titles == 0
             and self._pending_timers == 0
         )
         return {

@@ -184,9 +184,13 @@ def _build_reference_app(
             )
         return JSONResponse(status_code=200, content=session_resource_view_to_dict(resource))
 
-    @app.post("/v1/sessions/{conversation_id}/background-title")
-    async def background_title(conversation_id: str) -> JSONResponse:
-        del conversation_id
+    from omnigent.server.schemas import BackgroundSessionTitleRequest
+
+    async def background_title(
+        conversation_id: str,
+        body: BackgroundSessionTitleRequest,
+    ) -> JSONResponse:
+        del conversation_id, body
         return JSONResponse(
             status_code=501,
             content={
@@ -194,6 +198,15 @@ def _build_reference_app(
                 "detail": "Background titles require a HarnessProcessManager.",
             },
         )
+
+    background_title.__annotations__.update(
+        {
+            "conversation_id": str,
+            "body": BackgroundSessionTitleRequest,
+            "return": JSONResponse,
+        }
+    )
+    app.post("/v1/sessions/{conversation_id}/background-title")(background_title)
 
     return app, reg, server_client
 
@@ -920,3 +933,360 @@ async def test_direct_tools_http_first_call_time_and_rss(tmp_path: Path) -> None
         await writer.wait_closed()
     finally:
         await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_background_title_validation_and_cursor_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: invalid background-title body not returning 422, or cursor spawning a CLI."""
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    ref_app, ref_reg, ref_server_client = _build_reference_app(tmp_path)
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "title-val-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        path = "/v1/sessions/chat-title/background-title"
+        bad_bodies = [
+            b"{}",
+            json.dumps({"prompt": ""}).encode("utf-8"),
+            json.dumps({"prompt": "a" * 20_001}).encode("utf-8"),
+            json.dumps({"prompt": "hi", "additional_instructions": "x" * 10_001}).encode("utf-8"),
+            json.dumps({"prompt": "hi", "unexpected": True}).encode("utf-8"),
+        ]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ref_app), base_url="http://ref"
+        ) as ref_client:
+            for idx, body in enumerate(bad_bodies):
+                ref_res = await ref_client.post(
+                    path, content=body, headers={"content-type": "application/json"}
+                )
+                st, _h, data = await _socket_http(
+                    sock_path, token, "POST", path, body=body, req_id=f"bad-{idx}"
+                )
+                assert ref_res.status_code == 422
+                assert st == 422
+                assert _json_shape(json.loads(data)) == _json_shape(ref_res.json())
+
+        # Cursor harnesses have no background-title generator in Python; stay unsupported and lazy.
+        for harness in ("cursor", "cursor-native"):
+            st, _h, data = await _socket_http(
+                sock_path,
+                token,
+                "POST",
+                path,
+                body=json.dumps({"prompt": "Hello cursor", "harness_override": harness}).encode(
+                    "utf-8"
+                ),
+                req_id=f"cur-{harness}",
+            )
+            assert st == 200
+            assert json.loads(data) == {"status": "unsupported", "title": None}
+            assert server._title_runner is None
+    finally:
+        await ref_reg.cleanup_session("chat-title")
+        await ref_server_client.aclose()
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_background_title_claude_and_codex_isolated_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: wrong CLI flags, economy fallback broken, or temp dir/token leakage."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    claude_stub = fake_bin / "claude"
+    claude_stub.write_text(
+        f"""#!{os.sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+record = {{
+    "args": args,
+    "cwd": os.getcwd(),
+    "stdin": sys.stdin.read(),
+}}
+log_file = Path({str(log_dir / "claude.jsonl")!r})
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+if "--model" in args and args[args.index("--model") + 1] == "haiku":
+    sys.stderr.write("economy model unavailable\\n")
+    raise SystemExit(1)
+print("  Fix   Login Bug  ")
+""",
+        encoding="utf-8",
+    )
+    claude_stub.chmod(0o755)
+
+    codex_stub = fake_bin / "codex"
+    codex_stub.write_text(
+        f"""#!{os.sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+record = {{
+    "args": args,
+    "cwd": os.getcwd(),
+    "has_codex_home_override": os.environ.get("CODEX_HOME", "").startswith("/tmp/omnigent-"),
+    "cwd_entries": sorted(os.listdir(os.getcwd())),
+    "stdin": sys.stdin.read(),
+}}
+Path({str(log_dir / "codex.json")!r}).write_text(json.dumps(record), encoding="utf-8")
+out_path = Path(args[args.index("--output-last-message") + 1])
+out_path.write_text("  Refactor\\nCache  ", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    codex_stub.chmod(0o755)
+
+    monkeypatch.setenv("PATH", str(fake_bin))
+    monkeypatch.delenv("OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "title-cli-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        assert server._title_runner is None
+        long_rules = "Rule " + ("x" * 5_000)
+        st_c, _h, body_c = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-cl/background-title",
+            body=json.dumps(
+                {
+                    "prompt": "Fix the login bug",
+                    "additional_instructions": long_rules,
+                }
+            ).encode("utf-8"),
+            context={"workspace": str(repo), "harness": "claude"},
+            req_id="cl-1",
+        )
+        assert st_c == 200, body_c
+        assert json.loads(body_c) == {"status": "generated", "title": "Fix Login Bug"}
+        assert server._title_runner is not None
+        assert server._title_runner.active == 0
+
+        claude_calls = [
+            json.loads(line)
+            for line in (log_dir / "claude.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(claude_calls) == 2
+        first, second = claude_calls
+        assert first["args"][first["args"].index("--model") + 1] == "haiku"
+        assert "--model" not in second["args"]
+        for call in claude_calls:
+            args = call["args"]
+            assert "--safe-mode" in args
+            assert "--no-session-persistence" in args
+            assert args[args.index("--tools") + 1] == ""
+            assert args[args.index("--output-format") + 1] == "text"
+            assert args[args.index("--effort") + 1] == "low"
+            sys_prompt = args[args.index("--system-prompt") + 1]
+            assert f"<title_requirements>\n{long_rules}\n</title_requirements>" in sys_prompt
+            assert call["cwd"] != str(repo)
+            assert call["stdin"] == ""
+
+        st_x, _h, body_x = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-cx/background-title",
+            body=json.dumps({"prompt": "Refactor the cache layer"}).encode("utf-8"),
+            context={"workspace": str(repo), "harness": "codex"},
+            req_id="cx-1",
+        )
+        assert st_x == 200, body_x
+        assert json.loads(body_x) == {"status": "generated", "title": "Refactor Cache"}
+        cx = json.loads((log_dir / "codex.json").read_text(encoding="utf-8"))
+        xargs = cx["args"]
+        assert xargs[0] == "exec"
+        for required_flag in (
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+        ):
+            assert required_flag in xargs
+        assert xargs[xargs.index("--sandbox") + 1] == "read-only"
+        assert xargs[xargs.index("--color") + 1] == "never"
+        assert xargs[xargs.index("--model") + 1] == "gpt-5.6-luna"
+        assert 'approval_policy="never"' in xargs
+        assert "features.shell_tool=false" in xargs
+        assert 'web_search="disabled"' in xargs
+        assert cx["has_codex_home_override"] is False
+        assert cx["cwd"] != str(repo)
+        assert cx["cwd_entries"] == []
+        assert cx["stdin"] == ""
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_background_title_concurrency_cap_missing_binary_and_timeout_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: >2 concurrent title CLIs, missing binary hang, or leaked tree on timeout."""
+    # 1. Missing binary returns 502 cleanly (stub resolve_cli_binary so ~/.local/bin isn't hit).
+    from omnigent import _platform
+    from omnigent.runner.background_titles import service as bt_service
+
+    monkeypatch.setattr(_platform, "resolve_cli_binary", lambda _name, **_kw: None)
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "title-cap-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        st_miss, _h, body_miss = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-miss/background-title",
+            body=json.dumps({"prompt": "Hello"}).encode("utf-8"),
+            context={"harness": "claude"},
+            req_id="miss-1",
+        )
+        assert st_miss == 502
+        assert json.loads(body_miss)["error"] == "title_harness_failed"
+
+        # Restore real resolve_cli_binary for the stub PATH cases below.
+        monkeypatch.undo()
+
+        # 2. Barrier server proves at most 2 title processes run simultaneously (zero sleeps).
+        ctrl_sock = tmp_path / "ctrl.sock"
+        connected_writers: list[asyncio.StreamWriter] = []
+        active_now = 0
+        max_seen = 0
+        two_active = asyncio.Event()
+        third_seen = asyncio.Event()
+
+        async def _on_stub(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            nonlocal active_now, max_seen
+            await r.readline()
+            active_now += 1
+            max_seen = max(max_seen, active_now)
+            connected_writers.append(w)
+            if active_now == 2:
+                two_active.set()
+            if len(connected_writers) == 3:
+                third_seen.set()
+
+        ctrl_server = await asyncio.start_unix_server(_on_stub, path=str(ctrl_sock))
+        try:
+            fake_bin = tmp_path / "cap-bin"
+            fake_bin.mkdir()
+            claude_stub = fake_bin / "claude"
+            claude_stub.write_text(
+                f"""#!{os.sys.executable}
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect({str(ctrl_sock)!r})
+s.sendall((str(os.getpid()) + "\\n").encode())
+data = s.recv(16)
+s.close()
+print("Title OK")
+""",
+                encoding="utf-8",
+            )
+            claude_stub.chmod(0o755)
+            monkeypatch.setenv("PATH", str(fake_bin))
+
+            tasks = [
+                asyncio.create_task(
+                    _socket_http(
+                        sock_path,
+                        token,
+                        "POST",
+                        f"/v1/sessions/c{i}/background-title",
+                        body=json.dumps({"prompt": f"Prompt {i}"}).encode("utf-8"),
+                        context={"harness": "claude"},
+                        req_id=f"cap-{i}",
+                    )
+                )
+                for i in range(3)
+            ]
+            await asyncio.wait_for(two_active.wait(), timeout=5.0)
+            assert max_seen == 2
+            assert len(connected_writers) == 2
+
+            # Release the first one so the 3rd can start.
+            first_w = connected_writers[0]
+            active_now -= 1
+            first_w.write(b"go\n")
+            await first_w.drain()
+            first_w.close()
+            await asyncio.wait_for(third_seen.wait(), timeout=5.0)
+            assert max_seen == 2
+
+            for w in connected_writers[1:]:
+                w.write(b"go\n")
+                await w.drain()
+                w.close()
+            results = await asyncio.gather(*tasks)
+            assert all(st == 200 for st, _h, _b in results)
+            assert server._title_runner is not None
+            assert server._title_runner.active == 0
+        finally:
+            ctrl_server.close()
+            await ctrl_server.wait_closed()
+
+        # 3. Timeout kills the full process tree (stub + grandchild) and returns 504.
+        pid_file = tmp_path / "grandchild.pid"
+        hang_bin = tmp_path / "hang-bin"
+        hang_bin.mkdir()
+        hang_stub = hang_bin / "claude"
+        hang_stub.write_text(
+            f"""#!{os.sys.executable}
+import subprocess, sys, time
+from pathlib import Path
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(30)
+""",
+            encoding="utf-8",
+        )
+        hang_stub.chmod(0o755)
+        monkeypatch.setenv("PATH", str(hang_bin))
+        monkeypatch.setattr(bt_service, "BACKGROUND_TITLE_INFERENCE_TIMEOUT_SECONDS", 0.25)
+
+        st_to, _h, body_to = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-to/background-title",
+            body=json.dumps({"prompt": "Slow prompt"}).encode("utf-8"),
+            context={"harness": "claude"},
+            req_id="to-1",
+        )
+        assert st_to == 504
+        assert json.loads(body_to)["error"] == "title_harness_timeout"
+        assert server._title_runner is not None
+        assert server._title_runner.active == 0
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            from omnigent.inner._proc import process_alive
+
+            assert not process_alive(grandchild_pid)
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)

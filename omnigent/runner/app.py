@@ -9340,16 +9340,17 @@ def create_runner_app(
                     if v2_runner.needs_session_open(conv_id):
                         _existing_v2_state = v2_runner.bridge.get_session(conv_id)
                         _effective_launch_config = _v2_launch_config
-                        if (
-                            _existing_v2_state is not None
-                            and _existing_v2_state.external_session_id
-                            and not _effective_launch_config.external_session_id
-                        ):
+                        _resume_ext_id = (
+                            _existing_v2_state.resume_external_session_id()
+                            if _existing_v2_state is not None
+                            else None
+                        )
+                        if _resume_ext_id and not _effective_launch_config.external_session_id:
                             import dataclasses
 
                             _effective_launch_config = dataclasses.replace(
                                 _effective_launch_config,
-                                external_session_id=_existing_v2_state.external_session_id,
+                                external_session_id=_resume_ext_id,
                             )
                         _v2_labels = (
                             startup_envelope.snapshot.labels

@@ -3254,7 +3254,7 @@ async def test_v2_transcript_parity_tools_deltas_fresh_replay_and_context_usage(
             {
                 "type": "session.model_reported",
                 "model": "claude-opus-test",
-                "switched": False,
+                "switched": True,
             },
             writer=writer,
         )
@@ -3302,7 +3302,7 @@ async def test_v2_transcript_parity_tools_deltas_fresh_replay_and_context_usage(
                         "sess-fresh-replay",
                         {
                             "type": "external_model_change",
-                            "data": {"model": "claude-opus-test", "switched": False},
+                            "data": {"model": "claude-opus-test", "switched": True},
                         },
                     )
                 ]
@@ -4121,6 +4121,434 @@ async def test_external_session_id_reported_once_retried_and_child_ignored() -> 
                 await bridge.flush()
                 assert calls[-1] == ("sess-late", "00000000-0000-4000-8000-00000000c0d3")
                 assert len(calls) == 4
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, status_code: int) -> None:
+        self.response = type("_Resp", (), {"status_code": status_code})()
+        super().__init__(f"HTTP {status_code}")
+
+
+async def test_finding2_concurrent_model_report_flush_sends_each_once() -> None:
+    """Finding 2: concurrent model-report flushes duplicated POSTs and raised IndexError."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted: list[str] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _post_model(_sid: str, payload: dict[str, Any]) -> None:
+        model = str(payload["data"]["model"])
+        posted.append(model)
+        if model == "model-A":
+            first_started.set()
+            await release_first.wait()
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f2", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-f2",
+                    1,
+                    {"type": "session.model_reported", "model": "model-A", "switched": True},
+                )
+                await client.ping()
+                await asyncio.wait_for(first_started.wait(), timeout=5.0)
+                await server.emit_session_event(
+                    "sess-f2",
+                    2,
+                    {"type": "session.model_reported", "model": "model-B", "switched": True},
+                )
+                await client.ping()
+                flushes = [
+                    asyncio.create_task(bridge.flush()),
+                    asyncio.create_task(bridge.flush()),
+                ]
+                release_first.set()
+                await asyncio.gather(*flushes)
+
+                state = bridge.get_session("sess-f2")
+                assert state is not None
+                assert posted == ["model-A", "model-B"]
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+                assert not state.pending_model_reports
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding3_http_retries_permanent_4xx_exhaustion_and_bound() -> None:
+    """Finding 3: failed HTTP events stalled ack floor, never retried, or grew unbounded."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    attempts: dict[str, int] = {}
+    delivered: list[str] = []
+    fail_compaction_once = True
+
+    async def _post_event(_sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal fail_compaction_once
+        kind = str(payload["type"])
+        attempts[kind] = attempts.get(kind, 0) + 1
+        if kind == "external_compaction_status" and fail_compaction_once:
+            fail_compaction_once = False
+            raise _FakeHttpError(503)
+        if kind == "external_session_todos":
+            raise _FakeHttpError(422)
+        if kind == "external_session_title" and payload["data"]["title"] == "always-503":
+            raise _FakeHttpError(503)
+        delivered.append(
+            f"{kind}:{payload['data'].get('title', payload['data'].get('status', ''))}"
+        )
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=2,
+                max_pending_http_events=3,
+            )
+            try:
+                await bridge.open_session("sess-f3", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f3")
+                assert state is not None
+
+                # (a) Transient 503 retries autonomously on injected clock with no new event.
+                await server.emit_session_event(
+                    "sess-f3", 1, {"type": "compaction.status", "status": "in_progress"}
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                assert state.ack_tracker.is_committed(1) is False
+                assert state.ack_tracker.floor == 0
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.floor == 1
+
+                # (b) Permanent 422 drops with log, commits seq, and advances floor.
+                await server.emit_session_event(
+                    "sess-f3",
+                    2,
+                    {"type": "session.todos", "todos": [{"content": "x", "status": "pending"}]},
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.ack_tracker.floor == 2
+
+                # (c) Exhausted transient 503 at seq 3 parks uncommitted while seq 4 delivers.
+                await server.emit_session_event(
+                    "sess-f3", 3, {"type": "session.title", "title": "always-503"}
+                )
+                await server.emit_session_event(
+                    "sess-f3", 4, {"type": "session.title", "title": "after-broken"}
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(3) is False
+                assert 3 in state.parked_http_events
+                assert state.ack_tracker.is_committed(4) is True
+                assert "external_session_title:after-broken" in delivered
+                assert state.ack_tracker.floor == 2
+
+                # (d) Memory stays bounded; overflow seqs remain uncommitted for daemon replay.
+                # seq 3 is parked (count=1); 2 more fit, 3rd+4th overflow.
+                for seq in (5, 6, 7, 8):
+                    state.ack_tracker.register(seq)
+                    bridge._enqueue_http_event(
+                        state,
+                        seq,
+                        "session.title",
+                        lambda: _post_event(
+                            "sess-f3",
+                            {"type": "session.title", "data": {"title": "always-503"}},
+                        ),
+                    )
+                assert len(state.http_queue) + len(state.parked_http_events) <= 3
+                assert state.http_queue_overflowed is True
+                assert state.ack_tracker.is_committed(8) is False
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding4_subagent_events_held_and_rebuilt_after_restart() -> None:
+    """Finding 4: child events after restart or failed subagent.started were dropped."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    forwarded: list[tuple[str, dict[str, Any]]] = []
+    list_calls = 0
+    fail_start_once = True
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for ev in frame.events:
+            forwarded.append((frame.session_id, ev))
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal fail_start_once
+        if payload["type"] == "external_subagent_start" and fail_start_once:
+            fail_start_once = False
+            raise _FakeHttpError(503)
+        if payload["type"] == "external_subagent_start":
+            return {"queued": False, "child_session_id": "child-retry-1"}
+        return {"queued": False}
+
+    async def _list_children(_sid: str) -> list[dict[str, Any]]:
+        nonlocal list_calls
+        list_calls += 1
+        return [
+            {
+                "id": "child-restarted-claude",
+                "labels": {"omnigent.claude_native.subagent_id": "sub-after-restart"},
+            }
+        ]
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                child_sessions_lister=_list_children,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f4", "claude", "/tmp/work")
+                state = bridge.get_session("sess-f4")
+                assert state is not None
+
+                # (a) Restarted runner sees child event without in-memory mapping.
+                await server.emit_session_event(
+                    "sess-f4",
+                    1,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-1",
+                        "subagent_id": "sub-after-restart",
+                        "source_id": "claude:sub:1",
+                        "item": {"type": "text", "role": "assistant", "text": "hello child"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert list_calls == 1
+                assert ("child-restarted-claude", forwarded[0][1]) in forwarded
+                assert state.subagent_child_ids["sub-after-restart"] == "child-restarted-claude"
+
+                # (b) Failing subagent.started holds subsequent child event until retry succeeds.
+                await server.emit_session_event(
+                    "sess-f4",
+                    2,
+                    {
+                        "type": "subagent.started",
+                        "harness": "claude",
+                        "subagent_id": "sub-retry",
+                        "agent_type": "Explore",
+                        "description": "delayed",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-f4",
+                    3,
+                    {
+                        "type": "turn.item",
+                        "turn_id": "t-2",
+                        "subagent_id": "sub-retry",
+                        "source_id": "claude:sub:2",
+                        "item": {"type": "text", "role": "assistant", "text": "delayed child"},
+                    },
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                assert state.ack_tracker.is_committed(2) is False
+                assert state.ack_tracker.is_committed(3) is False
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert state.ack_tracker.is_committed(2) is True
+                assert state.subagent_child_ids["sub-retry"] == "child-retry-1"
+                assert any(sid == "child-retry-1" for sid, _ in forwarded)
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding5_legacy_broker_suppresses_switched_false_model_reports() -> None:
+    """Finding 5: legacy 0.4.1 broker must only receive switched=True HTTP model reports."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted_models: list[dict[str, Any]] = []
+
+    async def _post_model(_sid: str, payload: dict[str, Any]) -> None:
+        posted_models.append(payload)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        for idx, ev in enumerate(frame.events):
+            if ev.get("type") == "external_model_change":
+                dispatcher.acknowledge(
+                    EventAckFrame(
+                        id=frame.id,
+                        applied=idx,
+                        outcome="rejected",
+                        status=422,
+                        error="event type is not allowed on runner tunnel",
+                    )
+                )
+                return
+        dispatcher.acknowledge(
+            EventAckFrame(id=frame.id, applied=len(frame.events), outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                model_report_poster=_post_model,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-f5", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-f5",
+                    1,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-opus-alias",
+                        "switched": False,
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-f5",
+                    2,
+                    {
+                        "type": "session.model_reported",
+                        "model": "claude-sonnet-5",
+                        "switched": True,
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                state = bridge.get_session("sess-f5")
+                assert state is not None
+                assert posted_models == [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-sonnet-5", "switched": True},
+                    }
+                ]
+                assert state.ack_tracker.is_committed(1) is True
+                assert state.ack_tracker.is_committed(2) is True
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_finding6_rejected_external_session_id_not_used_for_resume() -> None:
+    """Finding 6: permanently rejected external_session_id must never be selected for resume."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def _patch_ext_id(_sid: str, ext_id: str) -> bool:
+        return ext_id != "bad-ext-id"
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                external_session_id_poster=_patch_ext_id,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session(
+                    "sess-f6",
+                    "claude",
+                    "/tmp/work",
+                    external_session_id="orig-ext-id",
+                )
+                await bridge.flush()
+                await server.emit_session_event(
+                    "sess-f6",
+                    1,
+                    {"type": "session.external_session_id", "external_session_id": "bad-ext-id"},
+                )
+                await client.ping()
+                await bridge.flush()
+
+                state = bridge.get_session("sess-f6")
+                assert state is not None
+                assert "bad-ext-id" in state.rejected_external_session_ids
+                assert state.observed_external_session_id == "bad-ext-id"
+                assert state.external_session_id == "orig-ext-id"
+                assert state.resume_external_session_id("orig-ext-id") == "orig-ext-id"
             finally:
                 await bridge.close()
     finally:

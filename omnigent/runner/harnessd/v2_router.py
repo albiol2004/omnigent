@@ -955,8 +955,8 @@ class HarnessdV2SessionRunner:
             if saved_config is not None:
                 state = self._bridge.get_session(session_id)
                 ext_id = (
-                    state.external_session_id
-                    if state is not None and state.external_session_id
+                    state.resume_external_session_id(saved_config.external_session_id)
+                    if state is not None
                     else saved_config.external_session_id
                 )
                 resume_config = (
@@ -1122,7 +1122,9 @@ class HarnessdV2SessionRunner:
                 "legacy v1 opencode_native fallback"
             )
         state = self._bridge.get_session(session_id)
-        ext_id = external_session_id or (state.external_session_id if state is not None else None)
+        ext_id = external_session_id or (
+            state.resume_external_session_id() if state is not None else None
+        )
         effective_cwd = cwd or (state.cwd if state is not None else None) or "."
         session_harness = self._session_harnesses.get(session_id)
         if session_harness is None and state is not None and state.harness:
@@ -1244,7 +1246,7 @@ class HarnessdV2SessionRunner:
         session_harness = self._session_harnesses.get(session_id)
         if session_harness is None and state is not None and state.harness:
             session_harness = normalize_v2_harness_id(state.harness)
-        ext_id = state.external_session_id if state is not None else None
+        ext_id = state.resume_external_session_id() if state is not None else None
         if session_harness in (None, "claude"):
             effective_command = command or "claude"
             if args is not None:
@@ -1330,7 +1332,11 @@ class HarnessdV2SessionRunner:
             session_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR", None)
             session_env.pop("OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET", None)
             session_env["CLAUDE_CONFIG_DIR"] = canonical_target_dir
-            if state is not None and result.external_session_id:
+            if (
+                state is not None
+                and result.external_session_id
+                and result.external_session_id not in state.rejected_external_session_ids
+            ):
                 state.external_session_id = result.external_session_id
         return result
 
@@ -1497,85 +1503,93 @@ async def create_and_start_harnessd_v2_runner(
     if not has_routable_v2_harnesses(env=env):
         return None
 
-    resolved_socket = (
-        Path(socket_path) if socket_path is not None else resolve_socket_path(env=env)
-    )
-    resolved_token = Path(token_path) if token_path is not None else resolve_token_path(env=env)
-    client = HarnessdClient(
-        socket_path=resolved_socket,
-        token_path=resolved_token,
-        hello_timeout_s=hello_timeout_s,
-    )
-    try:
-        await client.connect()
-    except (
-        FileNotFoundError,
-        OSError,
-        HarnessdDisconnectedError,
-        HarnessdProtocolError,
-        TimeoutError,
-    ) as exc:
-        with contextlib.suppress(Exception):
-            await client.close()
-        _logger.warning(
-            "omg-harnessd unavailable at startup (%s); new sessions will fall back to v1 adapter",
-            exc,
-        )
-        return None
-    except HarnessdSocketSecurityError as exc:
-        if not isinstance(exc.__cause__, FileNotFoundError):
-            with contextlib.suppress(Exception):
-                await client.close()
-            raise
-        with contextlib.suppress(Exception):
-            await client.close()
-        _logger.warning(
-            "omg-harnessd unavailable at startup (%s); new sessions will fall back to v1 adapter",
-            exc,
-        )
-        return None
-
-    async def _post_session_event(
-        session_id: str, event_payload: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        response = await server_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=event_payload,
-            timeout=10.0,
-        )
-        response.raise_for_status()
-        if not response.content:
-            return None
-        parsed = response.json()
-        return dict(parsed) if isinstance(parsed, Mapping) else None
-
-    async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
-        await _post_session_event(session_id, event_payload)
-
-    async def _post_external_session_id(session_id: str, external_session_id: str) -> bool:
-        response = await server_client.patch(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            params={"include_usage": "false"},
-            json={"external_session_id": external_session_id},
-            timeout=10.0,
-        )
-        # Broker refuses overwriting a different write-once external_session_id with 400;
-        # latch off permanent 4xx rejections (except 429) like V1's forwarder.
-        if 400 <= response.status_code < 500 and response.status_code != 429:
-            _logger.warning(
-                "Broker rejected external_session_id PATCH (%s); "
-                "session=%s external_session_id=%s",
-                response.status_code,
-                session_id,
-                external_session_id,
-                extra={"session_id": session_id},
-            )
-            return False
-        response.raise_for_status()
-        return True
-
+    client: HarnessdClient | None = None
     bridge: HarnessdSessionBridge | None = None
     try:
+        resolved_socket = (
+            Path(socket_path) if socket_path is not None else resolve_socket_path(env=env)
+        )
+        resolved_token = (
+            Path(token_path) if token_path is not None else resolve_token_path(env=env)
+        )
+        client = HarnessdClient(
+            socket_path=resolved_socket,
+            token_path=resolved_token,
+            hello_timeout_s=hello_timeout_s,
+        )
+        await client.connect()
+
+        async def _post_session_event(
+            session_id: str, event_payload: dict[str, Any]
+        ) -> dict[str, Any] | None:
+            response = await server_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=event_payload,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            if not response.content:
+                return None
+            parsed = response.json()
+            return dict(parsed) if isinstance(parsed, Mapping) else None
+
+        async def _list_child_sessions(session_id: str) -> list[dict[str, Any]]:
+            children: list[dict[str, Any]] = []
+            after: str | None = None
+            encoded = urllib.parse.quote(session_id, safe="")
+            for _ in range(20):
+                params: dict[str, Any] = {"limit": 100}
+                if after is not None:
+                    params["after"] = after
+                response = await server_client.get(
+                    f"/v1/sessions/{encoded}/child_sessions",
+                    params=params,
+                    timeout=10.0,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                data = payload.get("data") if isinstance(payload, Mapping) else None
+                if not isinstance(data, list) or not data:
+                    break
+                for item in data:
+                    if isinstance(item, Mapping):
+                        children.append(dict(item))
+                if not (isinstance(payload, Mapping) and payload.get("has_more") is True):
+                    break
+                last_id = payload.get("last_id")
+                if not isinstance(last_id, str) or not last_id:
+                    last_item = data[-1]
+                    last_id = last_item.get("id") if isinstance(last_item, Mapping) else None
+                if not isinstance(last_id, str) or not last_id or last_id == after:
+                    break
+                after = last_id
+            return children
+
+        async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
+            await _post_session_event(session_id, event_payload)
+
+        async def _post_external_session_id(session_id: str, external_session_id: str) -> bool:
+            response = await server_client.patch(
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                params={"include_usage": "false"},
+                json={"external_session_id": external_session_id},
+                timeout=10.0,
+            )
+            # Broker refuses overwriting a different write-once external_session_id with 400;
+            # latch off permanent 4xx rejections (except 429) like V1's forwarder.
+            if 400 <= response.status_code < 500 and response.status_code != 429:
+                _logger.warning(
+                    "Broker rejected external_session_id PATCH (%s); "
+                    "session=%s external_session_id=%s",
+                    response.status_code,
+                    session_id,
+                    external_session_id,
+                    extra={"session_id": session_id},
+                )
+                return False
+            response.raise_for_status()
+            return True
+
         bridge = HarnessdSessionBridge(
             client,
             event_dispatcher,
@@ -1583,19 +1597,27 @@ async def create_and_start_harnessd_v2_runner(
             policy_evaluator=BrokerPolicyEvaluator(server_client, timeout_s=policy_eval_timeout_s),
             model_report_poster=_post_model_report,
             session_event_poster=_post_session_event,
+            child_sessions_lister=_list_child_sessions,
             external_session_id_poster=_post_external_session_id,
             policy_eval_timeout_s=policy_eval_timeout_s,
             auto_handle_disconnect=True,
         )
         runner = HarnessdV2SessionRunner(bridge, client=client)
         return HarnessdV2Lifecycle(client=client, bridge=bridge, runner=runner)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - isolate V2 startup so V1 remains available
         if bridge is not None:
             with contextlib.suppress(Exception):
                 await bridge.close()
-        with contextlib.suppress(Exception):
-            await client.close()
-        raise
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.close()
+        _logger.warning(
+            "omg-harnessd v2 unavailable at startup (%s: %s); "
+            "new sessions will fall back to v1 adapter",
+            type(exc).__name__,
+            exc,
+        )
+        return None
 
 
 __all__ = [

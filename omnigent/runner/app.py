@@ -155,6 +155,7 @@ from omnigent.runner.harnessd.errors import (
     HarnessdSessionNotFoundError,
     HarnessdSocketSecurityError,
     HarnessdTurnStateError,
+    classify_v2_settings_refusal,
     is_dead_session_or_turn_error,
 )
 from omnigent.runner.harnessd.fork_seed import (
@@ -2005,6 +2006,7 @@ def create_runner_app(
     _v2_sessions_tearing_down: set[str] = set()
     _v2_session_applied_model: dict[str, str | None] = {}
     _v2_session_applied_effort: dict[str, str | None] = {}
+    _v2_suppress_snapshot_effort: set[str] = set()
     _v2_turn_started_sessions: set[str] = set()
     _v2_fork_seed_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
@@ -5621,6 +5623,7 @@ def create_runner_app(
         _session_reasoning_effort.pop(session_id, None)
         _v2_session_applied_model.pop(session_id, None)
         _v2_session_applied_effort.pop(session_id, None)
+        _v2_suppress_snapshot_effort.discard(session_id)
         _v2_turn_started_sessions.discard(session_id)
         _session_adapter_pins.pop(session_id, None)
         _session_adapter_broker_pinned.discard(session_id)
@@ -9450,7 +9453,43 @@ def create_runner_app(
                         v2_runner.bridge.reset_session_external_ids(conv_id)
                         _v2_session_applied_model.pop(conv_id, None)
                         _v2_session_applied_effort.pop(conv_id, None)
+                        _v2_suppress_snapshot_effort.discard(conv_id)
                     _effective_turn_config = _v2_turn_config
+                    _effective_launch_config_base = _v2_launch_config
+                    _has_explicit_turn_effort = (
+                        (
+                            isinstance(body.get("reasoning"), Mapping)
+                            and isinstance(body["reasoning"].get("effort"), str)  # type: ignore[union-attr]
+                            and bool(body["reasoning"]["effort"].strip())  # type: ignore[index]
+                        )
+                        or (
+                            isinstance(body.get("reasoning_effort"), str)
+                            and bool(body["reasoning_effort"].strip())  # type: ignore[union-attr]
+                        )
+                        or (
+                            isinstance(body.get("effort"), str)
+                            and bool(body["effort"].strip())  # type: ignore[union-attr]
+                        )
+                    )
+                    _prev_applied_model = _v2_session_applied_model.get(conv_id)
+                    if _has_explicit_turn_effort:
+                        _v2_suppress_snapshot_effort.discard(conv_id)
+                    elif (
+                        _effective_turn_config.model is not None
+                        and _prev_applied_model is not None
+                        and _effective_turn_config.model != _prev_applied_model
+                    ) or conv_id in _v2_suppress_snapshot_effort:
+                        import dataclasses
+
+                        _clear_v2_effort_caches(conv_id)
+                        _v2_suppress_snapshot_effort.add(conv_id)
+                        _effective_turn_config = dataclasses.replace(
+                            _effective_turn_config, reasoning_effort=None
+                        )
+                        if v2_runner.needs_session_open(conv_id):
+                            _effective_launch_config_base = dataclasses.replace(
+                                _effective_launch_config_base, reasoning_effort=None
+                            )
                     if (
                         uses_fork_preamble(_v2_launch_config.harness)
                         and _v2_labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
@@ -9498,9 +9537,9 @@ def create_runner_app(
                             import dataclasses
 
                             _effective_turn_config = dataclasses.replace(
-                                _v2_turn_config,
+                                _effective_turn_config,
                                 prompt=wrap_fork_preamble(
-                                    _fork_preamble_text, _v2_turn_config.prompt
+                                    _fork_preamble_text, _effective_turn_config.prompt
                                 ),
                             )
                     _can_fallback_on_open = (
@@ -9509,7 +9548,7 @@ def create_runner_app(
                     )
                     if v2_runner.needs_session_open(conv_id):
                         _existing_v2_state = v2_runner.bridge.get_session(conv_id)
-                        _effective_launch_config = _v2_launch_config
+                        _effective_launch_config = _effective_launch_config_base
                         _resume_ext_id = (
                             None
                             if _harness_switched
@@ -9648,7 +9687,7 @@ def create_runner_app(
                                     else:
                                         _v2_session_applied_model.pop(conv_id, None)
                                     _v2_session_applied_effort[conv_id] = (
-                                        _v2_launch_config.reasoning_effort
+                                        _effective_launch_config_base.reasoning_effort
                                     )
 
                     if _fell_back_to_v1:
@@ -9683,19 +9722,48 @@ def create_runner_app(
                     yield _encode_sse_event(created_event)
 
                     if v2_runner.bridge.get_session(conv_id) is not None:
-                        if (
-                            _v2_turn_config.model is not None
-                            and _v2_turn_config.model != _v2_session_applied_model.get(conv_id)
-                        ):
-                            await v2_runner.set_model(conv_id, _v2_turn_config.model)
-                            _v2_session_applied_model[conv_id] = _v2_turn_config.model
-                        if (
-                            _v2_turn_config.reasoning_effort is not None
-                            and _v2_turn_config.reasoning_effort
-                            != _v2_session_applied_effort.get(conv_id)
-                        ):
-                            await v2_runner.set_effort(conv_id, _v2_turn_config.reasoning_effort)
-                            _v2_session_applied_effort[conv_id] = _v2_turn_config.reasoning_effort
+                        try:
+                            if (
+                                _effective_turn_config.model is not None
+                                and _effective_turn_config.model
+                                != _v2_session_applied_model.get(conv_id)
+                            ):
+                                await v2_runner.set_model(
+                                    conv_id, _effective_turn_config.model
+                                )
+                                _v2_session_applied_model[conv_id] = _effective_turn_config.model
+                            if (
+                                _effective_turn_config.reasoning_effort is not None
+                                and _effective_turn_config.reasoning_effort
+                                != _v2_session_applied_effort.get(conv_id)
+                            ):
+                                await v2_runner.set_effort(
+                                    conv_id, _effective_turn_config.reasoning_effort
+                                )
+                                _v2_session_applied_effort[conv_id] = (
+                                    _effective_turn_config.reasoning_effort
+                                )
+                        except HarnessdRpcError as exc:
+                            refusal = classify_v2_settings_refusal(exc)
+                            if refusal is None:
+                                raise
+                            code, message = refusal
+                            _logger.warning(
+                                "omg-harnessd v2 settings refused for session=%s: %s",
+                                conv_id,
+                                exc,
+                                extra={"session_id": conv_id},
+                            )
+                            error_obj = {"code": code, "message": message}
+                            failed_payload = _response_failed_payload(
+                                error_obj,
+                                source="harness",
+                                input_identity=_v2_identity,
+                            )
+                            _publish_event(conv_id, failed_payload)
+                            _on_proxy_stream_end(conv_id, error=error_obj)
+                            yield _encode_sse_event(failed_payload)
+                            return
 
                     if interrupt_event.is_set():
                         _v2_sessions_tearing_down.add(conv_id)
@@ -11952,6 +12020,7 @@ def create_runner_app(
                     _clear_v2_effort_caches(conversation_id)
                     return Response(status_code=204)
                 try:
+                    _v2_suppress_snapshot_effort.discard(conversation_id)
                     await _apply_v2_effort_change(
                         v2_runner_effort, conversation_id, validated_effort
                     )
@@ -11960,6 +12029,19 @@ def create_runner_app(
                     _clear_v2_effort_caches(conversation_id)
                     return Response(status_code=204)
                 except HarnessdError as exc:
+                    refusal = classify_v2_settings_refusal(exc)
+                    if refusal is not None:
+                        code, message = refusal
+                        _logger.warning(
+                            "omg-harnessd v2 effort change refused for session=%s: %s",
+                            conversation_id,
+                            exc,
+                            extra={"session_id": conversation_id},
+                        )
+                        return JSONResponse(
+                            status_code=400,
+                            content={"error": code, "detail": message},
+                        )
                     return JSONResponse(
                         status_code=502,
                         content={
@@ -12060,26 +12142,38 @@ def create_runner_app(
                     _session_init_envelopes.pop(conversation_id, None)
                     if has_effort:
                         _clear_v2_effort_caches(conversation_id)
+                        _v2_suppress_snapshot_effort.discard(conversation_id)
+                    elif normalized_model is not None:
+                        _clear_v2_effort_caches(conversation_id)
+                        _v2_suppress_snapshot_effort.add(conversation_id)
                     if is_codex_combined:
                         return JSONResponse({"codex_settings_applied": True})
                     return Response(status_code=204)
                 session_open = True
                 try:
                     if normalized_model is not None:
+                        _prev_model_for_change = _v2_session_applied_model.get(conversation_id)
                         try:
                             await v2_runner_model.set_model(conversation_id, normalized_model)
                         except (HarnessdSessionNotFoundError, HarnessdDisconnectedError):
                             v2_runner_model.mark_session_closed(conversation_id)
                             _v2_session_applied_model.pop(conversation_id, None)
                             _session_init_envelopes.pop(conversation_id, None)
+                            if not has_effort:
+                                _clear_v2_effort_caches(conversation_id)
+                                _v2_suppress_snapshot_effort.add(conversation_id)
                             session_open = False
                         else:
                             _v2_session_applied_model[conversation_id] = normalized_model
                             _session_init_envelopes.pop(conversation_id, None)
+                            if not has_effort and normalized_model != _prev_model_for_change:
+                                _clear_v2_effort_caches(conversation_id)
+                                _v2_suppress_snapshot_effort.add(conversation_id)
                     else:
                         _v2_session_applied_model.pop(conversation_id, None)
                         _session_init_envelopes.pop(conversation_id, None)
                     if has_effort:
+                        _v2_suppress_snapshot_effort.discard(conversation_id)
                         if session_open:
                             try:
                                 await _apply_v2_effort_change(
@@ -12091,6 +12185,19 @@ def create_runner_app(
                         else:
                             _clear_v2_effort_caches(conversation_id)
                 except HarnessdError as exc:
+                    refusal = classify_v2_settings_refusal(exc)
+                    if refusal is not None:
+                        code, message = refusal
+                        _logger.warning(
+                            "omg-harnessd v2 model change refused for session=%s: %s",
+                            conversation_id,
+                            exc,
+                            extra={"session_id": conversation_id},
+                        )
+                        return JSONResponse(
+                            status_code=400,
+                            content={"error": code, "detail": message},
+                        )
                     return JSONResponse(
                         status_code=502,
                         content={

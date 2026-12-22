@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Standard JSON-RPC error codes from the M1 binding IPC wire contract.
@@ -127,6 +128,58 @@ def is_dead_session_or_turn_error(exc: BaseException) -> bool:
     return False
 
 
+_EFFORT_REFUSAL_RE = re.compile(
+    r'Unsupported reasoning_effort "([A-Za-z0-9._+-]{1,64})"'
+    r'(?: for model "([A-Za-z0-9._:/@+-]{1,128})")?'
+    r"(?: \(offered: ([A-Za-z0-9._+,\s-]{1,128})\))?"
+)
+_MODEL_UNAVAILABLE_RE = re.compile(r'Model "([A-Za-z0-9._:/@+-]{1,128})" is not available')
+_MODEL_REMAINED_RE = re.compile(
+    r'Requested model "([A-Za-z0-9._:/@+-]{1,128})" could not be applied; '
+    r'[^"]{0,64}remained on "([A-Za-z0-9._:/@+-]{1,128})"'
+)
+
+
+def classify_v2_settings_refusal(exc: BaseException) -> tuple[str, str] | None:
+    """Return ``(code, message)`` for a recognized model/effort refusal without internals."""
+    if not isinstance(exc, HarnessdRpcError):
+        return None
+    msg = exc.message
+    if "does not advertise a reasoning/effort config option" in msg:
+        return (
+            "unsupported_reasoning_effort",
+            "This model does not support a reasoning effort setting.",
+        )
+    effort_match = _EFFORT_REFUSAL_RE.search(msg)
+    if effort_match:
+        effort, model, offered = effort_match.groups()
+        target = f'model "{model}"' if model else "this model"
+        if offered:
+            return (
+                "unsupported_reasoning_effort",
+                f'Reasoning effort "{effort}" is not supported for {target}. '
+                f"Offered levels: {offered.strip()}.",
+            )
+        return (
+            "unsupported_reasoning_effort",
+            f'Reasoning effort "{effort}" is not supported for {target}.',
+        )
+    catalog_match = _MODEL_UNAVAILABLE_RE.search(msg)
+    if catalog_match:
+        return (
+            "unsupported_model",
+            f'Model "{catalog_match.group(1)}" is not available for this harness.',
+        )
+    remained_match = _MODEL_REMAINED_RE.search(msg)
+    if remained_match:
+        requested, current = remained_match.groups()
+        return (
+            "model_switch_refused",
+            f'Could not switch to model "{requested}"; the harness stayed on "{current}".',
+        )
+    return None
+
+
 __all__ = [
     "DAEMON_RESTARTED_MESSAGE",
     "DAEMON_UNAVAILABLE_MESSAGE",
@@ -155,6 +208,7 @@ __all__ = [
     "HarnessdTurnStateError",
     "HarnessdUnauthorizedError",
     "HarnessdUnsupportedPlatformError",
+    "classify_v2_settings_refusal",
     "is_dead_session_or_turn_error",
     "rpc_error_from_payload",
 ]

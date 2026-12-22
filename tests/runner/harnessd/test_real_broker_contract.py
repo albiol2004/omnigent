@@ -1148,9 +1148,8 @@ async def test_real_broker_v2_transcript_parity_contract(
                 for it in items_with_slash
             ), items_with_slash
 
-            # Parity2 item 7: against current broker binary (without external_model_change in
-            # tunnel allowlist), tunnel rejects with 422 and bridge falls back cleanly to HTTP
-            # POST without losing the report.
+            # A model report is accepted on the tunnel by current brokers and refused with a
+            # 422 by 0.4.1, where the bridge falls back to HTTP. Any other answer loses reports.
             mc_ack = await dispatcher.submit(
                 session_id,
                 [
@@ -1160,7 +1159,7 @@ async def test_real_broker_v2_transcript_parity_contract(
                     }
                 ],
             )
-            assert mc_ack.outcome == "rejected" and mc_ack.status == 422, mc_ack
+            assert mc_ack.outcome == "applied" or mc_ack.status == 422, mc_ack
             mc_http = await http.post(
                 f"/v1/sessions/{session_id}/events",
                 json={

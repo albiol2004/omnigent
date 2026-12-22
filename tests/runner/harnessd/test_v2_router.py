@@ -9506,3 +9506,60 @@ async def test_v2_cursor_session_open_failure_saves_message_once_and_hides_setti
         [{"type": "input_text", "text": "broken config msg"}],
         [{"type": "input_text", "text": "unknown open fail"}],
     ]
+
+
+async def test_persist_turn_user_message_returns_bounded_and_finishes_in_background() -> None:
+    """Bug: persist_turn_user_message waited forever when the broker stopped answering."""
+    from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+    gate = asyncio.Event()
+    submitted: list[tuple[str, list[dict[str, Any]]]] = []
+
+    class _BlockedDispatcher(RunnerEventDispatcher):
+        async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+            await gate.wait()
+            submitted.append((session_id, events))
+            return EventAckFrame(id="ack-bg", applied=len(events))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _BlockedDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                # Returns False once bounded wait elapses instead of hanging on a stalled broker.
+                persisted_inline = await bridge.persist_turn_user_message(
+                    "sess-stalled-broker",
+                    "turn-1",
+                    "saved later",
+                    timeout_s=0.0,
+                )
+                assert persisted_inline is False
+                assert submitted == []
+
+                # Duplicate call while the background attempt is pending does not double-send.
+                dup = await bridge.persist_turn_user_message(
+                    "sess-stalled-broker",
+                    "turn-1",
+                    "saved later",
+                    timeout_s=0.0,
+                )
+                assert dup is False
+
+                # Once the broker answers, the background task finishes saving exactly once.
+                gate.set()
+                await bridge.flush()
+                assert len(submitted) == 1
+                assert submitted[0][0] == "sess-stalled-broker"
+                assert submitted[0][1][0]["data"]["item_data"]["content"] == [
+                    {"type": "input_text", "text": "saved later"}
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

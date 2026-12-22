@@ -1,0 +1,653 @@
+"""Real-broker contract E2E test for ``omg-harnessd`` v2 + Python runner + ``omnigentd``.
+
+Exercises the real ``omnigentd`` binary (isolated temp data dir, ephemeral port)
+with its real Python policy sidecar, real ``omg-harnessd`` spawning the scripted
+``fake-harness-child.mjs``, and the real Python runner bridge/relay/MCP server:
+
+1. Policy evaluation: ``PHASE_REQUEST``, ``PHASE_TOOL_CALL`` (allowed tool executes,
+   denied tool is blocked by a real CEL policy), ``PHASE_TOOL_RESULT``, and
+   ``PHASE_LLM_REQUEST`` all conform to the real broker contract.
+2. Omnigent MCP server: ``bridge.json`` + ``tool_relay.json`` are prepared, real
+   ``serve-mcp`` lists tools (including ``sys_session_*``), and a real tool call
+   succeeds against the real broker.
+3. Daemon restart: after restarting ``omg-harnessd`` on the same socket/state dir,
+   the live runner reconnects with bounded backoff, reopens/resumes the session,
+   and runs the next turn without duplicating turn-1 output.
+4. Real broker ingest: ``turn.item``, ``turn.delta``, ``turn.done``, and
+   ``usage.report`` (including ``cache_read_tokens`` / ``cache_write_tokens``)
+   commit cleanly to ``omnigentd``'s SQLite DB.
+
+To run in CI, set:
+  - ``OMG_BROKER_BIN`` to the ``omnigentd`` binary path (with ``py/omg_policy_sidecar``
+    alongside it under ``../py/omg_policy_sidecar`` or via ``OMG_POLICY_PACKAGE``).
+  - ``OMG_HARNESSD_ENTRY`` to the built ``ts/harnessd/dist/harnessd.mjs`` bundle path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.harnesses.claude_native import bridge as claude_bridge
+from omnigent.runner._entry import create_app as create_runner_entry_app
+from omnigent.runner.harnessd import (
+    POLICY_ACTION_ALLOW,
+    POLICY_ACTION_DENY,
+    SOCKET_PATH_ENV_VAR,
+    TOKEN_FILE_ENV_VAR,
+    BrokerPolicyEvaluator,
+    HarnessdClient,
+    HarnessdSessionBridge,
+    HarnessdV2Lifecycle,
+    HarnessdV2SessionRunner,
+)
+from omnigent.runner.identity import token_bound_runner_id
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.serve import serve_tunnel
+from tests.runner.harnessd._broker_harness import (
+    HarnessdProcess,
+    _isolated_env,
+    make_short_temp_dir,
+)
+
+pytestmark = [
+    pytest.mark.realproc,
+    pytest.mark.asyncio,
+]
+
+_LISTEN_RE = re.compile(r"omnigentd: listening on (127\.0\.0\.1:(\d+))")
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_TARBALL_ROOT = Path("/tmp/omnigentd-test-bin")
+_DEFAULT_HARNESSD_CANDIDATES = (
+    Path("/home/coder/personal/omnigent-rs-worktrees/m7-real-install/ts/harnessd/dist/harnessd.mjs"),
+    _DEFAULT_TARBALL_ROOT / "harnessd" / "dist" / "harnessd.mjs",
+)
+_DEFAULT_BROKER_CANDIDATES = (
+    _DEFAULT_TARBALL_ROOT / "bin" / "omnigentd",
+)
+
+
+def _find_broker_bin() -> Path | None:
+    env_bin = os.environ.get("OMG_BROKER_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        return candidate if candidate.is_file() else None
+    found = shutil.which("omnigentd")
+    if found:
+        return Path(found)
+    for candidate in _DEFAULT_BROKER_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _find_harnessd_entry() -> Path | None:
+    env_entry = os.environ.get("OMG_HARNESSD_ENTRY", "").strip()
+    if env_entry:
+        candidate = Path(env_entry)
+        return candidate if candidate.is_file() else None
+    for candidate in _DEFAULT_HARNESSD_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _find_policy_package(broker_bin: Path) -> Path | None:
+    env_pkg = os.environ.get("OMG_POLICY_PACKAGE", "").strip()
+    if env_pkg:
+        candidate = Path(env_pkg)
+        return candidate if candidate.is_dir() else None
+    for candidate in (
+        broker_bin.resolve().parent.parent / "py" / "omg_policy_sidecar",
+        _DEFAULT_TARBALL_ROOT / "py" / "omg_policy_sidecar",
+    ):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+async def _start_real_broker(
+    root: Path,
+    broker_bin: Path,
+    policy_pkg: Path | None,
+) -> tuple[asyncio.subprocess.Process, str, list[str], asyncio.Task[None], asyncio.Task[None]]:
+    db_path = root / "chat.db"
+    lock_dir = root / "locks"
+    artifacts_dir = root / "artifacts"
+    data_dir = root / "data"
+    policy_dir = root / "policy"
+    for directory in (lock_dir, artifacts_dir, data_dir, policy_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+
+    env = _isolated_env(root)
+    if policy_pkg is not None:
+        env["OMG_POLICY_PYTHON"] = sys.executable
+        env["OMG_POLICY_PACKAGE"] = str(policy_pkg)
+        env["OMG_POLICY_PIN"] = str(_REPO_ROOT)
+        env["OMG_POLICY_DIR"] = str(policy_dir)
+
+    proc = await asyncio.create_subprocess_exec(
+        str(broker_bin),
+        "--listen",
+        "127.0.0.1:0",
+        "--db",
+        str(db_path),
+        "--lock-dir",
+        str(lock_dir),
+        "--artifacts",
+        str(artifacts_dir),
+        "--data-dir",
+        str(data_dir),
+        "--standalone",
+        "--no-host",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stderr_lines: list[str] = []
+    ready: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    assert proc.stdout is not None and proc.stderr is not None
+
+    async def _drain_out() -> None:
+        while await proc.stdout.readline():  # type: ignore[union-attr]
+            pass
+
+    async def _drain_err() -> None:
+        while True:
+            raw = await proc.stderr.readline()  # type: ignore[union-attr]
+            if not raw:
+                if not ready.done():
+                    ready.set_exception(
+                        RuntimeError(
+                            "omnigentd exited before listening:\n" + "\n".join(stderr_lines[-40:])
+                        )
+                    )
+                return
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            stderr_lines.append(line)
+            if not ready.done():
+                match = _LISTEN_RE.search(line)
+                if match is not None:
+                    ready.set_result(match.group(1))
+
+    out_task = asyncio.create_task(_drain_out())
+    err_task = asyncio.create_task(_drain_err())
+    host_port = await asyncio.wait_for(ready, timeout=20.0)
+    return proc, f"http://{host_port}", stderr_lines, out_task, err_task
+
+
+async def _stop_proc(
+    proc: asyncio.subprocess.Process,
+    *drain_tasks: asyncio.Task[None],
+) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+    for task in drain_tasks:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
+async def _mcp_rpc(
+    proc: asyncio.subprocess.Process,
+    request: dict[str, Any],
+    *,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+    await proc.stdin.drain()
+    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout_s)
+    assert raw, "serve-mcp exited before responding"
+    return dict(json.loads(raw.decode("utf-8")))
+
+
+async def test_real_broker_policy_mcp_and_harnessd_restart_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract test against real omnigentd + real omg-harnessd + real Python runner."""
+    broker_bin = _find_broker_bin()
+    if broker_bin is None:
+        pytest.skip(
+            "Real omnigentd binary not available. "
+            "In CI, set OMG_BROKER_BIN=/path/to/omnigentd (with ../py/omg_policy_sidecar "
+            "or OMG_POLICY_PACKAGE set)."
+        )
+    harnessd_entry = _find_harnessd_entry()
+    if harnessd_entry is None:
+        pytest.skip(
+            "Real omg-harnessd bundle not available. "
+            "In CI, build ts/harnessd and set OMG_HARNESSD_ENTRY=/path/to/dist/harnessd.mjs."
+        )
+    policy_pkg = _find_policy_package(broker_bin)
+    if policy_pkg is None:
+        pytest.skip(
+            "omg_policy_sidecar package not available next to omnigentd. "
+            "In CI, set OMG_POLICY_PACKAGE=/path/to/py/omg_policy_sidecar."
+        )
+
+    root = make_short_temp_dir("omg-real-")
+    harnessd_root = root / "hd"
+    harnessd_root.mkdir(mode=0o700)
+    work_dir = root / "work"
+    work_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state"))
+    monkeypatch.delenv("OMNIGENT_RUNNER_CONNECT_MARKER", raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data"))
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "opencode,claude,codex")
+
+    broker_proc, base_url, _broker_logs, out_task, err_task = await _start_real_broker(
+        root, broker_bin, policy_pkg
+    )
+    harnessd = HarnessdProcess(harnessd_root, harnessd_entry=harnessd_entry)
+    tunnel_connected = asyncio.Event()
+    idle_ack_applied = asyncio.Event()
+    applied_events: list[dict[str, Any]] = []
+
+    class _SignalingDispatcher(RunnerEventDispatcher):
+        def ready(self, send: Any) -> None:
+            super().ready(send)
+            tunnel_connected.set()
+
+    dispatcher = _SignalingDispatcher()
+
+    async def _on_ack_applied(
+        _sid: str,
+        _batch_id: str,
+        events: list[dict[str, Any]],
+        ack: Any,
+    ) -> None:
+        if ack.outcome != "applied":
+            return
+        applied_events.extend(events)
+        if any(
+            ev.get("type") == "external_session_status"
+            and isinstance(ev.get("data"), dict)
+            and ev["data"].get("status") == "idle"
+            for ev in events
+        ):
+            idle_ack_applied.set()
+
+    dispatcher.register_applied_listener(_on_ack_applied)
+    tunnel_task: asyncio.Task[None] | None = None
+    lifespan_cm: Any = None
+    mcp_proc: asyncio.subprocess.Process | None = None
+    relay = None
+    runner: HarnessdV2SessionRunner | None = None
+    bridge: HarnessdSessionBridge | None = None
+    client: HarnessdClient | None = None
+    try:
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as http:
+            agents_resp = await http.get("/v1/agents")
+            assert agents_resp.status_code == 200, agents_resp.text
+            agents_data = agents_resp.json()["data"]
+            agent_id = str(
+                next(
+                    (a["id"] for a in agents_data if a.get("name") == "opencode-native-ui"),
+                    agents_data[0]["id"],
+                )
+            )
+            sess_resp = await http.post("/v1/sessions", json={"agent_id": agent_id})
+            assert sess_resp.status_code in (200, 201), sess_resp.text
+            session_id = str(sess_resp.json()["id"])
+
+            # Install a real CEL policy blocking only BlockedTool.
+            pol_resp = await http.post(
+                "/v1/policies",
+                json={
+                    "name": "contract_block_tool",
+                    "type": "python",
+                    "handler": "omnigent.policies.builtins.cel.cel_policy",
+                    "factory_params": {
+                        "expression": (
+                            'event.type == "tool_call" && event.data.name == "BlockedTool" '
+                            '? {"result": "DENY", "reason": "blocked by contract test"} '
+                            ': {"result": "ALLOW"}'
+                        ),
+                    },
+                },
+            )
+            assert pol_resp.status_code in (200, 201), pol_resp.text
+
+            # 1. Verify BrokerPolicyEvaluator normalizes every phase against REAL omnigentd.
+            evaluator = BrokerPolicyEvaluator(http)
+            req_verdict = await evaluator(
+                session_id, "e-req", "PHASE_REQUEST", {"prompt": "hello broker"}
+            )
+            assert req_verdict.action == POLICY_ACTION_ALLOW
+
+            allow_verdict = await evaluator(
+                session_id,
+                "e-allow",
+                "PHASE_TOOL_CALL",
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "AllowedTool",
+                    "tool_input": {"x": 1},
+                },
+            )
+            assert allow_verdict.action == POLICY_ACTION_ALLOW
+
+            deny_verdict = await evaluator(
+                session_id,
+                "e-deny",
+                "PHASE_TOOL_CALL",
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "BlockedTool",
+                    "tool_input": {"y": 2},
+                },
+            )
+            assert deny_verdict.action == POLICY_ACTION_DENY
+
+            result_verdict = await evaluator(
+                session_id,
+                "e-res",
+                "PHASE_TOOL_RESULT",
+                {
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "AllowedTool",
+                    "tool_input": {"x": 1},
+                    "tool_response": "ok",
+                },
+            )
+            assert result_verdict.action == POLICY_ACTION_ALLOW
+
+            llm_verdict = await evaluator(
+                session_id,
+                "e-llm",
+                "PHASE_LLM_REQUEST",
+                {"model": "test-model", "messages_count": 1},
+            )
+            assert llm_verdict.action == POLICY_ACTION_ALLOW
+
+            # 2. Start real omg-harnessd and boot the REAL runner _entry app + tunnel.
+            await harnessd.start()
+            runner_token = "contract-runner-token"
+            runner_id = token_bound_runner_id(runner_token)
+            monkeypatch.setenv("RUNNER_SERVER_URL", base_url)
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", runner_id)
+            monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", runner_token)
+            monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(work_dir))
+            monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(harnessd.socket_path))
+            monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(harnessd.token_path))
+
+            shutdown_event = asyncio.Event()
+            runner_app = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+            runner_app.state.runner_event_dispatcher = dispatcher
+            lifespan_cm = runner_app.router.lifespan_context(runner_app)
+            await lifespan_cm.__aenter__()
+            lifecycle: HarnessdV2Lifecycle = runner_app.state.harnessd_v2_lifecycle
+            client = lifecycle.client
+            bridge = lifecycle.bridge
+            runner = lifecycle.runner
+            tunnel_task = asyncio.create_task(
+                serve_tunnel(
+                    runner_app,
+                    server_url=base_url,
+                    runner_id=runner_id,
+                    runner_version="0.25.0",
+                    tunnel_token=runner_token,
+                    event_dispatcher=dispatcher,
+                    shutdown_event=shutdown_event,
+                )
+            )
+            await asyncio.wait_for(tunnel_connected.wait(), timeout=10.0)
+            bind_resp = await http.patch(
+                f"/v1/sessions/{session_id}",
+                json={"runner_id": runner_id},
+            )
+            assert bind_resp.status_code == 200, bind_resp.text
+            from omnigent.runner.harnessd import v2_router as _v2_router
+
+            _orig_norm = _v2_router.normalize_v2_harness_id
+            monkeypatch.setattr(
+                _v2_router,
+                "ROUTABLE_V2_HARNESSES",
+                _v2_router.ROUTABLE_V2_HARNESSES | {"fake"},
+            )
+            monkeypatch.setattr(
+                _v2_router,
+                "normalize_v2_harness_id",
+                lambda h: "fake" if h == "fake" else _orig_norm(h),
+            )
+            await runner.open_session(session_id, "fake", str(work_dir))
+
+            turn1_script = {
+                "steps": [
+                    {
+                        "op": "policy",
+                        "evaluation_id": "eval_allowed",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "AllowedTool", "tool_input": {"x": 1}},
+                        "emit_verdict_item": False,
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "turn1-allowed-ran",
+                        "item": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "fake",
+                                "content": [{"type": "output_text", "text": "allowed-executed"}],
+                            },
+                        },
+                    },
+                    {
+                        "op": "usage",
+                        "model": "fake-model",
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "cache_read_tokens": 3,
+                        "cache_write_tokens": 2,
+                        "cost_usd": 0.01,
+                    },
+                    {
+                        "op": "policy",
+                        "evaluation_id": "eval_blocked",
+                        "phase": "PHASE_TOOL_CALL",
+                        "data": {"tool_name": "BlockedTool", "tool_input": {"y": 2}},
+                        "abort_on_deny": True,
+                        "emit_verdict_item": False,
+                    },
+                    {
+                        "op": "item",
+                        "source_id": "turn1-should-not-run",
+                        "item": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "fake",
+                                "content": [{"type": "output_text", "text": "blocked-leaked"}],
+                            },
+                        },
+                    },
+                ],
+            }
+            idle_ack_applied.clear()
+            turn1_done = await runner.run_turn(session_id, "turn-1", json.dumps(turn1_script))
+            assert turn1_done.event_type == "turn.done"
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            # Verify allowed tool executed, usage committed, and denied tool was blocked.
+            items1 = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            texts1 = [
+                block.get("text", "")
+                for item in items1
+                for block in (item.get("content") or [])
+                if isinstance(block, dict)
+            ]
+            assert "allowed-executed" in texts1, (items1, applied_events)
+            assert "blocked-leaked" not in texts1, items1
+            usage_events = [
+                ev for ev in applied_events if ev.get("type") == "external_session_usage"
+            ]
+            assert usage_events, applied_events
+            assert usage_events[-1]["data"]["cumulative_cache_read_input_tokens"] == 3
+            assert usage_events[-1]["data"]["cumulative_cache_creation_input_tokens"] == 2
+
+            # 3. Verify Omnigent MCP server (bridge.json + tool_relay.json + serve-mcp).
+            bridge_dir = claude_bridge.prepare_bridge_dir(session_id, workspace=work_dir)
+            from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
+            relay_schemas = build_native_relay_tool_schemas(None, resolution_failed=False)
+
+            async def _relay_exec(name: str, _args: dict[str, Any]) -> dict[str, Any]:
+                if name == "sys_session_get_info":
+                    resp = await http.get(f"/v1/sessions/{session_id}")
+                    return dict(resp.json())
+                return {"tool": name, "ok": True}
+
+            relay = claude_bridge.start_tool_relay(
+                bridge_dir=bridge_dir,
+                tools=relay_schemas,
+                tool_executor=_relay_exec,
+                loop=asyncio.get_running_loop(),
+                policy_client=http,
+                session_id=session_id,
+            )
+            mcp_cfg = claude_bridge.build_mcp_config(bridge_dir)["mcpServers"]["omnigent"]
+            mcp_env = {**os.environ, **mcp_cfg.get("env", {})}
+            mcp_proc = await asyncio.create_subprocess_exec(
+                mcp_cfg["command"],
+                *mcp_cfg["args"],
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=mcp_env,
+            )
+            init_resp = await _mcp_rpc(
+                mcp_proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "contract-test", "version": "1.0"},
+                    },
+                },
+            )
+            assert "result" in init_resp
+            assert mcp_proc.stdin is not None
+            init_done = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            mcp_proc.stdin.write(f"{init_done}\n".encode())
+            await mcp_proc.stdin.drain()
+            list_resp = await _mcp_rpc(
+                mcp_proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+            assert any(name.startswith("sys_session_") for name in tool_names), tool_names
+            call_tool = (
+                "sys_session_get_info"
+                if "sys_session_get_info" in tool_names
+                else sorted(tool_names)[0]
+            )
+            call_resp = await _mcp_rpc(
+                mcp_proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": call_tool, "arguments": {}},
+                },
+            )
+            assert "result" in call_resp
+            assert not call_resp["result"].get("isError", False), call_resp
+
+            # 4. Restart real omg-harnessd; next turn reconnects, resumes, and does not duplicate.
+            disconnected = asyncio.Event()
+            unregister_disc = client.register_disconnect_listener(lambda _err: disconnected.set())
+            try:
+                await harnessd.stop()
+                await asyncio.wait_for(disconnected.wait(), timeout=5.0)
+            finally:
+                unregister_disc()
+            assert not client.connected
+            assert runner.needs_session_open(session_id)
+
+            await harnessd.start()
+            assert await runner.ensure_connected()
+            turn2_script = {
+                "steps": [
+                    {
+                        "op": "item",
+                        "source_id": "turn2-after-restart",
+                        "item": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "fake",
+                                "content": [{"type": "output_text", "text": "after-restart-ok"}],
+                            },
+                        },
+                    }
+                ]
+            }
+            idle_ack_applied.clear()
+            turn2_done = await runner.run_turn(session_id, "turn-2", json.dumps(turn2_script))
+            assert turn2_done.event_type == "turn.done"
+            await bridge.flush()
+            await asyncio.wait_for(idle_ack_applied.wait(), timeout=10.0)
+
+            items2 = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            texts2 = [
+                block.get("text", "")
+                for item in items2
+                for block in (item.get("content") or [])
+                if isinstance(block, dict)
+            ]
+            assert texts2.count("allowed-executed") == 1
+            assert texts2.count("after-restart-ok") == 1
+            assert "blocked-leaked" not in texts2
+    finally:
+        if mcp_proc is not None and mcp_proc.returncode is None:
+            mcp_proc.terminate()
+            with contextlib.suppress(TimeoutError, ProcessLookupError):
+                await asyncio.wait_for(mcp_proc.wait(), timeout=5.0)
+        if relay is not None:
+            with contextlib.suppress(Exception):
+                relay.close()
+        if lifespan_cm is not None:
+            with contextlib.suppress(Exception):
+                await lifespan_cm.__aexit__(None, None, None)
+        else:
+            if runner is not None:
+                runner.close()
+            if bridge is not None:
+                with contextlib.suppress(Exception):
+                    await bridge.close()
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.close()
+        if tunnel_task is not None and not tunnel_task.done():
+            tunnel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tunnel_task
+        with contextlib.suppress(Exception):
+            await harnessd.stop()
+        await _stop_proc(broker_proc, out_task, err_task)
+        shutil.rmtree(root, ignore_errors=True)

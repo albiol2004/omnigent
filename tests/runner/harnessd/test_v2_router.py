@@ -249,7 +249,8 @@ async def test_broker_policy_evaluator_posts_matching_wire_shape_and_returns_ver
                 "event": {
                     "type": "PHASE_TOOL_CALL",
                     "target": "shell",
-                    "data": {"target": "shell", "command": "ls"},
+                    "data": {"name": "shell", "arguments": {"command": "ls"}},
+                    "context": {},
                 }
             },
         )
@@ -3364,6 +3365,485 @@ async def test_unlabelled_old_runner_codex_session_and_refused_pick_stay_on_v1(
                     sid == "sess-new-bypass-404" and body.get("adapter") == "v1"
                     for sid, body in pin_calls
                 )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("harness", "phase", "raw_data", "expected_event"),
+    [
+        (
+            "claude",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "tool_use_id": "tu_1",
+                "target": "Bash",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "Bash",
+                "data": {"name": "Bash", "arguments": {"command": "ls"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude-mcp",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "mcp__github__list_issues",
+                "tool_input": {"repo": "org/repo"},
+                "mcp_server": "github",
+                "target": "mcp__github__list_issues",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "mcp__github__list_issues",
+                "data": {
+                    "name": "mcp__github__list_issues",
+                    "arguments": {"repo": "org/repo"},
+                },
+                "context": {},
+            },
+        ),
+        (
+            "codex-hook",
+            "PHASE_TOOL_CALL",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "shell",
+                "tool_input": {"command": "pwd"},
+                "turn_id": "turn_1",
+                "target": "shell",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "shell",
+                "data": {"name": "shell", "arguments": {"command": "pwd"}},
+                "context": {},
+            },
+        ),
+        (
+            "codex-approval",
+            "PHASE_TOOL_CALL",
+            {
+                "method": "item/commandExecution/requestApproval",
+                "target": "commandExecution",
+                "command": "npm test",
+                "turnId": "turn_2",
+                "itemId": "item_1",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "commandExecution",
+                "data": {"name": "commandExecution", "arguments": {"command": "npm test"}},
+                "context": {},
+            },
+        ),
+        (
+            "opencode",
+            "PHASE_TOOL_CALL",
+            {
+                "tool_name": "bash",
+                "raw_input": {"command": "echo hi"},
+                "tool_call_id": "tc_1",
+                "options": [],
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "bash",
+                "data": {"name": "bash", "arguments": {"command": "echo hi"}},
+                "context": {},
+            },
+        ),
+        (
+            "cursor",
+            "PHASE_TOOL_CALL",
+            {
+                "event": "beforeShellExecution",
+                "tool_name": "shell",
+                "payload": {"command": "whoami"},
+                "target": "shell",
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "shell",
+                "data": {"name": "shell", "arguments": {"payload": {"command": "whoami"}}},
+                "context": {},
+            },
+        ),
+        (
+            "agy",
+            "PHASE_TOOL_CALL",
+            {
+                "title": "Read File",
+                "kind": "read",
+                "raw_input": {"path": "README.md"},
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "Read File",
+                "data": {"name": "Read File", "arguments": {"path": "README.md"}},
+                "context": {},
+            },
+        ),
+        (
+            "dsh",
+            "PHASE_TOOL_CALL",
+            {
+                "tool_name": "mcp__brainy__search",
+                "raw_input": {"query": "specs"},
+            },
+            {
+                "type": "PHASE_TOOL_CALL",
+                "target": "mcp__brainy__search",
+                "data": {"name": "mcp__brainy__search", "arguments": {"query": "specs"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude",
+            "PHASE_TOOL_RESULT",
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "tool_response": "file.txt",
+                "target": "Bash",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "Bash",
+                "data": {"result": "file.txt"},
+                "request_data": {"name": "Bash", "arguments": {"command": "ls"}},
+                "context": {},
+            },
+        ),
+        (
+            "claude-failure",
+            "PHASE_TOOL_RESULT",
+            {
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "false"},
+                "error": "exit 1",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "Bash",
+                "data": {"result": {"error": "exit 1"}, "is_error": True},
+                "request_data": {"name": "Bash", "arguments": {"command": "false"}},
+                "context": {},
+            },
+        ),
+        (
+            "opencode",
+            "PHASE_TOOL_RESULT",
+            {"tool": "read", "result": "hello", "target": "read"},
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "read",
+                "data": {"result": "hello"},
+                "request_data": {"name": "read", "arguments": {}},
+                "context": {},
+            },
+        ),
+        (
+            "cursor",
+            "PHASE_TOOL_RESULT",
+            {
+                "event": "postToolUse",
+                "tool_name": "shell",
+                "tool_input": {"command": "date"},
+                "tool_output": "2026-12-22",
+            },
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "shell",
+                "data": {"result": "2026-12-22"},
+                "request_data": {"name": "shell", "arguments": {"command": "date"}},
+                "context": {},
+            },
+        ),
+        (
+            "acp-error",
+            "PHASE_TOOL_RESULT",
+            {"tool_name": "bash", "output": "boom", "exit_code": 2},
+            {
+                "type": "PHASE_TOOL_RESULT",
+                "target": "bash",
+                "data": {"result": "boom", "is_error": True},
+                "request_data": {"name": "bash", "arguments": {}},
+                "context": {},
+            },
+        ),
+        (
+            "request-prompt",
+            "PHASE_REQUEST",
+            {"turn_id": "turn_1", "prompt": "hello"},
+            {"type": "PHASE_REQUEST", "data": {"text": "hello"}, "context": {}},
+        ),
+        (
+            "request-text",
+            "PHASE_REQUEST",
+            {"text": "from opencode"},
+            {"type": "PHASE_REQUEST", "data": {"text": "from opencode"}, "context": {}},
+        ),
+        (
+            "llm-request",
+            "PHASE_LLM_REQUEST",
+            {"model": "claude-sonnet", "messages_count": 3},
+            {
+                "type": "PHASE_LLM_REQUEST",
+                "data": {"model": "claude-sonnet", "messages_count": 3},
+                "context": {},
+            },
+        ),
+        (
+            "llm-response",
+            "PHASE_LLM_RESPONSE",
+            {"model": "claude-sonnet", "text": "done"},
+            {
+                "type": "PHASE_LLM_RESPONSE",
+                "data": {"model": "claude-sonnet", "text": "done"},
+                "context": {},
+            },
+        ),
+    ],
+)
+def test_build_broker_policy_event_canonical_mapping(
+    harness: str,
+    phase: str,
+    raw_data: dict[str, Any],
+    expected_event: dict[str, Any],
+) -> None:
+    """Pin canonical broker policy event shape for every harness and phase."""
+    from omnigent.runner.harnessd.v2_router import build_broker_policy_event
+
+    del harness
+    assert build_broker_policy_event(phase, raw_data) == expected_event
+
+
+def test_build_broker_policy_event_omits_missing_tool_name() -> None:
+    """Missing tool name on PHASE_TOOL_CALL stays absent so the broker fails closed."""
+    from omnigent.runner.harnessd.v2_router import build_broker_policy_event
+
+    event = build_broker_policy_event("PHASE_TOOL_CALL", {"command": "ls"})
+    assert "name" not in event["data"]
+    assert event["data"] == {"arguments": {"command": "ls"}}
+    assert "target" not in event
+
+
+async def test_v2_runner_reconnects_with_bounded_backoff_and_reopens_session_on_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live runner reconnects with bounded backoff, resumes session, and runs turn 2."""
+    del monkeypatch
+
+    def _make_turn_handler(srv: FakeHarnessdServer) -> Any:
+        async def _handle(
+            _method: str,
+            params: dict[str, Any],
+            writer: asyncio.StreamWriter,
+        ) -> dict[str, Any]:
+            await srv.emit_session_event(
+                params["session_id"],
+                1,
+                {
+                    "type": "turn.done",
+                    "turn_id": params["turn_id"],
+                    "status": "completed",
+                    "turn_edge_id": f"edge-{params['turn_id']}",
+                },
+                writer=writer,
+            )
+            return {
+                "session_id": params["session_id"],
+                "turn_id": params["turn_id"],
+                "accepted": True,
+                "resend_count": 0,
+            }
+
+        return _handle
+
+    server1 = FakeHarnessdServer(capabilities=_V2_CAPS)
+    server1.custom_handlers["turn.start"] = _make_turn_handler(server1)
+    await server1.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    backoff_sleeps: list[float] = []
+    reconnect_ready = asyncio.Event()
+
+    async def recording_sleep(delay: float) -> None:
+        backoff_sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    try:
+        client = HarnessdClient(
+            socket_path=server1.socket_path,
+            token_path=server1.token_path,
+        )
+        await client.connect()
+        bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+        runner = HarnessdV2SessionRunner(
+            bridge,
+            reconnect_initial_delay_s=0.05,
+            reconnect_max_delay_s=0.2,
+            reconnect_backoff_factor=2.0,
+            sleep=recording_sleep,
+        )
+        try:
+            open1 = await runner.open_session(
+                "sess-rec-1",
+                "claude",
+                "/tmp/work",
+                external_session_id="ext-claude-42",
+            )
+            assert open1.external_session_id == "ext-claude-42"
+            turn1 = await runner.run_turn("sess-rec-1", "turn-1", "first")
+            assert turn1.event_type == "turn.done"
+            assert not runner.needs_session_open("sess-rec-1")
+
+            # Restart daemon on the same socket path.
+            disconnected = asyncio.Event()
+            unregister_disc = client.register_disconnect_listener(lambda _err: disconnected.set())
+            try:
+                await server1.stop()
+                await asyncio.wait_for(disconnected.wait(), timeout=5.0)
+            finally:
+                unregister_disc()
+            assert not client.connected
+            assert runner.needs_session_open("sess-rec-1")
+
+            server2 = FakeHarnessdServer(
+                runtime_dir=server1.runtime_dir,
+                capabilities=_V2_CAPS,
+            )
+            server2.custom_handlers["turn.start"] = _make_turn_handler(server2)
+            await server2.start()
+            try:
+                assert await runner.ensure_connected()
+                reconnect_ready.set()
+                assert client.connected
+                assert runner.needs_session_open("sess-rec-1")
+
+                # Next turn reopens/resumes with external_session_id before turn.start.
+                turn2 = await runner.run_turn("sess-rec-1", "turn-2", "second")
+                assert turn2.event_type == "turn.done"
+                assert not runner.needs_session_open("sess-rec-1")
+                reopen_calls = [p for m, p in server2.received_calls if m == "session.open"]
+                assert len(reopen_calls) == 1
+                assert reopen_calls[0]["external_session_id"] == "ext-claude-42"
+                assert all(d <= 0.2 for d in backoff_sleeps)
+            finally:
+                await server2.stop()
+        finally:
+            runner.close()
+            await bridge.close()
+            await client.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+
+
+async def test_v2_claude_bridge_prep_does_not_wipe_live_v1_session_bridge_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """v2 startup must never wipe a bridge dir owned by a different live session."""
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+    from omnigent.runner import app as runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+
+    async def _turn_handler(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-{params['turn_id']}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = _turn_handler
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    conv_id = "sess-v2-protect"
+    bridge_dir = claude_bridge.bridge_dir_for_conversation_id(conv_id)
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    bridge_json = bridge_dir / "bridge.json"
+    state_json = bridge_dir / "state.json"
+    original_config = {"active_session_id": "other-live-v1-session", "token": "keep-this-token"}
+    bridge_json.write_text(json.dumps(original_config), encoding="utf-8")
+    state_json.write_text('{"live": true}', encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}":
+            return httpx.Response(
+                200,
+                json={"id": conv_id, "labels": {"omnigent.runner.adapter": "v2"}},
+            )
+        if request.method == "POST" and request.url.path.endswith("/runner-adapter"):
+            return httpx.Response(200, json={"adapter": "v2"})
+        return httpx.Response(404, json={})
+
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(handler),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            try:
+                app = runner_app.create_runner_app(
+                    process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                    server_client=broker,
+                    harnessd_v2_runner=runner,
+                )
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{conv_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "claude-native",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                assert json.loads(bridge_json.read_text(encoding="utf-8")) == original_config
+                assert state_json.read_text(encoding="utf-8") == '{"live": true}'
             finally:
                 runner.close()
                 await bridge.close()

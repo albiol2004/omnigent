@@ -7555,3 +7555,537 @@ async def test_v2_approval_card_uses_params_message_and_title_fallback() -> None
     ]
     # Only agy carries on after a decline.
     assert keeps_going == [True, False, False]
+
+
+async def test_v2_cursor_fork_delivers_preamble_once_handles_slash_command_and_strips_item(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: v2 cursor fork dropped history on slash commands, leaked preamble, or repeated it."""
+    from omnigent.harnesses.cursor_native.bridge import (
+        FORK_HISTORY_CLOSE_TAG,
+        FORK_HISTORY_OPEN_TAG,
+    )
+    from omnigent.harnesses.cursor_native.bridge import (
+        bridge_dir_for_session_id as cursor_bridge_dir_for_session_id,
+    )
+    from omnigent.runner.app import create_runner_app
+    from omnigent.runner.harnessd.bridge import translate_session_events
+    from omnigent.runner.harnessd.fork_seed import (
+        is_agy_fork_preamble_delivered,
+        is_fork_preamble_delivered,
+    )
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    monkeypatch.setenv("OMG_HARNESSD_STATE_DIR", str(tmp_path / "harnessd-state"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setattr(
+        "omnigent.harnesses.cursor_native.bridge._BRIDGE_ROOT",
+        tmp_path / "cursor-bridge",
+    )
+
+    session_id = "sess-v2-cursor-fork-once"
+    bridge_dir = cursor_bridge_dir_for_session_id(session_id)
+    captured_turns: list[dict[str, Any]] = []
+    captured_user_items: list[dict[str, Any]] = []
+    current_external_id: str | None = None
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": session_id,
+                    "workspace": str(workspace),
+                    "external_session_id": current_external_id,
+                    "labels": {
+                        "omnigent.runner.adapter": "v2",
+                        "omnigent.fork.carry_history": "1",
+                    },
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{session_id}/items":
+            items = [
+                _fork_user_item("i1", "remember saffron"),
+                _fork_assistant_item("i2", "noted"),
+                _fork_user_item("i3", "/compact"),
+            ]
+            if request.url.params.get("order") == "desc":
+                items = list(reversed(items))
+            return httpx.Response(
+                200,
+                json={"data": items, "has_more": False, "last_id": items[-1]["id"]},
+            )
+        return httpx.Response(200, json=_V2_BROKER_BODY)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "harness": params["harness"],
+            "reattached": False,
+            "external_session_id": current_external_id,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    seq_counter = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq_counter, current_external_id
+        captured_turns.append(params)
+        sid = params["session_id"]
+        tid = params["turn_id"]
+        current_external_id = "cursor-ext-1"
+        seq_counter += 1
+        user_event = {
+            "type": "turn.item",
+            "turn_id": tid,
+            "source_id": f"acp:{tid}:user:0",
+            "item": {"kind": "user_message", "role": "user", "text": params["prompt"]},
+        }
+        await server.emit_session_event(sid, seq_counter, user_event, writer=writer)
+        captured_user_items.extend(
+            translate_session_events(
+                SessionEventEnvelope(
+                    session_id=sid, seq=seq_counter, ts_ms=0, event=user_event
+                ),
+                harness="cursor",
+            )
+        )
+        seq_counter += 1
+        await server.emit_session_event(
+            sid,
+            seq_counter,
+            {"type": "turn.delta", "turn_id": tid, "text": "ok"},
+            writer=writer,
+        )
+        seq_counter += 1
+        await server.emit_session_event(
+            sid,
+            seq_counter,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"edge-{tid}",
+                "status": "completed",
+            },
+            writer=writer,
+        )
+        return {"turn_id": tid}
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=_NoV1ProcessManager(),  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    for text in ("/compact", "what was the spice?", "say it again"):
+                        resp = await http_client.post(
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "cursor-native",
+                                "content": [{"type": "text", "text": text}],
+                            },
+                        )
+                        assert resp.status_code == 200
+                        assert _sse_events(resp.text)[-1]["type"] == "response.completed"
+                    # First turn was a slash command: sent verbatim, preamble saved.
+                    assert captured_turns[0]["prompt"] == "/compact"
+                    # Second turn carries the saved preamble despite external_session_id existing.
+                    assert FORK_HISTORY_OPEN_TAG in captured_turns[1]["prompt"]
+                    assert "remember saffron" in captured_turns[1]["prompt"]
+                    assert FORK_HISTORY_CLOSE_TAG in captured_turns[1]["prompt"]
+                    assert captured_turns[1]["prompt"].endswith("what was the spice?")
+                    # Marker file keeps the exact agy-compatible name and blocks repeats.
+                    assert (bridge_dir / "fork_preamble.delivered").is_file()
+                    assert is_fork_preamble_delivered(bridge_dir)
+                    assert is_agy_fork_preamble_delivered(bridge_dir)
+                    # Third turn never repeats the preamble.
+                    assert FORK_HISTORY_OPEN_TAG not in captured_turns[2]["prompt"]
+                    assert captured_turns[2]["prompt"] == "say it again"
+                    # Broker-facing user item strips the preamble block.
+                    assert captured_user_items[1]["data"]["item_data"]["content"] == [
+                        {"type": "input_text", "text": "what was the spice?"}
+                    ]
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_cursor_questions_plans_and_permissions_map_cards_and_answers() -> None:
+    """Bug: v2 cursor questions/plans/permissions showed raw cards or failed id mapping."""
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    session_id = "sess-v2-cursor-cards"
+    broker_requests: list[tuple[str, dict[str, Any]]] = []
+    broker_replies = [
+        {"action": "accept", "content": {"env": "Staging", "tags": ["Alpha", "Beta (2)"]}},
+        {"action": "decline", "content": {"reason": "not now"}},
+        {"action": "accept", "content": {"Choose an option": "Second choice"}},
+        {"action": "accept", "content": None},
+        {"action": "accept", "content": None},
+    ]
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        broker_requests.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json=broker_replies.pop(0))
+
+    ask_params = {
+        "kind": "question",
+        "title": "Pick deploy details",
+        "prompt": "Which environment?",
+        "options": [{"id": "prod", "label": "Production"}, {"id": "stg", "label": "Staging"}],
+        "requested_schema": {
+            "questions": [
+                {
+                    "id": "env",
+                    "question": "Which environment?",
+                    "multiSelect": False,
+                    "options": [
+                        {"id": "prod", "label": "Production"},
+                        {"id": "stg", "label": "Staging"},
+                    ],
+                },
+                {
+                    "id": "tags",
+                    "question": "Pick tags",
+                    "multiSelect": True,
+                    "options": [
+                        {"id": "a", "label": "Alpha"},
+                        {"id": "b", "label": "Beta"},
+                        {"id": "c", "label": "Beta"},
+                    ],
+                },
+            ]
+        },
+    }
+    fallback_params = {
+        "kind": "question",
+        "tool_name": "AskQuestion",
+        "title": "Choose an option",
+        "options": [
+            {"optionId": "opt_1", "name": "First choice", "kind": "allow_once"},
+            {"optionId": "opt_2", "name": "Second choice", "kind": "allow_once"},
+            {"optionId": "__ask_question_skip__", "name": "Skip", "kind": "allow_once"},
+        ],
+    }
+    plan_params = {
+        "kind": "plan",
+        "title": "Cursor Plan",
+        "prompt": "## Steps\n1. Edit file",
+        "input": {"plan": "## Steps\n1. Edit file", "overview": "Short overview"},
+    }
+    perm_params = {
+        "kind": "permission",
+        "tool_name": "shell",
+        "title": "Run pytest",
+    }
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        q_accept = await proxy.request_approval(session_id, "elicit_cursor_q1", "d1", ask_params)
+        q_decline = await proxy.request_approval(session_id, "elicit_cursor_q2", "d2", ask_params)
+        fb_accept = await proxy.request_approval(
+            session_id, "elicit_cursor_fb", "d3", fallback_params
+        )
+        plan_accept = await proxy.request_approval(
+            session_id, "elicit_cursor_plan", "d4", plan_params
+        )
+        perm_accept = await proxy.request_approval(
+            session_id, "elicit_cursor_perm", "d5", perm_params
+        )
+
+    expected_path = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
+    assert [path for path, _ in broker_requests] == [expected_path] * 5
+    assert all(body.get("interrupt_on_decline") is False for _, body in broker_requests)
+
+    assert broker_requests[0][1]["operation_type"] == "question"
+    assert broker_requests[0][1]["ask_user_question"] == {
+        "questions": [
+            {
+                "id": "env",
+                "question": "Which environment?",
+                "options": [{"label": "Production"}, {"label": "Staging"}],
+                "multiSelect": False,
+                "isOther": False,
+            },
+            {
+                "id": "tags",
+                "question": "Pick tags",
+                "options": [{"label": "Alpha"}, {"label": "Beta"}, {"label": "Beta (2)"}],
+                "multiSelect": True,
+                "isOther": False,
+            },
+        ]
+    }
+    assert q_accept.action == "accept"
+    assert q_accept.content == {"env": "stg", "tags": ["a", "c"]}
+    assert q_decline.action == "decline"
+    assert q_decline.content == {"reason": "not now"}
+
+    assert broker_requests[2][1]["operation_type"] == "question"
+    assert broker_requests[2][1]["ask_user_question"] == {
+        "questions": [
+            {
+                "id": "optionId",
+                "question": "Choose an option",
+                "options": [{"label": "First choice"}, {"label": "Second choice"}],
+                "multiSelect": False,
+                "isOther": False,
+            }
+        ]
+    }
+    assert fb_accept.action == "accept"
+    assert fb_accept.content == {"optionId": "opt_2"}
+
+    assert broker_requests[3][1]["operation_type"] == "plan"
+    assert broker_requests[3][1]["exit_plan_mode"] == {
+        "plan": "## Steps\n1. Edit file",
+        "overview": "Short overview",
+    }
+    assert plan_accept.action == "accept"
+
+    assert broker_requests[4][1]["operation_type"] == "tool"
+    assert broker_requests[4][1]["message"] == "Run pytest"
+    assert perm_accept.action == "accept"
+
+
+async def test_v2_cursor_approval_decline_skips_interrupt_and_keeps_legacy_behavior(
+    tmp_path: Path,
+) -> None:
+    """Bug: declining a v2 cursor approval stopped the turn instead of letting cursor continue."""
+    from omnigent.runner import create_runner_app
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
+    from tests.runner.helpers import NullServerClient
+
+    v2_cursor_session = "sess-v2-cursor-decline"
+    legacy_cursor_session = "sess-legacy-cursor-decline"
+    v2_codex_session = "sess-v2-codex-cursor-decline"
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            await bridge.open_session(v2_cursor_session, "cursor", str(tmp_path))
+            await bridge.open_session(v2_codex_session, "codex", str(tmp_path))
+            harness_client = _ScriptedHarnessClient([])
+            app = create_runner_app(
+                process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+                server_client=NullServerClient(),  # type: ignore[arg-type]
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    cases = [
+                        (v2_cursor_session, "elicit_cursor_" + "a" * 32, ["approval"]),
+                        (
+                            legacy_cursor_session,
+                            "elicit_cursor_" + "b" * 32,
+                            ["interrupt", "approval"],
+                        ),
+                        (
+                            v2_codex_session,
+                            "elicit_cursor_" + "c" * 32,
+                            ["interrupt", "approval"],
+                        ),
+                    ]
+                    for sid, elicit_id, expected_types in cases:
+                        harness_client.patched_events.clear()
+                        resp = await http_client.post(
+                            f"/v1/sessions/{sid}/events",
+                            json={
+                                "type": "approval",
+                                "data": {"elicitation_id": elicit_id, "action": "decline"},
+                            },
+                        )
+                        assert resp.status_code in (200, 204)
+                        assert [e["type"] for e in harness_client.patched_events] == expected_types
+                        assert harness_client.patched_events[-1]["action"] == "decline"
+            finally:
+                runner.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+def test_v2_cursor_launch_settings_resolve_permission_model_effort_and_bridge_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bug: v2 cursor ignored launch args, dropped effort, or leaked databricks/yolo settings."""
+    from types import SimpleNamespace
+
+    from omnigent.errors import OmnigentError
+    from omnigent.factory.role_launch import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+    from omnigent.harnesses.cursor_native.bridge import (
+        BRIDGE_DIR_ENV_VAR as CURSOR_BRIDGE_DIR_ENV_VAR,
+    )
+    from omnigent.harnesses.cursor_native.bridge import (
+        bridge_dir_for_session_id as cursor_bridge_dir_for_session_id,
+    )
+    from omnigent.runner.harnessd.config_resolver import (
+        _merge_v2_spawn_env,
+        resolve_v2_bridge_dir,
+        resolve_v2_model,
+        resolve_v2_permission_settings,
+        resolve_v2_reasoning_effort,
+        v2_permission_refusal_reason,
+    )
+
+    assert resolve_v2_bridge_dir("cursor", "sess-c") == cursor_bridge_dir_for_session_id("sess-c")
+    assert resolve_v2_bridge_dir(
+        "cursor", "sess-c", spawn_env={CURSOR_BRIDGE_DIR_ENV_VAR: str(tmp_path)}
+    ) == tmp_path
+
+    # Permission mode resolution from launch args, spec, and body.
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--auto-review"]}, None
+    ) == ("auto-review", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--mode", "plan"]}, None
+    ) == ("plan", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--mode=ask"]}, None
+    ) == ("ask", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--plan"]}, None
+    ) == ("plan", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--mode", "plan", "--yolo"]}, None
+    ) == ("yolo", None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--yolo=false"]}, None
+    ) == (None, None, None)
+    assert resolve_v2_permission_settings(
+        "cursor", {}, {"terminal_launch_args": ["--", "--yolo"]}, None
+    ) == (None, None, None)
+    spec_auto = SimpleNamespace(
+        executor=SimpleNamespace(model="sonnet-4", config={"exec_mode": "auto"})
+    )
+    assert resolve_v2_permission_settings("cursor", {}, {}, spec_auto) == (
+        "auto-review",
+        None,
+        None,
+    )
+    assert resolve_v2_permission_settings("cursor", {"permission_mode": "auto"}, {}, None) == (
+        "auto-review",
+        None,
+        None,
+    )
+    assert v2_permission_refusal_reason("cursor", permission_mode="yolo") is not None
+    assert v2_permission_refusal_reason("cursor", permission_mode="auto-review") is None
+    with pytest.raises(OmnigentError):
+        resolve_v2_permission_settings(
+            "cursor",
+            {},
+            {
+                "terminal_launch_args": ["--yolo"],
+                "labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            },
+            None,
+        )
+
+    # Model resolution: drops databricks-*, reads --model/-m from launch args, respects override.
+    spec_databricks = SimpleNamespace(
+        executor=SimpleNamespace(model="databricks-claude-sonnet", config={})
+    )
+    assert resolve_v2_model("cursor", {}, {}, spec_databricks) is None
+    assert (
+        resolve_v2_model(
+            "cursor",
+            {},
+            {"terminal_launch_args": ["--model", "gpt-5.2-high"]},
+            spec_auto,
+        )
+        == "gpt-5.2-high"
+    )
+    assert (
+        resolve_v2_model(
+            "cursor",
+            {},
+            {"terminal_launch_args": ["--model=claude-4.6-opus-high-thinking"]},
+            spec_auto,
+        )
+        == "claude-4.6-opus-high-thinking"
+    )
+    assert (
+        resolve_v2_model(
+            "cursor",
+            {},
+            {"terminal_launch_args": ["-m", "auto", "--", "--model", "ignored"]},
+            spec_auto,
+        )
+        == "auto"
+    )
+    assert (
+        resolve_v2_model(
+            "cursor",
+            {"model_override": "gpt-5"},
+            {"model_override": "old", "terminal_launch_args": ["--model", "launch"]},
+            spec_auto,
+        )
+        == "gpt-5"
+    )
+
+    # Effort resolution preserves Cursor levels including extra-high.
+    assert (
+        resolve_v2_reasoning_effort("cursor", {"reasoning": {"effort": "extra-high"}}, {})
+        == "extra-high"
+    )
+    assert (
+        resolve_v2_reasoning_effort("cursor", {}, {"reasoning_effort": "xhigh"})
+        == "xhigh"
+    )
+
+    # Env passthrough forwards OMNIGENT_CURSOR_* settings.
+    monkeypatch.setenv("OMNIGENT_CURSOR_PATH", "/custom/cursor-agent")
+    merged_env = _merge_v2_spawn_env({}, canonical_harness="cursor")
+    assert merged_env is not None
+    assert merged_env["OMNIGENT_CURSOR_PATH"] == "/custom/cursor-agent"

@@ -589,6 +589,64 @@ async def test_cursor_permission_request_hook_stamps_ask_user_question_extra(
     assert resp.status_code == 200, resp.text
 
 
+async def test_cursor_permission_request_hook_forwards_plan_and_skips_interrupt_on_decline(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: cursor hook dropped exit_plan_mode and always interrupted on decline."""
+    from omnigent.server.schemas import ElicitationResult
+
+    agent = await create_test_agent(client, "test-cursor-plan-decline")
+    session_id = await _create_session(client, agent["id"])
+    captured_params = []
+    forwarded = AsyncMock()
+
+    async def fake_publish(
+        _request: object,
+        *,
+        params: object,
+        **_kwargs: object,
+    ) -> ElicitationResult:
+        captured_params.append(params)
+        return ElicitationResult(action="decline")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_hooks._publish_and_wait_for_harness_elicitation",
+        fake_publish,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_hooks._forward_session_change_to_runner",
+        forwarded,
+    )
+    plan_payload = {"plan": "## Steps\n1. Update code", "overview": "Short"}
+
+    resp_no_int = await client.post(
+        f"/v1/sessions/{session_id}/hooks/cursor-permission-request",
+        json={
+            "elicitation_id": "elicit_cursor_plan_1",
+            "operation_type": "plan",
+            "message": "Cursor Plan",
+            "exit_plan_mode": plan_payload,
+            "interrupt_on_decline": False,
+        },
+    )
+    assert resp_no_int.status_code == 200, resp_no_int.text
+    assert resp_no_int.json() == {"action": "decline"}
+    assert captured_params[0].model_dump(exclude_none=True)["exit_plan_mode"] == plan_payload
+    forwarded.assert_not_awaited()
+
+    resp_default = await client.post(
+        f"/v1/sessions/{session_id}/hooks/cursor-permission-request",
+        json={
+            "elicitation_id": "elicit_cursor_legacy_1",
+            "operation_type": "tool",
+            "message": "Run shell",
+        },
+    )
+    assert resp_default.status_code == 200, resp_default.text
+    forwarded.assert_awaited_once()
+
+
 async def test_top_level_elicitations_route_is_not_mounted(
     app: FastAPI,
     client: httpx.AsyncClient,

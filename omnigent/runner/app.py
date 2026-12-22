@@ -9456,6 +9456,8 @@ def create_runner_app(
                         _v2_suppress_snapshot_effort.discard(conv_id)
                     _effective_turn_config = _v2_turn_config
                     _effective_launch_config_base = _v2_launch_config
+                    _is_cursor_v2 = normalize_v2_harness_id(_v2_launch_config.harness) == "cursor"
+                    _clear_cursor_effort_on_switch = False
                     _has_explicit_turn_effort = (
                         (
                             isinstance(body.get("reasoning"), Mapping)
@@ -9472,24 +9474,24 @@ def create_runner_app(
                         )
                     )
                     _prev_applied_model = _v2_session_applied_model.get(conv_id)
-                    if _has_explicit_turn_effort:
-                        _v2_suppress_snapshot_effort.discard(conv_id)
-                    elif (
-                        _effective_turn_config.model is not None
-                        and _prev_applied_model is not None
-                        and _effective_turn_config.model != _prev_applied_model
-                    ) or conv_id in _v2_suppress_snapshot_effort:
-                        import dataclasses
+                    if _is_cursor_v2:
+                        if _has_explicit_turn_effort:
+                            _v2_suppress_snapshot_effort.discard(conv_id)
+                        elif (
+                            _effective_turn_config.model is not None
+                            and _prev_applied_model is not None
+                            and _effective_turn_config.model != _prev_applied_model
+                        ) or conv_id in _v2_suppress_snapshot_effort:
+                            import dataclasses
 
-                        _clear_v2_effort_caches(conv_id)
-                        _v2_suppress_snapshot_effort.add(conv_id)
-                        _effective_turn_config = dataclasses.replace(
-                            _effective_turn_config, reasoning_effort=None
-                        )
-                        if v2_runner.needs_session_open(conv_id):
-                            _effective_launch_config_base = dataclasses.replace(
-                                _effective_launch_config_base, reasoning_effort=None
+                            _clear_cursor_effort_on_switch = True
+                            _effective_turn_config = dataclasses.replace(
+                                _effective_turn_config, reasoning_effort=None
                             )
+                            if v2_runner.needs_session_open(conv_id):
+                                _effective_launch_config_base = dataclasses.replace(
+                                    _effective_launch_config_base, reasoning_effort=None
+                                )
                     if (
                         uses_fork_preamble(_v2_launch_config.harness)
                         and _v2_labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
@@ -9536,11 +9538,13 @@ def create_runner_app(
                         if _fork_preamble_text:
                             import dataclasses
 
+                            _wrapped_prefix = wrap_fork_preamble(_fork_preamble_text, "")
+                            v2_runner.bridge.record_injected_fork_preamble(
+                                conv_id, _v2_turn_id, _wrapped_prefix
+                            )
                             _effective_turn_config = dataclasses.replace(
                                 _effective_turn_config,
-                                prompt=wrap_fork_preamble(
-                                    _fork_preamble_text, _effective_turn_config.prompt
-                                ),
+                                prompt=f"{_wrapped_prefix}{_effective_turn_config.prompt}",
                             )
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
@@ -9677,15 +9681,15 @@ def create_runner_app(
                                 else:
                                     # Cursor's session.open does not send an RPC to select the
                                     # model, so let the first turn call set_model explicitly.
-                                    if (
-                                        normalize_v2_harness_id(_v2_launch_config.harness)
-                                        != "cursor"
-                                    ):
+                                    if not _is_cursor_v2:
                                         _v2_session_applied_model[conv_id] = (
                                             _v2_launch_config.model
                                         )
                                     else:
                                         _v2_session_applied_model.pop(conv_id, None)
+                                        if _clear_cursor_effort_on_switch:
+                                            _clear_v2_effort_caches(conv_id)
+                                            _v2_suppress_snapshot_effort.add(conv_id)
                                     _v2_session_applied_effort[conv_id] = (
                                         _effective_launch_config_base.reasoning_effort
                                     )
@@ -9732,6 +9736,9 @@ def create_runner_app(
                                     conv_id, _effective_turn_config.model
                                 )
                                 _v2_session_applied_model[conv_id] = _effective_turn_config.model
+                                if _clear_cursor_effort_on_switch:
+                                    _clear_v2_effort_caches(conv_id)
+                                    _v2_suppress_snapshot_effort.add(conv_id)
                             if (
                                 _effective_turn_config.reasoning_effort is not None
                                 and _effective_turn_config.reasoning_effort
@@ -9753,6 +9760,12 @@ def create_runner_app(
                                 conv_id,
                                 exc,
                                 extra={"session_id": conv_id},
+                            )
+                            await v2_runner.bridge.persist_turn_user_message(
+                                conv_id,
+                                _v2_turn_id,
+                                _v2_turn_config.prompt,
+                                input_items=_v2_turn_config.input_items,
                             )
                             error_obj = {"code": code, "message": message}
                             failed_payload = _response_failed_payload(
@@ -12133,6 +12146,9 @@ def create_runner_app(
                 normalized_model = (
                     model.strip() if isinstance(model, str) and model.strip() else None
                 )
+                is_cursor_model_change = (
+                    normalize_v2_harness_id(v2_model_harness) == "cursor"
+                )
                 is_codex_combined = (
                     has_effort and normalize_v2_harness_id(v2_model_harness) == "codex"
                 )
@@ -12142,8 +12158,9 @@ def create_runner_app(
                     _session_init_envelopes.pop(conversation_id, None)
                     if has_effort:
                         _clear_v2_effort_caches(conversation_id)
-                        _v2_suppress_snapshot_effort.discard(conversation_id)
-                    elif normalized_model is not None:
+                        if is_cursor_model_change:
+                            _v2_suppress_snapshot_effort.discard(conversation_id)
+                    elif is_cursor_model_change and normalized_model is not None:
                         _clear_v2_effort_caches(conversation_id)
                         _v2_suppress_snapshot_effort.add(conversation_id)
                     if is_codex_combined:
@@ -12159,21 +12176,26 @@ def create_runner_app(
                             v2_runner_model.mark_session_closed(conversation_id)
                             _v2_session_applied_model.pop(conversation_id, None)
                             _session_init_envelopes.pop(conversation_id, None)
-                            if not has_effort:
+                            if is_cursor_model_change and not has_effort:
                                 _clear_v2_effort_caches(conversation_id)
                                 _v2_suppress_snapshot_effort.add(conversation_id)
                             session_open = False
                         else:
                             _v2_session_applied_model[conversation_id] = normalized_model
                             _session_init_envelopes.pop(conversation_id, None)
-                            if not has_effort and normalized_model != _prev_model_for_change:
+                            if (
+                                is_cursor_model_change
+                                and not has_effort
+                                and normalized_model != _prev_model_for_change
+                            ):
                                 _clear_v2_effort_caches(conversation_id)
                                 _v2_suppress_snapshot_effort.add(conversation_id)
                     else:
                         _v2_session_applied_model.pop(conversation_id, None)
                         _session_init_envelopes.pop(conversation_id, None)
                     if has_effort:
-                        _v2_suppress_snapshot_effort.discard(conversation_id)
+                        if is_cursor_model_change:
+                            _v2_suppress_snapshot_effort.discard(conversation_id)
                         if session_open:
                             try:
                                 await _apply_v2_effort_change(

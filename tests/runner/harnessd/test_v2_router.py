@@ -7214,3 +7214,221 @@ async def test_v2_agy_fork_empty_history_slash_command_and_image_attachment(
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_v2_agy_ask_question_single_select_free_text_and_decline() -> None:
+    """Bug: v2 agy ask_question surfaced as raw approve/decline instead of a question card."""
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    session_id = "sess-v2-agy-question"
+    broker_requests: list[tuple[str, dict[str, Any]]] = []
+    broker_replies = [
+        {"action": "accept", "content": {"q1": "TEA"}},
+        {"action": "accept", "content": {"q1": "MATCHA"}},
+        {"action": "decline", "content": None},
+    ]
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        broker_requests.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json=broker_replies.pop(0))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:agy"))
+    verdicts_seen: list[dict[str, Any]] = []
+    verdict_events = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+
+    async def handle_verdict(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        verdicts_seen.append(params)
+        verdict_events[len(verdicts_seen) - 1].set()
+        return {"ok": True}
+
+    server.custom_handlers["approval.verdict"] = handle_verdict
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    question_params = {
+        "kind": "elicitation_form",
+        "message": "",
+        "requested_schema": {
+            "type": "object",
+            "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Do you prefer TEA or COFFEE?",
+                    "oneOf": [
+                        {"const": "1", "title": "TEA"},
+                        {"const": "2", "title": "COFFEE"},
+                    ],
+                },
+                "q1_other": {
+                    "type": "string",
+                    "title": "Other",
+                    "description": "Optional free-form answer to: Do you prefer TEA or COFFEE?",
+                },
+            },
+        },
+        "metadata": {
+            "source": "agy_ask_question",
+            "header": "The agent has a question.",
+        },
+    }
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(broker_handler),
+            ) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            proxy = BrokerApprovalProxy(broker)
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                approval_proxy=proxy,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            await bridge.open_session(session_id, "agy", str(Path.cwd()))
+            writer = server.connections[0]
+            for idx, done in enumerate(verdict_events, start=1):
+                await server.emit_session_event(
+                    session_id,
+                    idx,
+                    {
+                        "type": "approval.request",
+                        "elicitation_id": f"elicit-q-{idx}",
+                        "request_digest": f"digest-{idx}",
+                        "params": question_params,
+                    },
+                    writer=writer,
+                )
+                await done.wait()
+            await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert len(broker_requests) == 3
+    for idx, (path, body) in enumerate(broker_requests, start=1):
+        assert path == f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+        assert body == {
+            "elicitation_id": f"elicit-q-{idx}",
+            "params": {
+                "mode": "form",
+                "message": "Antigravity needs your input",
+                "requestedSchema": None,
+                "url": None,
+                "phase": "agy_ask_question",
+                "policy_name": "agy_native_ask_question",
+                "ask_user_question": {
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "question": "Do you prefer TEA or COFFEE?",
+                            "options": [{"label": "TEA"}, {"label": "COFFEE"}],
+                            "multiSelect": False,
+                            "isOther": True,
+                        }
+                    ]
+                },
+            },
+        }
+    assert [(v["action"], v.get("content")) for v in verdicts_seen] == [
+        ("accept", {"q1": "1"}),
+        ("accept", {"q1": "MATCHA"}),
+        ("decline", None),
+    ]
+
+
+async def test_v2_agy_ask_question_multi_select_free_text_and_generic_form_passthrough() -> None:
+    """Bug: multi-select/free-text schemas dropped options/consts or broke generic forms."""
+    from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
+
+    session_id = "sess-v2-agy-question-multi"
+    broker_requests: list[tuple[str, dict[str, Any]]] = []
+    broker_replies = [
+        {"action": "accept", "content": {"tags": ["Alpha", "Beta"], "note": "ship it"}},
+        {"action": "accept", "content": None},
+    ]
+
+    def broker_handler(request: httpx.Request) -> httpx.Response:
+        broker_requests.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json=broker_replies.pop(0))
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(broker_handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        multi_verdict = await proxy.request_approval(
+            session_id,
+            "elicit-multi",
+            "digest-multi",
+            {
+                "kind": "elicitation_form",
+                "message": "",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "title": "Pick tags",
+                            "items": {
+                                "oneOf": [
+                                    {"const": "a", "title": "Alpha"},
+                                    {"const": "b", "title": "Beta"},
+                                ]
+                            },
+                        },
+                        "note": {
+                            "type": "string",
+                            "title": "Anything else?",
+                        },
+                    },
+                },
+                "metadata": {"source": "agy_ask_question", "header": "The agent has 2 questions."},
+            },
+        )
+        generic_verdict = await proxy.request_approval(
+            session_id,
+            "elicit-generic",
+            "digest-generic",
+            {
+                "kind": "elicitation_form",
+                "message": "Enter token",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {"token": {"type": "string"}},
+                },
+            },
+        )
+
+    assert broker_requests[0][0] == (
+        f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+    )
+    assert broker_requests[0][1]["params"]["ask_user_question"] == {
+        "questions": [
+            {
+                "id": "tags",
+                "question": "Pick tags",
+                "options": [{"label": "Alpha"}, {"label": "Beta"}],
+                "multiSelect": True,
+                "isOther": False,
+            },
+            {
+                "id": "note",
+                "question": "Anything else?",
+                "options": [],
+                "multiSelect": False,
+                "isOther": True,
+                "textInput": {"default": ""},
+            },
+        ]
+    }
+    assert multi_verdict.action == "accept"
+    assert multi_verdict.content == {"tags": ["a", "b"], "note": "ship it"}
+    assert broker_requests[1][0] == f"/v1/sessions/{session_id}/hooks/native-permission-request"
+    assert generic_verdict.action == "accept"

@@ -1550,8 +1550,184 @@ class HarnessdV2SessionRunner:
         self._turn_waiters.clear()
 
 
+_AGY_OTHER_COMPANION_SUFFIX = "_other"
+
+
+@dataclass(frozen=True)
+class _AgySchemaQuestion:
+    key: str
+    question_text: str
+    is_multi_select: bool
+    has_choices: bool
+    label_to_const: dict[str, str]
+    consts: frozenset[str]
+
+
+def _extract_schema_choice_options(
+    field: Mapping[str, Any],
+) -> tuple[list[dict[str, str]], dict[str, str], frozenset[str]]:
+    """Return ``(ui_options, label_to_const, consts)`` from a JSON-Schema field."""
+    target = field.get("items") if field.get("type") == "array" else field
+    if not isinstance(target, Mapping):
+        return [], {}, frozenset()
+    options: list[dict[str, str]] = []
+    label_to_const: dict[str, str] = {}
+    consts: set[str] = set()
+    for list_key in ("oneOf", "anyOf"):
+        entries = target.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, str):
+                consts.add(entry)
+                options.append({"label": entry})
+                label_to_const.setdefault(entry, entry)
+            elif isinstance(entry, Mapping):
+                const_val = entry.get("const")
+                if not isinstance(const_val, str):
+                    continue
+                title = entry.get("title")
+                label = title if isinstance(title, str) and title else const_val
+                consts.add(const_val)
+                options.append({"label": label})
+                label_to_const.setdefault(label, const_val)
+        if consts:
+            return options, label_to_const, frozenset(consts)
+    enum_vals = target.get("enum")
+    if isinstance(enum_vals, list):
+        enum_names = target.get("enumNames")
+        for idx, const_val in enumerate(enum_vals):
+            if not isinstance(const_val, str):
+                continue
+            label = const_val
+            if isinstance(enum_names, list) and idx < len(enum_names):
+                candidate = enum_names[idx]
+                if isinstance(candidate, str) and candidate:
+                    label = candidate
+            consts.add(const_val)
+            options.append({"label": label})
+            label_to_const.setdefault(label, const_val)
+    return options, label_to_const, frozenset(consts)
+
+
+def _parse_agy_ask_question_schema(
+    params: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[_AgySchemaQuestion]] | None:
+    """Parse an ``agy_ask_question`` ``elicitation_form`` into UI questions and reverse map."""
+    if params.get("kind") != "elicitation_form":
+        return None
+    metadata = params.get("metadata")
+    if not isinstance(metadata, Mapping) or metadata.get("source") != "agy_ask_question":
+        return None
+    schema = params.get("requested_schema")
+    if not isinstance(schema, Mapping):
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return None
+
+    ui_questions: list[dict[str, Any]] = []
+    schema_questions: list[_AgySchemaQuestion] = []
+    for raw_key, raw_field in properties.items():
+        key = str(raw_key)
+        if (
+            key.endswith(_AGY_OTHER_COMPANION_SUFFIX)
+            and key[: -len(_AGY_OTHER_COMPANION_SUFFIX)] in properties
+        ):
+            continue
+        if not isinstance(raw_field, Mapping):
+            continue
+        options, label_to_const, consts = _extract_schema_choice_options(raw_field)
+        has_choices = bool(consts)
+        is_multi_select = raw_field.get("type") == "array"
+        companion = properties.get(f"{key}{_AGY_OTHER_COMPANION_SUFFIX}")
+        has_companion = isinstance(companion, Mapping) and companion.get("type") == "string"
+        if not has_choices and raw_field.get("type") != "string":
+            continue
+        title = raw_field.get("title")
+        description = raw_field.get("description")
+        question_text = (
+            title
+            if isinstance(title, str) and title
+            else description
+            if isinstance(description, str) and description
+            else key
+        )
+        ui_entry: dict[str, Any] = {
+            "id": key,
+            "question": question_text,
+            "options": options,
+            "multiSelect": is_multi_select,
+            "isOther": has_companion if has_choices else True,
+        }
+        if not has_choices:
+            ui_entry["textInput"] = {"default": ""}
+        ui_questions.append(ui_entry)
+        schema_questions.append(
+            _AgySchemaQuestion(
+                key=key,
+                question_text=question_text,
+                is_multi_select=is_multi_select,
+                has_choices=has_choices,
+                label_to_const=label_to_const,
+                consts=consts,
+            )
+        )
+    if not ui_questions:
+        return None
+    return ui_questions, schema_questions
+
+
+def _map_agy_answer_value(raw_value: Any, spec: _AgySchemaQuestion) -> Any:
+    if not spec.has_choices:
+        return raw_value
+    if spec.is_multi_select:
+        entries = raw_value if isinstance(raw_value, list) else [raw_value]
+        mapped: list[Any] = []
+        for entry in entries:
+            if isinstance(entry, str):
+                # Prefer label match: the web form submits display labels, not consts.
+                if entry in spec.label_to_const:
+                    mapped.append(spec.label_to_const[entry])
+                elif entry in spec.consts or entry.strip():
+                    mapped.append(entry)
+            elif entry is not None:
+                mapped.append(entry)
+        return mapped
+    if isinstance(raw_value, str):
+        if raw_value in spec.label_to_const:
+            return spec.label_to_const[raw_value]
+        if raw_value in spec.consts:
+            return raw_value
+    return raw_value
+
+
+def _map_agy_ask_question_verdict_content(
+    raw_content: Mapping[str, Any],
+    schema_questions: Sequence[_AgySchemaQuestion],
+) -> dict[str, Any]:
+    mapped_content: dict[str, Any] = {}
+    consumed_keys: set[str] = set()
+    for spec in schema_questions:
+        if spec.key in raw_content:
+            value = raw_content[spec.key]
+            consumed_keys.add(spec.key)
+        elif spec.question_text in raw_content:
+            value = raw_content[spec.question_text]
+            consumed_keys.add(spec.question_text)
+        else:
+            continue
+        if value is None:
+            continue
+        mapped_content[spec.key] = _map_agy_answer_value(value, spec)
+    for extra_key, extra_val in raw_content.items():
+        if extra_key not in consumed_keys and extra_val is not None:
+            mapped_content[extra_key] = extra_val
+    return mapped_content
+
+
 class BrokerApprovalProxy:
-    """Broker-backed approval proxy calling ``/hooks/native-permission-request``.
+    """Broker-backed approval proxy calling broker approval/elicitation hooks.
 
     Retries transient network errors, 5xx responses, and 429 rate limits using
     the same ``elicitation_id`` (so the broker re-parks the same approval card
@@ -1591,19 +1767,37 @@ class BrokerApprovalProxy:
         turn_id: str | None = None,
     ) -> ApprovalVerdict:
         del turn_id
-        tool = str(params.get("tool_name") or params.get("tool") or "tool")
-        body = {
-            "elicitation_id": elicitation_id,
-            "agent": "Harness",
-            "message": f"Harness wants approval to run {tool}",
-            "policy_name": "native_permission",
-            "content_preview": json.dumps(
-                {"request_digest": request_digest, "params": params},
-                sort_keys=True,
-                separators=(",", ":"),
-            ),
-        }
-        url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
+        parsed_agy_question = _parse_agy_ask_question_schema(params)
+        agy_questions: list[_AgySchemaQuestion] | None = None
+        if parsed_agy_question is not None:
+            ui_questions, agy_questions = parsed_agy_question
+            body: dict[str, Any] = {
+                "elicitation_id": elicitation_id,
+                "params": {
+                    "mode": "form",
+                    "message": "Antigravity needs your input",
+                    "requestedSchema": None,
+                    "url": None,
+                    "phase": "agy_ask_question",
+                    "policy_name": "agy_native_ask_question",
+                    "ask_user_question": {"questions": ui_questions},
+                },
+            }
+            url = f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+        else:
+            tool = str(params.get("tool_name") or params.get("tool") or "tool")
+            body = {
+                "elicitation_id": elicitation_id,
+                "agent": "Harness",
+                "message": f"Harness wants approval to run {tool}",
+                "policy_name": "native_permission",
+                "content_preview": json.dumps(
+                    {"request_digest": request_digest, "params": params},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            }
+            url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
         req_timeout = httpx.Timeout(
             self._timeout_s,
             connect=min(self._connect_timeout_s, self._timeout_s),
@@ -1725,10 +1919,12 @@ class BrokerApprovalProxy:
             )
             return ApprovalVerdict(action="decline", content={"reason": reason})
         raw_content = parsed.get("content")
-        return ApprovalVerdict(
-            action=raw_action,
-            content=dict(raw_content) if isinstance(raw_content, Mapping) else None,
+        mapped_content: dict[str, Any] | None = (
+            dict(raw_content) if isinstance(raw_content, Mapping) else None
         )
+        if raw_action == "accept" and agy_questions and mapped_content is not None:
+            mapped_content = _map_agy_ask_question_verdict_content(mapped_content, agy_questions)
+        return ApprovalVerdict(action=raw_action, content=mapped_content)
 
     async def cancel_approval(
         self,

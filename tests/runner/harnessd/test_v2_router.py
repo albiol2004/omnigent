@@ -9298,6 +9298,16 @@ async def test_v2_cursor_mcp_config_and_relay_prepare_without_touching_workspace
     assert bridge_json.is_file()
     assert stat.S_IMODE(bridge_json.stat().st_mode) == 0o600
     assert json.loads(bridge_json.read_text(encoding="utf-8"))["token"]
+    # Existing bridge.json with looser permissions is tightened to 0600 without rotating token.
+    from omnigent.harnesses.cursor_native.bridge import (
+        write_mcp_bridge_config as write_cursor_mcp_bridge_config,
+    )
+
+    token_before = json.loads(bridge_json.read_text(encoding="utf-8"))["token"]
+    bridge_json.chmod(0o644)
+    write_cursor_mcp_bridge_config(bridge_dir)
+    assert stat.S_IMODE(bridge_json.stat().st_mode) == 0o600
+    assert json.loads(bridge_json.read_text(encoding="utf-8"))["token"] == token_before
     relay_json = bridge_dir / "tool_relay.json"
     assert relay_json.is_file()
     assert json.loads(relay_json.read_text(encoding="utf-8"))["session_id"] == session_id
@@ -9370,9 +9380,12 @@ async def test_v2_cursor_mcp_config_and_relay_prepare_without_touching_workspace
 
 async def test_v2_cursor_session_open_failure_saves_message_once_and_hides_settings_path(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
 ) -> None:
     """Bug: session.open failure lost the user message and leaked full settings file paths."""
+    import logging
+
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.harnessd.errors import HarnessdRpcError, classify_v2_settings_refusal
     from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
@@ -9468,6 +9481,7 @@ async def test_v2_cursor_session_open_failure_saves_message_once_and_hides_setti
                     base_url="http://runner.test",
                     transport=httpx.ASGITransport(app=app),
                 ) as http_client:
+                    caplog.set_level(logging.WARNING)
                     r1 = await http_client.post(
                         f"/v1/sessions/{session_id}/events?stream=true",
                         json={
@@ -9483,6 +9497,9 @@ async def test_v2_cursor_session_open_failure_saves_message_once_and_hides_setti
                         "message": "Cursor's settings file cli-config.json can't be read.",
                     }
                     assert "/home/alice" not in r1.text
+                    assert "/home/alice" not in caplog.text
+                    assert "cursor_config_unreadable" in caplog.text
+                    assert "HarnessdRpcError" in caplog.text
 
                     r2 = await http_client.post(
                         f"/v1/sessions/{session_id}/events?stream=true",
@@ -9563,3 +9580,129 @@ async def test_persist_turn_user_message_returns_bounded_and_finishes_in_backgro
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_persist_turn_user_message_retries_after_zero_applied_ack() -> None:
+    """Bug: applied=0 acks (e.g. session_moved) kept source_id marked saved and blocked retries."""
+    from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
+
+    acks = [
+        EventAckFrame(
+            id="ack-moved", applied=0, error="session_moved", outcome="moved", status=409
+        ),
+        EventAckFrame(id="ack-ok", applied=1, outcome="applied"),
+    ]
+    submit_count = 0
+
+    class _SequenceDispatcher(RunnerEventDispatcher):
+        async def submit(self, _session_id: str, _events: list[dict[str, Any]]) -> EventAckFrame:
+            nonlocal submit_count
+            submit_count += 1
+            return acks.pop(0)
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _SequenceDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                first = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (first, submit_count) == (False, 1)
+
+                second = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (second, submit_count) == (True, 2)
+
+                third = await bridge.persist_turn_user_message("sess-retry", "turn-1", "keep me")
+                assert (third, submit_count) == (False, 2)
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_session_settings_applied_forwards_explicit_effort_clear_once() -> None:
+    """Bug: explicit reasoning_effort=null from harnessd was dropped instead of clearing once."""
+    http_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def poster(sid: str, payload: dict[str, Any]) -> None:
+        http_posts.append((sid, payload))
+
+    server = FakeHarnessdServer(capabilities=(*_V2_CAPS, "harness-v2:cursor"))
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                await bridge.open_session("sess-eff", "cursor", "/tmp/work")
+                for seq, event in enumerate(
+                    (
+                        {"type": "session.settings_applied", "reasoning_effort": "low"},
+                        # Absent field does nothing.
+                        {"type": "session.settings_applied", "model": "composer-2.5"},
+                        # Unrelated settings event carrying null must not clear the user's effort.
+                        {
+                            "type": "session.settings_applied",
+                            "permission_mode": "plan",
+                            "reasoning_effort": None,
+                        },
+                        {"type": "session.settings_applied", "reasoning_effort": None},
+                        # Repeated clear is sent only once.
+                        {"type": "session.settings_applied", "reasoning_effort": None},
+                        {"type": "session.settings_applied", "reasoning_effort": "high"},
+                        {
+                            "type": "session.settings_applied",
+                            "model": "composer-2.5",
+                            "reasoning_effort": None,
+                        },
+                    ),
+                    start=1,
+                ):
+                    await server.emit_session_event("sess-eff", seq, event)
+                await client.ping()
+                await bridge.flush()
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+    assert http_posts == [
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": "low"}},
+        ),
+        (
+            "sess-eff",
+            {
+                "type": "external_permission_mode_change",
+                "data": {"permission_mode": "plan", "initial_observation": True},
+            },
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": None}},
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": "high"}},
+        ),
+        (
+            "sess-eff",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": None}},
+        ),
+    ]

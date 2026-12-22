@@ -3954,3 +3954,175 @@ async def test_external_model_change_fallback_ordering_and_retry() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_external_session_id_reported_once_retried_and_child_ignored() -> None:
+    """Bug: V2 never reports external_session_id to the broker on open or first turn."""
+    server = FakeHarnessdServer()
+    open_ids: dict[str, str | None] = {
+        "sess-parent": "00000000-0000-4000-8000-00000000c1a0",
+        "sess-late": None,
+    }
+
+    async def _handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = str(params["session_id"])
+        return {
+            "session_id": sid,
+            "external_session_id": open_ids.get(sid),
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 1,
+        }
+
+    server.custom_handlers["session.open"] = _handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    calls: list[tuple[str, str]] = []
+    fail_first_parent = True
+
+    async def _post_external_id(session_id: str, external_session_id: str) -> bool:
+        nonlocal fail_first_parent
+        calls.append((session_id, external_session_id))
+        if (
+            session_id == "sess-parent"
+            and external_session_id.endswith("c1a0")
+            and fail_first_parent
+        ):
+            fail_first_parent = False
+            raise RuntimeError("transient broker error")
+        # Simulate broker 400 conflict rejecting overwrite of a different id.
+        if session_id == "sess-parent" and external_session_id.endswith("c222"):
+            return False
+        return True
+
+    async def _noop_send(text: str) -> None:
+        frame = decode_frame(text)
+        if isinstance(frame, EventBatchFrame):
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(_noop_send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                external_session_id_poster=_post_external_id,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            try:
+                # 1. open_session returns without waiting on transient PATCH failure,
+                #    then retry persists the id once.
+                await bridge.open_session("sess-parent", "claude", "/tmp/work")
+                await clock.wait_until_sleeping()
+                await bridge.flush()
+                assert calls == [("sess-parent", "00000000-0000-4000-8000-00000000c1a0")]
+
+                await clock.advance(1.0)
+                await bridge.flush()
+                assert calls == [
+                    ("sess-parent", "00000000-0000-4000-8000-00000000c1a0"),
+                    ("sess-parent", "00000000-0000-4000-8000-00000000c1a0"),
+                ]
+                parent_state = bridge.get_session("sess-parent")
+                assert parent_state is not None
+                assert (
+                    parent_state.reported_external_session_id
+                    == "00000000-0000-4000-8000-00000000c1a0"
+                )
+
+                # 2. Re-emitting the same id or reopening does not write again.
+                await server.emit_session_event(
+                    "sess-parent",
+                    1,
+                    {
+                        "type": "session.external_session_id",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c1a0",
+                    },
+                )
+                await bridge.open_session("sess-parent", "claude", "/tmp/work")
+                await client.ping()
+                await bridge.flush()
+                assert len(calls) == 2
+
+                # 3. Sub-agent events must never overwrite parent's external_session_id.
+                await server.emit_session_event(
+                    "sess-parent",
+                    2,
+                    {
+                        "type": "session.external_session_id",
+                        "subagent_id": "sub-1",
+                        "external_session_id": "00000000-0000-4000-8000-00000000f999",
+                    },
+                )
+                await server.emit_session_event(
+                    "sess-parent",
+                    3,
+                    {
+                        "type": "subagent.started",
+                        "harness": "codex",
+                        "subagent_id": "sub-1",
+                        "external_session_id": "00000000-0000-4000-8000-00000000f888",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert parent_state.external_session_id == "00000000-0000-4000-8000-00000000c1a0"
+                assert len(calls) == 2
+
+                # 4. A different id rejected by the broker (400 conflict -> False) is latched off.
+                await server.emit_session_event(
+                    "sess-parent",
+                    4,
+                    {
+                        "type": "session.external_session_id",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c222",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                await clock.advance(60.0)
+                await bridge.flush()
+                assert calls[-1] == ("sess-parent", "00000000-0000-4000-8000-00000000c222")
+                assert len(calls) == 3
+                assert (
+                    parent_state.reported_external_session_id
+                    == "00000000-0000-4000-8000-00000000c1a0"
+                )
+
+                # 5. Session whose id arrives on the first turn reports it when observed.
+                await bridge.open_session("sess-late", "codex", "/tmp/work")
+                await bridge.flush()
+                assert len(calls) == 3
+                await server.emit_session_event(
+                    "sess-late",
+                    1,
+                    {
+                        "type": "turn.status",
+                        "turn_id": "turn-1",
+                        "status": "running",
+                        "external_session_id": "00000000-0000-4000-8000-00000000c0d3",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert calls[-1] == ("sess-late", "00000000-0000-4000-8000-00000000c0d3")
+                assert len(calls) == 4
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

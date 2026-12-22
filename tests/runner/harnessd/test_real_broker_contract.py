@@ -2439,6 +2439,8 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
         )
     )
 
+    codex_turn_started = asyncio.Event()
+
     async def _complete_turn(
         _method: str,
         params: dict[str, Any],
@@ -2446,6 +2448,8 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
     ) -> dict[str, Any]:
         sid = str(params["session_id"])
         tid = str(params["turn_id"])
+        if sid == codex_sid_holder[0]:
+            codex_turn_started.set()
         await fake_daemon.emit_session_event(
             sid,
             1,
@@ -2454,6 +2458,7 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
         )
         return {"session_id": sid, "turn_id": tid, "accepted": True, "resend_count": 0}
 
+    codex_sid_holder = [""]
     fake_daemon.custom_handlers["turn.start"] = _complete_turn
     await fake_daemon.start()
 
@@ -2532,6 +2537,8 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
 
             claude_opened = asyncio.Event()
             codex_opened = asyncio.Event()
+            claude_ext_id = "00000000-0000-4000-8000-00000000c1a0"
+            codex_ext_id = "00000000-0000-4000-8000-00000000c0d3"
             orig_open = fake_daemon.custom_handlers.get("session.open")
 
             async def _track_open(
@@ -2542,11 +2549,23 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
                 if orig_open is not None:
                     result = await orig_open(method, params, writer)
                 else:
+                    sid = str(params["session_id"])
+                    ext_id = (
+                        claude_ext_id
+                        if sid == claude_sid
+                        else codex_ext_id
+                        if sid == codex_sid
+                        else f"ext-{sid}"
+                    )
                     result = {
-                        "session_id": params["session_id"],
-                        "external_session_id": f"ext-{params['session_id']}",
-                        "floor_seq": 0,
-                        "status": "idle",
+                        "session_id": sid,
+                        "external_session_id": ext_id,
+                        "reattached": False,
+                        "fresh_owed": False,
+                        "ack_floor": 0,
+                        "latest_seq": 0,
+                        "process_loss_count": 0,
+                        "child_pid": 1,
                     }
                 if params.get("session_id") == claude_sid:
                     claude_opened.set()
@@ -2582,6 +2601,7 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
             x_resp = await http.post("/v1/sessions", json={"agent_id": codex_agent_id})
             assert x_resp.status_code in (200, 201), x_resp.text
             codex_sid = str(x_resp.json()["id"])
+            codex_sid_holder[0] = codex_sid
             x_bind = await http.patch(
                 f"/v1/sessions/{codex_sid}",
                 json={"runner_id": runner_id},
@@ -2645,6 +2665,162 @@ async def test_real_broker_patch_before_first_message_persists_and_launches(
             assert codex_opens, fake_daemon.received_calls
             assert codex_opens[-1].get("model") == "codex-final-pick"
             assert codex_opens[-1].get("reasoning_effort") == "medium"
+
+            # 3. Bug: V2 never persisted external_session_id to the broker, so rollback to V1
+            #    or losing harnessd's state dir dropped conversation history.
+            #    Wait until turn.start arrives so session.open has definitely returned and
+            #    scheduled the external_session_id PATCH before flushing.
+            await asyncio.wait_for(codex_turn_started.wait(), timeout=15.0)
+            await runner_app.state.harnessd_v2_lifecycle.bridge.flush()
+            stored_c_after = (await http.get(f"/v1/sessions/{claude_sid}")).json()
+            stored_x_after = (await http.get(f"/v1/sessions/{codex_sid}")).json()
+            assert stored_c_after.get("external_session_id") == claude_ext_id, stored_c_after
+            assert stored_x_after.get("external_session_id") == codex_ext_id, stored_x_after
+
+            # 4. Restart with a fresh runner and an empty harnessd state dir: both sessions
+            #    must pass the broker's stored external_session_id to session.open.
+            shutdown_event.set()
+            if tunnel_task is not None:
+                tunnel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tunnel_task
+                tunnel_task = None
+            await lifespan_cm.__aexit__(None, None, None)
+            lifespan_cm = None
+            for worker in list(dispatcher._workers):
+                worker.cancel()
+            if dispatcher._workers:
+                await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+            await fake_daemon.stop()
+
+            fresh_daemon = FakeHarnessdServer(
+                capabilities=(
+                    "structured-harness-v1",
+                    "event-ack-v2",
+                    "harness-v2:claude",
+                    "harness-v2:codex",
+                )
+            )
+            claude_reopened = asyncio.Event()
+            codex_reopened = asyncio.Event()
+
+            async def _track_reopen(
+                _method: str,
+                params: dict[str, Any],
+                _writer: asyncio.StreamWriter,
+            ) -> dict[str, Any]:
+                sid = str(params["session_id"])
+                if sid == claude_sid:
+                    claude_reopened.set()
+                if sid == codex_sid:
+                    codex_reopened.set()
+                return {
+                    "session_id": sid,
+                    "external_session_id": params.get("external_session_id"),
+                    "reattached": False,
+                    "fresh_owed": False,
+                    "ack_floor": 0,
+                    "latest_seq": 0,
+                    "process_loss_count": 0,
+                    "child_pid": 2,
+                }
+
+            fresh_daemon.custom_handlers["session.open"] = _track_reopen
+            fresh_daemon.custom_handlers["turn.start"] = _complete_turn
+            await fresh_daemon.start()
+
+            tunnel_connected2 = asyncio.Event()
+
+            class _SignalingDispatcher2(RunnerEventDispatcher):
+                def ready(self, send: Any) -> None:
+                    super().ready(send)
+                    tunnel_connected2.set()
+
+            dispatcher2 = _SignalingDispatcher2()
+            shutdown_event2 = asyncio.Event()
+            tunnel_task2: asyncio.Task[None] | None = None
+            lifespan_cm2: Any = None
+            try:
+                monkeypatch.setenv("OMNIGENT_DATA_DIR", str(root / "runner-data-fresh"))
+                monkeypatch.setenv(
+                    "OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(root / "claude-state-fresh")
+                )
+                monkeypatch.setenv(SOCKET_PATH_ENV_VAR, str(fresh_daemon.socket_path))
+                monkeypatch.setenv(TOKEN_FILE_ENV_VAR, str(fresh_daemon.token_path))
+
+                runner_app2 = create_runner_entry_app(auth_token_factory=None, auth_resolved=True)
+                runner_app2.state.runner_event_dispatcher = dispatcher2
+                lifespan_cm2 = runner_app2.router.lifespan_context(runner_app2)
+                await lifespan_cm2.__aenter__()
+                tunnel_task2 = asyncio.create_task(
+                    serve_tunnel(
+                        runner_app2,
+                        server_url=base_url,
+                        runner_id=runner_id,
+                        runner_version="0.25.0",
+                        tunnel_token=runner_token,
+                        event_dispatcher=dispatcher2,
+                        shutdown_event=shutdown_event2,
+                    )
+                )
+                await asyncio.wait_for(tunnel_connected2.wait(), timeout=10.0)
+
+                t_c2 = await http.post(
+                    f"/v1/sessions/{claude_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "resume claude"}],
+                        },
+                    },
+                )
+                assert t_c2.status_code in (200, 201, 202), t_c2.text
+                await asyncio.wait_for(claude_reopened.wait(), timeout=15.0)
+
+                t_x2 = await http.post(
+                    f"/v1/sessions/{codex_sid}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "resume codex"}],
+                        },
+                    },
+                )
+                assert t_x2.status_code in (200, 201, 202), t_x2.text
+                await asyncio.wait_for(codex_reopened.wait(), timeout=15.0)
+
+                claude_reopens = [
+                    p
+                    for m, p in fresh_daemon.received_calls
+                    if m == "session.open" and p.get("session_id") == claude_sid
+                ]
+                codex_reopens = [
+                    p
+                    for m, p in fresh_daemon.received_calls
+                    if m == "session.open" and p.get("session_id") == codex_sid
+                ]
+                assert claude_reopens and claude_reopens[-1].get("external_session_id") == (
+                    claude_ext_id
+                ), claude_reopens
+                assert codex_reopens and codex_reopens[-1].get("external_session_id") == (
+                    codex_ext_id
+                ), codex_reopens
+            finally:
+                shutdown_event2.set()
+                if tunnel_task2 is not None:
+                    tunnel_task2.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await tunnel_task2
+                if lifespan_cm2 is not None:
+                    with contextlib.suppress(Exception):
+                        await lifespan_cm2.__aexit__(None, None, None)
+                for worker in list(dispatcher2._workers):
+                    worker.cancel()
+                if dispatcher2._workers:
+                    await asyncio.gather(*dispatcher2._workers, return_exceptions=True)
+                await fresh_daemon.stop()
     finally:
         shutdown_event.set()
         if tunnel_task is not None:

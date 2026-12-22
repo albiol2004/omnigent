@@ -1528,7 +1528,13 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                     request=httpx.Request("GET", url),
                 )
             assert url == f"/v1/sessions/{session_id}/items"
-            assert params is not None and params.get("order") == "asc"
+            assert params is not None and params.get("order") == "desc"
+            if params.get("type") == "compaction":
+                return httpx.Response(
+                    200,
+                    json={"data": [], "has_more": False},
+                    request=httpx.Request("GET", url),
+                )
             return httpx.Response(
                 200,
                 json={

@@ -6215,6 +6215,8 @@ async def _resolve_cold_resume_args(
         click.echo(f"warning: {message}", err=True)
         _logger.warning(message)
         return ()
+    from omnigent.harnesses.fork_history import is_fork_labels, resolve_fork_context_window
+
     resume_session_id = _claude_resume_session_id(external_session_id, session_id=session_id)
     transcript = await _ensure_local_claude_resume_transcript(
         client,
@@ -6224,6 +6226,10 @@ async def _resolve_cold_resume_args(
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         resume_copy=resume_session_id != external_session_id,
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
+        fork_history=is_fork_labels(labels),
+        context_window=resolve_fork_context_window(snapshot=payload),
+        history_loading=bool(payload.get("history_loading")),
+        history_incomplete=bool(payload.get("history_incomplete")),
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or
@@ -6358,6 +6364,10 @@ async def _ensure_local_claude_resume_transcript(
     resume_cost_usd: float | None = None,
     reference_boundary: str | None = None,
     claude_config_dir: Path | None = None,
+    fork_history: bool = False,
+    context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> Path | None:
     """
     Refresh Claude Code's local JSONL transcript for cold resume.
@@ -6418,7 +6428,14 @@ async def _ensure_local_claude_resume_transcript(
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:
-        items = await _fetch_all_session_items_for_claude_resume(client, session_id)
+        items = await _fetch_all_session_items_for_claude_resume(
+            client,
+            session_id,
+            fork_history=fork_history,
+            context_window=context_window,
+            history_loading=history_loading,
+            history_incomplete=history_incomplete,
+        )
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
@@ -6530,98 +6547,188 @@ class _ResumeHistoryUnavailableError(click.ClickException):
 async def _fetch_all_session_items_for_claude_resume(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    fork_history: bool = False,
+    context_window: int | None = None,
+    history_loading: bool = False,
+    history_incomplete: bool = False,
 ) -> list[_JsonObject]:
     """
     Fetch committed session items in chronological order.
 
+    For normal (non-fork) resumes, fetches all items ascending unchanged.
+    When ``fork_history=True``, reads newest-first and stops at the last usable
+    compaction item or the target model's context budget.
+
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g.
         ``"conv_abc123"``.
+    :param fork_history: When ``True``, use bounded newest-first fork tail loading.
+    :param context_window: Target model's context window in tokens for fork sizing.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises click.ClickException: If an item page cannot be fetched or
         parsed.
     """
-    items: list[_JsonObject] = []
-    after: str | None = None
     limit = _CLAUDE_RESUME_ITEMS_PAGE_LIMIT
-    while True:
-        params: dict[str, str | int] = {"limit": limit, "order": "asc"}
-        if after is not None:
-            params["after"] = after
-        try:
-            resp = await _request_with_429_retry(
-                functools.partial(
-                    client.get,
-                    f"/v1/sessions/{url_component(session_id)}/items",
-                    params=params,
+
+    async def _fetch_page(
+        after: str | None,
+        *,
+        order: str,
+        item_type: str | None = None,
+        include_tail_meta: bool = False,
+        meta_out: dict[str, Any] | None = None,
+    ) -> tuple[list[_JsonObject], bool, str | None]:
+        nonlocal limit
+        while True:
+            params: dict[str, str | int] = {"limit": limit, "order": order}
+            if after is not None:
+                params["after"] = after
+            if item_type is not None:
+                params["type"] = item_type
+            if include_tail_meta:
+                params["include_tail_meta"] = "1"
+            try:
+                resp = await _request_with_429_retry(
+                    functools.partial(
+                        client.get,
+                        f"/v1/sessions/{url_component(session_id)}/items",
+                        params=params,
+                    )
                 )
-            )
-        except httpx.TransportError as exc:
-            # A backend choking on one oversized page can also drop the
-            # connection mid-response instead of returning a clean 5xx;
-            # treat it the same way and retry the page smaller. Broad on
-            # purpose: total connectivity loss also degrades to the floor,
-            # then the local-transcript fallback rescues the resume.
-            if limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR:
+            except httpx.TransportError as exc:
+                # A backend choking on one oversized page can also drop the
+                # connection mid-response instead of returning a clean 5xx;
+                # treat it the same way and retry the page smaller. Broad on
+                # purpose: total connectivity loss also degrades to the floor,
+                # then the local-transcript fallback rescues the resume.
+                if limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR:
+                    limit = max(limit // 2, _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR)
+                    _logger.warning(
+                        "History page fetch for %r failed (%s); retrying at smaller limit=%d",
+                        session_id,
+                        type(exc).__name__,
+                        limit,
+                    )
+                    continue
+                raise _ResumeHistoryUnavailableError(
+                    f"Failed to fetch history for {session_id!r}: {exc}"
+                ) from exc
+            if (resp.status_code == 499 or resp.status_code >= 500) and (
+                limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR
+            ):
+                # A failed or cancelled backing read can recover at a smaller page
+                # size. Keep the cursor until that page succeeds.
                 limit = max(limit // 2, _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR)
                 _logger.warning(
                     "History page fetch for %r failed (%s); retrying at smaller limit=%d",
                     session_id,
-                    type(exc).__name__,
+                    resp.status_code,
                     limit,
                 )
                 continue
-            raise _ResumeHistoryUnavailableError(
-                f"Failed to fetch history for {session_id!r}: {exc}"
-            ) from exc
-        if (resp.status_code == 499 or resp.status_code >= 500) and (
-            limit > _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR
-        ):
-            # A failed or cancelled backing read can recover at a smaller page
-            # size. Keep the cursor until that page succeeds.
-            limit = max(limit // 2, _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR)
-            _logger.warning(
-                "History page fetch for %r failed (%s); retrying at smaller limit=%d",
-                session_id,
-                resp.status_code,
-                limit,
-            )
-            continue
-        if resp.status_code >= 500 or resp.status_code in {429, 499}:
-            # Throttling that outlasts the retries is the server being busy,
-            # not a rejection, so the local-transcript fallback still applies.
-            raise _ResumeHistoryUnavailableError(
-                f"Failed to fetch history for {session_id!r} "
-                f"({resp.status_code}): {error_text(resp)}"
-            )
-        if resp.status_code >= 400:
-            raise click.ClickException(
-                f"Failed to fetch history for {session_id!r} "
-                f"({resp.status_code}): {error_text(resp)}"
-            )
-        try:
-            payload = _json_object(resp.json())
-        except ValueError as exc:
-            raise click.ClickException(
-                f"History fetch for {session_id!r} returned non-JSON body: {exc}"
-            ) from exc
-        data = payload.get("data") if payload is not None else None
-        if not isinstance(data, list):
-            raise click.ClickException(
-                f"History fetch for {session_id!r} returned an invalid item list."
-            )
-        for item in data:
-            parsed_item = _json_object(item)
-            if parsed_item is not None:
-                items.append(parsed_item)
-        if payload is None or not payload.get("has_more"):
+            if resp.status_code >= 500 or resp.status_code in {429, 499}:
+                # Throttling that outlasts the retries is the server being busy,
+                # not a rejection, so the local-transcript fallback still applies.
+                raise _ResumeHistoryUnavailableError(
+                    f"Failed to fetch history for {session_id!r} "
+                    f"({resp.status_code}): {error_text(resp)}"
+                )
+            if resp.status_code >= 400:
+                raise click.ClickException(
+                    f"Failed to fetch history for {session_id!r} "
+                    f"({resp.status_code}): {error_text(resp)}"
+                )
+            try:
+                payload = _json_object(resp.json())
+            except ValueError as exc:
+                raise click.ClickException(
+                    f"History fetch for {session_id!r} returned non-JSON body: {exc}"
+                ) from exc
+            data = payload.get("data") if payload is not None else None
+            if not isinstance(data, list):
+                raise click.ClickException(
+                    f"History fetch for {session_id!r} returned an invalid item list."
+                )
+            parsed: list[_JsonObject] = []
+            for item in data:
+                parsed_item = _json_object(item)
+                if parsed_item is not None:
+                    parsed.append(parsed_item)
+            has_more = bool(payload is not None and payload.get("has_more"))
+            last_id: str | None = None
+            if has_more:
+                raw_last = payload.get("last_id") if payload is not None else None
+                if not isinstance(raw_last, str) or not raw_last:
+                    raise click.ClickException(
+                        f"History fetch for {session_id!r} set has_more without last_id."
+                    )
+                last_id = raw_last
+            if meta_out is not None and payload is not None:
+                if "last_usable_compaction" in payload:
+                    meta_out["compaction_resolved"] = True
+                    meta_out["last_usable_compaction"] = _json_object(
+                        payload.get("last_usable_compaction")
+                    )
+                if payload.get("history_loading"):
+                    meta_out["history_loading"] = True
+                if payload.get("history_incomplete"):
+                    meta_out["history_incomplete"] = True
+            return parsed, has_more, last_id
+
+    if fork_history:
+        from omnigent.harnesses.fork_history import (
+            fetch_fork_history_tail,
+            fork_history_byte_budget,
+            is_usable_compaction,
+        )
+
+        meta: dict[str, Any] = {}
+        first_page = await _fetch_page(
+            None,
+            order="desc",
+            include_tail_meta=True,
+            meta_out=meta,
+        )
+        first_items, first_has_more, _ = first_page
+        compaction_resolved = bool(meta.get("compaction_resolved"))
+        last_usable_compaction = meta.get("last_usable_compaction")
+        if not compaction_resolved:
+            if any(is_usable_compaction(it) for it in first_items) or not first_has_more:
+                compaction_resolved = True
+
+        used_first = False
+
+        async def _desc_page(after: str | None) -> tuple[list[_JsonObject], bool, str | None]:
+            nonlocal used_first
+            if after is None and not used_first:
+                used_first = True
+                return first_page
+            return await _fetch_page(after, order="desc")
+
+        fetch_compaction = (
+            None
+            if compaction_resolved
+            else lambda after: _fetch_page(after, order="desc", item_type="compaction")
+        )
+        return await fetch_fork_history_tail(
+            _desc_page,
+            max_bytes=fork_history_byte_budget(context_window),
+            history_loading=history_loading or bool(meta.get("history_loading")),
+            history_incomplete=history_incomplete or bool(meta.get("history_incomplete")),
+            last_usable_compaction=last_usable_compaction,
+            compaction_resolved=compaction_resolved,
+            fetch_compaction_page=fetch_compaction,
+        )
+
+    items: list[_JsonObject] = []
+    after: str | None = None
+    while True:
+        page, has_more, last_id = await _fetch_page(after, order="asc")
+        items.extend(page)
+        if not has_more:
             return items
-        last_id = payload.get("last_id")
-        if not isinstance(last_id, str) or not last_id:
-            raise click.ClickException(
-                f"History fetch for {session_id!r} set has_more without last_id."
-            )
         after = last_id
 
 

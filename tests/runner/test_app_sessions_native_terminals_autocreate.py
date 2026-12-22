@@ -107,6 +107,13 @@ async def _no_op_forwarder(**kwargs: Any) -> None:
     del kwargs
 
 
+def _items_page(items: list[dict[str, Any]], request: httpx.Request) -> list[dict[str, Any]]:
+    """The items the broker would send: filtered by ``type``, newest first for ``order=desc``."""
+    wanted = request.url.params.get("type")
+    page = [item for item in items if wanted is None or item.get("type") == wanted]
+    return page[::-1] if request.url.params.get("order") == "desc" else page
+
+
 class _RecordingClaudeRegistry(SessionResourceRegistry):
     """Captures the launched terminal spec."""
 
@@ -4375,6 +4382,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
         claude_config_dir: Path | None = None,
+        **_history_options: Any,
     ) -> Path | None:
         """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
@@ -4550,6 +4558,7 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
         claude_config_dir: Path | None = None,
+        **_history_options: Any,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert resume_copy
@@ -4624,6 +4633,7 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
         claude_config_dir: Path | None = None,
+        **_history_options: Any,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert not resume_copy
@@ -4743,7 +4753,9 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
         history_requests.append(request.url.path)
         if history_unavailable:
             return httpx.Response(500, json={"error": {"code": "internal_error"}})
-        return httpx.Response(200, json={"data": history_items, "has_more": False})
+        return httpx.Response(
+            200, json={"data": _items_page(history_items, request), "has_more": False}
+        )
 
     labels = {
         "omnigent.fork.source_external_session_id": source_uuid,
@@ -4993,7 +5005,9 @@ async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
                 patched_ids.append(external_id)
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
-        return httpx.Response(200, json={"data": history_items, "has_more": False})
+        return httpx.Response(
+            200, json={"data": _items_page(history_items, request), "has_more": False}
+        )
 
     captured: dict[str, Any] = {}
     async with httpx.AsyncClient(
@@ -5143,7 +5157,9 @@ async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that
                 patched_ids.append(external_id)
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
-        return httpx.Response(200, json={"data": history_items, "has_more": False})
+        return httpx.Response(
+            200, json={"data": _items_page(history_items, request), "has_more": False}
+        )
 
     captured: dict[str, Any] = {}
     async with httpx.AsyncClient(
@@ -5245,6 +5261,7 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
         claude_config_dir: Path | None = None,
+        **_history_options: Any,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         assert not resume_copy

@@ -333,7 +333,9 @@ def _normalize_codex_user_content(
                 continue
             btype = block.get("type")
             if btype in ("text", "input_text") and isinstance(block.get("text"), str):
-                blocks.append({"type": "input_text", "text": block["text"]})
+                text = _strip_leading_fork_preamble(block["text"])
+                if text or not block["text"].startswith(FORK_HISTORY_OPEN_TAG):
+                    blocks.append({"type": "input_text", "text": text})
             elif isinstance(btype, str):
                 blocks.append(dict(block))
     if not blocks and isinstance(raw_text, str) and raw_text:

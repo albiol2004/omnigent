@@ -9386,10 +9386,10 @@ def create_runner_app(
                         return
                     nonlocal _agent_output_seen
                     ev_item = envelope.event.get("item")
-                    if not (
-                        isinstance(ev_item, Mapping) and ev_item.get("kind") == "user_message"
-                    ):
-                        _agent_output_seen = True
+                    if isinstance(ev_item, Mapping) and ev_item.get("kind") == "user_message":
+                        # Posted once via bridge external_conversation_item; don't echo raw item.
+                        return
+                    _agent_output_seen = True
                     event_queue.put_nowait(envelope)
 
                 def _encode_v2_envelope(
@@ -9636,7 +9636,17 @@ def create_runner_app(
                                     else:
                                         raise
                                 else:
-                                    _v2_session_applied_model[conv_id] = _v2_launch_config.model
+                                    # Cursor's session.open does not send an RPC to select the
+                                    # model, so let the first turn call set_model explicitly.
+                                    if (
+                                        normalize_v2_harness_id(_v2_launch_config.harness)
+                                        != "cursor"
+                                    ):
+                                        _v2_session_applied_model[conv_id] = (
+                                            _v2_launch_config.model
+                                        )
+                                    else:
+                                        _v2_session_applied_model.pop(conv_id, None)
                                     _v2_session_applied_effort[conv_id] = (
                                         _v2_launch_config.reasoning_effort
                                     )

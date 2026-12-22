@@ -131,6 +131,7 @@ class FakeHarnessdServer:
         self.server = await asyncio.start_unix_server(
             self._handle_connection,
             path=str(self.socket_path),
+            limit=4 * 1024 * 1024,
         )
         os.chmod(self.socket_path, 0o600)
 

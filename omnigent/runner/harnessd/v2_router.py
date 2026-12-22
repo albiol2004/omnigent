@@ -59,6 +59,7 @@ from omnigent.runner.harnessd.protocol import (
     UsageSnapshot,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyHandle
+from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_READ_TIMEOUT_S
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
     HARNESS_V2_CAPABILITY_PREFIX,
@@ -74,7 +75,7 @@ ROUTABLE_V2_HARNESSES: frozenset[str] = frozenset(
 # Backwards-compatible alias kept for existing imports.
 M2_V2_HARNESSES: frozenset[str] = ROUTABLE_V2_HARNESSES
 
-_DEFAULT_POLICY_EVAL_TIMEOUT_S = 30.0
+_DEFAULT_POLICY_EVAL_TIMEOUT_S = _ASK_GATE_DELIVERY_READ_TIMEOUT_S
 _DEFAULT_RECONNECT_INITIAL_DELAY_S = 0.1
 _DEFAULT_RECONNECT_MAX_DELAY_S = 5.0
 _DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
@@ -111,7 +112,6 @@ _POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
         "tool_use_id",
         "tool_call_id",
         "vendor_session_id",
-        "cwd",
         "options",
         "status",
         "exit_code",
@@ -322,11 +322,16 @@ class BrokerPolicyEvaluator:
         data: dict[str, Any],
     ) -> PolicyVerdict:
         event_payload = build_broker_policy_event(phase, data)
+        req_timeout: float | httpx.Timeout | None = (
+            httpx.Timeout(self._timeout_s, connect=min(30.0, self._timeout_s))
+            if isinstance(self._timeout_s, (int, float))
+            else self._timeout_s
+        )
         try:
             response = await self._server_client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate",
                 json={"event": event_payload},
-                timeout=self._timeout_s,
+                timeout=req_timeout,
             )
         except asyncio.CancelledError:
             raise

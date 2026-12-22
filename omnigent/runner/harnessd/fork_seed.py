@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import urllib.parse
 import uuid
 from collections.abc import Mapping
@@ -20,6 +21,11 @@ from typing import Any
 
 import httpx
 
+from omnigent.harnesses.cursor_native.bridge import (
+    clear_fork_preamble,
+    read_fork_preamble,
+    write_fork_preamble,
+)
 from omnigent.harnesses.fork_history import resolve_fork_context_window
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.config_resolver import (
@@ -39,6 +45,8 @@ _logger = logging.getLogger(__name__)
 DEFAULT_CODEX_MODEL_PROVIDER = "omnigent_gateway"
 FORK_SEED_ERROR_MESSAGE = "Could not load this fork's earlier history. Please try again."
 _CLAUDE_META_FILENAME = "claude-meta.json"
+_FORK_PREAMBLE_DELIVERED_FILE = "fork_preamble.delivered"
+_LEADING_SLASH_COMMAND_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_:-]*(?:\s|$)")
 _SUPPORTED_SEED_HARNESSES: frozenset[str] = frozenset({"claude", "codex"})
 
 
@@ -161,6 +169,166 @@ def _ensure_private_dir(path: Path) -> None:
 def _unlink_quietly(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink()
+
+
+def is_slash_command_prompt(prompt: str) -> bool:
+    """Return True when *prompt* starts with a slash command such as ``/compact``."""
+    return bool(_LEADING_SLASH_COMMAND_RE.match(prompt.lstrip()))
+
+
+def is_agy_fork_preamble_delivered(bridge_dir: Path) -> bool:
+    """Return True once the agy fork preamble has completed delivery or was empty."""
+    return (bridge_dir / _FORK_PREAMBLE_DELIVERED_FILE).is_file()
+
+
+def mark_agy_fork_preamble_delivered(bridge_dir: Path) -> None:
+    """Persist that the agy fork preamble is done and clear any pending preamble file."""
+    _ensure_private_dir(bridge_dir)
+    marker_path = bridge_dir / _FORK_PREAMBLE_DELIVERED_FILE
+    tmp: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=bridge_dir,
+            prefix=f".{_FORK_PREAMBLE_DELIVERED_FILE}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp = Path(handle.name)
+            handle.write("1\n")
+        os.replace(tmp, marker_path)
+    finally:
+        if tmp is not None:
+            _unlink_quietly(tmp)
+    clear_fork_preamble(bridge_dir)
+
+
+def _exclude_current_turn_item(
+    items: list[dict[str, Any]],
+    *,
+    prompt: str,
+    idempotency_key: str | None = None,
+) -> list[dict[str, Any]]:
+    """Drop the message being sent now if the broker already stored it in *items*."""
+    if not items:
+        return items
+    from omnigent.runner.native.orchestration import _cursor_message_item_text
+
+    filtered = list(items)
+    if idempotency_key:
+        filtered = [
+            item
+            for item in filtered
+            if item.get("id") != idempotency_key and item.get("source_id") != idempotency_key
+        ]
+    trimmed_prompt = prompt.strip()
+    if trimmed_prompt and filtered:
+        last = filtered[-1]
+        if (
+            last.get("type") == "message"
+            and last.get("role") == "user"
+            and _cursor_message_item_text(last.get("content")) == trimmed_prompt
+        ):
+            filtered.pop()
+    return filtered
+
+
+async def prepare_agy_fork_preamble(
+    *,
+    session_id: str,
+    harness: str,
+    launch_config: SessionLaunchConfig,
+    snapshot: Mapping[str, object] | None,
+    labels: Mapping[str, str] | None,
+    prompt: str,
+    idempotency_key: str | None = None,
+    existing_external_session_id: str | None = None,
+    server_client: httpx.AsyncClient | None = None,
+    bridge_dir: Path | None = None,
+) -> tuple[str | None, Path | None]:
+    """Build or reuse the persisted fork preamble for a v2 ``agy`` session.
+
+    Returns ``(preamble, bridge_dir)`` when the caller must wrap the outgoing turn
+    prompt, or ``(None, None)`` when no preamble applies. Raises
+    :class:`ForkSeedError` when history cannot be fetched or written.
+    """
+    if normalize_v2_harness_id(harness) != "agy":
+        return None, None
+    label_map = labels if isinstance(labels, Mapping) else extract_session_labels(snapshot)
+    if label_map.get(FORK_CARRY_HISTORY_LABEL_KEY) != "1":
+        return None, None
+    # A command such as /compact must reach agy verbatim. The history is still saved now, because
+    # the command creates agy's conversation id and a later turn no longer looks new.
+    is_command = is_slash_command_prompt(prompt)
+    resolved_bridge_dir = (
+        bridge_dir
+        if bridge_dir is not None
+        else resolve_v2_bridge_dir(
+            "agy", session_id, spawn_env=launch_config.env, labels=label_map
+        )
+    )
+    if resolved_bridge_dir is None:
+        return None, None
+    if await asyncio.to_thread(is_agy_fork_preamble_delivered, resolved_bridge_dir):
+        return None, None
+    existing_preamble = await asyncio.to_thread(read_fork_preamble, resolved_bridge_dir)
+    if existing_preamble:
+        return (None, None) if is_command else (existing_preamble, resolved_bridge_dir)
+    if (
+        _non_empty_str(launch_config.external_session_id) is not None
+        or _non_empty_str(existing_external_session_id) is not None
+    ):
+        return None, None
+    if server_client is None:
+        return None, None
+
+    from omnigent.harnesses.claude_native.main import _fetch_all_session_items_for_claude_resume
+    from omnigent.runner.native.orchestration import _cursor_fork_history_preamble
+
+    # Only the model decides: the snapshot's own window can still describe the source's model.
+    context_window = resolve_fork_context_window(model=launch_config.model)
+    try:
+        fork_items = await _fetch_all_session_items_for_claude_resume(
+            server_client,
+            session_id,
+            fork_history=True,
+            context_window=context_window,
+            history_loading=bool(
+                isinstance(snapshot, Mapping) and snapshot.get("history_loading")
+            ),
+            history_incomplete=bool(
+                isinstance(snapshot, Mapping) and snapshot.get("history_incomplete")
+            ),
+        )
+    except Exception as exc:
+        _logger.warning(
+            "Could not load Antigravity fork history for v2 session %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
+
+    filtered_items = _exclude_current_turn_item(
+        fork_items,
+        prompt=prompt,
+        idempotency_key=idempotency_key,
+    )
+    preamble = _cursor_fork_history_preamble(filtered_items)
+    if not preamble:
+        try:
+            await asyncio.to_thread(mark_agy_fork_preamble_delivered, resolved_bridge_dir)
+        except OSError as exc:
+            raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
+        return None, None
+    if label_map.get(SIDE_CHAT_LABEL_KEY) == "1":
+        preamble = f"{preamble}\n\n{SIDE_REFERENCE_ONLY_INSTRUCTIONS}"
+    try:
+        await asyncio.to_thread(write_fork_preamble, resolved_bridge_dir, preamble)
+    except OSError as exc:
+        raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
+    return (None, None) if is_command else (preamble, resolved_bridge_dir)
 
 
 def _codex_rollout_has_history(rollout_path: Path) -> bool:
@@ -451,6 +619,10 @@ __all__ = [
     "FORK_SEED_ERROR_MESSAGE",
     "ForkSeedError",
     "extract_session_labels",
+    "is_agy_fork_preamble_delivered",
+    "is_slash_command_prompt",
+    "mark_agy_fork_preamble_delivered",
+    "prepare_agy_fork_preamble",
     "resolve_claude_fork_config_dir",
     "resolve_codex_fork_home",
     "resolve_codex_model_provider",

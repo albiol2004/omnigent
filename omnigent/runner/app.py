@@ -78,6 +78,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.harnesses.cursor_native.bridge import wrap_fork_preamble
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -159,6 +160,8 @@ from omnigent.runner.harnessd.errors import (
 from omnigent.runner.harnessd.fork_seed import (
     ForkSeedError,
     extract_session_labels,
+    mark_agy_fork_preamble_delivered,
+    prepare_agy_fork_preamble,
     seed_v2_fork_history,
     should_seed_v2_fork,
 )
@@ -297,6 +300,7 @@ from omnigent.server.schemas import (
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
+from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -9353,6 +9357,25 @@ def create_runner_app(
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
                 interrupt_event = asyncio.Event()
                 _v2_turn_interrupt_events[conv_id] = interrupt_event
+                _agent_output_seen = False
+                _agy_preamble_bridge_dir: Path | None = None
+                _agy_preamble_text: str | None = None
+
+                async def _mark_agy_preamble_delivered() -> None:
+                    nonlocal _agy_preamble_text
+                    if _agy_preamble_text and _agy_preamble_bridge_dir is not None:
+                        _agy_preamble_text = None
+                        try:
+                            await asyncio.to_thread(
+                                mark_agy_fork_preamble_delivered, _agy_preamble_bridge_dir
+                            )
+                        except OSError:
+                            # Worst case agy reads the history twice; don't fail its answer.
+                            _logger.warning(
+                                "Could not record the fork history as delivered for session=%s",
+                                conv_id,
+                                exc_info=True,
+                            )
 
                 def _on_v2_event(envelope: SessionEventEnvelope) -> None:
                     if envelope.event_type not in ("turn.delta", "turn.item"):
@@ -9360,6 +9383,12 @@ def create_runner_app(
                     ev_turn_id = envelope.event.get("turn_id")
                     if isinstance(ev_turn_id, str) and ev_turn_id != _v2_turn_id:
                         return
+                    nonlocal _agent_output_seen
+                    ev_item = envelope.event.get("item")
+                    if not (
+                        isinstance(ev_item, Mapping) and ev_item.get("kind") == "user_message"
+                    ):
+                        _agent_output_seen = True
                     event_queue.put_nowait(envelope)
 
                 def _encode_v2_envelope(
@@ -9420,6 +9449,59 @@ def create_runner_app(
                         v2_runner.bridge.reset_session_external_ids(conv_id)
                         _v2_session_applied_model.pop(conv_id, None)
                         _v2_session_applied_effort.pop(conv_id, None)
+                    _effective_turn_config = _v2_turn_config
+                    if (
+                        normalize_v2_harness_id(_v2_launch_config.harness) == "agy"
+                        and _v2_labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+                    ):
+                        _pre_resume_ext_id = (
+                            None
+                            if _harness_switched
+                            else (
+                                _pre_v2_state.resume_external_session_id()
+                                if _pre_v2_state is not None
+                                else None
+                            )
+                        )
+                        async with _hold_v2_fork_seed_lock(conv_id):
+                            try:
+                                (
+                                    _agy_preamble_text,
+                                    _agy_preamble_bridge_dir,
+                                ) = await prepare_agy_fork_preamble(
+                                    session_id=conv_id,
+                                    harness=_v2_launch_config.harness,
+                                    launch_config=_v2_launch_config,
+                                    snapshot=_v2_snapshot,
+                                    labels=_v2_labels,
+                                    prompt=_v2_turn_config.prompt,
+                                    idempotency_key=_v2_turn_config.idempotency_key,
+                                    existing_external_session_id=_pre_resume_ext_id,
+                                    server_client=server_client,
+                                )
+                            except ForkSeedError as exc:
+                                error_obj = {
+                                    "code": "fork_history_unavailable",
+                                    "message": str(exc),
+                                }
+                                failed_payload = _response_failed_payload(
+                                    error_obj,
+                                    source="harness",
+                                    input_identity=_v2_identity,
+                                )
+                                _publish_event(conv_id, failed_payload)
+                                _on_proxy_stream_end(conv_id, error=error_obj)
+                                yield _encode_sse_event(failed_payload)
+                                return
+                        if _agy_preamble_text:
+                            import dataclasses
+
+                            _effective_turn_config = dataclasses.replace(
+                                _v2_turn_config,
+                                prompt=wrap_fork_preamble(
+                                    _agy_preamble_text, _v2_turn_config.prompt
+                                ),
+                            )
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
                         and v2_runner.bridge.get_session(conv_id) is None
@@ -9618,7 +9700,7 @@ def create_runner_app(
 
                     _v2_turn_started_sessions.add(conv_id)
                     turn_task = asyncio.create_task(
-                        v2_runner.run_turn_config(_v2_turn_config),
+                        v2_runner.run_turn_config(_effective_turn_config),
                         name=f"harnessd-v2-turn-{conv_id}-{_v2_turn_id}",
                     )
                     interrupt_task = asyncio.create_task(interrupt_event.wait())
@@ -9628,6 +9710,10 @@ def create_runner_app(
                             {turn_task, get_task, interrupt_task},
                             return_when=asyncio.FIRST_COMPLETED,
                         )
+                        # Once agy has answered, the history is in its own conversation, so a
+                        # stop or restart from here on must not send it again.
+                        if _agent_output_seen:
+                            await _mark_agy_preamble_delivered()
                         if interrupt_task in done:
                             _v2_sessions_tearing_down.add(conv_id)
                             get_task.cancel()
@@ -9685,6 +9771,7 @@ def create_runner_app(
                         _on_proxy_stream_end(conv_id, error=error_obj)
                         yield _encode_sse_event(failed_payload)
                     else:
+                        await _mark_agy_preamble_delivered()
                         completed_event: dict[str, object] = {
                             "type": "response.completed",
                             "response": {"id": _v2_response_id, "status": "completed"},
@@ -12469,11 +12556,29 @@ def create_runner_app(
                 _elicit_action == "accept",
                 _elicit_content if isinstance(_elicit_content, dict) else None,
             )
+            _elicit_id = str(_data.get("elicitation_id", ""))
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
-            pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
+            pi_dialog = _elicit_id.startswith("elicit_pi_")
+            # V2 agy turns continue after a denied approval/question; interrupting kills the turn.
+            # Keep old-runner ids (elicit_agy_tui_*, and non-v2 sessions) unchanged.
+            _v2_runner_approval: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            _v2_approval_state = (
+                _v2_runner_approval.bridge.get_session(conversation_id)
+                if _v2_runner_approval is not None
+                else None
+            )
+            _v2_agy_approval = (
+                _v2_approval_state is not None
+                and normalize_v2_harness_id(_v2_approval_state.harness or "") == "agy"
+                and _elicit_id.startswith("elicit_agy_")
+                and not _elicit_id.startswith("elicit_agy_tui_")
+            )
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
+                and not _v2_agy_approval
                 and (runner_owned_approval or not pi_dialog)
             ):
                 try:

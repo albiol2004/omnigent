@@ -1874,8 +1874,9 @@ class HarnessdSessionBridge:
         prompt: str,
         *,
         input_items: Sequence[Any] | None = None,
+        timeout_s: float = 0.5,
     ) -> bool:
-        """Persist a turn's user message once when pre-turn setup fails before ``turn.start``."""
+        """Persist a turn's user message once without blocking failure reporting."""
         content = _normalize_codex_user_content(input_items, raw_text=prompt)
         if not content:
             return False
@@ -1894,19 +1895,43 @@ class HarnessdSessionBridge:
                 "turn_id": turn_id,
             },
         }
+        state.persisted_user_message_sources.add(source_id)
+
+        async def _submit() -> bool:
+            try:
+                await self._dispatcher.submit(session_id, [payload])
+            except asyncio.CancelledError:
+                state.persisted_user_message_sources.discard(source_id)
+                raise
+            except Exception:
+                state.persisted_user_message_sources.discard(source_id)
+                _logger.warning(
+                    "Could not persist user message for refused turn session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                return False
+            return True
+
+        task = asyncio.create_task(
+            _submit(),
+            name=f"harnessd-persist-user-{session_id}-{turn_id}",
+        )
+        self._track_task(task)
         try:
-            await self._dispatcher.submit(session_id, [payload])
-        except Exception:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+        except TimeoutError:
             _logger.warning(
-                "Could not persist user message for refused turn session=%s turn=%s",
+                "Timed out waiting %.2fs to persist user message session=%s turn=%s; "
+                "continuing in background",
+                timeout_s,
                 session_id,
                 turn_id,
-                exc_info=True,
                 extra={"session_id": session_id},
             )
             return False
-        state.persisted_user_message_sources.add(source_id)
-        return True
 
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or reattach a session from a typed :class:`SessionLaunchConfig`."""

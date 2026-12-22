@@ -92,6 +92,18 @@ def register_model_option_routes(
         harness = _session_harness_name(session_id)
         if harness not in ("codex-native", "opencode-native"):
             return JSONResponse(status_code=200, content={"models": []})
+        v2_runner = getattr(app.state, "harnessd_v2_runner", None)
+        if v2_runner is not None:
+            v2_state = v2_runner.bridge.get_session(session_id)
+            if v2_state is not None and v2_state.model_options:
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "models": _with_model_configuration_source(
+                            session_id, v2_state.model_options
+                        )
+                    },
+                )
         if harness == "opencode-native":
             try:
                 models = await _opencode_native_model_options(session_id)
@@ -264,6 +276,18 @@ def register_model_option_routes(
     async def get_session_claude_model_options(session_id: str) -> JSONResponse:
         if _session_harness_name(session_id) != "claude-native":
             return JSONResponse(status_code=200, content={"models": []})
+        v2_runner = getattr(app.state, "harnessd_v2_runner", None)
+        if v2_runner is not None:
+            v2_state = v2_runner.bridge.get_session(session_id)
+            if v2_state is not None and v2_state.model_options:
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "models": _with_model_configuration_source(
+                            session_id, v2_state.model_options
+                        )
+                    },
+                )
         cached = _claude_model_options_rows.get(session_id)
         if cached is not None:
             expires_at, cached_rows = cached

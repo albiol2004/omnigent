@@ -941,6 +941,235 @@ async def test_real_broker_v2_transcript_parity_contract(
             assert "claude-haiku-test" in usage_by_model, session_snap
             assert "claude-opus-test" in usage_by_model, session_snap
 
+            # Parity2 item 1: sub-agent start (Claude & Codex), child item stored in real broker,
+            # and subagent.status idle accepted cleanly.
+            sub_start = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_subagent_start",
+                    "data": {
+                        "subagent_id": "agent-contract-1",
+                        "agent_type": "Explore",
+                        "description": "Search contract repo",
+                        "tool_use_id": "toolu_contract_spawn_1",
+                    },
+                },
+            )
+            assert sub_start.status_code in (200, 201, 202), sub_start.text
+            child_claude_id = sub_start.json()["child_session_id"]
+            assert child_claude_id and child_claude_id != session_id
+            codex_sub_start = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_codex_subagent_start",
+                    "data": {
+                        "thread_id": "thread-contract-sub-1",
+                        "parent_thread_id": "thread-contract-parent",
+                        "agent_nickname": "Scout",
+                        "agent_role": "default",
+                    },
+                },
+            )
+            assert codex_sub_start.status_code in (200, 201, 202), codex_sub_start.text
+            child_codex_id = codex_sub_start.json()["child_session_id"]
+            assert child_codex_id and child_codex_id != session_id
+            sub_ack = await dispatcher.submit(
+                child_claude_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "assistant",
+                                "agent": "claude",
+                                "content": [{"type": "output_text", "text": "Subagent stored"}],
+                            },
+                            "source_id": "claude:sub-1:msg:0",
+                        },
+                    }
+                ],
+            )
+            assert sub_ack.outcome == "applied", sub_ack
+            sub_items = (await http.get(f"/v1/sessions/{child_claude_id}/items")).json()["data"]
+            assert any("Subagent stored" in json.dumps(it) for it in sub_items), sub_items
+            sub_idle = await http.post(
+                f"/v1/sessions/{child_claude_id}/events",
+                json={"type": "subagent.status", "data": {"idle": True}},
+            )
+            assert sub_idle.status_code in (200, 201, 202), sub_idle.text
+
+            # Parity2 item 2: external_session_interrupted + interrupt marker stored cleanly.
+            int_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_session_interrupted",
+                    "data": {"response_id": "resp_turn-tx-int"},
+                },
+            )
+            assert int_resp.status_code in (200, 201, 202), int_resp.text
+            int_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": "[Request interrupted by user]",
+                                    }
+                                ],
+                            },
+                            "source_id": "interrupt:turn-tx-int",
+                            "turn_id": "turn-tx-int",
+                            "response_id": "resp_turn-tx-int",
+                        },
+                    }
+                ],
+            )
+            assert int_ack.outcome == "applied", int_ack
+            items_with_int = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                "[Request interrupted by user]" in json.dumps(it) for it in items_with_int
+            ), items_with_int
+
+            # Parity2 item 3: external_session_todos persisted in real broker snapshot.
+            todo_payload = [
+                {
+                    "content": "Inspect broker",
+                    "status": "completed",
+                    "activeForm": "Inspecting broker",
+                },
+                {
+                    "content": "Verify todos",
+                    "status": "in_progress",
+                    "activeForm": "Verifying todos",
+                },
+            ]
+            todos_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "external_session_todos", "data": {"todos": todo_payload}},
+            )
+            assert todos_resp.status_code in (200, 201, 202), todos_resp.text
+            snap_with_todos = (await http.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_with_todos.get("todos") == todo_payload, snap_with_todos
+
+            # Parity2 item 4: external_compaction_status + durable compaction item stored.
+            for status in ("in_progress", "completed"):
+                cmp_st = await http.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "external_compaction_status", "data": {"status": status}},
+                )
+                assert cmp_st.status_code in (200, 201, 202), cmp_st.text
+            cmp_item_resp = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "compaction",
+                    "data": {
+                        "summary": "Compacted contract conversation",
+                        "last_item_id": "interrupt:turn-tx-int",
+                        "token_count": 3400,
+                        "model": "claude-opus-test",
+                    },
+                },
+            )
+            assert cmp_item_resp.status_code in (200, 201, 202), cmp_item_resp.text
+            items_with_cmp = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                it.get("type") == "compaction"
+                and it.get("summary") == "Compacted contract conversation"
+                for it in items_with_cmp
+            ), items_with_cmp
+
+            # Parity2 item 5: title, permission mode, reasoning effort, and background work.
+            for ev_payload in (
+                {
+                    "type": "external_session_title",
+                    "data": {"title": "Parity2 Real Title"},
+                },
+                {
+                    "type": "external_permission_mode_change",
+                    "data": {"permission_mode": "auto", "initial_observation": True},
+                },
+                {
+                    "type": "external_reasoning_effort_change",
+                    "data": {"reasoning_effort": "high"},
+                },
+                {
+                    "type": "external_background_work",
+                    "data": {
+                        "running": True,
+                        "background_task_count": 1,
+                        "background_tasks": [
+                            {
+                                "id": "bg-1",
+                                "type": "local_bash",
+                                "status": "running",
+                                "description": "contract bg",
+                            }
+                        ],
+                    },
+                },
+            ):
+                ev_resp = await http.post(f"/v1/sessions/{session_id}/events", json=ev_payload)
+                assert ev_resp.status_code in (200, 201, 202), f"{ev_payload}: {ev_resp.text}"
+            snap_meta = (await http.get(f"/v1/sessions/{session_id}")).json()
+            assert snap_meta.get("title") == "Parity2 Real Title", snap_meta
+            assert snap_meta.get("reasoning_effort") == "high", snap_meta
+
+            # Parity2 item 6: slash_command item stored cleanly in real broker.
+            slash_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "slash_command",
+                            "item_data": {
+                                "agent": "claude",
+                                "kind": "command",
+                                "name": "help",
+                                "arguments": "topic",
+                                "output": "Help text",
+                            },
+                            "source_id": "claude:t-slash:slash_command:u1",
+                        },
+                    }
+                ],
+            )
+            assert slash_ack.outcome == "applied", slash_ack
+            items_with_slash = (await http.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            assert any(
+                it.get("type") == "slash_command" and it.get("name") == "help"
+                for it in items_with_slash
+            ), items_with_slash
+
+            # Parity2 item 7: against current broker binary (without external_model_change in
+            # tunnel allowlist), tunnel rejects with 422 and bridge falls back cleanly to HTTP
+            # POST without losing the report.
+            mc_ack = await dispatcher.submit(
+                session_id,
+                [
+                    {
+                        "type": "external_model_change",
+                        "data": {"model": "claude-opus-parity2", "switched": True},
+                    }
+                ],
+            )
+            assert mc_ack.outcome == "rejected" and mc_ack.status == 422, mc_ack
+            mc_http = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_model_change",
+                    "data": {"model": "claude-opus-parity2", "switched": True},
+                },
+            )
+            assert mc_http.status_code in (200, 201, 202), mc_http.text
+
             # Bug 7: Restart daemon and redeliver same idempotency_key with a new turn_id;
             # must NOT re-execute turn body, must surface turn_interrupted.
             disconnected = asyncio.Event()

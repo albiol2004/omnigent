@@ -962,6 +962,16 @@ class HarnessdV2SessionRunner:
             await self._client.connect()
             return await self._client.session_set_effort(session_id, normalized)
 
+    async def compact_session(self, session_id: str) -> dict[str, Any]:
+        """Trigger manual compaction for *session_id* on ``omg-harnessd``."""
+        if not self._client.connected:
+            await self._client.connect()
+        try:
+            return await self._client.session_compact(session_id)
+        except HarnessdDisconnectedError:
+            await self._client.connect()
+            return await self._client.session_compact(session_id)
+
     async def cancel_turn(
         self,
         session_id: str,
@@ -1410,13 +1420,22 @@ async def create_and_start_harnessd_v2_runner(
         )
         return None
 
-    async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
+    async def _post_session_event(
+        session_id: str, event_payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
         response = await server_client.post(
             f"/v1/sessions/{session_id}/events",
             json=event_payload,
             timeout=10.0,
         )
         response.raise_for_status()
+        if not response.content:
+            return None
+        parsed = response.json()
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    async def _post_model_report(session_id: str, event_payload: dict[str, Any]) -> None:
+        await _post_session_event(session_id, event_payload)
 
     bridge: HarnessdSessionBridge | None = None
     try:
@@ -1426,6 +1445,7 @@ async def create_and_start_harnessd_v2_runner(
             approval_proxy=BrokerApprovalProxy(server_client),
             policy_evaluator=BrokerPolicyEvaluator(server_client, timeout_s=policy_eval_timeout_s),
             model_report_poster=_post_model_report,
+            session_event_poster=_post_session_event,
             policy_eval_timeout_s=policy_eval_timeout_s,
         )
         runner = HarnessdV2SessionRunner(bridge, client=client)

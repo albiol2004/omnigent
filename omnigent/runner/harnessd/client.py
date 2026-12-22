@@ -710,6 +710,13 @@ class HarnessdClient:
             {"session_id": session_id, "reasoning_effort": reasoning_effort},
         )
 
+    async def session_compact(self, session_id: str) -> dict[str, Any]:
+        """Send ``session.compact`` to trigger manual compaction on the session."""
+        return await self._send_raw_request(
+            "session.compact",
+            {"session_id": session_id},
+        )
+
     async def session_switch_account(
         self,
         session_id: str,

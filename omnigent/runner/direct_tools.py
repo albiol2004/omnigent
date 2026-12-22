@@ -21,17 +21,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
+import contextvars
 import hmac
 import json
 import logging
 import os
+import re
 import resource
 import signal
 import socket
 import stat
 import struct
 import sys
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,6 +45,178 @@ _logger = logging.getLogger("omnigent.runner.direct_tools")
 TOKEN_ENV_VAR = "OMNIGENT_DIRECT_TOOLS_TOKEN"
 MAX_LINE_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_CONCURRENT_REQUESTS = 64
+DEFAULT_MAX_CONCURRENT_HTTP = 64
+HTTP_RESPONSE_CHUNK_BYTES = 256 * 1024  # 256 KiB per streamed frame
+MAX_STREAMED_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB cap per streamed request
+MAX_SEARCH_REGISTRIES_PER_SESSION = 8
+_SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)(?:/|$)")
+_current_http_client: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "direct_tools_http_client", default=None
+)
+
+
+class _ContextVarHttpClient:
+    """Task-local proxy forwarding httpx calls to the active chat's AsyncClient."""
+
+    def __getattr__(self, name: str) -> Any:
+        client = _current_http_client.get()
+        if client is None:
+            raise RuntimeError("No session HTTP client bound to the current request")
+        return getattr(client, name)
+
+
+class _PerSessionResourceRegistry:
+    """Routes SessionResourceRegistry calls strictly to each chat's private instance.
+
+    Prevents any two chats from ever sharing a cached ``OSEnvironment``,
+    ``runner_workspace``, or resource map inside the shared helper process.
+    """
+
+    def __init__(self, server: DirectToolsServer) -> None:
+        self._server = server
+        self.terminal_registry: Any = None
+
+    def _for_session(self, session_id: str) -> Any:
+        return self._server._get_or_create_session(session_id).ensure_resource_registry()
+
+    def close_terminal(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).close_terminal(session_id, *args, **kwargs)
+
+    def compute_default_env_root(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).compute_default_env_root(session_id, *args, **kwargs)
+
+    def get_resource(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).get_resource(session_id, *args, **kwargs)
+
+    def get_terminal_resource(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).get_terminal_resource(session_id, *args, **kwargs)
+
+    async def launch_auxiliary_terminal(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._for_session(session_id).launch_auxiliary_terminal(
+            session_id, *args, **kwargs
+        )
+
+    async def launch_required_terminal(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._for_session(session_id).launch_required_terminal(
+            session_id, *args, **kwargs
+        )
+
+    def list_resources(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).list_resources(session_id, *args, **kwargs)
+
+    def resolve_environment(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).resolve_environment(session_id, *args, **kwargs)
+
+    def terminal_resource_role(self, session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return self._for_session(session_id).terminal_resource_role(session_id, *args, **kwargs)
+
+    async def transfer_terminal(
+        self, source_session_id: str, target_session_id: str, terminal_id: str
+    ) -> Any:
+        return await self._for_session(source_session_id).transfer_terminal(
+            source_session_id, target_session_id, terminal_id
+        )
+
+    async def cleanup_session(self, session_id: str) -> None:
+        sess = self._server._sessions.get(session_id)
+        if sess is not None and sess.resource_registry is not None:
+            await sess.resource_registry.cleanup_session(session_id)
+
+
+class _PerSessionFilesystemRegistry:
+    """Routes editor change-tracking calls strictly to each chat's private registry."""
+
+    def __init__(self, server: DirectToolsServer) -> None:
+        self._server = server
+
+    def _for_session(self, session_id: str | None) -> Any:
+        if not session_id:
+            return None
+        return self._server._resolve_session_fs_registry_sync(session_id)
+
+    def record_change(self, path: str, operation: str, session_id: str) -> None:
+        registry = self._for_session(session_id)
+        if registry is not None:
+            registry.record_change(path, operation, session_id)
+
+    async def record_tracked_change(
+        self,
+        path: str,
+        operation: str,
+        session_id: str,
+        read_text: Any,
+    ) -> None:
+        registry = self._for_session(session_id)
+        if registry is not None:
+            await registry.record_tracked_change(path, operation, session_id, read_text)
+
+    def forget_original(self, path: str, *, session_id: str) -> None:
+        registry = self._for_session(session_id)
+        if registry is not None:
+            registry.forget_original(path, session_id=session_id)
+
+    def seed_snapshot(
+        self, path: str, content: str | None, *, session_id: str | None = None
+    ) -> None:
+        registry = self._for_session(session_id)
+        if registry is not None:
+            registry.seed_snapshot(path, content, session_id=session_id)
+
+
+def register_resource_error_handlers(app: Any) -> None:
+    """Register the same resource/domain exception handlers as ``omnigent.runner.app``."""
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    from omnigent.entities.environment_filesystem import (
+        DirectoryNotEmpty,
+        FilesystemPathNotFound,
+        FileTooLarge,
+        InvalidPath,
+        PathUnreachable,
+        PermissionDenied,
+        ResourceError,
+        UnsupportedMediaType,
+    )
+    from omnigent.errors import OmnigentError
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(ValueError)
+    async def _handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"code": "invalid_input", "message": str(exc)}},
+        )
+
+    @app.exception_handler(ResourceError)
+    async def _handle_resource_error(request: Request, exc: ResourceError) -> JSONResponse:
+        del request
+        status = 500
+        error: dict[str, object] = {"code": exc.code, "message": exc.message}
+        if isinstance(exc, FilesystemPathNotFound):
+            status = 404
+        elif isinstance(exc, PathUnreachable):
+            status = 403
+            error["reachable_roots"] = exc.reachable_roots
+        elif isinstance(exc, PermissionDenied):
+            status = 403
+        elif isinstance(exc, InvalidPath):
+            status = 400
+        elif isinstance(exc, DirectoryNotEmpty):
+            status = 409
+        elif isinstance(exc, FileTooLarge):
+            status = 413
+        elif isinstance(exc, UnsupportedMediaType):
+            status = 415
+        return JSONResponse(status_code=status, content={"error": error})
 
 
 def _verify_socket_dir(directory: Path) -> None:
@@ -108,6 +284,33 @@ class _SessionState:
     inbox: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
     async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = field(default_factory=dict)
     http_client: Any = None  # Lazily created httpx.AsyncClient
+    resource_registry: Any = None  # Private per-session SessionResourceRegistry
+    fs_registry: Any = None  # Private per-session FilesystemRegistry
+    fs_registry_root: str | None = None
+    search_fs_registries: OrderedDict[str, Any] = field(default_factory=OrderedDict)
+
+    def ensure_resource_registry(self) -> Any:
+        if self.resource_registry is None:
+            from omnigent.runner.resource_registry import SessionResourceRegistry
+
+            ws = Path(self.workspace).resolve() if self.workspace else None
+            self.resource_registry = SessionResourceRegistry(
+                terminal_registry=None,
+                runner_workspace=ws,
+                per_session_workspace=False,
+            )
+        return self.resource_registry
+
+    async def invalidate_workspace_caches(self) -> None:
+        """Close and drop this session's private env/fs caches (e.g. workspace change)."""
+        reg = self.resource_registry
+        self.resource_registry = None
+        if reg is not None:
+            with contextlib.suppress(Exception):
+                await reg.cleanup_session(self.session_id)
+        self.fs_registry = None
+        self.fs_registry_root = None
+        self.search_fs_registries.clear()
 
     def get_http_client(self) -> Any:
         if self.http_client is not None:
@@ -119,14 +322,19 @@ class _SessionState:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         if self.binding_token:
             headers["x-omnigent-runner-tunnel-token"] = self.binding_token
-        base_url = self.broker_url.rstrip("/") if self.broker_url else "http://127.0.0.1"
-        self.http_client = httpx.AsyncClient(base_url=base_url, headers=headers, timeout=60.0)
+        base_url = self.broker_url.rstrip("/") if self.broker_url else "http://127.0.0.1:0"
+        self.http_client = httpx.AsyncClient(
+            base_url=base_url,
+            headers=headers,
+            timeout=httpx.Timeout(60.0, connect=5.0),
+        )
         return self.http_client
 
     async def aclose(self) -> None:
         for task, _ev in list(self.async_tasks.values()):
             task.cancel()
         self.async_tasks.clear()
+        await self.invalidate_workspace_caches()
         if self.http_client is not None:
             with contextlib.suppress(Exception):
                 await self.http_client.aclose()
@@ -136,37 +344,332 @@ class _SessionState:
 class DirectToolsServer:
     """Multiplexed Unix-socket tool helper serving many direct-mode chats."""
 
-    def __init__(self, socket_path: Path, token: str, *, max_concurrent: int = DEFAULT_MAX_CONCURRENT_REQUESTS) -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        token: str,
+        *,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        max_concurrent_http: int = DEFAULT_MAX_CONCURRENT_HTTP,
+    ) -> None:
         if not token:
             raise ValueError(f"{TOKEN_ENV_VAR} must be non-empty")
         self._socket_path = socket_path
         self._token = token
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._http_semaphore = asyncio.Semaphore(max_concurrent_http)
         self._sessions: dict[str, _SessionState] = {}
         self._inflight_tasks: dict[str, asyncio.Task[None]] = {}
+        self._http_body_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._http_body_sizes: dict[str, int] = {}
+        self._http_disconnect_events: dict[str, asyncio.Event] = {}
+        self._abort_reasons: dict[str, tuple[int, str]] = {}
+        self._bg_send_tasks: set[asyncio.Task[None]] = set()
         self._shutdown_event = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
-        self._resource_registry: Any = None
+        self._resource_proxy = _PerSessionResourceRegistry(self)
+        self._fs_proxy = _PerSessionFilesystemRegistry(self)
         self._terminal_registry: Any = None
-        self._filesystem_registry: Any = None
+        self._http_app: Any = None
+        self._active_http_session: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+            "direct_tools_active_session", default=None
+        )
         self._pending_timers: int = 0
 
-    def _ensure_registries(self) -> tuple[Any, Any, Any]:
-        if self._resource_registry is None:
-            from omnigent.runner.resource_registry import SessionResourceRegistry
-
-            self._resource_registry = SessionResourceRegistry()
+    def _ensure_terminal_registry(self) -> Any:
         if self._terminal_registry is None:
             with contextlib.suppress(Exception):
                 from omnigent.terminals.registry import TerminalRegistry
 
                 self._terminal_registry = TerminalRegistry()
-        if self._filesystem_registry is None:
-            with contextlib.suppress(Exception):
-                from omnigent.runtime.filesystem_registry import FilesystemRegistry
+        return self._terminal_registry
 
-                self._filesystem_registry = FilesystemRegistry()
-        return self._resource_registry, self._terminal_registry, self._filesystem_registry
+    def _get_or_create_session(self, session_id: str) -> _SessionState:
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            sess = _SessionState(session_id=session_id)
+            self._sessions[session_id] = sess
+        return sess
+
+    async def _apply_session_context(
+        self, session_id: str, params: dict[str, Any]
+    ) -> _SessionState:
+        sess = self._get_or_create_session(session_id)
+        if "broker_url" in params and isinstance(params["broker_url"], str):
+            new_url = params["broker_url"]
+            if new_url and new_url != sess.broker_url and sess.http_client is not None:
+                await sess.http_client.aclose()
+                sess.http_client = None
+            if new_url:
+                sess.broker_url = new_url
+        if "auth_token" in params:
+            tok = params.get("auth_token")
+            new_tok = str(tok) if isinstance(tok, str) and tok else None
+            if new_tok != sess.auth_token and sess.http_client is not None:
+                await sess.http_client.aclose()
+                sess.http_client = None
+            sess.auth_token = new_tok
+        if "binding_token" in params:
+            bt = params.get("binding_token")
+            new_bt = str(bt) if isinstance(bt, str) and bt else None
+            if new_bt != sess.binding_token and sess.http_client is not None:
+                await sess.http_client.aclose()
+                sess.http_client = None
+            sess.binding_token = new_bt
+        if "workspace" in params and isinstance(params["workspace"], str):
+            new_ws = params["workspace"] or None
+            if new_ws != sess.workspace:
+                sess.workspace = new_ws
+                await sess.invalidate_workspace_caches()
+        if "harness" in params and isinstance(params["harness"], str) and params["harness"]:
+            sess.harness = params["harness"]
+        if "owner" in params and isinstance(params["owner"], str):
+            sess.owner = params["owner"]
+        if "agent_id" in params and isinstance(params["agent_id"], str):
+            sess.agent_id = params["agent_id"]
+        if "spec" in params:
+            sess.agent_spec_raw = params["spec"] if isinstance(params["spec"], dict) else None
+        raw_labels = params.get("labels")
+        if isinstance(raw_labels, dict):
+            sess.labels = {str(k): str(v) for k, v in raw_labels.items()}
+        raw_env = params.get("env")
+        if isinstance(raw_env, dict):
+            sess.env = {str(k): str(v) for k, v in raw_env.items()}
+        raw_perms = params.get("permissions")
+        if isinstance(raw_perms, dict):
+            sess.permissions = dict(raw_perms)
+        return sess
+
+    def _resolve_session_fs_registry_sync(self, session_id: str) -> Any:
+        from omnigent.runtime.filesystem_registry import (
+            create_filesystem_registry,
+            detect_git_root,
+        )
+
+        sess = self._get_or_create_session(session_id)
+        if not sess.workspace:
+            return None
+        ws_path = Path(sess.workspace).resolve()
+        root_key = str(ws_path)
+        if (
+            sess.fs_registry is None
+            or sess.fs_registry_root != root_key
+            or sess.fs_registry.git_root != detect_git_root(ws_path)
+        ):
+            sess.fs_registry = create_filesystem_registry(watch_path=ws_path)
+            sess.fs_registry_root = root_key
+        return sess.fs_registry
+
+    def _search_registry_for_root(self, root: Path) -> Any:
+        from omnigent.runtime.filesystem_registry import (
+            create_filesystem_registry,
+            detect_git_root,
+        )
+
+        session_id = self._active_http_session.get()
+        if not session_id:
+            return create_filesystem_registry(watch_path=root)
+        sess = self._get_or_create_session(session_id)
+        key = str(root)
+        registry = sess.search_fs_registries.get(key)
+        if registry is None or registry.git_root != detect_git_root(root):
+            registry = create_filesystem_registry(watch_path=root)
+            sess.search_fs_registries[key] = registry
+            while len(sess.search_fs_registries) > MAX_SEARCH_REGISTRIES_PER_SESSION:
+                sess.search_fs_registries.popitem(last=False)
+        sess.search_fs_registries.move_to_end(key)
+        return registry
+
+    def _ensure_http_app(self) -> Any:
+        """Lazily build the FastAPI app mounting Python's real runner routes."""
+        if self._http_app is not None:
+            return self._http_app
+
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+
+        from omnigent.entities.session_resources import session_resource_view_to_dict
+        from omnigent.runner.resource_routes import register_resource_routes
+
+        app = FastAPI()
+        register_resource_error_handlers(app)
+
+        async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def _noop(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def _resolve_agent_spec(session_id: str) -> Any:
+            sess = self._sessions.get(session_id)
+            return self._parse_agent_spec(sess.agent_spec_raw if sess is not None else None)
+
+        async def _resolve_none(_session_id: str) -> Any:
+            return None
+
+        async def _resolve_fs_registry(session_id: str) -> Any:
+            return self._resolve_session_fs_registry_sync(session_id)
+
+        def _session_harness_name(session_id: str) -> str | None:
+            sess = self._sessions.get(session_id)
+            return sess.harness if sess is not None else None
+
+        def _auth_token_factory() -> str | None:
+            sid = self._active_http_session.get()
+            if not sid:
+                return None
+            sess = self._sessions.get(sid)
+            return sess.auth_token if sess is not None else None
+
+        resource_routes = register_resource_routes(
+            app,
+            _antigravity_terminal_ensure_locks={},
+            _claude_terminal_ensure_locks={},
+            _codex_terminal_ensure_locks={},
+            _cursor_terminal_ensure_locks={},
+            _devin_terminal_ensure_locks={},
+            _discard_comment_relay=_noop,
+            _ensure_comment_relay_started=_noop_async,
+            _ensure_session_registered=_noop_async,
+            _goose_terminal_ensure_locks={},
+            _hermes_terminal_ensure_locks={},
+            _kimi_terminal_ensure_locks={},
+            _kiro_terminal_ensure_locks={},
+            _native_pane_names=lambda _sid: set(),
+            _opencode_terminal_ensure_locks={},
+            _pi_terminal_ensure_locks={},
+            _publish_event=_noop,
+            _qwen_terminal_ensure_locks={},
+            _rebind_claude_bridge=_noop_async,
+            _record_session_claude_launch_config=_noop,
+            _repl_terminal_ensure_locks={},
+            _repop_pending_cost_popup_on_attach=_noop_async,
+            _resolve_session_agent_spec=_resolve_agent_spec,
+            _resolve_session_agent_spec_or_none=_resolve_agent_spec,
+            _resolve_session_claude_launch_config=_resolve_none,
+            _resolve_session_fs_registry=_resolve_fs_registry,
+            _resolve_session_spec_entry=_resolve_none,
+            _resp_to_conv={},
+            _search_registry_for_root=self._search_registry_for_root,
+            _session_comment_relays={},
+            _session_harness_name=_session_harness_name,
+            auth_token_factory=_auth_token_factory,
+            filesystem_registry=self._fs_proxy,  # type: ignore[arg-type]
+            resource_registry=self._resource_proxy,  # type: ignore[arg-type]
+            server_client=_ContextVarHttpClient(),  # type: ignore[arg-type]
+            terminal_registry=None,
+        )
+        _require_os_env = resource_routes.require_os_env
+
+        async def run_environment_shell(
+            session_id: str,
+            environment_id: str,
+            request: Request,
+        ) -> JSONResponse:
+            from omnigent.runner.environment_filesystem import _run_os_env_async
+
+            agent_spec = await _require_os_env(session_id)
+            env = self._resource_proxy.resolve_environment(
+                session_id,
+                environment_id,
+                agent_spec,
+            )
+            body = await request.json()
+            command = body.get("command")
+            if not command or not isinstance(command, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "invalid_input",
+                            "message": "'command' is required",
+                        }
+                    },
+                )
+            timeout = body.get("timeout")
+            if timeout is not None and (not isinstance(timeout, int) or isinstance(timeout, bool)):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "invalid_input",
+                            "message": "'timeout' must be an integer",
+                        }
+                    },
+                )
+            result = await _run_os_env_async(env.shell, command, timeout)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "object": "session.environment.shell_result",
+                    "stdout": result["stdout"],
+                    "stderr": result["stderr"],
+                    "exit_code": result["exit_code"],
+                    "timed_out": result["timed_out"],
+                    "cwd": result.get("cwd"),
+                },
+            )
+
+        # Resolve deferred annotations before FastAPI inspects Request for DI.
+        run_environment_shell.__annotations__.update(
+            {"session_id": str, "environment_id": str, "request": Request, "return": JSONResponse}
+        )
+        app.post("/v1/sessions/{session_id}/resources/environments/{environment_id}/shell")(
+            run_environment_shell
+        )
+
+        @app.get("/v1/sessions/{session_id}/resources/{resource_id}")
+        async def get_session_resource(
+            session_id: str,
+            resource_id: str,
+        ) -> JSONResponse:
+            resource = self._resource_proxy.get_resource(session_id, resource_id)
+            if resource is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": {
+                            "code": "not_found",
+                            "message": f"Resource {resource_id!r} not found",
+                        }
+                    },
+                )
+            return JSONResponse(
+                status_code=200,
+                content=session_resource_view_to_dict(resource),
+            )
+
+        @app.delete("/v1/sessions/{session_id}/resources")
+        async def cleanup_session_resources(session_id: str) -> JSONResponse:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                await sess.invalidate_workspace_caches()
+            else:
+                await self._resource_proxy.cleanup_session(session_id)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "session_id": session_id,
+                    "object": "session.resources.cleaned",
+                    "cleaned": True,
+                },
+            )
+
+        @app.post("/v1/sessions/{conversation_id}/background-title")
+        async def generate_background_session_title(
+            conversation_id: str,
+        ) -> JSONResponse:
+            del conversation_id
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "error": "not_implemented",
+                    "detail": "Background titles require a HarnessProcessManager.",
+                },
+            )
+
+        self._http_app = app
+        return app
 
     def _parse_agent_spec(self, raw_spec: dict[str, Any] | None) -> Any:
         if not isinstance(raw_spec, dict):
@@ -254,7 +757,9 @@ class DirectToolsServer:
         with contextlib.suppress(OSError):
             self._socket_path.unlink(missing_ok=True)
 
-    async def _send(self, writer: asyncio.StreamWriter, write_lock: asyncio.Lock, payload: dict[str, Any]) -> None:
+    async def _send(
+        self, writer: asyncio.StreamWriter, write_lock: asyncio.Lock, payload: dict[str, Any]
+    ) -> None:
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         async with write_lock:
             if writer.is_closing():
@@ -262,7 +767,9 @@ class DirectToolsServer:
             writer.write(encoded)
             await writer.drain()
 
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         raw_sock = writer.get_extra_info("socket")
         if raw_sock is None or not _peer_uid_allowed(raw_sock):
             writer.close()
@@ -270,6 +777,7 @@ class DirectToolsServer:
                 await writer.wait_closed()
             return
         write_lock = asyncio.Lock()
+        conn_tasks: set[str] = set()
         try:
             while not self._shutdown_event.is_set():
                 try:
@@ -278,7 +786,10 @@ class DirectToolsServer:
                     await self._send(
                         writer,
                         write_lock,
-                        {"id": None, "error": {"code": -32700, "message": "Request line too large"}},
+                        {
+                            "id": None,
+                            "error": {"code": -32700, "message": "Request line too large"},
+                        },
                     )
                     break
                 if not line:
@@ -296,7 +807,10 @@ class DirectToolsServer:
                     await self._send(
                         writer,
                         write_lock,
-                        {"id": None, "error": {"code": -32600, "message": "Request must be an object"}},
+                        {
+                            "id": None,
+                            "error": {"code": -32600, "message": "Request must be an object"},
+                        },
                     )
                     continue
                 req_id = req.get("id")
@@ -315,17 +829,144 @@ class DirectToolsServer:
                 if method == "cancel":
                     target_id = params.get("id")
                     if isinstance(target_id, str):
+                        disc_ev = self._http_disconnect_events.pop(target_id, None)
+                        if disc_ev is not None:
+                            disc_ev.set()
+                        body_q = self._http_body_queues.pop(target_id, None)
+                        self._http_body_sizes.pop(target_id, None)
+                        if body_q is not None:
+                            with contextlib.suppress(asyncio.QueueFull):
+                                body_q.put_nowait({"type": "http.disconnect"})
                         task = self._inflight_tasks.get(target_id)
                         if task is not None:
+                            self._abort_reasons.setdefault(target_id, (-32002, "Cancelled"))
                             task.cancel()
-                    await self._send(writer, write_lock, {"id": req_id, "result": {"cancelled": True}})
+                    await self._send(
+                        writer, write_lock, {"id": req_id, "result": {"cancelled": True}}
+                    )
+                    continue
+                if method == "http/body":
+                    target_id = params.get("id")
+                    body_q = (
+                        self._http_body_queues.get(target_id)
+                        if isinstance(target_id, str)
+                        else None
+                    )
+                    if body_q is not None and isinstance(target_id, str):
+                        raw_b64 = params.get("body_b64")
+                        chunk = (
+                            base64.b64decode(raw_b64)
+                            if isinstance(raw_b64, str) and raw_b64
+                            else b""
+                        )
+                        new_size = self._http_body_sizes.get(target_id, 0) + len(chunk)
+                        if new_size > MAX_STREAMED_HTTP_BODY_BYTES:
+                            self._http_body_queues.pop(target_id, None)
+                            self._http_body_sizes.pop(target_id, None)
+                            target_task = self._inflight_tasks.get(target_id)
+                            if target_task is not None:
+                                self._abort_reasons[target_id] = (
+                                    -32003,
+                                    "Request body exceeds maximum size",
+                                )
+                                target_task.cancel()
+                            await self._send(
+                                writer,
+                                write_lock,
+                                {
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32003,
+                                        "message": "Request body exceeds maximum size",
+                                    },
+                                },
+                            )
+                            continue
+                        self._http_body_sizes[target_id] = new_size
+                        more = bool(params.get("more", False))
+                        body_q.put_nowait(
+                            {"type": "http.request", "body": chunk, "more_body": more}
+                        )
+                        if not more:
+                            self._http_body_queues.pop(target_id, None)
+                            self._http_body_sizes.pop(target_id, None)
+                    await self._send(writer, write_lock, {"id": req_id, "result": {"ok": True}})
                     continue
                 task_key = req_id if isinstance(req_id, str) else f"_anon_{id(req)}"
+                if task_key in self._inflight_tasks:
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "error": {"code": -32600, "message": "Duplicate request id"},
+                        },
+                    )
+                    continue
+
+                def _on_task_done(
+                    _done: asyncio.Task[None],
+                    *,
+                    _key: str = task_key,
+                    _req_id: Any = req_id,
+                    _writer: asyncio.StreamWriter = writer,
+                    _lock: asyncio.Lock = write_lock,
+                    _conn_tasks: set[str] = conn_tasks,
+                ) -> None:
+                    _conn_tasks.discard(_key)
+                    self._inflight_tasks.pop(_key, None)
+                    self._http_disconnect_events.pop(_key, None)
+                    self._http_body_queues.pop(_key, None)
+                    self._http_body_sizes.pop(_key, None)
+                    reason = self._abort_reasons.pop(_key, None)
+                    if reason is not None and not _writer.is_closing():
+                        code, message = reason
+                        send_task = asyncio.create_task(
+                            self._send(
+                                _writer,
+                                _lock,
+                                {"id": _req_id, "error": {"code": code, "message": message}},
+                            )
+                        )
+                        self._bg_send_tasks.add(send_task)
+                        send_task.add_done_callback(self._bg_send_tasks.discard)
+
+                if method == "http/request":
+                    body_streaming = bool(params.get("body_streaming", False))
+                    if body_streaming:
+                        self._http_body_queues[task_key] = asyncio.Queue()
+                        self._http_body_sizes[task_key] = 0
+                    self._http_disconnect_events[task_key] = asyncio.Event()
+                    task = asyncio.create_task(
+                        self._dispatch_http(
+                            writer, write_lock, req_id, params, task_key, conn_tasks
+                        )
+                    )
+                    task.add_done_callback(_on_task_done)
+                    conn_tasks.add(task_key)
+                    self._inflight_tasks[task_key] = task
+                    continue
                 task = asyncio.create_task(
-                    self._dispatch_one(writer, write_lock, req_id, str(method or ""), params, task_key)
+                    self._dispatch_one(
+                        writer, write_lock, req_id, str(method or ""), params, task_key, conn_tasks
+                    )
                 )
+                task.add_done_callback(_on_task_done)
+                conn_tasks.add(task_key)
                 self._inflight_tasks[task_key] = task
         finally:
+            for key in list(conn_tasks):
+                disc_ev = self._http_disconnect_events.pop(key, None)
+                if disc_ev is not None:
+                    disc_ev.set()
+                body_q = self._http_body_queues.pop(key, None)
+                self._http_body_sizes.pop(key, None)
+                if body_q is not None:
+                    with contextlib.suppress(asyncio.QueueFull):
+                        body_q.put_nowait({"type": "http.disconnect"})
+                task = self._inflight_tasks.get(key)
+                if task is not None and not task.done():
+                    task.cancel()
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -338,27 +979,223 @@ class DirectToolsServer:
         method: str,
         params: dict[str, Any],
         task_key: str,
+        conn_tasks: set[str],
     ) -> None:
         try:
             async with self._semaphore:
                 result = await self._handle_method(method, params)
             await self._send(writer, write_lock, {"id": req_id, "result": result})
         except asyncio.CancelledError:
+            code, message = self._abort_reasons.pop(task_key, (-32002, "Cancelled"))
             with contextlib.suppress(Exception):
                 await self._send(
                     writer,
                     write_lock,
-                    {"id": req_id, "error": {"code": -32002, "message": "Cancelled"}},
+                    {"id": req_id, "error": {"code": code, "message": message}},
                 )
         except Exception as exc:  # noqa: BLE001
+            self._abort_reasons.pop(task_key, None)
             _logger.warning("direct_tools %s failed: %s", method, type(exc).__name__)
             with contextlib.suppress(Exception):
                 await self._send(
                     writer,
                     write_lock,
-                    {"id": req_id, "error": {"code": -32000, "message": f"{type(exc).__name__}: {exc}"}},
+                    {
+                        "id": req_id,
+                        "error": {"code": -32000, "message": f"{type(exc).__name__}: {exc}"},
+                    },
                 )
         finally:
+            conn_tasks.discard(task_key)
+            self._inflight_tasks.pop(task_key, None)
+
+    async def _dispatch_http(
+        self,
+        writer: asyncio.StreamWriter,
+        write_lock: asyncio.Lock,
+        req_id: Any,
+        params: dict[str, Any],
+        task_key: str,
+        conn_tasks: set[str],
+    ) -> None:
+        head_sent = False
+        try:
+            async with self._http_semaphore:
+                http_method = str(params.get("method") or "GET").upper()
+                raw_path = str(params.get("path") or "/")
+                if not raw_path.startswith("/"):
+                    raw_path = f"/{raw_path}"
+                raw_query = str(params.get("query") or "")
+                if raw_query.startswith("?"):
+                    raw_query = raw_query[1:]
+                session_id = str(params.get("session_id") or "").strip()
+                if not session_id:
+                    match = _SESSION_PATH_RE.match(raw_path)
+                    if match is not None:
+                        from urllib.parse import unquote
+
+                        session_id = unquote(match.group(1))
+                ctx_params = params.get("context")
+                sess: _SessionState | None = None
+                if session_id:
+                    if isinstance(ctx_params, dict):
+                        sess = await self._apply_session_context(session_id, ctx_params)
+                    else:
+                        sess = self._get_or_create_session(session_id)
+
+                raw_headers = params.get("headers")
+                asgi_headers: list[tuple[bytes, bytes]] = []
+                if isinstance(raw_headers, list):
+                    for pair in raw_headers:
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                            k = str(pair[0]).lower().encode("latin-1", errors="ignore")
+                            v = str(pair[1]).encode("latin-1", errors="ignore")
+                            asgi_headers.append((k, v))
+
+                body_queue = self._http_body_queues.get(task_key)
+                disconnect_event = self._http_disconnect_events.get(task_key)
+                inline_b64 = params.get("body_b64")
+                inline_bytes = (
+                    base64.b64decode(inline_b64)
+                    if isinstance(inline_b64, str) and inline_b64
+                    else b""
+                )
+                inline_sent = False
+
+                async def receive() -> dict[str, Any]:
+                    nonlocal inline_sent
+                    if body_queue is not None:
+                        return await body_queue.get()
+                    if not inline_sent:
+                        inline_sent = True
+                        return {"type": "http.request", "body": inline_bytes, "more_body": False}
+                    if disconnect_event is not None:
+                        await disconnect_event.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message: dict[str, Any]) -> None:
+                    nonlocal head_sent
+                    mtype = message.get("type")
+                    if mtype == "http.response.start":
+                        head_sent = True
+                        status = int(message.get("status", 200))
+                        hdrs: list[list[str]] = []
+                        for k, v in message.get("headers", []):
+                            hdrs.append(
+                                [
+                                    k.decode("latin-1")
+                                    if isinstance(k, (bytes, bytearray))
+                                    else str(k),
+                                    v.decode("latin-1")
+                                    if isinstance(v, (bytes, bytearray))
+                                    else str(v),
+                                ]
+                            )
+                        await self._send(
+                            writer,
+                            write_lock,
+                            {"id": req_id, "kind": "http.head", "status": status, "headers": hdrs},
+                        )
+                    elif mtype == "http.response.body":
+                        body_bytes = bytes(message.get("body") or b"")
+                        for off in range(0, len(body_bytes), HTTP_RESPONSE_CHUNK_BYTES):
+                            chunk = body_bytes[off : off + HTTP_RESPONSE_CHUNK_BYTES]
+                            await self._send(
+                                writer,
+                                write_lock,
+                                {
+                                    "id": req_id,
+                                    "kind": "http.body",
+                                    "body_b64": base64.b64encode(chunk).decode("ascii"),
+                                },
+                            )
+                        if not message.get("more_body", False):
+                            await self._send(
+                                writer,
+                                write_lock,
+                                {"id": req_id, "kind": "http.end"},
+                            )
+
+                from urllib.parse import unquote
+
+                decoded_path = unquote(raw_path)
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": http_method,
+                    "scheme": "http",
+                    "path": decoded_path,
+                    "raw_path": raw_path.encode("utf-8"),
+                    "query_string": raw_query.encode("latin-1", errors="ignore"),
+                    "headers": asgi_headers,
+                    "client": ("127.0.0.1", 0),
+                    "server": ("127.0.0.1", 0),
+                }
+                app = self._ensure_http_app()
+                sid_token = self._active_http_session.set(session_id or None)
+                client_token = _current_http_client.set(
+                    sess.get_http_client() if sess is not None else None
+                )
+                try:
+                    await app(scope, receive, send)
+                finally:
+                    _current_http_client.reset(client_token)
+                    self._active_http_session.reset(sid_token)
+                if not head_sent:
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "kind": "http.head",
+                            "status": 500,
+                            "headers": [["content-type", "application/json"]],
+                        },
+                    )
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "kind": "http.body",
+                            "body_b64": base64.b64encode(
+                                b'{"detail":"No response produced"}'
+                            ).decode("ascii"),
+                        },
+                    )
+                    await self._send(writer, write_lock, {"id": req_id, "kind": "http.end"})
+        except asyncio.CancelledError:
+            code, message = self._abort_reasons.pop(task_key, (-32002, "Cancelled"))
+            with contextlib.suppress(Exception):
+                await self._send(
+                    writer,
+                    write_lock,
+                    {"id": req_id, "error": {"code": code, "message": message}},
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._abort_reasons.pop(task_key, None)
+            _logger.warning("direct_tools http/request failed: %s", type(exc).__name__)
+            with contextlib.suppress(Exception):
+                if head_sent:
+                    await self._send(writer, write_lock, {"id": req_id, "kind": "http.end"})
+                else:
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "error": {
+                                "code": -32000,
+                                "message": f"{type(exc).__name__}: {exc}",
+                            },
+                        },
+                    )
+        finally:
+            conn_tasks.discard(task_key)
+            self._http_disconnect_events.pop(task_key, None)
+            self._http_body_queues.pop(task_key, None)
+            self._http_body_sizes.pop(task_key, None)
             self._inflight_tasks.pop(task_key, None)
 
     async def _handle_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -373,38 +1210,7 @@ class DirectToolsServer:
             session_id = str(params.get("session_id") or "").strip()
             if not session_id:
                 raise ValueError("session_id is required")
-            prev = self._sessions.get(session_id)
-            if prev is not None and prev.http_client is not None:
-                await prev.http_client.aclose()
-                prev.http_client = None
-            raw_labels = params.get("labels")
-            raw_env = params.get("env")
-            raw_perms = params.get("permissions")
-            sess = prev if prev is not None else _SessionState(session_id=session_id)
-            sess.broker_url = str(params.get("broker_url") or sess.broker_url)
-            if "auth_token" in params:
-                tok = params.get("auth_token")
-                sess.auth_token = str(tok) if isinstance(tok, str) and tok else None
-            if "binding_token" in params:
-                bt = params.get("binding_token")
-                sess.binding_token = str(bt) if isinstance(bt, str) and bt else None
-            if "workspace" in params and isinstance(params["workspace"], str):
-                sess.workspace = params["workspace"]
-            if "harness" in params and isinstance(params["harness"], str):
-                sess.harness = params["harness"]
-            if "owner" in params and isinstance(params["owner"], str):
-                sess.owner = params["owner"]
-            if "agent_id" in params and isinstance(params["agent_id"], str):
-                sess.agent_id = params["agent_id"]
-            if "spec" in params:
-                sess.agent_spec_raw = params["spec"] if isinstance(params["spec"], dict) else None
-            if isinstance(raw_labels, dict):
-                sess.labels = {str(k): str(v) for k, v in raw_labels.items()}
-            if isinstance(raw_env, dict):
-                sess.env = {str(k): str(v) for k, v in raw_env.items()}
-            if isinstance(raw_perms, dict):
-                sess.permissions = dict(raw_perms)
-            self._sessions[session_id] = sess
+            await self._apply_session_context(session_id, params)
             return {"ok": True, "session_id": session_id}
 
         if method == "session/forget":
@@ -412,9 +1218,6 @@ class DirectToolsServer:
             sess = self._sessions.pop(session_id, None)
             if sess is not None:
                 await sess.aclose()
-            if self._resource_registry is not None:
-                with contextlib.suppress(Exception):
-                    await self._resource_registry.cleanup_session(session_id)
             return {"ok": True, "removed": sess is not None}
 
         if method == "tools/list":
@@ -422,8 +1225,10 @@ class DirectToolsServer:
 
             session_id = str(params.get("session_id") or "").strip()
             sess = self._sessions.get(session_id)
-            raw_spec = params.get("spec") if isinstance(params.get("spec"), dict) else (
-                sess.agent_spec_raw if sess is not None else None
+            raw_spec = (
+                params.get("spec")
+                if isinstance(params.get("spec"), dict)
+                else (sess.agent_spec_raw if sess is not None else None)
             )
             resolution_failed = bool(params.get("resolution_failed", False))
             spec = self._parse_agent_spec(raw_spec)
@@ -443,19 +1248,26 @@ class DirectToolsServer:
             raw_args = params.get("arguments")
             arguments = raw_args if isinstance(raw_args, dict) else {}
 
-            sess = self._sessions.get(session_id)
-            if sess is None:
-                sess = _SessionState(session_id=session_id)
-                self._sessions[session_id] = sess
-
-            if isinstance(params.get("broker_url"), str) and params["broker_url"]:
-                sess.broker_url = params["broker_url"]
-            if isinstance(params.get("workspace"), str) and params["workspace"]:
-                sess.workspace = params["workspace"]
-            if isinstance(params.get("harness"), str) and params["harness"]:
-                sess.harness = params["harness"]
-            if isinstance(params.get("spec"), dict):
-                sess.agent_spec_raw = params["spec"]
+            ctx_keys = (
+                "broker_url",
+                "auth_token",
+                "binding_token",
+                "workspace",
+                "harness",
+                "owner",
+                "agent_id",
+                "spec",
+                "labels",
+                "env",
+                "permissions",
+            )
+            ctx_params = {
+                k: params[k]
+                for k in ctx_keys
+                if k in params
+                and (params[k] != "" or k not in ("broker_url", "workspace", "harness"))
+            }
+            sess = await self._apply_session_context(session_id, ctx_params)
 
             spec = self._parse_agent_spec(sess.agent_spec_raw)
             if spec is not None:
@@ -464,14 +1276,18 @@ class DirectToolsServer:
                 if refusal:
                     return {"output": json.dumps({"error": refusal})}
 
-            resource_registry, terminal_registry, filesystem_registry = self._ensure_registries()
+            terminal_registry = self._ensure_terminal_registry()
+            resource_registry = sess.ensure_resource_registry()
+            fs_registry = self._resolve_session_fs_registry_sync(session_id)
             cwd_path = Path(sess.workspace).resolve() if sess.workspace else Path.cwd()
 
             def _publish_event(_conv_id: str, _ev: Any) -> None:
                 # Events emitted during direct tool execution go via broker REST when needed.
                 return
 
-            async def _wake_on_async_result(target_session_id: str, payload: dict[str, Any]) -> None:
+            async def _wake_on_async_result(
+                target_session_id: str, payload: dict[str, Any]
+            ) -> None:
                 target_sess = self._sessions.get(target_session_id)
                 if target_sess is None or not target_sess.broker_url:
                     return
@@ -505,7 +1321,7 @@ class DirectToolsServer:
                 session_async_tasks=sess.async_tasks,
                 harness_client=None,
                 publish_event=_publish_event,
-                filesystem_registry=filesystem_registry,
+                filesystem_registry=fs_registry,
                 effective_harness=sess.harness,
                 wake_on_async_result=_wake_on_async_result,
                 request_compaction=_request_compaction,
@@ -514,7 +1330,10 @@ class DirectToolsServer:
             return {"output": output}
 
         if method == "claude_accounts/switch":
-            from omnigent.harnesses.claude_native.cswap import parse_account_selector, parse_bool_flag
+            from omnigent.harnesses.claude_native.cswap import (
+                parse_account_selector,
+                parse_bool_flag,
+            )
             from omnigent.runner.native.orchestration import (
                 _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S,
                 _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S,
@@ -535,13 +1354,25 @@ class DirectToolsServer:
                 return {"status_code": code, "payload": payload}
             if phase == "confirm":
                 raw_ttl = params.get("fence_ttl_s")
-                ttl_s = float(raw_ttl) if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) else _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S
-                code, payload = await confirm_claude_cswap_switch_fence(fence_id=fence_id, ttl_s=ttl_s)
+                ttl_s = (
+                    float(raw_ttl)
+                    if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                    else _CLAUDE_CSWAP_SWITCH_CONFIRM_TTL_S
+                )
+                code, payload = await confirm_claude_cswap_switch_fence(
+                    fence_id=fence_id, ttl_s=ttl_s
+                )
                 return {"status_code": code, "payload": payload}
             if phase == "prepare":
                 raw_ttl = params.get("fence_ttl_s")
-                ttl_s = float(raw_ttl) if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool) else _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S
-                code, payload = await prepare_claude_cswap_switch_fence(fence_id=fence_id, ttl_s=ttl_s)
+                ttl_s = (
+                    float(raw_ttl)
+                    if isinstance(raw_ttl, (int, float)) and not isinstance(raw_ttl, bool)
+                    else _CLAUDE_CSWAP_SWITCH_FENCE_TTL_S
+                )
+                code, payload = await prepare_claude_cswap_switch_fence(
+                    fence_id=fence_id, ttl_s=ttl_s
+                )
                 return {"status_code": code, "payload": payload}
             if phase is not None:
                 return {
@@ -557,7 +1388,11 @@ class DirectToolsServer:
                 else (
                     params.get("slot")
                     if params.get("slot") is not None
-                    else (params.get("index") if params.get("index") is not None else params.get("email"))
+                    else (
+                        params.get("index")
+                        if params.get("index") is not None
+                        else params.get("email")
+                    )
                 )
             )
             try:
@@ -584,7 +1419,10 @@ class DirectToolsServer:
             if not child_session_id:
                 return {
                     "status_code": 400,
-                    "payload": {"error": "invalid_request", "detail": "Missing side-chat session id."},
+                    "payload": {
+                        "error": "invalid_request",
+                        "detail": "Missing side-chat session id.",
+                    },
                 }
             if not bridge_dir_raw:
                 return {

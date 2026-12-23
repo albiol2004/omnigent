@@ -97,6 +97,15 @@ _DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
 _DEFAULT_RECONNECT_WAIT_TIMEOUT_S = 10.0
 _DEFAULT_MAX_PREWARMED_SESSIONS = 4
 _DEFAULT_PREWARM_IDLE_TTL_S = 300.0
+_PREWARM_EXCLUDED_LABELS: frozenset[str] = frozenset(
+    {
+        "omnigent.scheduled_task_origin",
+        "omnigent.scheduled_task_run",
+        "omnigent.scheduled_task_initial_run",
+        "omnigent.scheduled_task_launch",
+    }
+)
+_PREWARM_EXCLUDED_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 _CANCEL_APPROVAL_TIMEOUT_S = 5.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
 _POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
@@ -702,6 +711,55 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
         if key.startswith("XDG_") or key in _ISOLATED_TUI_ENV_KEYS
     }
     return _validate_isolated_env(isolated)
+
+
+def should_prewarm_v2_session(
+    *,
+    harness_name: str | None,
+    status: str,
+    has_history: bool,
+    execution_seen: bool,
+    forward_in_flight: bool,
+    recovery_turn: str | None,
+    has_spec: bool,
+    sub_agent_name: str | None = None,
+    parent_session_id: str | None = None,
+    execution_source: str | None = None,
+    labels: Mapping[str, str] | None = None,
+    session_adapter_pin: str | None = None,
+    external_session_id: str | None = None,
+) -> bool:
+    """Whether session init should prewarm a new empty user chat on ``omg-harnessd``.
+
+    Skips old chats being viewed, active/recovering chats, sub-agents,
+    scheduled/automation runs whose first message is already on the way,
+    forks carrying history, and sessions pinned to v1 or resuming a vendor ID.
+    """
+    if not has_spec or not isinstance(harness_name, str) or not harness_name:
+        return False
+    if status != "idle" or has_history or execution_seen or forward_in_flight:
+        return False
+    if recovery_turn not in (None, "none"):
+        return False
+    if sub_agent_name or parent_session_id:
+        return False
+    if execution_source == "automation":
+        return False
+    if external_session_id:
+        return False
+    if session_adapter_pin == "v1":
+        return False
+    if labels:
+        if labels.get("omnigent.runner.adapter") == "v1":
+            return False
+        if labels.get("omnigent.fork.carry_history") == "1":
+            return False
+        if any(
+            key in _PREWARM_EXCLUDED_LABELS or key.startswith(_PREWARM_EXCLUDED_LABEL_PREFIX)
+            for key in labels
+        ):
+            return False
+    return should_route_harness_v2(harness_name)
 
 
 def _launch_config_fingerprint(config: SessionLaunchConfig) -> str:

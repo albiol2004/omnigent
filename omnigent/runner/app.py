@@ -175,7 +175,7 @@ from omnigent.runner.harnessd.fork_seed import (
     should_seed_v2_fork,
     uses_fork_preamble,
 )
-from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+from omnigent.runner.harnessd.v2_router import should_prewarm_v2_session, should_route_harness_v2
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
@@ -5251,18 +5251,34 @@ def create_runner_app(
         _prewarm_v2_runner: HarnessdV2SessionRunner | None = getattr(
             app.state, "harnessd_v2_runner", None
         )
+        _pw_snapshot = (
+            init_context.envelope.snapshot if init_context.envelope is not None else None
+        )
+        _pw_parent_id = body.get("parent_session_id") or (
+            _pw_snapshot.parent_session_id if _pw_snapshot is not None else None
+        )
+        _pw_exec_source = (
+            init_context.envelope.execution_source if init_context.envelope is not None else None
+        )
+        _pw_ext_id = _pw_snapshot.external_session_id if _pw_snapshot is not None else None
         if (
             _prewarm_v2_runner is not None
-            and status == "idle"
-            and not history
-            and not execution_seen
-            and not forward_in_flight
-            and recovery_turn is None
-            and spec is not None
-            and not _sa_name
+            and should_prewarm_v2_session(
+                harness_name=harness_name,
+                status=status,
+                has_history=bool(history),
+                execution_seen=execution_seen,
+                forward_in_flight=forward_in_flight,
+                recovery_turn=recovery_turn,
+                has_spec=spec is not None,
+                sub_agent_name=_sa_name,
+                parent_session_id=cast(str | None, _pw_parent_id),
+                execution_source=_pw_exec_source,
+                labels=init_context.labels,
+                session_adapter_pin=_session_adapter_pins.get(session_id),
+                external_session_id=_pw_ext_id,
+            )
             and isinstance(harness_name, str)
-            and _session_adapter_pins.get(session_id) != "v1"
-            and should_route_harness_v2(harness_name)
             and _prewarm_v2_runner.v2_availability_reason(harness_name) is None
         ):
             _pw_harness = harness_name

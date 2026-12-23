@@ -13,6 +13,7 @@ from omnigent.runner.harnessd import (
     HarnessdV2SessionRunner,
     SessionLaunchConfig,
 )
+from omnigent.runner.harnessd.v2_router import should_prewarm_v2_session
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer, _RpcErrorSignal
 
@@ -192,15 +193,14 @@ async def test_prewarm_bound_and_expiry_with_injected_clock() -> None:
         await server.stop()
 
 
+@pytest.mark.parametrize(
+    "code,message", [(-32603, "Prewarm skipped"), (-32602, "unknown prewarm")]
+)
 @pytest.mark.asyncio
-async def test_prewarm_skips_cleanly_when_daemon_rejects() -> None:
+async def test_prewarm_skips_cleanly_when_daemon_rejects(code: int, message: str) -> None:
     def reject_prewarm(params: dict[str, Any]) -> dict[str, Any]:
         if params.get("prewarm") is True:
-            raise _RpcErrorSignal(
-                -32603,
-                "Prewarm skipped under memory pressure",
-                {"code": "prewarm_skipped"},
-            )
+            raise _RpcErrorSignal(code, message, {"code": "prewarm_skipped"})
         return {
             "session_id": params["session_id"],
             "external_session_id": f"ext-{params['session_id']}",
@@ -239,3 +239,45 @@ async def test_prewarm_skips_cleanly_when_daemon_rejects() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({}, True),
+        ({"has_history": True}, False),
+        ({"status": "running"}, False),
+        ({"execution_seen": True}, False),
+        ({"forward_in_flight": True}, False),
+        ({"recovery_turn": "history_resume"}, False),
+        ({"recovery_turn": "recovery_prompt"}, False),
+        ({"has_spec": False}, False),
+        ({"sub_agent_name": "research"}, False),
+        ({"parent_session_id": "parent-1"}, False),
+        ({"execution_source": "automation"}, False),
+        ({"labels": {"omnigent.scheduled_task_origin": "task-1"}}, False),
+        ({"labels": {"omnigent.scheduled_task_run": "run-1"}}, False),
+        ({"labels": {"omnigent.scheduled_task_initial_run": "1"}}, False),
+        ({"labels": {"omnigent.scheduled_task_launch": "task-1"}}, False),
+        ({"labels": {"omnigent.pending_scheduled_run.abc": "1"}}, False),
+        ({"labels": {"omnigent.fork.carry_history": "1"}}, False),
+        ({"labels": {"omnigent.runner.adapter": "v1"}}, False),
+        ({"session_adapter_pin": "v1"}, False),
+        ({"external_session_id": "ext-123"}, False),
+    ],
+)
+def test_should_prewarm_v2_session_rules(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], expected: bool
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,cursor,agy")
+    kwargs: dict[str, Any] = {
+        "harness_name": "codex-native",
+        "status": "idle",
+        "has_history": False,
+        "execution_seen": False,
+        "forward_in_flight": False,
+        "recovery_turn": "none",
+        "has_spec": True,
+    }
+    kwargs.update(overrides)
+    assert should_prewarm_v2_session(**kwargs) is expected

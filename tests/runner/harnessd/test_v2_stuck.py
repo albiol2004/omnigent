@@ -580,6 +580,9 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
 
                     texts = _user_texts_in_broker_posts(broker_posts, dispatcher)
                     assert texts.count("msg-phase3") == 1, texts
+                    assert texts.index("msg-phase3") < texts.index(
+                        "[Request interrupted by user]"
+                    ), texts
 
                     # Phase 4: harnessd already emitted user_message item; must not duplicate.
                     emit_user_first = True

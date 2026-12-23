@@ -9948,6 +9948,7 @@ def create_runner_app(
                         return
 
                     _v2_turn_started_sessions.add(conv_id)
+                    _turn_message_bodies.setdefault(conv_id, body)
                     turn_task = asyncio.create_task(
                         v2_runner.run_turn_config(_effective_turn_config),
                         name=f"harnessd-v2-turn-{conv_id}-{_v2_turn_id}",
@@ -10129,6 +10130,8 @@ def create_runner_app(
                             await asyncio.gather(interrupt_task, return_exceptions=True)
                         if _v2_turn_interrupt_events.get(conv_id) is interrupt_event:
                             _v2_turn_interrupt_events.pop(conv_id, None)
+                        if _turn_message_bodies.get(conv_id) is body:
+                            _turn_message_bodies.pop(conv_id, None)
                         unregister()
                     finally:
                         _v2_sessions_tearing_down.discard(conv_id)
@@ -11858,6 +11861,11 @@ def create_runner_app(
                     _interrupt_ev = _v2_turn_interrupt_events.get(conversation_id)
                     if _interrupt_ev is not None:
                         _interrupt_ev.set()
+                    _had_live_turn = _has_live_turn(conversation_id)
+                    if _had_live_turn and _saved_turn_body is not None:
+                        await _persist_interrupted_v2_user_message(
+                            conversation_id, msg_body=_saved_turn_body
+                        )
                     if not _v2_runner.needs_session_open(
                         conversation_id
                     ) and _v2_runner.has_active_turn(conversation_id):
@@ -11872,11 +11880,6 @@ def create_runner_app(
                                 exc_info=True,
                                 extra={"session_id": conversation_id},
                             )
-                    _had_live_turn = _has_live_turn(conversation_id)
-                    if _had_live_turn and _saved_turn_body is not None:
-                        await _persist_interrupted_v2_user_message(
-                            conversation_id, msg_body=_saved_turn_body
-                        )
                     await _cancel_inprocess_turn(
                         conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
                     )
@@ -12125,6 +12128,11 @@ def create_runner_app(
                     _stop_ev = _v2_turn_interrupt_events.get(conversation_id)
                     if _stop_ev is not None:
                         _stop_ev.set()
+                    _had_live_turn = _has_live_turn(conversation_id)
+                    if _had_live_turn and _saved_stop_turn_body is not None:
+                        await _persist_interrupted_v2_user_message(
+                            conversation_id, msg_body=_saved_stop_turn_body
+                        )
                     if not _v2_stop_runner.needs_session_open(
                         conversation_id
                     ) and _v2_stop_runner.has_active_turn(conversation_id):
@@ -12141,11 +12149,6 @@ def create_runner_app(
                                 exc_info=True,
                                 extra={"session_id": conversation_id},
                             )
-                    _had_live_turn = _has_live_turn(conversation_id)
-                    if _had_live_turn and _saved_stop_turn_body is not None:
-                        await _persist_interrupted_v2_user_message(
-                            conversation_id, msg_body=_saved_stop_turn_body
-                        )
                     await _cancel_inprocess_turn(
                         conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
                     )

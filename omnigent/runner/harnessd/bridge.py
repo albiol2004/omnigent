@@ -2066,7 +2066,12 @@ class HarnessdSessionBridge:
         prewarm: bool = False,
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
-        state = self._ensure_session(session_id)
+        defer_register = prewarm and session_id not in self._sessions
+        state = (
+            SessionBridgeState(session_id=session_id)
+            if defer_register
+            else self._ensure_session(session_id)
+        )
         if state.harness is not None and state.harness != harness:
             self.reset_session_external_ids(session_id)
         state.harness = harness
@@ -2111,6 +2116,13 @@ class HarnessdSessionBridge:
                 additional_dirs=additional_dirs,
                 prewarm=prewarm,
             )
+
+            if defer_register:
+                existing_state = self._sessions.get(session_id)
+                if existing_state is None:
+                    self._sessions[session_id] = state
+                else:
+                    state = existing_state
 
             if not prewarm and (not result.reattached or result.external_session_id is not None):
                 if (
@@ -2161,7 +2173,8 @@ class HarnessdSessionBridge:
         except Exception:
             state.open_in_flight = max(0, state.open_in_flight - 1)
             open_released = True
-            await self._drain_buffered_open_events(state)
+            if self._sessions.get(session_id) is state:
+                await self._drain_buffered_open_events(state)
             raise
         finally:
             if not open_released:

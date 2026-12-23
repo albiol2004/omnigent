@@ -30,21 +30,21 @@ _INVENTORY_TIMEOUT_SECONDS = 5.0
 
 @dataclass(frozen=True)
 class _CachedPluginSkill:
-    spec: SkillSpec
-    marketplace: str | None = None
-    plugin: str | None = None
-    version: str | None = None
+    name: str
+    marketplace: str
+    plugin: str
+    version: str
+    skill_md: Path
 
 
 @dataclass(frozen=True)
 class _InventoryCacheEntry:
     fingerprint: tuple[object, ...]
-    skills: tuple[_CachedPluginSkill, ...]
+    entries: tuple[_CachedPluginSkill, ...]
     fetched_at: float
     last_attempt_at: float
     authoritative: bool
-    last_failed: bool = False
-    warning: tuple[str, str] | None = None
+    warning: str | None = None
 
 
 _cache_lock = threading.Lock()
@@ -123,8 +123,8 @@ def _cache_fingerprint(codex_home: Path) -> tuple[object, ...]:
     return tuple(entries)
 
 
-def _read_disabled_plugins(codex_home: Path) -> set[str]:
-    """Return plugin keys explicitly marked ``enabled = false`` in config.toml."""
+def _read_enabled_plugins(codex_home: Path) -> set[str]:
+    """Return plugin keys explicitly marked ``enabled = true`` in config.toml."""
     config_path = codex_home / "config.toml"
     try:
         data = tomllib.loads(config_path.read_bytes().decode("utf-8"))
@@ -133,11 +133,11 @@ def _read_disabled_plugins(codex_home: Path) -> set[str]:
     plugins = data.get("plugins")
     if not isinstance(plugins, dict):
         return set()
-    disabled: set[str] = set()
-    for key, value in plugins.items():
-        if isinstance(key, str) and isinstance(value, dict) and value.get("enabled") is False:
-            disabled.add(key)
-    return disabled
+    return {
+        key
+        for key, value in plugins.items()
+        if isinstance(key, str) and isinstance(value, dict) and value.get("enabled") is True
+    }
 
 
 def _version_sort_key(name: str) -> tuple[int, tuple[int, ...], str]:
@@ -153,7 +153,7 @@ def _scan_plugins_on_disk(codex_home: Path) -> list[object]:
     cache = codex_home / "plugins" / "cache"
     if not cache.is_dir():
         return []
-    disabled = _read_disabled_plugins(codex_home)
+    enabled = _read_enabled_plugins(codex_home)
     out: list[object] = []
     try:
         marketplaces = sorted(
@@ -167,7 +167,7 @@ def _scan_plugins_on_disk(codex_home: Path) -> list[object]:
         except OSError:
             continue
         for plugin in plugins:
-            if f"{plugin.name}@{mp.name}" in disabled or plugin.name in disabled:
+            if f"{plugin.name}@{mp.name}" not in enabled and plugin.name not in enabled:
                 continue
             try:
                 versions = [
@@ -218,37 +218,27 @@ def _skill_roots(root: Path, paths: object) -> list[Path]:
     return sorted(roots)
 
 
-def _inventory_failure(exc: Exception) -> tuple[str, str]:
-    """Summarize a failed ``codex plugin list`` for the menu and keep its output for the log.
-
-    Catalog warnings reach session editors, so the summary names only the
-    command and how it failed; stderr and exception text can carry host paths
-    and stay in the host log.
-    """
+def _inventory_failure(exc: Exception) -> str:
+    """Summarize a failed ``codex plugin list`` with only exit code or exception type."""
     if isinstance(exc, subprocess.CalledProcessError):
-        return f"`codex plugin list` exited {exc.returncode}", " ".join(
-            str(exc.stderr or "").split()
-        )
+        return f"`codex plugin list` exited {exc.returncode}"
     if isinstance(exc, subprocess.TimeoutExpired):
-        return f"`codex plugin list` timed out after {exc.timeout:g}s", ""
+        return f"`codex plugin list` timed out after {exc.timeout:g}s"
     if isinstance(exc, ValueError):
-        return "`codex plugin list` returned unreadable output", str(exc)
-    return "`codex plugin list` could not be run", str(exc)
+        return f"`codex plugin list` returned unreadable output ({type(exc).__name__})"
+    return f"`codex plugin list` could not be run ({type(exc).__name__})"
 
 
-def _report_plugin_skills(message: str, detail: str, warnings: list[str] | None) -> None:
+def _report_plugin_skills(message: str, warnings: list[str] | None) -> None:
     """Tell the host log and the caller's menu why plugin skills are missing."""
-    if detail:
-        _log.warning("%s: %s", message, detail)
-    else:
-        _log.warning("%s", message)
+    _log.warning("%s", message)
     if warnings is not None:
-        warnings.append(f"{message}; see the host log for details." if detail else f"{message}.")
+        warnings.append(f"{message}.")
 
 
-def _without_inventory(summary: str, detail: str, warnings: list[str] | None) -> list[SkillSpec]:
+def _without_inventory(summary: str, warnings: list[str] | None) -> list[SkillSpec]:
     """Omit plugin skills, telling the host log and the caller's menu why."""
-    _report_plugin_skills(f"Codex plugin skills unavailable: {summary}", detail, warnings)
+    _report_plugin_skills(f"Codex plugin skills unavailable: {summary}", warnings)
     return []
 
 
@@ -309,20 +299,20 @@ def _loaded_plugin_skills(
         ):
             continue
         try:
-            spec = _parse_skill(Path(path))
+            _parse_skill(Path(path))
         except (OmnigentError, OSError, yaml.YAMLError) as exc:
-            _log.warning("Could not read loaded Codex skill %r: %s", name, exc)
+            _log.warning("Could not read loaded Codex skill %r (%s)", name, type(exc).__name__)
             continue
         rel_parts = resolved.relative_to(cache).parts
-        marketplace = rel_parts[0] if len(rel_parts) >= 3 else None
-        plugin = rel_parts[1] if len(rel_parts) >= 3 else None
-        version = rel_parts[2] if len(rel_parts) >= 3 else None
+        if len(rel_parts) < 3:
+            continue
         out.append(
             _CachedPluginSkill(
-                spec=replace(spec, name=name, display_name=None),
-                marketplace=marketplace,
-                plugin=plugin,
-                version=version,
+                name=name,
+                marketplace=rel_parts[0],
+                plugin=rel_parts[1],
+                version=rel_parts[2],
+                skill_md=Path(path),
             )
         )
     return out
@@ -358,50 +348,50 @@ def _skills_from_plugins(cache: Path, plugins: list[object]) -> list[_CachedPlug
                 )
             except (OmnigentError, OSError, yaml.YAMLError) as exc:
                 _log.warning(
-                    "Plugin %r: could not read skills under %s: %s", namespace, skills_dir, exc
+                    "Plugin %r: could not read skills (%s)", namespace, type(exc).__name__
                 )
                 continue
             for spec in specs:
+                if spec.skill_dir is None:
+                    continue
                 # Codex keys plugin skills by frontmatter name, not directory.
                 base = spec.display_name or spec.name
-                name = f"{namespace}:{base}"
                 out.append(
                     _CachedPluginSkill(
-                        spec=replace(spec, name=name, display_name=None),
+                        name=f"{namespace}:{base}",
                         marketplace=mp_name,
                         plugin=plugin_name,
                         version=version,
+                        skill_md=spec.skill_dir / "SKILL.md",
                     )
                 )
-            for detail in skipped:
-                _log.warning("Plugin %r: skipped skill: %s", namespace, detail)
+            if skipped:
+                _log.warning("Plugin %r: skipped %d invalid skill(s)", namespace, len(skipped))
     return out
 
 
-def _filter_cached_entries_against_current_state(
-    codex_home: Path, cached: tuple[_CachedPluginSkill, ...]
-) -> tuple[_CachedPluginSkill, ...]:
-    """Drop skills disabled in current ``config.toml`` or removed from ``plugins/cache``."""
-    cache = codex_home / "plugins" / "cache"
-    disabled = _read_disabled_plugins(codex_home)
-    out: list[_CachedPluginSkill] = []
-    for item in cached:
-        if item.plugin is not None:
-            if item.plugin in disabled:
-                continue
-            if item.marketplace is not None and f"{item.plugin}@{item.marketplace}" in disabled:
-                continue
-        if item.marketplace is not None and item.plugin is not None and item.version is not None:
-            if not (cache / item.marketplace / item.plugin / item.version).is_dir():
-                continue
-        out.append(item)
-    return tuple(out)
-
-
-def _filter_cached_against_current_state(
+def _materialize_cached_skills(
     codex_home: Path, cached: tuple[_CachedPluginSkill, ...]
 ) -> list[SkillSpec]:
-    return [item.spec for item in _filter_cached_entries_against_current_state(codex_home, cached)]
+    """Offer only cached entries enabled in config.toml, reading SKILL.md from disk."""
+    cache = (codex_home / "plugins" / "cache").resolve()
+    enabled = _read_enabled_plugins(codex_home)
+    out: list[SkillSpec] = []
+    for item in cached:
+        if f"{item.plugin}@{item.marketplace}" not in enabled and item.plugin not in enabled:
+            continue
+        root = cache / item.marketplace / item.plugin / item.version
+        if not root.is_dir() or not item.skill_md.is_file():
+            continue
+        if not item.skill_md.resolve().is_relative_to(cache):
+            continue
+        try:
+            spec = _parse_skill(item.skill_md)
+        except (OmnigentError, OSError, yaml.YAMLError) as exc:
+            _log.warning("Could not read Codex skill %r (%s)", item.name, type(exc).__name__)
+            continue
+        out.append(replace(spec, name=item.name, display_name=None))
+    return out
 
 
 def _filter_plugin_skills(
@@ -428,58 +418,53 @@ def _run_inventory_refresh(
     """Query Codex plugin inventory (with ``skills/list`` fallback) and update cache."""
     cache = cache_key / "plugins" / "cache"
     now = _clock()
-    warning: tuple[str, str] | None = None
-    skills: tuple[_CachedPluginSkill, ...]
+    warning: str | None = None
+    entries: tuple[_CachedPluginSkill, ...]
     authoritative = False
-    last_failed = False
 
     try:
         plugins = _inventory_plugins(codex_path, cache_key, cwd)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        summary, detail = _inventory_failure(exc)
-        _log.info("Codex plugin inventory unavailable: %s", detail or summary)
+        summary = _inventory_failure(exc)
+        _log.info("Codex plugin inventory unavailable: %s", summary)
         catalog_errors: list[str] = []
         try:
             loaded = _loaded_plugin_skills(codex_path, cache_key, "all", cwd, catalog_errors)
         except (OSError, RuntimeError, TimeoutError, ValueError) as catalog_exc:
-            catalog_detail = str(catalog_exc) or type(catalog_exc).__name__
             message = (
                 f"Codex plugin skills unavailable: {summary} "
-                "and `codex app-server` could not list skills"
+                f"and `codex app-server` could not list skills ({type(catalog_exc).__name__})"
             )
-            full_detail = f"{detail}; {catalog_detail}" if detail else catalog_detail
-            _report_plugin_skills(message, full_detail, None)
-            warning = (message, full_detail)
-            last_failed = True
+            _report_plugin_skills(message, None)
+            warning = message
             with _cache_lock:
                 existing = _inventory_cache.get(cache_key)
-                prev_skills = existing.skills if existing is not None else None
-            if prev_skills is not None:
-                skills = _filter_cached_entries_against_current_state(cache_key, prev_skills)
-            else:
-                skills = tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
+                prev_entries = existing.entries if existing is not None else None
+            entries = (
+                prev_entries
+                if prev_entries is not None
+                else tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
+            )
         else:
-            skills = tuple(loaded)
+            entries = tuple(loaded)
             authoritative = True
             if catalog_errors:
                 message = (
                     f"Codex plugin skills may be incomplete: {summary} and "
-                    "`codex app-server` reported errors loading skills"
+                    f"`codex app-server` reported {len(catalog_errors)} error(s) loading skills"
                 )
-                full_detail = "; ".join([detail, *catalog_errors] if detail else catalog_errors)
-                _report_plugin_skills(message, full_detail, None)
-                warning = (message, full_detail)
+                _report_plugin_skills(message, None)
+                warning = message
     else:
-        skills = tuple(_skills_from_plugins(cache, plugins))
+        entries = tuple(_skills_from_plugins(cache, plugins))
         authoritative = True
 
     entry = _InventoryCacheEntry(
         fingerprint=fingerprint,
-        skills=skills,
+        entries=entries,
         fetched_at=now if authoritative else 0.0,
         last_attempt_at=now,
         authoritative=authoritative,
-        last_failed=last_failed,
         warning=warning,
     )
     with _cache_lock:
@@ -506,7 +491,7 @@ def refresh_codex_plugin_inventory(
         return None
     fingerprint = _cache_fingerprint(cache_key)
     entry = _run_inventory_refresh(cache_key, codex_path, cwd, fingerprint)
-    return tuple(_filter_cached_against_current_state(cache_key, entry.skills))
+    return tuple(_materialize_cached_skills(cache_key, entry.entries))
 
 
 def _refresh_worker() -> None:
@@ -530,8 +515,10 @@ def _refresh_worker() -> None:
                 TimeoutError,
                 yaml.YAMLError,
                 OmnigentError,
-            ):
-                _log.exception("Background Codex plugin inventory refresh failed")
+            ) as exc:
+                _log.warning(
+                    "Background Codex plugin inventory refresh failed (%s)", type(exc).__name__
+                )
     finally:
         with _refresh_lock:
             _active_refresh_key = None
@@ -598,7 +585,7 @@ def discover_codex_plugin_skills(
     if not cache.is_dir():
         return []
     if (codex_path := _find_codex_cli()) is None:
-        return _without_inventory("`codex` was not found on the host", "", warnings)
+        return _without_inventory("`codex` was not found on the host", warnings)
 
     now = _clock()
     fingerprint = _cache_fingerprint(cache_key)
@@ -612,26 +599,23 @@ def discover_codex_plugin_skills(
         if stale_fingerprint or (expired and backoff_elapsed):
             _schedule_background_refresh(cache_key, codex_path, cwd, fingerprint)
         if warnings is not None and entry.warning is not None:
-            message, detail = entry.warning
-            warnings.append(
-                f"{message}; see the host log for details." if detail else f"{message}."
-            )
-        current_skills = _filter_cached_against_current_state(cache_key, entry.skills)
+            warnings.append(f"{entry.warning}.")
+        current_skills = _materialize_cached_skills(cache_key, entry.entries)
         return _filter_plugin_skills(current_skills, skills_filter)
 
     # Cold start: scan on-disk plugin cache immediately and refresh in background.
-    disk_skills = tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
+    disk_entries = tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
     with _cache_lock:
         _inventory_cache.setdefault(
             cache_key,
             _InventoryCacheEntry(
                 fingerprint=fingerprint,
-                skills=disk_skills,
+                entries=disk_entries,
                 fetched_at=0.0,
                 last_attempt_at=now,
                 authoritative=False,
             ),
         )
     _schedule_background_refresh(cache_key, codex_path, cwd, fingerprint)
-    current = _filter_cached_against_current_state(cache_key, disk_skills)
+    current = _materialize_cached_skills(cache_key, disk_entries)
     return _filter_plugin_skills(current, skills_filter)

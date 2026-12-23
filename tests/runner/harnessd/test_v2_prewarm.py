@@ -7,9 +7,13 @@ from typing import Any
 
 import pytest
 
-from omnigent.runner.app import _compose_launch_body_instructions
+from omnigent.runner.app import (
+    _compose_launch_body_instructions,
+    _is_daemon_unavailable_or_unsupported_harness_error,
+)
 from omnigent.runner.harnessd import (
     HarnessdClient,
+    HarnessdError,
     HarnessdSessionBridge,
     HarnessdV2SessionRunner,
     SessionLaunchConfig,
@@ -480,6 +484,58 @@ async def test_hanging_prewarm_never_blocks_turn_and_caller_cancel_propagates() 
                 turn_task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await turn_task
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_timeout_leaves_no_bridge_state_and_keeps_fallback_eligible() -> None:
+    def fail_open(params: dict[str, Any]) -> dict[str, Any]:
+        raise _RpcErrorSignal(-32000, "timed out")
+
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    server.custom_handlers["session.open"] = fail_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                cfg = SessionLaunchConfig(session_id="s-timeout", harness="codex", cwd="/w")
+                orig_open = client.session_open
+
+                async def timeout_open(*args: Any, **kwargs: Any) -> Any:
+                    if kwargs.get("prewarm"):
+                        raise TimeoutError("prewarm timed out")
+                    return await orig_open(*args, **kwargs)
+
+                client.session_open = timeout_open  # type: ignore[method-assign]
+                assert await runner.prewarm_session_config(cfg) is None
+                # Failed prewarm must leave no bridge state, launch config, or prewarm entry.
+                assert bridge.get_session("s-timeout") is None
+                assert runner.needs_session_open("s-timeout", cfg) is True
+                assert "s-timeout" not in runner._session_launch_configs
+                assert "s-timeout" not in runner._prewarmed_sessions
+                # Ordinary first message still sees fallback-eligible state when daemon is down.
+                await server.stop()
+                assert bridge.get_session("s-timeout") is None
+                with pytest.raises((HarnessdError, TimeoutError, OSError)) as exc_info:
+                    await runner.open_session_config(cfg)
+                assert _is_daemon_unavailable_or_unsupported_harness_error(exc_info.value) is True
             finally:
                 runner.close()
                 await bridge.close()

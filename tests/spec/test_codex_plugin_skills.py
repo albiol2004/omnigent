@@ -31,12 +31,20 @@ def _skill(root: Path, name: str = "review", *, hidden: bool = False) -> Path:
     return directory
 
 
-def _plugin(codex_home: Path, name: str = "toolkit", version: str = "1.0.0") -> Path:
+def _plugin(
+    codex_home: Path, name: str = "toolkit", version: str = "1.0.0", *, enabled: bool = True
+) -> Path:
     root = codex_home / "plugins" / "cache" / "market" / name / version
     (root / ".codex-plugin").mkdir(parents=True)
     (root / ".codex-plugin" / "plugin.json").write_text(
         json.dumps({"name": name, "version": version})
     )
+    if enabled:
+        config_path = codex_home / "config.toml"
+        header = f'[plugins."{name}@market"]'
+        existing = config_path.read_text() if config_path.exists() else ""
+        if header not in existing:
+            config_path.write_text(f"{existing}{header}\nenabled = true\n")
     return root
 
 
@@ -183,35 +191,48 @@ def test_config_and_cache_changes_invalidate_without_losing_skills(
     assert codex_cli.call_count == 5
 
 
-def test_disabled_or_removed_plugin_never_reappears_even_when_refresh_fails(
-    tmp_path: Path, codex_cli: Mock, loaded_skills: Mock
+@pytest.mark.parametrize(
+    "case",
+    ["disabled", "entry-removed", "folder-removed", "skill-removed", "skill-changed"],
+)
+def test_cached_skill_state_table_with_failing_refresh(
+    tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, case: str
 ) -> None:
     import shutil
 
     codex_home = tmp_path / ".codex"
-    keep_dir = _plugin(codex_home, "keep", "1.0.0")
-    keep_skill = _skill(keep_dir / "skills")
-    drop_dir = _plugin(codex_home, "drop", "1.0.0")
-    _skill(drop_dir / "skills")
-    _inventory(codex_cli, _entry("keep"), _entry("drop"))
-    assert _discover(tmp_path, sync=True) == {
-        "keep:review": keep_skill,
-        "drop:review": drop_dir / "skills" / "review",
-    }
+    plugin_dir = _plugin(codex_home, "toolkit", "1.0.0")
+    skill_dir = _skill(plugin_dir / "skills")
+    _inventory(codex_cli, _entry("toolkit", "1.0.0"))
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": skill_dir}
 
-    # Disable "drop" and fail the background refresh: "drop" must never reappear.
-    (codex_home / "config.toml").write_text('[plugins."drop@market"]\nenabled = false\n')
     codex_cli.side_effect = subprocess.TimeoutExpired("codex", 5)
     loaded_skills.side_effect = RuntimeError("unavailable")
-    assert _discover(tmp_path) == {"keep:review": keep_skill}
-    assert wait_for_background_refresh()
-    assert _discover(tmp_path) == {"keep:review": keep_skill}
 
-    # Remove "keep" directory from cache and fail refresh: "keep" disappears immediately.
-    shutil.rmtree(keep_dir)
-    assert _discover(tmp_path) == {}
+    if case == "disabled":
+        (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = false\n')
+    elif case == "entry-removed":
+        (codex_home / "config.toml").write_text("")
+    elif case == "folder-removed":
+        shutil.rmtree(plugin_dir)
+    elif case == "skill-removed":
+        (skill_dir / "SKILL.md").unlink()
+    elif case == "skill-changed":
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: review\ndescription: updated description\n---\nUpdated body\n"
+        )
+
+    ctx = SkillSourceContext((), tmp_path, "all", None, codex_home=codex_home)
+    skills = [
+        s for s in resolve_harness_skills(ctx, "codex-native") if s.name == "toolkit:review"
+    ]
     assert wait_for_background_refresh()
-    assert _discover(tmp_path) == {}
+    if case == "skill-changed":
+        assert len(skills) == 1
+        assert skills[0].description == "updated description"
+        assert skills[0].content == "Updated body"
+    else:
+        assert skills == []
 
 
 def test_single_flight_refresh_runs_one_process_at_a_time(tmp_path: Path, codex_cli: Mock) -> None:
@@ -256,8 +277,10 @@ def test_single_flight_refresh_runs_one_process_at_a_time(tmp_path: Path, codex_
 def test_disk_scan_honors_disabled_plugin_in_config(tmp_path: Path) -> None:
     codex_home = tmp_path / ".codex"
     enabled = _skill(_plugin(codex_home, "keep") / "skills")
-    _skill(_plugin(codex_home, "drop") / "skills")
-    (codex_home / "config.toml").write_text('[plugins."drop@market"]\nenabled = false\n')
+    _skill(_plugin(codex_home, "drop", enabled=False) / "skills")
+    (codex_home / "config.toml").write_text(
+        '[plugins."keep@market"]\nenabled = true\n[plugins."drop@market"]\nenabled = false\n'
+    )
 
     assert _discover(tmp_path) == {"keep:review": enabled}
 
@@ -510,21 +533,19 @@ def test_unavailable_inventory_uses_codex_selected_version_and_name(
 
 
 @pytest.mark.parametrize(
-    "failure,summary,logged",
+    "failure,summary",
     [
         (
             FileNotFoundError(2, "No such file or directory", "/private/bin/codex"),
-            "`codex plugin list` could not be run",
-            "[Errno 2] No such file or directory: '/private/bin/codex'",
+            "`codex plugin list` could not be run (FileNotFoundError)",
         ),
-        (subprocess.TimeoutExpired("codex", 5), "`codex plugin list` timed out after 5s", ""),
-        (subprocess.CalledProcessError(2, "codex"), "`codex plugin list` exited 2", ""),
+        (subprocess.TimeoutExpired("codex", 5), "`codex plugin list` timed out after 5s"),
+        (subprocess.CalledProcessError(2, "codex"), "`codex plugin list` exited 2"),
         (
             subprocess.CalledProcessError(
-                1, "codex", stderr="Error: bad /Users/alice/.codex/config.toml\n  line 3\n"
+                1, "codex", stderr="Error: secret-token /Users/alice/.codex/config.toml\n"
             ),
             "`codex plugin list` exited 1",
-            "Error: bad /Users/alice/.codex/config.toml line 3",
         ),
     ],
 )
@@ -535,14 +556,12 @@ def test_unavailable_plugin_sources_keep_last_known_and_standalone_skills_and_wa
     caplog: pytest.LogCaptureFixture,
     failure: Exception,
     summary: str,
-    logged: str,
 ) -> None:
     codex_home = tmp_path / ".codex"
     standalone = _skill(codex_home / "skills")
     disk_skill = _skill(_plugin(codex_home) / "skills")
     codex_cli.side_effect = failure
-    catalog_error = "Codex skills/list connection failed: refused"
-    loaded_skills.side_effect = RuntimeError(catalog_error)
+    loaded_skills.side_effect = RuntimeError("secret-catalog-detail")
     warnings: list[str] = []
 
     with caplog.at_level(logging.WARNING, logger="omnigent.spec.codex_plugin_skills"):
@@ -552,13 +571,13 @@ def test_unavailable_plugin_sources_keep_last_known_and_standalone_skills_and_wa
         }
 
     message = (
-        f"Codex plugin skills unavailable: {summary} and `codex app-server` could not list skills"
+        f"Codex plugin skills unavailable: {summary} and "
+        "`codex app-server` could not list skills (RuntimeError)"
     )
-    assert warnings == [f"{message}; see the host log for details."]
+    assert warnings == [f"{message}."]
+    assert "secret" not in warnings[0]
     assert "/" not in warnings[0]
-    assert [record.getMessage() for record in caplog.records] == [
-        f"{message}: {logged}; {catalog_error}" if logged else f"{message}: {catalog_error}"
-    ]
+    assert [record.getMessage() for record in caplog.records] == [message]
 
 
 def test_loaded_skill_errors_keep_found_skills_and_warn(
@@ -566,11 +585,10 @@ def test_loaded_skill_errors_keep_found_skills_and_warn(
 ) -> None:
     codex_home = tmp_path / ".codex"
     enabled = _skill(_plugin(codex_home) / "skills")
-    codex_cli.side_effect = subprocess.CalledProcessError(1, "codex", stderr="Error: bad\n")
-    config_error = "/Users/alice/.codex/config.toml: failed to reload config"
+    codex_cli.side_effect = subprocess.CalledProcessError(1, "codex", stderr="secret stderr\n")
 
     def partial_catalog(*_args: object, errors: list[str]) -> list[dict[str, object]]:
-        errors.append(config_error)
+        errors.append("/Users/alice/.codex/config.toml: secret detail")
         return [{"name": "toolkit:review", "path": str(enabled / "SKILL.md"), "enabled": True}]
 
     loaded_skills.side_effect = partial_catalog
@@ -581,12 +599,10 @@ def test_loaded_skill_errors_keep_found_skills_and_warn(
 
     message = (
         "Codex plugin skills may be incomplete: `codex plugin list` exited 1 and "
-        "`codex app-server` reported errors loading skills"
+        "`codex app-server` reported 1 error(s) loading skills"
     )
-    assert warnings == [f"{message}; see the host log for details."]
-    assert [record.getMessage() for record in caplog.records] == [
-        f"{message}: Error: bad; {config_error}"
-    ]
+    assert warnings == [f"{message}."]
+    assert [record.getMessage() for record in caplog.records] == [message]
 
 
 @pytest.mark.parametrize("failure", [OSError(), TimeoutError(), RuntimeError(), ValueError()])
@@ -606,7 +622,7 @@ def test_failed_loaded_skill_query_keeps_standalone_and_disk_skills(
     }
     assert warnings == [
         "Codex plugin skills unavailable: `codex plugin list` exited 1 and "
-        "`codex app-server` could not list skills; see the host log for details."
+        f"`codex app-server` could not list skills ({type(failure).__name__})."
     ]
 
 
@@ -631,7 +647,7 @@ def test_unavailable_plugin_sources_without_a_collector_only_log(
         assert _discover(tmp_path, sync=True) == {"toolkit:review": disk_skill}
     assert [record.getMessage() for record in caplog.records] == [
         "Codex plugin skills unavailable: `codex plugin list` exited 1 and "
-        "`codex app-server` could not list skills: TimeoutError"
+        "`codex app-server` could not list skills (TimeoutError)"
     ]
 
 

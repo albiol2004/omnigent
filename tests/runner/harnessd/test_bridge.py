@@ -5471,3 +5471,71 @@ async def test_failed_turn_done_keeps_input_id_until_confirmed() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_unconfirmed_turn_input_id_is_dropped_with_a_discarded_journal() -> None:
+    """A terminal event that can never replay must not keep its input id, but a live turn does."""
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": None,
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    server = FakeHarnessdServer()
+    server.custom_handlers["session.open"] = handle_open
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def submit(_session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+        raise ConnectionError("post failed")
+
+    dispatcher.submit = submit  # type: ignore[method-assign]
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-lost", "claude", "/tmp/work")
+                state = bridge.get_session("sess-lost")
+                assert state is not None
+                state.ack_tracker.seed_floor(1)
+                await bridge.start_turn("sess-lost", "turn-old", "hi", input_stable_id="1" * 32)
+                await server.emit_session_event(
+                    "sess-lost",
+                    2,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-old",
+                        "status": "failed",
+                        "error": {"code": "boom", "message": "failed"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+                assert state.pending_turn_input_id_pops == {2: "turn-old"}
+                state.active_turn_id = None
+                state.status = "idle"
+                state.turn_input_ids["turn-live"] = "2" * 32
+
+                await bridge.open_session("sess-lost", "claude", "/tmp/work")
+                assert state.pending_turn_input_id_pops == {}
+                assert state.turn_input_ids == {"turn-live": "2" * 32}
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

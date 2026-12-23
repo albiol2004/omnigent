@@ -2163,6 +2163,9 @@ class HarnessdSessionBridge:
                 if result.latest_seq < state.ack_tracker.floor:
                     # Fresh/ephemeral daemon journal restarted below our previous floor;
                     # reset tracking so new events are not dropped as already-committed.
+                    # Terminal events still waiting for a replay went with the old journal.
+                    for seq in list(state.pending_turn_input_id_pops):
+                        self._pop_turn_input_id_for_seq(state, seq)
                     state.ack_tracker = AckFloorTracker(result.ack_floor)
                     state.last_broker_committed_seq = 0
                     state.unreplayed_tail_until = 0

@@ -1638,10 +1638,11 @@ async def test_fingerprint_bound_preamble_and_attachments() -> None:
                     sid,
                     "t0",
                     "hello",
-                    input_items=[
+                    # A tuple, as the runner's message extractor returns it.
+                    input_items=(
                         {"type": "input_text", "text": "[fork]\nhello"},
                         {"type": "image", "source": "x"},
-                    ],
+                    ),
                 )
                 state = bridge.get_session(sid)
                 assert state is not None

@@ -368,7 +368,8 @@ def _normalize_codex_user_content(
     """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
     blocks: list[dict[str, Any]] = []
     checked_first_text = False
-    if isinstance(raw_content, list):
+    # The runner hands over tuples, harnessd events carry lists.
+    if isinstance(raw_content, (list, tuple)):
         for block in raw_content:
             if not isinstance(block, Mapping):
                 continue

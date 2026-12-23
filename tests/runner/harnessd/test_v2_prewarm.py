@@ -76,6 +76,10 @@ async def test_prewarm_reuses_unchanged_config_and_invalidates_on_setting_change
                 opens = [p for m, p in server.received_calls if m == "session.open"]
                 assert len(opens) == 1
                 assert opens[0]["prewarm"] is True
+                # Prewarm must not persist or advertise an external vendor session ID yet.
+                pw_state = bridge.get_session("sess-pw")
+                assert pw_state is not None
+                assert pw_state.external_session_id is None
 
                 # Unchanged settings reuse the prewarmed session without reopening.
                 assert runner.needs_session_open("sess-pw", base) is False
@@ -124,6 +128,7 @@ async def test_prewarm_reuses_unchanged_config_and_invalidates_on_setting_change
                 assert len(opens) == 2
                 assert opens[1]["model"] == "model-b"
                 assert "prewarm" not in opens[1]
+                assert "external_session_id" not in opens[1]
                 assert runner.needs_session_open("sess-pw", changed_variants[0]) is False
             finally:
                 runner.close()

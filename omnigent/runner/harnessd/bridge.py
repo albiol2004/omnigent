@@ -2072,7 +2072,7 @@ class HarnessdSessionBridge:
                 prewarm=prewarm,
             )
 
-            if not result.reattached or result.external_session_id is not None:
+            if not prewarm and (not result.reattached or result.external_session_id is not None):
                 if (
                     result.external_session_id
                     and result.external_session_id in state.rejected_external_session_ids

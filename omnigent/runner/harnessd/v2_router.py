@@ -762,15 +762,19 @@ def should_prewarm_v2_session(
     return should_route_harness_v2(harness_name)
 
 
-def _launch_config_fingerprint(config: SessionLaunchConfig) -> str:
-    """Digest launch-critical settings so prewarmed sessions invalidate on any change."""
+def _canonical_launch_params(config: SessionLaunchConfig) -> dict[str, Any]:
     params = config.to_wire_params()
     params.pop("prewarm", None)
     params.pop("native_usage_baseline", None)
     params.pop("session_id", None)
-    encoded = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str).encode(
-        "utf-8"
-    )
+    return params
+
+
+def _launch_config_fingerprint(config: SessionLaunchConfig) -> str:
+    """Digest launch-critical settings so prewarmed sessions invalidate on any change."""
+    encoded = json.dumps(
+        _canonical_launch_params(config), sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -798,7 +802,7 @@ class HarnessdV2SessionRunner:
         self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
         self._session_open_generations: dict[str, int] = {}
         self._pending_permission_modes: dict[str, str] = {}
-        self._prewarmed_sessions: dict[str, tuple[str, float]] = {}
+        self._prewarmed_sessions: dict[str, tuple[str, float, dict[str, Any]]] = {}
         self._prewarm_tasks: dict[str, asyncio.Task[SessionOpenResult | None]] = {}
         self._session_open_locks: dict[str, asyncio.Lock] = {}
         self._max_prewarmed_sessions = max(0, max_prewarmed_sessions)
@@ -852,11 +856,30 @@ class HarnessdV2SessionRunner:
             return True
         prewarmed = self._prewarmed_sessions.get(session_id)
         if prewarmed is not None:
-            saved_fp, prewarmed_at = prewarmed
+            saved_fp, prewarmed_at, saved_params = prewarmed
             if (self._clock() - prewarmed_at) >= self._prewarm_idle_ttl_s:
+                _logger.info(
+                    "Prewarmed v2 session %s expired; reopening",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
                 return True
-            if launch_config is not None and _launch_config_fingerprint(launch_config) != saved_fp:
-                return True
+            if launch_config is not None:
+                new_fp = _launch_config_fingerprint(launch_config)
+                if new_fp != saved_fp:
+                    new_params = _canonical_launch_params(launch_config)
+                    changed_keys = sorted(
+                        key
+                        for key in set(saved_params) | set(new_params)
+                        if saved_params.get(key) != new_params.get(key)
+                    )
+                    _logger.info(
+                        "Prewarmed v2 session %s invalidated by changed keys=%s",
+                        session_id,
+                        changed_keys,
+                        extra={"session_id": session_id},
+                    )
+                    return True
         return False
 
     def mark_session_closed(self, session_id: str) -> None:
@@ -897,7 +920,7 @@ class HarnessdV2SessionRunner:
         now = self._clock()
         expired = [
             sid
-            for sid, (_fp, prewarmed_at) in list(self._prewarmed_sessions.items())
+            for sid, (_fp, prewarmed_at, _params) in list(self._prewarmed_sessions.items())
             if (now - prewarmed_at) >= self._prewarm_idle_ttl_s
         ]
         for sid in expired:
@@ -952,7 +975,12 @@ class HarnessdV2SessionRunner:
                 )
                 return None
             if not self._closed and session_id not in self._turn_waiters:
-                self._prewarmed_sessions[session_id] = (fp, self._clock())
+                match_cfg = match_config if match_config is not None else config
+                self._prewarmed_sessions[session_id] = (
+                    fp,
+                    self._clock(),
+                    _canonical_launch_params(match_cfg),
+                )
             return result
 
     def set_pending_permission_mode(self, session_id: str, mode: str) -> None:
@@ -1238,7 +1266,9 @@ class HarnessdV2SessionRunner:
             self._session_envs[session_id] = isolated
         else:
             self._session_envs.pop(session_id, None)
-        saved_ext_id = result.external_session_id or external_session_id
+        saved_ext_id = external_session_id if prewarm else (
+            result.external_session_id or external_session_id
+        )
         self._session_launch_configs[session_id] = SessionLaunchConfig(
             session_id=session_id,
             harness=canonical,

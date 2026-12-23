@@ -2044,6 +2044,7 @@ def create_runner_app(
         was_submitted: bool = False
         harness_settled: bool = False
         message_stored: bool = False
+        message_store_in_progress: bool = False
         stop_requested: bool = False
         stop_reason: str | None = None
         interrupt_forwarded: bool = False
@@ -6028,34 +6029,44 @@ def create_runner_app(
         turn: _V2Turn,
         *,
         require_stop: bool = True,
-    ) -> None:
-        """Persist *turn*'s user message once if not yet stored or echoed by harnessd."""
-        if (require_stop and not turn.stop_requested) or turn.message_stored:
-            return
+    ) -> bool:
+        """Persist *turn*'s user message once; mark stored only after persistence succeeds."""
+        if (
+            (require_stop and not turn.stop_requested)
+            or turn.message_stored
+            or turn.message_store_in_progress
+        ):
+            return turn.message_stored
         if isinstance(turn.body.get("persisted_item_id"), str) and turn.body["persisted_item_id"]:
             turn.mark_message_stored()
-            return
+            return True
         v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
         if v2_runner is None:
-            return
+            return False
         prompt = turn.prompt
         input_items: Sequence[Any] | None = turn.input_items
         if prompt is None:
             if not turn.body:
-                return
+                return False
             prompt, extracted_items = extract_v2_prompt_and_input_items(turn.body)
             input_items = extracted_items
             turn.prompt = prompt
             turn.input_items = tuple(extracted_items) if extracted_items is not None else None
         if not prompt and not input_items:
-            return
-        turn.mark_message_stored()
-        await v2_runner.bridge.persist_turn_user_message(
-            turn.session_id,
-            turn.turn_id,
-            prompt,
-            input_items=input_items,
-        )
+            return False
+        turn.message_store_in_progress = True
+        try:
+            saved = await v2_runner.bridge.persist_turn_user_message(
+                turn.session_id,
+                turn.turn_id,
+                prompt,
+                input_items=input_items,
+            )
+            if saved:
+                turn.mark_message_stored()
+            return saved
+        finally:
+            turn.message_store_in_progress = False
 
     async def _forward_v2_turn_interrupt_once(turn: _V2Turn, *, reason: str = "interrupt") -> None:
         """Forward ``turn.interrupt`` for *turn* even if local unwind cleared active state."""
@@ -10381,7 +10392,12 @@ def create_runner_app(
                     HarnessdSessionNotFoundError,
                     HarnessdTurnStateError,
                 ) as exc:
-                    await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
+                    _msg_saved = await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
+                    _unsaved_note = (
+                        ""
+                        if (_msg_saved or _v2_turn.message_stored)
+                        else " Your message could not be saved to history yet."
+                    )
                     if is_dead_session_or_turn_error(exc):
                         _logger.warning(
                             "omg-harnessd v2 daemon/session lost during turn for %s: %s",
@@ -10405,7 +10421,8 @@ def create_runner_app(
                                 DAEMON_UNAVAILABLE_MESSAGE
                                 if str(exc) == DAEMON_UNAVAILABLE_MESSAGE
                                 else DAEMON_RESTARTED_MESSAGE
-                            ),
+                            )
+                            + _unsaved_note,
                         }
                         failed_payload = _response_failed_payload(
                             error_obj, source="harness", input_identity=_v2_identity
@@ -10427,7 +10444,8 @@ def create_runner_app(
                             "code": "harness_v2_error",
                             "message": _client_safe_error_detail(
                                 exc, context="omg-harnessd v2 turn"
-                            ),
+                            )
+                            + _unsaved_note,
                         }
                         failed_payload = _response_failed_payload(
                             error_obj, source="harness", input_identity=_v2_identity
@@ -10436,7 +10454,12 @@ def create_runner_app(
                         _on_proxy_stream_end(conv_id, error=error_obj)
                         yield _encode_sse_event(failed_payload)
                 except Exception as exc:
-                    await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
+                    _msg_saved = await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
+                    _unsaved_note = (
+                        ""
+                        if (_msg_saved or _v2_turn.message_stored)
+                        else " Your message could not be saved to history yet."
+                    )
                     _logger.exception(
                         "omg-harnessd v2 turn failed for %s",
                         conv_id,
@@ -10444,7 +10467,8 @@ def create_runner_app(
                     )
                     error_obj = {
                         "code": "harness_v2_error",
-                        "message": _client_safe_error_detail(exc, context="omg-harnessd v2 turn"),
+                        "message": _client_safe_error_detail(exc, context="omg-harnessd v2 turn")
+                        + _unsaved_note,
                     }
                     failed_payload = _response_failed_payload(
                         error_obj, source="harness", input_identity=_v2_identity
@@ -12082,7 +12106,9 @@ def create_runner_app(
                             },
                         )
 
-                if _session_message_buffers.get(conversation_id):
+                if _is_v2_session(conversation_id) and _session_message_buffers.get(
+                    conversation_id
+                ):
                     _session_message_buffers[conversation_id].append(message_body)
                     _remember_taken_input(conversation_id, message_body)
                     _cont = asyncio.get_running_loop().create_task(

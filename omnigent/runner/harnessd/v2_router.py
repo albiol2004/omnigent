@@ -806,6 +806,7 @@ class HarnessdV2SessionRunner:
         self._session_harnesses: dict[str, str] = {}
         self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
         self._session_open_generations: dict[str, int] = {}
+        self._session_reopen_epochs: dict[str, int] = {}
         self._pending_permission_modes: dict[str, str] = {}
         self._prewarmed_sessions: dict[str, tuple[str, float, dict[str, Any]]] = {}
         self._prewarm_tasks: dict[str, asyncio.Task[SessionOpenResult | None]] = {}
@@ -1325,6 +1326,9 @@ class HarnessdV2SessionRunner:
             additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
         )
         self._session_open_generations[session_id] = self._client.connection_generation
+        self._session_reopen_epochs[session_id] = (
+            self._session_reopen_epochs.get(session_id, 0) + 1
+        )
         if not prewarm:
             self._prewarmed_sessions.pop(session_id, None)
         return result
@@ -1400,6 +1404,7 @@ class HarnessdV2SessionRunner:
         waiter: asyncio.Future[SessionEventEnvelope] = loop.create_future()
         self._turn_waiters[key] = waiter
         try:
+            reopen_epoch_before = self._session_reopen_epochs.get(session_id, 0)
             try:
                 await self._bridge.start_turn(
                     session_id,
@@ -1415,19 +1420,23 @@ class HarnessdV2SessionRunner:
             except (HarnessdSessionNotFoundError, HarnessdTurnStateError) as exc:
                 if not is_session_not_open_refusal(exc):
                     raise
-                resume_config = self._saved_resume_config(session_id)
-                if resume_config is None:
-                    raise
-                _logger.warning(
-                    "v2 turn.start refused because session %s is not open (%s); "
-                    "reopening once and retrying turn %s",
-                    session_id,
-                    exc,
-                    turn_id,
-                    extra={"session_id": session_id},
-                )
-                self.mark_session_closed(session_id)
-                await self.open_session_config(resume_config)
+                # Serialize concurrent reopens so two refused turn.start calls only open once.
+                lock = self._session_open_locks.setdefault(session_id, asyncio.Lock())
+                async with lock:
+                    if self._session_reopen_epochs.get(session_id, 0) == reopen_epoch_before:
+                        resume_config = self._saved_resume_config(session_id)
+                        if resume_config is None:
+                            raise
+                        _logger.warning(
+                            "v2 turn.start refused because session %s is not open (%s); "
+                            "reopening once and retrying turn %s",
+                            session_id,
+                            exc,
+                            turn_id,
+                            extra={"session_id": session_id},
+                        )
+                        self.mark_session_closed(session_id)
+                        await self.open_session_config(resume_config)
                 await self._bridge.start_turn(
                     session_id,
                     turn_id,

@@ -9855,7 +9855,39 @@ async def test_run_turn_reopens_once_on_session_not_open_refusal_keeps_idempoten
                 assert len(open_calls) == 3
                 assert turn_attempts[-1]["turn_id"] == "turn-4"
 
+                # Two concurrent run_turn calls hitting -32008 serialize to a single reopen.
+                open_calls_before_race = len(open_calls)
+                refuse_next_start.extend(
+                    [
+                        (
+                            RPC_ERR_TURN_STATE,
+                            "Session sess-reopen-refusal child process has exited",
+                        ),
+                        (
+                            RPC_ERR_TURN_STATE,
+                            "Session sess-reopen-refusal child process has exited",
+                        ),
+                    ]
+                )
+                race_results = await asyncio.gather(
+                    runner.run_turn(
+                        "sess-reopen-refusal",
+                        "turn-race-a",
+                        "race a",
+                        idempotency_key="idem-race-a",
+                    ),
+                    runner.run_turn(
+                        "sess-reopen-refusal",
+                        "turn-race-b",
+                        "race b",
+                        idempotency_key="idem-race-b",
+                    ),
+                )
+                assert all(r.event_type == "turn.done" for r in race_results)
+                assert len(open_calls) == open_calls_before_race + 1
+
                 # Disconnect after sending turn.start may have been accepted: never retried.
+                open_calls_before_disc = len(open_calls)
                 disconnect_next_start = True
                 attempts_before_disc = len(turn_attempts)
                 with pytest.raises(HarnessdDisconnectedError):
@@ -9865,7 +9897,7 @@ async def test_run_turn_reopens_once_on_session_not_open_refusal_keeps_idempoten
                         "maybe accepted",
                         idempotency_key="idem-5",
                     )
-                assert len(open_calls) == 3
+                assert len(open_calls) == open_calls_before_disc
                 assert len(turn_attempts) == attempts_before_disc + 1
             finally:
                 runner.close()

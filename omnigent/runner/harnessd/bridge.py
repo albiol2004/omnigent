@@ -66,6 +66,21 @@ _TURN_STATUS_IDLE_OUTCOMES: frozenset[str] = frozenset({"completed", "cancelled"
 _TURN_STATUS_FAILED_OUTCOMES: frozenset[str] = frozenset({"error", "policy_denied"})
 
 
+def _is_orphan_unknown_turn_status(event: Mapping[str, Any]) -> bool:
+    """Return True when ``turn.status`` uses the sentinel ``unknown`` turn id for active state."""
+    turn_id = event.get("turn_id")
+    stripped = turn_id.strip() if isinstance(turn_id, str) else ""
+    if stripped != "unknown":
+        return False
+    raw_status = str(event.get("status", ""))
+    return (
+        raw_status != "idle"
+        and raw_status != "failed"
+        and raw_status not in _TURN_STATUS_IDLE_OUTCOMES
+        and raw_status not in _TURN_STATUS_FAILED_OUTCOMES
+    )
+
+
 def _normalize_turn_status(raw_status: str, turn_id: Any) -> str:
     """Normalize a daemon ``turn.status`` string onto a broker session status."""
     if raw_status in _BROKER_SESSION_STATUS_VALUES:
@@ -1198,6 +1213,8 @@ def translate_session_events(
             and _is_child_turn_status_event(event)
         ):
             return []
+        if _is_orphan_unknown_turn_status(event):
+            return []
         raw_status = str(event.get("status", "running"))
         normalized = _normalize_turn_status(raw_status, event.get("turn_id"))
         status_data: dict[str, Any] = {"status": normalized}
@@ -1571,6 +1588,7 @@ class SessionBridgeState:
     usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
     injected_fork_preambles: dict[str, str] = field(default_factory=dict)
     persisted_user_message_sources: set[str] = field(default_factory=set)
+    seen_user_message_turn_ids: set[str] = field(default_factory=set)
     effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
@@ -1886,7 +1904,10 @@ class HarnessdSessionBridge:
             return False
         state = self._ensure_session(session_id)
         source_id = f"acp:{turn_id}:user:0"
-        if source_id in state.persisted_user_message_sources:
+        if (
+            source_id in state.persisted_user_message_sources
+            or turn_id in state.seen_user_message_turn_ids
+        ):
             return False
         if state.halted or self._dispatcher.is_session_halted(session_id):
             return False
@@ -3156,7 +3177,12 @@ class HarnessdSessionBridge:
             injected_fork_preamble=injected_prefix,
         )
         if not broker_events:
-            if event_type in ("turn.item", "turn.delta", "session.model_reported", "usage.report"):
+            if event_type in (
+                "turn.item",
+                "turn.delta",
+                "session.model_reported",
+                "usage.report",
+            ) or (event_type == "turn.status" and _is_orphan_unknown_turn_status(envelope.event)):
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
             return
@@ -3165,13 +3191,15 @@ class HarnessdSessionBridge:
             if isinstance(raw_source_id, str) and raw_source_id:
                 state.last_item_id = raw_source_id
             ev_item = envelope.event.get("item")
-            if (
-                isinstance(ev_item, Mapping)
-                and ev_item.get("kind") == "user_message"
-                and isinstance(raw_source_id, str)
-                and raw_source_id
-            ):
-                state.persisted_user_message_sources.add(raw_source_id)
+            is_user_item = isinstance(ev_item, Mapping) and (
+                ev_item.get("kind") == "user_message"
+                or (ev_item.get("type") == "text" and ev_item.get("role") == "user")
+            )
+            if is_user_item:
+                if isinstance(raw_source_id, str) and raw_source_id:
+                    state.persisted_user_message_sources.add(raw_source_id)
+                if isinstance(raw_turn_id_for_preamble, str) and raw_turn_id_for_preamble:
+                    state.seen_user_message_turn_ids.add(raw_turn_id_for_preamble)
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
             use_http = (
@@ -3409,7 +3437,7 @@ class HarnessdSessionBridge:
         event = envelope.event
         event_type = envelope.event_type
         if event_type == "turn.status":
-            if _is_child_turn_status_event(event):
+            if _is_child_turn_status_event(event) or _is_orphan_unknown_turn_status(event):
                 return
             raw_status = str(event.get("status", ""))
             turn_id = event.get("turn_id")

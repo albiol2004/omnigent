@@ -22,7 +22,15 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -2003,6 +2011,7 @@ def create_runner_app(
     _repl_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _active_turns: dict[str, asyncio.Task[None] | None] = {}
     _v2_turn_interrupt_events: dict[str, asyncio.Event] = {}
+    _v2_turn_persist_ids: dict[str, tuple[int, str]] = {}
     _v2_sessions_tearing_down: set[str] = set()
     _v2_session_applied_model: dict[str, str | None] = {}
     _v2_session_applied_effort: dict[str, str | None] = {}
@@ -5625,6 +5634,7 @@ def create_runner_app(
         _v2_session_applied_effort.pop(session_id, None)
         _v2_suppress_snapshot_effort.discard(session_id)
         _v2_turn_started_sessions.discard(session_id)
+        _v2_turn_persist_ids.pop(session_id, None)
         _session_adapter_pins.pop(session_id, None)
         _session_adapter_broker_pinned.discard(session_id)
         _session_broker_adapters.pop(session_id, None)
@@ -5759,6 +5769,68 @@ def create_runner_app(
         agent = native_coding_agent_for_harness(_session_harness_name(conv_id))
         return agent is not None and agent.key in _TURN_OUTCOME_CONFIRMING_NATIVE_AGENTS
 
+    def _is_v2_session(conv_id: str) -> bool:
+        """Return whether *conv_id* belongs to ``omg-harnessd`` v2 from in-memory state."""
+        v2_runner: HarnessdV2SessionRunner | None = getattr(
+            app.state, "harnessd_v2_runner", None
+        )
+        return (
+            v2_runner is not None
+            and _session_adapter_pins.get(conv_id) != "v1"
+            and (
+                conv_id in _v2_turn_interrupt_events
+                or _session_adapter_pins.get(conv_id) == "v2"
+                or _session_broker_adapters.get(conv_id) == "v2"
+                or v2_runner.bridge.get_session(conv_id) is not None
+            )
+        )
+
+    def _v2_turn_id_for_epoch(conv_id: str, *, turn_id: str | None = None) -> str:
+        """Return a stable turn id shared by interrupt persistence and ``_v2_turn_stream``."""
+        epoch = _turn_bind_epoch.get(conv_id, 0)
+        if turn_id is not None:
+            _v2_turn_persist_ids[conv_id] = (epoch, turn_id)
+            return turn_id
+        existing = _v2_turn_persist_ids.get(conv_id)
+        if existing is not None and existing[0] == epoch:
+            return existing[1]
+        generated = f"turn_{uuid.uuid4().hex}"
+        _v2_turn_persist_ids[conv_id] = (epoch, generated)
+        return generated
+
+    async def _persist_interrupted_v2_user_message(
+        conv_id: str,
+        *,
+        turn_id: str | None = None,
+        prompt: str | None = None,
+        input_items: Sequence[Any] | None = None,
+        msg_body: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Persist an interrupted v2 turn's user message once if harnessd did not emit it."""
+        if not _is_v2_session(conv_id):
+            return
+        v2_runner: HarnessdV2SessionRunner | None = getattr(
+            app.state, "harnessd_v2_runner", None
+        )
+        if v2_runner is None:
+            return
+        if prompt is None:
+            body_source = msg_body if msg_body is not None else _turn_message_bodies.get(conv_id)
+            if not isinstance(body_source, Mapping):
+                return
+            if isinstance(body_source.get("persisted_item_id"), str) and body_source[
+                "persisted_item_id"
+            ]:
+                return
+            prompt, input_items = extract_v2_prompt_and_input_items(body_source)
+        effective_turn_id = _v2_turn_id_for_epoch(conv_id, turn_id=turn_id)
+        await v2_runner.bridge.persist_turn_user_message(
+            conv_id,
+            effective_turn_id,
+            prompt,
+            input_items=input_items,
+        )
+
     def _publish_turn_status(
         conv_id: str,
         status: str,
@@ -5776,19 +5848,20 @@ def create_runner_app(
         ):
             status = "running"
         harness = _session_harness_name(conv_id)
-        if status != "failed" and harness in {
-            "claude-native",
-            "pi-native",
-            "cursor-native",
-            "kiro-native",
-            "goose-native",
-            "qwen-native",
-            "kimi-native",
-            "hermes-native",
-        }:
-            return
-        if status == "idle" and harness in {"codex-native", "antigravity-native"}:
-            return
+        if not _is_v2_session(conv_id):
+            if status != "failed" and harness in {
+                "claude-native",
+                "pi-native",
+                "cursor-native",
+                "kiro-native",
+                "goose-native",
+                "qwen-native",
+                "kimi-native",
+                "hermes-native",
+            }:
+                return
+            if status == "idle" and harness in {"codex-native", "antigravity-native"}:
+                return
         event: _JsonObject = {"type": "session.status", "status": status}
         if error is not None:
             event["error"] = error
@@ -6153,6 +6226,7 @@ def create_runner_app(
         if _active_turns.get(conv_id) is not occupant:
             return False
         _active_turns.pop(conv_id, None)
+        _v2_turn_persist_ids.pop(conv_id, None)
         _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         _interrupted_sessions.discard(conv_id)
@@ -6175,10 +6249,17 @@ def create_runner_app(
             return
         if process_manager is not None and process_manager.has_active_turn(conv_id):
             return
+        v2_runner: HarnessdV2SessionRunner | None = getattr(
+            app.state, "harnessd_v2_runner", None
+        )
+        if v2_runner is not None and v2_runner.has_active_turn(conv_id):
+            return
         if _native_pane_status.get(conv_id) == "failed":
             return
-        known = conv_id in _session_start_cache or (
-            process_manager is not None and process_manager.has_session(conv_id)
+        known = (
+            conv_id in _session_start_cache
+            or (process_manager is not None and process_manager.has_session(conv_id))
+            or _is_v2_session(conv_id)
         )
         if known:
             _publish_turn_status(conv_id, "idle")
@@ -6233,6 +6314,7 @@ def create_runner_app(
             return
 
         _active_turns.pop(conv_id, None)
+        _v2_turn_persist_ids.pop(conv_id, None)
         _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         # A claude-sdk `/compact` turn that ended without emitting
@@ -6428,29 +6510,25 @@ def create_runner_app(
         :param turn_epoch: Turn generation captured before resolving its harness.
         """
         v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
-        if (
-            v2_runner is not None
-            and _session_adapter_pins.get(conv_id) != "v1"
-            and (
-                conv_id in _v2_turn_interrupt_events
-                or _session_adapter_pins.get(conv_id) == "v2"
-                or v2_runner.bridge.get_session(conv_id) is not None
-            )
-        ):
+        if _is_v2_session(conv_id):
+            assert v2_runner is not None
             if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
                 return
             interrupt_ev = _v2_turn_interrupt_events.get(conv_id)
             if interrupt_ev is not None:
                 interrupt_ev.set()
-            try:
-                await v2_runner.cancel_turn(conv_id, reason="interrupt")
-            except Exception:
-                _logger.warning(
-                    "Interrupt forward to omg-harnessd v2 failed for %s",
-                    conv_id,
-                    exc_info=True,
-                    extra={"session_id": conv_id},
-                )
+            if not v2_runner.needs_session_open(conv_id) and v2_runner.has_active_turn(conv_id):
+                try:
+                    await v2_runner.cancel_turn(conv_id, reason="interrupt")
+                except HarnessdSessionNotFoundError:
+                    v2_runner.mark_session_closed(conv_id)
+                except Exception:
+                    _logger.warning(
+                        "Interrupt forward to omg-harnessd v2 failed for %s",
+                        conv_id,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
             return
         if process_manager is None:
             return
@@ -6497,6 +6575,7 @@ def create_runner_app(
         with _interrupting_compaction(conv_id):
             _interrupted_sessions.add(conv_id)
             _invalidate_compaction_origin(conv_id)
+            await _persist_interrupted_v2_user_message(conv_id)
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
             if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
                 await _cancel_session_compaction(conv_id)
@@ -9250,7 +9329,7 @@ def create_runner_app(
                 )
 
             _v2_identity = _input_identity(body)
-            _v2_turn_id = f"turn_{uuid.uuid4().hex}"
+            _v2_turn_id = _v2_turn_id_for_epoch(conv_id)
             _v2_response_id = f"resp_{uuid.uuid4().hex}"
             _v2_cwd = str(await _session_runtime_cwd(conv_id) or os.getcwd())
             _v2_harness = cast(str, harness_name)
@@ -9366,6 +9445,8 @@ def create_runner_app(
             async def _v2_turn_stream() -> AsyncIterator[bytes]:
                 event_queue: asyncio.Queue[SessionEventEnvelope] = asyncio.Queue()
                 interrupt_event = asyncio.Event()
+                if conv_id in _interrupted_sessions:
+                    interrupt_event.set()
                 _v2_turn_interrupt_events[conv_id] = interrupt_event
                 _agent_output_seen = False
                 _fork_preamble_bridge_dir: Path | None = None
@@ -9758,6 +9839,24 @@ def create_runner_app(
                         yield _encode_sse_event(failed_payload)
                         return
 
+                    if interrupt_event.is_set():
+                        _v2_sessions_tearing_down.add(conv_id)
+                        await _persist_interrupted_v2_user_message(
+                            conv_id,
+                            turn_id=_v2_turn_id,
+                            prompt=_v2_turn_config.prompt,
+                            input_items=_v2_turn_config.input_items,
+                        )
+                        cancelled_event: dict[str, object] = {
+                            "type": "response.cancelled",
+                            "response": {"id": _v2_response_id, "status": "cancelled"},
+                            **_v2_identity,
+                        }
+                        _publish_event(conv_id, cancelled_event)
+                        _on_proxy_stream_end(conv_id)
+                        yield _encode_sse_event(cancelled_event)
+                        return
+
                     created_event: dict[str, object] = {
                         "type": "response.created",
                         "response": {"id": _v2_response_id, "status": "in_progress"},
@@ -9832,7 +9931,13 @@ def create_runner_app(
 
                     if interrupt_event.is_set():
                         _v2_sessions_tearing_down.add(conv_id)
-                        cancelled_event: dict[str, object] = {
+                        await _persist_interrupted_v2_user_message(
+                            conv_id,
+                            turn_id=_v2_turn_id,
+                            prompt=_v2_turn_config.prompt,
+                            input_items=_v2_turn_config.input_items,
+                        )
+                        cancelled_event = {
                             "type": "response.cancelled",
                             "response": {"id": _v2_response_id, "status": "cancelled"},
                             **_v2_identity,
@@ -9864,7 +9969,13 @@ def create_runner_app(
                             if not turn_task.done():
                                 turn_task.cancel()
                             await asyncio.gather(get_task, turn_task, return_exceptions=True)
-                            cancelled_event: dict[str, object] = {
+                            await _persist_interrupted_v2_user_message(
+                                conv_id,
+                                turn_id=_v2_turn_id,
+                                prompt=_v2_turn_config.prompt,
+                                input_items=_v2_turn_config.input_items,
+                            )
+                            cancelled_event = {
                                 "type": "response.cancelled",
                                 "response": {"id": _v2_response_id, "status": "cancelled"},
                                 **_v2_identity,
@@ -9890,6 +10001,12 @@ def create_runner_app(
 
                     terminal_env = turn_task.result()
                     if interrupt_event.is_set() or terminal_env.event_type == "turn.cancelled":
+                        await _persist_interrupted_v2_user_message(
+                            conv_id,
+                            turn_id=_v2_turn_id,
+                            prompt=_v2_turn_config.prompt,
+                            input_items=_v2_turn_config.input_items,
+                        )
                         cancelled_event = {
                             "type": "response.cancelled",
                             "response": {"id": _v2_response_id, "status": "cancelled"},
@@ -11670,6 +11787,7 @@ def create_runner_app(
                         )
                     return response
 
+                _turn_message_bodies[conversation_id] = message_body
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(message_body, conversation_id),
                     name=f"turn-{conversation_id}",
@@ -11713,6 +11831,7 @@ def create_runner_app(
                 await _cancel_session_compaction(conversation_id)
                 # Stop fences even recovery initialization that has not arrived yet.
                 _recovery_blocked_sessions.add(conversation_id)
+                _saved_turn_body = _turn_message_bodies.get(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 _v2_harness = _harness or (
@@ -11754,6 +11873,10 @@ def create_runner_app(
                                 extra={"session_id": conversation_id},
                             )
                     _had_live_turn = _has_live_turn(conversation_id)
+                    if _had_live_turn and _saved_turn_body is not None:
+                        await _persist_interrupted_v2_user_message(
+                            conversation_id, msg_body=_saved_turn_body
+                        )
                     await _cancel_inprocess_turn(
                         conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
                     )
@@ -11978,6 +12101,7 @@ def create_runner_app(
                 await _cancel_session_compaction(conversation_id)
                 _recovery_blocked_sessions.add(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
+                _saved_stop_turn_body = _turn_message_bodies.get(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 _v2_stop_runner: HarnessdV2SessionRunner | None = getattr(
@@ -12018,6 +12142,10 @@ def create_runner_app(
                                 extra={"session_id": conversation_id},
                             )
                     _had_live_turn = _has_live_turn(conversation_id)
+                    if _had_live_turn and _saved_stop_turn_body is not None:
+                        await _persist_interrupted_v2_user_message(
+                            conversation_id, msg_body=_saved_stop_turn_body
+                        )
                     await _cancel_inprocess_turn(
                         conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
                     )

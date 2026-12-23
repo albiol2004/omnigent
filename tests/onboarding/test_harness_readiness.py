@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shlex
@@ -1987,3 +1988,24 @@ def test_undecodable_tmux_version_reads_as_unavailable(
     assert result["devin-native"] == HARNESS_TMUX_UNAVAILABLE
     assert result["claude-sdk"] is True
     assert result["codex"] == HARNESS_BINARY_MISSING
+
+
+def test_one_failed_program_start_does_not_block_native_harnesses(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A single failed ``tmux -V`` start used to block every native harness for a minute."""
+    bin_dir = _isolated_cli_path(monkeypatch, tmp_path)
+    _write_fake_executable(bin_dir, "tmux", "tmux 3.4")
+    real_run = subprocess.run
+    failures = [OSError(errno.EFAULT, "Bad address")]
+
+    def _run(argv: list[str], *args: object, **kwargs: object) -> object:
+        if Path(argv[0]).name == "tmux" and failures:
+            raise failures.pop()
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _run)
+
+    assert configured_harness_map()["devin-native"] is True
+    assert not failures

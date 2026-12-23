@@ -23,6 +23,7 @@ def _log_once(reason: str, message: str, *args: object) -> None:
 # Managed terminals enable ``allow-passthrough``, which tmux added in 3.3.
 MIN_TMUX_VERSION = (3, 3)
 MIN_TMUX_VERSION_HINT = ".".join(str(part) for part in MIN_TMUX_VERSION)
+_VERSION_ATTEMPTS = 3
 _TMUX_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
 
 
@@ -34,19 +35,27 @@ def tmux_version(tmux_path: str) -> tuple[int, int] | None:
     :returns: The ``(major, minor)`` pair reported by ``tmux -V``. Release
         suffixes such as ``3.3a`` are ignored.
     """
-    try:
-        result = subprocess.run(
-            [tmux_path, "-V"],
-            capture_output=True,
-            text=True,
-            # Undecodable output must read as an unknown version, not raise.
-            errors="replace",
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        _log_once("version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc)
-        return None
+    # One failed start says nothing about tmux, but it would block every native harness
+    # until the next full readiness check a minute later, so ask again first.
+    for attempt in range(_VERSION_ATTEMPTS):
+        try:
+            result = subprocess.run(
+                [tmux_path, "-V"],
+                capture_output=True,
+                text=True,
+                # Undecodable output must read as an unknown version, not raise.
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+            break
+        except (OSError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, OSError) and attempt + 1 < _VERSION_ATTEMPTS:
+                continue
+            _log_once(
+                "version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc
+            )
+            return None
     match = _TMUX_VERSION_RE.search(result.stdout) if result.returncode == 0 else None
     if match is None:
         _log_once(

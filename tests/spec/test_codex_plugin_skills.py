@@ -193,7 +193,14 @@ def test_config_and_cache_changes_invalidate_without_losing_skills(
 
 @pytest.mark.parametrize(
     "case",
-    ["disabled", "entry-removed", "folder-removed", "skill-removed", "skill-changed"],
+    [
+        "disabled",
+        "entry-removed",
+        "folder-removed",
+        "skill-removed",
+        "skill-changed",
+        "skill-renamed",
+    ],
 )
 def test_cached_skill_state_table_with_failing_refresh(
     tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, case: str
@@ -221,16 +228,22 @@ def test_cached_skill_state_table_with_failing_refresh(
         (skill_dir / "SKILL.md").write_text(
             "---\nname: review\ndescription: updated description\n---\nUpdated body\n"
         )
+    elif case == "skill-renamed":
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: audit\ndescription: renamed description\n---\nRenamed body\n"
+        )
 
     ctx = SkillSourceContext((), tmp_path, "all", None, codex_home=codex_home)
-    skills = [
-        s for s in resolve_harness_skills(ctx, "codex-native") if s.name == "toolkit:review"
-    ]
+    skills = resolve_harness_skills(ctx, "codex-native")
     assert wait_for_background_refresh()
     if case == "skill-changed":
-        assert len(skills) == 1
+        assert [s.name for s in skills] == ["toolkit:review"]
         assert skills[0].description == "updated description"
         assert skills[0].content == "Updated body"
+    elif case == "skill-renamed":
+        assert [s.name for s in skills] == ["toolkit:audit"]
+        assert skills[0].description == "renamed description"
+        assert skills[0].content == "Renamed body"
     else:
         assert skills == []
 
@@ -521,6 +534,9 @@ def test_unavailable_inventory_uses_codex_selected_version_and_name(
     codex_home = tmp_path / ".codex"
     _skill(_plugin(codex_home, version="99.0.0") / "skills", "unused")
     selected = _skill(_plugin(codex_home, version="local") / "skills", "directory-name")
+    (selected / "SKILL.md").write_text(
+        "---\nname: selected\ndescription: selected description\n---\nInstructions\n"
+    )
     hidden = _skill(selected.parent, "hidden", hidden=True)
     loaded_skills.return_value = [
         {"name": "toolkit:selected", "path": str(selected / "SKILL.md"), "enabled": True},

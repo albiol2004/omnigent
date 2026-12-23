@@ -1869,6 +1869,10 @@ class HarnessdSessionBridge:
         """Return tracked state for *session_id*, if registered."""
         return self._sessions.get(session_id)
 
+    def discard_session(self, session_id: str) -> None:
+        """Drop tracked bridge state for *session_id* (used for stale prewarms)."""
+        self._sessions.pop(session_id, None)
+
     def was_turn_loss_settled(self, session_id: str, turn_id: str | None) -> bool:
         """Return whether *turn_id* was already settled as lost/failed by the bridge."""
         if not turn_id:

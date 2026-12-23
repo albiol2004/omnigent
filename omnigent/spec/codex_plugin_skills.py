@@ -30,10 +30,10 @@ _INVENTORY_TIMEOUT_SECONDS = 5.0
 
 @dataclass(frozen=True)
 class _CachedPluginSkill:
-    name: str
     marketplace: str
     plugin: str
     version: str
+    namespace: str
     skill_md: Path
 
 
@@ -264,6 +264,12 @@ def _inventory_plugins(codex_path: str, codex_home: Path, cwd: Path | None) -> l
     return plugins
 
 
+def _build_plugin_skill_spec(namespace: str, spec: SkillSpec) -> SkillSpec:
+    # Codex keys plugin skills by frontmatter name, not directory.
+    base = spec.display_name or spec.name
+    return replace(spec, name=f"{namespace}:{base}", display_name=None)
+
+
 def _loaded_plugin_skills(
     codex_path: str,
     codex_home: Path,
@@ -306,12 +312,13 @@ def _loaded_plugin_skills(
         rel_parts = resolved.relative_to(cache).parts
         if len(rel_parts) < 3:
             continue
+        namespace, sep, _ = name.partition(":")
         out.append(
             _CachedPluginSkill(
-                name=name,
                 marketplace=rel_parts[0],
                 plugin=rel_parts[1],
                 version=rel_parts[2],
+                namespace=namespace if sep else rel_parts[1],
                 skill_md=Path(path),
             )
         )
@@ -354,14 +361,12 @@ def _skills_from_plugins(cache: Path, plugins: list[object]) -> list[_CachedPlug
             for spec in specs:
                 if spec.skill_dir is None:
                     continue
-                # Codex keys plugin skills by frontmatter name, not directory.
-                base = spec.display_name or spec.name
                 out.append(
                     _CachedPluginSkill(
-                        name=f"{namespace}:{base}",
                         marketplace=mp_name,
                         plugin=plugin_name,
                         version=version,
+                        namespace=namespace,
                         skill_md=spec.skill_dir / "SKILL.md",
                     )
                 )
@@ -388,9 +393,9 @@ def _materialize_cached_skills(
         try:
             spec = _parse_skill(item.skill_md)
         except (OmnigentError, OSError, yaml.YAMLError) as exc:
-            _log.warning("Could not read Codex skill %r (%s)", item.name, type(exc).__name__)
+            _log.warning("Could not read Codex skill (%s)", type(exc).__name__)
             continue
-        out.append(replace(spec, name=item.name, display_name=None))
+        out.append(_build_plugin_skill_spec(item.namespace, spec))
     return out
 
 

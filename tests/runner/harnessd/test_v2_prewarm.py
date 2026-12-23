@@ -542,3 +542,47 @@ async def test_prewarm_timeout_leaves_no_bridge_state_and_keeps_fallback_eligibl
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_succeeded_then_daemon_stopped_matches_unprepared_fallback() -> None:
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(
+                bridge, clock=clock, sleep=clock.sleep, reconnect_wait_timeout_s=10.0
+            )
+            try:
+                cfg = SessionLaunchConfig(session_id="s-drop", harness="codex", cwd="/w")
+                assert await runner.prewarm_session_config(cfg) is not None
+                assert runner.has_real_session("s-drop") is False
+
+                await server.stop()
+                await asyncio.sleep(0.05)
+
+                # A prepared chat with no real turn behaves like no session yet.
+                assert runner.has_real_session("s-drop") is False
+                assert runner.needs_session_open("s-drop", cfg) is True
+                with pytest.raises((HarnessdError, TimeoutError, OSError)) as exc_info:
+                    await asyncio.wait_for(runner.open_session_config(cfg), timeout=2.0)
+                assert _is_daemon_unavailable_or_unsupported_harness_error(exc_info.value) is True
+                assert runner.has_real_session("s-drop") is False
+                assert bridge.get_session("s-drop") is None
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

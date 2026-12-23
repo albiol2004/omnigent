@@ -9977,7 +9977,7 @@ def create_runner_app(
                     v2_runner.cancel_prewarm(conv_id)
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
-                        and v2_runner.bridge.get_session(conv_id) is None
+                        and not v2_runner.has_real_session(conv_id)
                     )
                     if v2_runner.needs_session_open(conv_id, _effective_launch_config_base):
                         _existing_v2_state = v2_runner.bridge.get_session(conv_id)

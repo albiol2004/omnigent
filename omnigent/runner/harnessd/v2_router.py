@@ -885,6 +885,22 @@ class HarnessdV2SessionRunner:
                     return True
         return False
 
+    def has_real_session(self, session_id: str) -> bool:
+        """Return whether *session_id* has an opened non-prewarmed session."""
+        if session_id in self._prewarmed_sessions:
+            return False
+        return (
+            session_id in self._session_launch_configs
+            or self._bridge.get_session(session_id) is not None
+        )
+
+    def _drop_prewarmed_state(self, session_id: str) -> None:
+        self.mark_session_closed(session_id)
+        self._session_launch_configs.pop(session_id, None)
+        self._session_harnesses.pop(session_id, None)
+        self._session_envs.pop(session_id, None)
+        self._bridge.discard_session(session_id)
+
     def mark_session_closed(self, session_id: str) -> None:
         """Record that *session_id* is no longer open in the daemon."""
         self._session_open_generations.pop(session_id, None)
@@ -1251,15 +1267,14 @@ class HarnessdV2SessionRunner:
                 prewarm=prewarm,
             )
 
-        is_known_session = (
-            session_id in self._session_launch_configs
-            or self._bridge.get_session(session_id) is not None
-        )
+        is_known_session = self.has_real_session(session_id)
         if not self._client.connected:
             if is_known_session:
                 if not await self.wait_for_connected():
                     raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
             else:
+                if session_id in self._prewarmed_sessions:
+                    self._drop_prewarmed_state(session_id)
                 await self._client.connect()
         try:
             result = await open_bridge_session()
@@ -1268,6 +1283,8 @@ class HarnessdV2SessionRunner:
                 if not await self.wait_for_connected():
                     raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE) from None
             else:
+                if session_id in self._prewarmed_sessions:
+                    self._drop_prewarmed_state(session_id)
                 await self._client.connect()
             result = await open_bridge_session()
         # Replace isolated TUI env and harness on every open/reopen so stale
@@ -1759,7 +1776,8 @@ class HarnessdV2SessionRunner:
 
     def _on_client_disconnected(self, error: BaseException | None) -> None:
         reason = str(error) if error is not None else "omg-harnessd disconnected"
-        self._prewarmed_sessions.clear()
+        for sid in list(self._prewarmed_sessions):
+            self._drop_prewarmed_state(sid)
         self._fail_all_waiters(HarnessdDisconnectedError(reason))
         self._schedule_reconnect()
 

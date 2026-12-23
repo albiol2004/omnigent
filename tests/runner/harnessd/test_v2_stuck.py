@@ -1,4 +1,4 @@
-"""Regression tests for v2 stop/interrupt races (Bug A) and orphan unknown turn status (Bug B)."""
+"""Regression tests for v2 turn-owned stop/interrupt races, Codex decline, and orphan status."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from omnigent.runner.harnessd import (
 )
 from omnigent.runner.harnessd.bridge import translate_session_events
 from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+from omnigent.runner.harnessd.v2_router import BrokerApprovalProxy
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 from tests.runner.harnessd._fake_daemon import FakeClock, yield_loop
@@ -39,11 +40,29 @@ _ALL_V2_CAPS: tuple[str, ...] = (
 
 
 class _RecordingDispatcher(RunnerEventDispatcher):
-    def __init__(self, *, clock: FakeClock) -> None:
+    def __init__(self, *, clock: FakeClock, submit_delay_yields: int = 0) -> None:
         super().__init__(sleep=clock.sleep, clock=clock)
         self.submitted: list[tuple[str, list[dict[str, Any]]]] = []
+        self.submit_delay_yields = submit_delay_yields
+        self.persist_gate: asyncio.Event | None = None
+        self.persist_entered: asyncio.Event | None = None
+        self._gated_once = False
 
     async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+        has_user_item = any(
+            ev.get("type") == "external_conversation_item"
+            and (ev.get("data") or {}).get("item_data", {}).get("role") == "user"
+            and "[Request interrupted by user]"
+            not in str((ev.get("data") or {}).get("item_data", {}).get("content"))
+            for ev in events
+        )
+        if has_user_item and self.persist_gate is not None and not self._gated_once:
+            self._gated_once = True
+            if self.persist_entered is not None:
+                self.persist_entered.set()
+            await self.persist_gate.wait()
+        if self.submit_delay_yields > 0:
+            await yield_loop(self.submit_delay_yields)
         self.submitted.append((session_id, [dict(ev) for ev in events]))
         return EventAckFrame(
             id=f"ack-{len(self.submitted)}",
@@ -63,15 +82,14 @@ def _drain_queue(app: Any, session_id: str) -> list[dict[str, Any]]:
     return out
 
 
-def _user_texts_in_broker_posts(
+def _user_texts(
     broker_posts: list[dict[str, Any]],
     dispatcher: _RecordingDispatcher,
 ) -> list[str]:
     texts: list[str] = []
     for body in broker_posts:
         if body.get("type") == "external_conversation_item":
-            data = body.get("data") or {}
-            item_data = data.get("item_data") or {}
+            item_data = (body.get("data") or {}).get("item_data") or {}
             if item_data.get("role") == "user":
                 for part in item_data.get("content") or []:
                     if isinstance(part, dict) and isinstance(part.get("text"), str):
@@ -79,8 +97,7 @@ def _user_texts_in_broker_posts(
     for _, events in dispatcher.submitted:
         for ev in events:
             if ev.get("type") == "external_conversation_item":
-                data = ev.get("data") or {}
-                item_data = data.get("item_data") or {}
+                item_data = (ev.get("data") or {}).get("item_data") or {}
                 if item_data.get("role") == "user":
                     for part in item_data.get("content") or []:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
@@ -95,7 +112,6 @@ def _make_broker_transport(
     *,
     snapshot_gate: asyncio.Event | None = None,
     snapshot_entered: asyncio.Event | None = None,
-    gate_first_only: bool = True,
 ) -> httpx.MockTransport:
     snapshot_hits = 0
 
@@ -109,7 +125,7 @@ def _make_broker_transport(
             return httpx.Response(200, json={"runner_adapter": "v2"})
         if request.method == "GET" and path == f"/v1/sessions/{session_id}":
             snapshot_hits += 1
-            if snapshot_gate is not None and (not gate_first_only or snapshot_hits == 1):
+            if snapshot_gate is not None and snapshot_hits == 1:
                 if snapshot_entered is not None:
                     snapshot_entered.set()
                 await snapshot_gate.wait()
@@ -126,17 +142,32 @@ def _make_broker_transport(
     return httpx.MockTransport(handler)
 
 
-@pytest.mark.parametrize("harness", ["codex-native", "antigravity-native"])
-async def test_stop_phase1_before_runner_opens_session_persists_message_and_idles(
+@pytest.mark.parametrize(
+    "phase",
+    ["before_open", "during_open", "after_submit", "during_turn"],
+)
+@pytest.mark.parametrize("control_type", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("immediate_new", [False, True])
+async def test_stop_matrix_preserves_first_message_and_never_cancels_new(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    harness: str,
+    phase: str,
+    control_type: str,
+    stream: bool,
+    immediate_new: bool,
 ) -> None:
-    """Phase 1: interrupt before session.open persists user msg, emits idle, no error log."""
+    """Stop targets only the captured _V2Turn across await points, controls, and stream modes."""
     from omnigent.runner.app import create_runner_app
     from omnigent.spec.types import AgentSpec, ExecutorSpec
 
-    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex,agy")
+    if phase == "before_open" and stream:
+        # In stream=True mode the HTTP handler itself waits on snapshot before returning headers;
+        # use non-blocking snapshot so before_open is covered via stream=False.
+        pytest.skip("before_open background race is non-streaming")
+
+    harness = "codex-native" if phase == "before_open" else "cursor-native"
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex,cursor,agy")
     spec = AgentSpec(
         spec_version=1,
         name=f"test-{harness}",
@@ -152,38 +183,87 @@ async def test_stop_phase1_before_runner_opens_session_persists_message_and_idle
     async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> AgentSpec:
         return spec
 
+    session_id = f"sess-m-{phase}-{control_type}-{int(stream)}-{int(immediate_new)}"
     server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
     snapshot_entered = asyncio.Event()
     snapshot_gate = asyncio.Event()
-    broker_posts: list[dict[str, Any]] = []
-    session_id = f"sess-p1-{harness}"
+    open_entered = asyncio.Event()
+    release_open = asyncio.Event()
+    start_entered = asyncio.Event()
+    release_start = asyncio.Event()
+    turn_starts: list[dict[str, Any]] = []
+    turn_interrupts: list[dict[str, Any]] = []
+    seq = 0
+    first_prompt = "first-msg-matrix"
+    new_prompt = "new-msg-after-stop"
 
-    async def handle_turn_interrupt(
+    async def handle_open(
         _method: str,
-        _params: dict[str, Any],
+        params: dict[str, Any],
         _writer: asyncio.StreamWriter,
     ) -> dict[str, Any]:
-        raise RuntimeError("session_not_found")
+        if phase == "during_open" and not open_entered.is_set():
+            open_entered.set()
+            await release_open.wait()
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{session_id}",
+            "reattached": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+        }
 
     async def handle_turn_start(
         _method: str,
         params: dict[str, Any],
         writer: asyncio.StreamWriter,
     ) -> dict[str, Any]:
+        nonlocal seq
+        turn_starts.append(params)
+        if params["prompt"] == first_prompt:
+            if phase == "during_turn":
+                seq += 1
+                await server.emit_session_event(
+                    params["session_id"],
+                    seq,
+                    {
+                        "type": "turn.item",
+                        "turn_id": params["turn_id"],
+                        "source_id": f"cursor:{params['turn_id']}:user:0",
+                        "item": {
+                            "kind": "user_message",
+                            "role": "user",
+                            "text": params["prompt"],
+                        },
+                    },
+                    writer=writer,
+                )
+                await yield_loop(2)
+            start_entered.set()
+            await release_start.wait()
+            return {
+                "session_id": params["session_id"],
+                "turn_id": params["turn_id"],
+                "accepted": True,
+                "resend_count": 0,
+            }
+        # NEW message completes normally.
+        seq += 1
         await server.emit_session_event(
             params["session_id"],
-            1,
+            seq,
             {
                 "type": "turn.item",
                 "turn_id": params["turn_id"],
-                "source_id": f"{harness}:{params['turn_id']}:assistant:0",
-                "item": {"kind": "assistant_message", "role": "assistant", "text": "ok2"},
+                "source_id": f"cursor:{params['turn_id']}:assistant:0",
+                "item": {"kind": "assistant_message", "role": "assistant", "text": "new-ok"},
             },
             writer=writer,
         )
+        seq += 1
         await server.emit_session_event(
             params["session_id"],
-            2,
+            seq,
             {
                 "type": "turn.done",
                 "turn_id": params["turn_id"],
@@ -199,17 +279,44 @@ async def test_stop_phase1_before_runner_opens_session_persists_message_and_idle
             "resend_count": 0,
         }
 
-    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        turn_interrupts.append(params)
+        seq += 1
+        await server.emit_session_event(
+            params["session_id"],
+            seq,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": f"turn:{params.get('turn_id', '')}:cancelled",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_start.set()
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["session.open"] = handle_open
     server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
     await server.start()
     clock = FakeClock()
     dispatcher = _RecordingDispatcher(clock=clock)
+    if immediate_new:
+        dispatcher.persist_gate = asyncio.Event()
+        dispatcher.persist_entered = asyncio.Event()
+    broker_posts: list[dict[str, Any]] = []
     broker_transport = _make_broker_transport(
         session_id,
         harness,
         broker_posts,
-        snapshot_gate=snapshot_gate,
-        snapshot_entered=snapshot_entered,
+        snapshot_gate=snapshot_gate if phase == "before_open" else None,
+        snapshot_entered=snapshot_entered if phase == "before_open" else None,
     )
     process_manager = _NoV1ProcessManager()
     try:
@@ -232,219 +339,101 @@ async def test_stop_phase1_before_runner_opens_session_persists_message_and_idle
                     transport=asgi_transport,
                 ) as http_client:
                     caplog.set_level(logging.WARNING)
-                    first_task = asyncio.create_task(
-                        http_client.post(
-                            f"/v1/sessions/{session_id}/events",
-                            json={
-                                "type": "message",
-                                "agent_id": "agent-1",
-                                "harness": harness,
-                                "harness_override": harness,
-                                "content": [{"type": "text", "text": "first-msg-p1"}],
-                            },
+
+                    async def _send(text: str, *, use_stream: bool) -> list[dict[str, Any]]:
+                        url = f"/v1/sessions/{session_id}/events" + (
+                            "?stream=true" if use_stream else ""
                         )
-                    )
-                    await snapshot_entered.wait()
+                        payload = {
+                            "type": "message",
+                            "agent_id": "agent-1",
+                            "harness": harness,
+                            "harness_override": harness,
+                            "content": [{"type": "text", "text": text}],
+                        }
+                        if not use_stream:
+                            resp = await http_client.post(url, json=payload)
+                            assert resp.status_code in (200, 202), resp.text
+                            return []
+                        chunks: list[str] = []
+                        async with http_client.stream("POST", url, json=payload) as resp:
+                            assert resp.status_code == 200
+                            async for chunk in resp.aiter_text():
+                                chunks.append(chunk)
+                        raw = "".join(chunks)
+                        return [
+                            json.loads(line.removeprefix("data: "))
+                            for line in raw.splitlines()
+                            if line.startswith("data: ")
+                        ]
+
+                    first_task = asyncio.create_task(_send(first_prompt, use_stream=stream))
+                    if phase == "before_open":
+                        await snapshot_entered.wait()
+                    elif phase == "during_open":
+                        await open_entered.wait()
+                    else:
+                        await start_entered.wait()
 
                     stop_task = asyncio.create_task(
                         http_client.post(
                             f"/v1/sessions/{session_id}/events",
-                            json={"type": "interrupt"},
+                            json={"type": control_type},
                         )
                     )
                     await yield_loop(5)
-                    snapshot_gate.set()
-                    stop = await stop_task
-                    assert stop.status_code == 204
-                    first = await first_task
-                    assert first.status_code in (200, 202, 409, 500)
-                    await yield_loop(10)
+                    if phase == "before_open":
+                        snapshot_gate.set()
+                    elif phase == "during_open":
+                        release_open.set()
 
-                    # Wait for any background persist task created by bridge.
-                    bg_tasks = [t for t in bridge._background_tasks if not t.done()]
-                    if bg_tasks:
-                        await asyncio.gather(*bg_tasks, return_exceptions=True)
+                    if immediate_new and dispatcher.persist_entered is not None:
+                        await dispatcher.persist_entered.wait()
+                        if dispatcher.persist_gate is not None:
+                            dispatcher.persist_gate.set()
 
-                    events = _drain_queue(app, session_id)
-                    statuses = [
-                        ev["status"] for ev in events if ev.get("type") == "session.status"
-                    ]
-                    assert statuses, f"expected session.status events, got {events}"
-                    assert statuses[-1] == "idle", f"status stayed {statuses[-1]!r}: {statuses}"
+                    stop_resp = await stop_task
+                    assert stop_resp.status_code == 204
+                    await first_task
+                    new_sse = await _send(new_prompt, use_stream=True)
+                    await yield_loop(5)
+
+                    # Wait for background tasks and queued bridge forwards to finish.
+                    state = bridge.get_session(session_id)
+                    if state is not None:
+                        await state.forward_queue.join()
+                    bg = [t for t in bridge._background_tasks if not t.done()]
+                    if bg:
+                        await asyncio.gather(*bg, return_exceptions=True)
+                    for t in list(app.state.active_turns.values()):
+                        if isinstance(t, asyncio.Task) and not t.done():
+                            await t
+
                     assert not any(
                         "Interrupt forward to omg-harnessd v2 failed" in rec.getMessage()
                         for rec in caplog.records
                     )
-                    assert not any(m == "turn.interrupt" for m, _ in server.received_calls)
-                    user_texts = _user_texts_in_broker_posts(broker_posts, dispatcher)
-                    assert "first-msg-p1" in user_texts, f"lost user msg; got {user_texts}"
+                    texts = _user_texts(broker_posts, dispatcher)
+                    assert texts.count(first_prompt) == 1, texts
+                    if phase in ("after_submit", "during_turn"):
+                        assert len(turn_interrupts) == 1, turn_interrupts
+                        assert turn_interrupts[0]["turn_id"] == turn_starts[0]["turn_id"]
+                        assert texts.index(first_prompt) < texts.index(
+                            "[Request interrupted by user]"
+                        ), texts
+                    else:
+                        assert turn_starts == [
+                            p for p in turn_starts if p["prompt"] == new_prompt
+                        ], f"turn.start ran for stopped first turn in {phase}: {turn_starts}"
+                        assert turn_interrupts == []
 
-                    # Next message must succeed normally.
-                    second = await http_client.post(
-                        f"/v1/sessions/{session_id}/events?stream=true",
-                        json={
-                            "type": "message",
-                            "agent_id": "agent-1",
-                            "harness": harness,
-                            "content": [{"type": "text", "text": "second-msg-p1"}],
-                        },
-                    )
-                    assert second.status_code == 200
-                    sse = [
-                        json.loads(line.removeprefix("data: "))
-                        for line in second.text.splitlines()
-                        if line.startswith("data: ")
-                    ]
-                    assert sse[-1]["type"] == "response.completed"
-            finally:
-                runner.close()
-                await bridge.close()
-    finally:
-        await _shutdown_dispatcher(dispatcher)
-        await server.stop()
-
-
-async def test_stop_phase2_during_session_open_persists_message_and_skips_turn_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Phase 2: interrupt during session.open persists message, emits idle, skips turn.start."""
-    from omnigent.runner.app import create_runner_app
-
-    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
-    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
-    open_entered = asyncio.Event()
-    release_open = asyncio.Event()
-    broker_posts: list[dict[str, Any]] = []
-    session_id = "sess-p2-codex"
-    turn_starts: list[dict[str, Any]] = []
-
-    async def handle_open(
-        _method: str,
-        params: dict[str, Any],
-        _writer: asyncio.StreamWriter,
-    ) -> dict[str, Any]:
-        if not open_entered.is_set():
-            open_entered.set()
-            await release_open.wait()
-        return {
-            "session_id": params["session_id"],
-            "external_session_id": "ext-p2",
-            "reattached": False,
-            "ack_floor": 0,
-            "latest_seq": 0,
-        }
-
-    async def handle_turn_start(
-        _method: str,
-        params: dict[str, Any],
-        writer: asyncio.StreamWriter,
-    ) -> dict[str, Any]:
-        turn_starts.append(params)
-        await server.emit_session_event(
-            params["session_id"],
-            1,
-            {
-                "type": "turn.done",
-                "turn_id": params["turn_id"],
-                "status": "completed",
-                "turn_edge_id": f"turn:{params['turn_id']}:done",
-            },
-            writer=writer,
-        )
-        return {
-            "session_id": params["session_id"],
-            "turn_id": params["turn_id"],
-            "accepted": True,
-            "resend_count": 0,
-        }
-
-    server.custom_handlers["session.open"] = handle_open
-    server.custom_handlers["turn.start"] = handle_turn_start
-    await server.start()
-    clock = FakeClock()
-    dispatcher = _RecordingDispatcher(clock=clock)
-    broker_transport = _make_broker_transport(session_id, "codex-native", broker_posts)
-    process_manager = _NoV1ProcessManager()
-    try:
-        async with (
-            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
-            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
-        ):
-            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
-            runner = HarnessdV2SessionRunner(bridge)
-            app = create_runner_app(
-                process_manager=process_manager,  # type: ignore[arg-type]
-                server_client=broker,
-                harnessd_v2_runner=runner,
-            )
-            try:
-                asgi_transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(
-                    base_url="http://runner.test",
-                    transport=asgi_transport,
-                ) as http_client:
-
-                    async def _run_first() -> str:
-                        chunks: list[str] = []
-                        async with http_client.stream(
-                            "POST",
-                            f"/v1/sessions/{session_id}/events?stream=true",
-                            json={
-                                "type": "message",
-                                "harness": "codex-native",
-                                "content": [{"type": "text", "text": "first-msg-p2"}],
-                            },
-                        ) as resp:
-                            assert resp.status_code == 200
-                            async for chunk in resp.aiter_text():
-                                chunks.append(chunk)
-                        return "".join(chunks)
-
-                    first_task = asyncio.create_task(_run_first())
-                    await open_entered.wait()
-
-                    stop_task = asyncio.create_task(
-                        http_client.post(
-                            f"/v1/sessions/{session_id}/events",
-                            json={"type": "interrupt"},
-                        )
-                    )
-                    await yield_loop(5)
-                    release_open.set()
-                    stop = await stop_task
-                    assert stop.status_code == 204
-                    raw_sse = await first_task
-
-                    bg_tasks = [t for t in bridge._background_tasks if not t.done()]
-                    if bg_tasks:
-                        await asyncio.gather(*bg_tasks, return_exceptions=True)
-
-                    sse = [
-                        json.loads(line.removeprefix("data: "))
-                        for line in raw_sse.splitlines()
-                        if line.startswith("data: ")
-                    ]
-                    assert sse[-1]["type"] == "response.cancelled"
-                    assert turn_starts == [], "turn.start must not run after stop during open"
+                    assert new_sse[-1]["type"] == "response.completed", new_sse
+                    assert any(p["prompt"] == new_prompt for p in turn_starts)
                     events = _drain_queue(app, session_id)
                     statuses = [
                         ev["status"] for ev in events if ev.get("type") == "session.status"
                     ]
-                    assert statuses[-1] == "idle", f"status stayed {statuses!r}"
-                    user_texts = _user_texts_in_broker_posts(broker_posts, dispatcher)
-                    assert user_texts.count("first-msg-p2") == 1, user_texts
-
-                    # Next message works.
-                    second = await http_client.post(
-                        f"/v1/sessions/{session_id}/events?stream=true",
-                        json={
-                            "type": "message",
-                            "harness": "codex-native",
-                            "content": [{"type": "text", "text": "second-msg-p2"}],
-                        },
-                    )
-                    assert second.status_code == 200
-                    assert len(turn_starts) == 1
+                    assert statuses and statuses[-1] == "idle", statuses
             finally:
                 runner.close()
                 await bridge.close()
@@ -453,46 +442,28 @@ async def test_stop_phase2_during_session_open_persists_message_and_skips_turn_s
         await server.stop()
 
 
-async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_message(
+@pytest.mark.parametrize("control_type", ["interrupt", "stop_session"])
+async def test_stop_with_delayed_dispatcher_still_forwards_turn_interrupt(
     monkeypatch: pytest.MonkeyPatch,
+    control_type: str,
 ) -> None:
-    """Phase 3 persists user msg once before first event; Phase 4 skips duplicate user msg."""
+    """Reproduces review finding #2: delayed dispatcher submit must not skip turn.interrupt."""
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    session_id = f"sess-delay-{control_type}"
     server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
-    turn_started = asyncio.Event()
+    start_entered = asyncio.Event()
     release_start = asyncio.Event()
-    emit_user_first = False
-    broker_posts: list[dict[str, Any]] = []
-    session_id = "sess-p3-p4-cursor"
+    interrupts: list[dict[str, Any]] = []
     seq = 0
 
     async def handle_turn_start(
         _method: str,
         params: dict[str, Any],
-        writer: asyncio.StreamWriter,
+        _writer: asyncio.StreamWriter,
     ) -> dict[str, Any]:
-        nonlocal seq
-        if emit_user_first:
-            seq += 1
-            await server.emit_session_event(
-                params["session_id"],
-                seq,
-                {
-                    "type": "turn.item",
-                    "turn_id": params["turn_id"],
-                    "source_id": f"cursor:{params['turn_id']}:user:0",
-                    "item": {
-                        "kind": "user_message",
-                        "role": "user",
-                        "text": params["prompt"],
-                    },
-                },
-                writer=writer,
-            )
-            await yield_loop(3)
-        turn_started.set()
+        start_entered.set()
         await release_start.wait()
         return {
             "session_id": params["session_id"],
@@ -507,6 +478,7 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
         writer: asyncio.StreamWriter,
     ) -> dict[str, Any]:
         nonlocal seq
+        interrupts.append(params)
         seq += 1
         await server.emit_session_event(
             params["session_id"],
@@ -514,7 +486,7 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
             {
                 "type": "turn.cancelled",
                 "turn_id": params.get("turn_id", ""),
-                "turn_edge_id": f"edge-{seq}",
+                "turn_edge_id": f"turn:{params.get('turn_id', '')}:cancelled",
                 "reason": "interrupt",
             },
             writer=writer,
@@ -526,7 +498,8 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
     server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
     await server.start()
     clock = FakeClock()
-    dispatcher = _RecordingDispatcher(clock=clock)
+    dispatcher = _RecordingDispatcher(clock=clock, submit_delay_yields=20)
+    broker_posts: list[dict[str, Any]] = []
     broker_transport = _make_broker_transport(session_id, "cursor-native", broker_posts)
     process_manager = _NoV1ProcessManager()
     try:
@@ -548,7 +521,7 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
                     transport=asgi_transport,
                 ) as http_client:
 
-                    async def _run_turn(text: str) -> str:
+                    async def _stream() -> list[dict[str, Any]]:
                         chunks: list[str] = []
                         async with http_client.stream(
                             "POST",
@@ -556,74 +529,166 @@ async def test_stop_phase3_before_first_event_and_phase4_no_duplicate_user_messa
                             json={
                                 "type": "message",
                                 "harness": "cursor-native",
-                                "content": [{"type": "text", "text": text}],
+                                "content": [{"type": "text", "text": "delayed-msg"}],
                             },
                         ) as resp:
                             assert resp.status_code == 200
                             async for chunk in resp.aiter_text():
                                 chunks.append(chunk)
-                        return "".join(chunks)
+                        return [
+                            json.loads(line.removeprefix("data: "))
+                            for line in "".join(chunks).splitlines()
+                            if line.startswith("data: ")
+                        ]
 
-                    # Phase 3: no user_message event emitted before interrupt.
-                    p3_task = asyncio.create_task(_run_turn("msg-phase3"))
-                    await turn_started.wait()
-                    stop3 = await http_client.post(
+                    turn_task = asyncio.create_task(_stream())
+                    await start_entered.wait()
+                    stop = await http_client.post(
                         f"/v1/sessions/{session_id}/events",
-                        json={"type": "interrupt"},
+                        json={"type": control_type},
                     )
-                    assert stop3.status_code == 204
-                    await p3_task
-                    await yield_loop(5)
-                    bg_tasks = [t for t in bridge._background_tasks if not t.done()]
-                    if bg_tasks:
-                        await asyncio.gather(*bg_tasks, return_exceptions=True)
-
-                    texts = _user_texts_in_broker_posts(broker_posts, dispatcher)
-                    assert texts.count("msg-phase3") == 1, texts
-                    assert texts.index("msg-phase3") < texts.index(
-                        "[Request interrupted by user]"
-                    ), texts
-
-                    # Phase 4: harnessd already emitted user_message item; must not duplicate.
-                    emit_user_first = True
-                    turn_started.clear()
-                    release_start.clear()
-                    p4_task = asyncio.create_task(_run_turn("msg-phase4"))
-                    await turn_started.wait()
-                    stop4 = await http_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={"type": "interrupt"},
-                    )
-                    assert stop4.status_code == 204
-                    await p4_task
-                    await yield_loop(5)
-                    bg_tasks = [t for t in bridge._background_tasks if not t.done()]
-                    if bg_tasks:
-                        await asyncio.gather(*bg_tasks, return_exceptions=True)
-
-                    texts = _user_texts_in_broker_posts(broker_posts, dispatcher)
-                    assert texts.count("msg-phase4") == 1, texts
-
-                    # Phase 5: interrupt after turn already ended emits idle without error RPC.
-                    calls_before = len(server.received_calls)
-                    stop5 = await http_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={"type": "interrupt"},
-                    )
-                    assert stop5.status_code == 204
-                    new_calls = server.received_calls[calls_before:]
-                    assert not any(m == "turn.interrupt" for m, _ in new_calls)
-                    events = _drain_queue(app, session_id)
-                    statuses = [
-                        ev["status"] for ev in events if ev.get("type") == "session.status"
-                    ]
-                    assert statuses and statuses[-1] == "idle", statuses
+                    assert stop.status_code == 204
+                    sse = await turn_task
+                    assert sse[-1]["type"] == "response.cancelled"
+                    assert len(interrupts) == 1, interrupts
+                    state = bridge.get_session(session_id)
+                    if state is not None:
+                        await state.forward_queue.join()
+                    bg = [t for t in bridge._background_tasks if not t.done()]
+                    if bg:
+                        await asyncio.gather(*bg, return_exceptions=True)
+                    texts = _user_texts(broker_posts, dispatcher)
+                    assert texts.count("delayed-msg") == 1
+                    assert "[Request interrupted by user]" in texts
             finally:
                 runner.close()
                 await bridge.close()
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_harness_initiated_turn_cancelled_does_not_duplicate_codex_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces evidence5(b): harness-side turn.cancelled must not re-persist user message."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    session_id = "sess-codex-self-cancel"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        await server.emit_session_event(
+            params["session_id"],
+            1,
+            {
+                "type": "turn.item",
+                "turn_id": params["turn_id"],
+                "source_id": f"codex:{params['turn_id']}:user:0",
+                "item": {
+                    "type": "userMessage",
+                    "id": "um-1",
+                    "content": [{"type": "text", "text": params["prompt"]}],
+                },
+            },
+            writer=writer,
+        )
+        await server.emit_session_event(
+            params["session_id"],
+            2,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params["turn_id"],
+                "turn_edge_id": f"turn:{params['turn_id']}:cancelled",
+                "reason": "declined",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, "codex-native", broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "parallel-cmds"}],
+                        },
+                    )
+                    assert resp.status_code == 200
+                    assert "response.cancelled" in resp.text
+                    await yield_loop(5)
+                    bg = [t for t in bridge._background_tasks if not t.done()]
+                    if bg:
+                        await asyncio.gather(*bg, return_exceptions=True)
+                    texts = _user_texts(broker_posts, dispatcher)
+                    assert texts.count("parallel-cmds") == 1, texts
+                    assert "[Request interrupted by user]" in texts
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_codex_approval_proxy_sets_interrupt_on_decline_false() -> None:
+    """Declining one parallel Codex command must not interrupt the whole Codex turn."""
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"action": "decline", "content": None})
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(handler),
+    ) as broker:
+        proxy = BrokerApprovalProxy(broker)
+        verdict = await proxy.request_approval(
+            "sess-codex",
+            "elicit_codex_123",
+            "digest-123",
+            {"message": "Allow command?"},
+        )
+        assert verdict.action == "decline"
+        assert len(captured) == 1
+        assert captured[0]["elicitation_id"] == "elicit_codex_123"
+        assert captured[0]["interrupt_on_decline"] is False
 
 
 @pytest.mark.parametrize("raw_status", ["status", "requesting", "steering", "running"])

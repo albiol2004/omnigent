@@ -1588,7 +1588,6 @@ class SessionBridgeState:
     usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
     injected_fork_preambles: dict[str, str] = field(default_factory=dict)
     persisted_user_message_sources: set[str] = field(default_factory=set)
-    seen_user_message_turn_ids: set[str] = field(default_factory=set)
     effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
@@ -1904,10 +1903,7 @@ class HarnessdSessionBridge:
             return False
         state = self._ensure_session(session_id)
         source_id = f"acp:{turn_id}:user:0"
-        if (
-            source_id in state.persisted_user_message_sources
-            or turn_id in state.seen_user_message_turn_ids
-        ):
+        if source_id in state.persisted_user_message_sources:
             return False
         if state.halted or self._dispatcher.is_session_halted(session_id):
             return False
@@ -2312,8 +2308,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
-            state.active_turn_id = None
-            state.status = "idle"
+            if target_turn_id is None or state.active_turn_id == target_turn_id:
+                state.active_turn_id = None
+                state.status = "idle"
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -2354,8 +2351,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
-            state.active_turn_id = None
-            state.status = "idle"
+            if target_turn_id is None or state.active_turn_id == target_turn_id:
+                state.active_turn_id = None
+                state.status = "idle"
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -2426,8 +2424,9 @@ class HarnessdSessionBridge:
         turn_id: str | None,
         reason: str,
     ) -> None:
-        state.active_turn_id = None
-        state.status = "idle"
+        if turn_id is None or state.active_turn_id == turn_id:
+            state.active_turn_id = None
+            state.status = "idle"
         if state.halted or self._dispatcher.is_session_halted(state.session_id):
             return
         await self._post_session_interrupted(state.session_id, turn_id=turn_id)
@@ -3191,15 +3190,13 @@ class HarnessdSessionBridge:
             if isinstance(raw_source_id, str) and raw_source_id:
                 state.last_item_id = raw_source_id
             ev_item = envelope.event.get("item")
-            is_user_item = isinstance(ev_item, Mapping) and (
-                ev_item.get("kind") == "user_message"
-                or (ev_item.get("type") == "text" and ev_item.get("role") == "user")
-            )
-            if is_user_item:
-                if isinstance(raw_source_id, str) and raw_source_id:
-                    state.persisted_user_message_sources.add(raw_source_id)
-                if isinstance(raw_turn_id_for_preamble, str) and raw_turn_id_for_preamble:
-                    state.seen_user_message_turn_ids.add(raw_turn_id_for_preamble)
+            if (
+                isinstance(ev_item, Mapping)
+                and ev_item.get("kind") == "user_message"
+                and isinstance(raw_source_id, str)
+                and raw_source_id
+            ):
+                state.persisted_user_message_sources.add(raw_source_id)
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
             use_http = (

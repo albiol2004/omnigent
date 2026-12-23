@@ -5182,6 +5182,7 @@ async def test_finding7_v2_startup_failure_preserves_v1_runner(
     from omnigent.runner.harnessd.paths import SOCKET_PATH_ENV_VAR, TOKEN_FILE_ENV_VAR
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude,codex")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
 

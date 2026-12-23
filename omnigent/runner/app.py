@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
     from omnigent.inner.claude_model_access import ClaudeModelAccess
-    from omnigent.runner.harnessd.protocol import SessionEventEnvelope
+    from omnigent.runner.harnessd.protocol import SessionEventEnvelope, SessionOpenResult
     from omnigent.runner.harnessd.v2_router import HarnessdV2SessionRunner
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
@@ -5248,6 +5248,90 @@ def create_runner_app(
             ),
         )
         _initialized_runtimes.add(session_id)
+        _prewarm_v2_runner: HarnessdV2SessionRunner | None = getattr(
+            app.state, "harnessd_v2_runner", None
+        )
+        if (
+            _prewarm_v2_runner is not None
+            and status == "idle"
+            and not history
+            and not execution_seen
+            and not forward_in_flight
+            and recovery_turn is None
+            and spec is not None
+            and not _sa_name
+            and isinstance(harness_name, str)
+            and _session_adapter_pins.get(session_id) != "v1"
+            and should_route_harness_v2(harness_name)
+            and _prewarm_v2_runner.v2_availability_reason(harness_name) is None
+        ):
+            _pw_harness = harness_name
+            _pw_env = dict(spawn_env) if spawn_env is not None else None
+            _pw_envelope = init_context.envelope
+            _pw_labels = dict(init_context.labels) if init_context.labels else None
+            _pw_spec_entry = _session_spec_cache.get(session_id) or _session_root_spec_cache.get(
+                session_id
+            )
+
+            async def _prewarm_v2_session() -> SessionOpenResult | None:
+                if (
+                    session_id in _active_turns
+                    or _session_adapter_pins.get(session_id) == "v1"
+                    or _prewarm_v2_runner is None
+                ):
+                    return None
+                try:
+                    _pw_cwd = str(await _session_workspace_value(session_id) or os.getcwd())
+                    _pw_skills = None
+                    if _pw_spec_entry is not None:
+                        with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError):
+                            _pw_skills = await _resolve_session_skills(session_id)
+                    _pw_base_cfg, _pw_turn_cfg, _pw_snap = await resolve_v2_configs_with_snapshot(
+                        session_id=session_id,
+                        turn_id="prewarm",
+                        harness_name=_pw_harness,
+                        cwd=_pw_cwd,
+                        body={},
+                        spec_entry=_pw_spec_entry,
+                        spawn_env=_pw_env,
+                        server_client=server_client,
+                        startup_envelope=_pw_envelope,
+                        remembered_effort=_session_reasoning_effort.get(session_id),
+                        session_skills=_pw_skills,
+                    )
+                    if session_id in _active_turns:
+                        return None
+                    _pw_extra_env = await _prepare_v2_mcp_bridge_and_relay(
+                        session_id,
+                        harness_name=_pw_harness,
+                        cwd=_pw_cwd,
+                        launch_config=_pw_base_cfg,
+                        spec_entry=_pw_spec_entry,
+                        labels=_pw_labels,
+                    )
+                    _pw_effective_cfg = _pw_base_cfg
+                    if _pw_extra_env:
+                        import dataclasses
+
+                        _merged = dict(_pw_base_cfg.env or {})
+                        _merged.update(_pw_extra_env)
+                        _pw_effective_cfg = dataclasses.replace(_pw_base_cfg, env=_merged)
+                    return await _prewarm_v2_runner.prewarm_session_config(
+                        _pw_effective_cfg, match_config=_pw_base_cfg
+                    )
+                except Exception as exc:  # noqa: BLE001 — best-effort prewarm never breaks init
+                    _logger.debug(
+                        "Skipping v2 prewarm for session %s: %s",
+                        session_id,
+                        exc,
+                        extra={"session_id": session_id},
+                    )
+                    return None
+
+            _pw_task = asyncio.create_task(_prewarm_v2_session(), name=f"prewarm-v2-{session_id}")
+            _prewarm_v2_runner.register_prewarm_task(session_id, _pw_task)
+            _pw_task.add_done_callback(_background_tasks.discard)
+            _background_tasks.add(_pw_task)
         return JSONResponse(
             status_code=201,
             content={
@@ -9633,11 +9717,12 @@ def create_runner_app(
                                 _effective_turn_config,
                                 prompt=f"{_wrapped_prefix}{_effective_turn_config.prompt}",
                             )
+                    await v2_runner.await_prewarm(conv_id)
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
                         and v2_runner.bridge.get_session(conv_id) is None
                     )
-                    if v2_runner.needs_session_open(conv_id):
+                    if v2_runner.needs_session_open(conv_id, _effective_launch_config_base):
                         _existing_v2_state = v2_runner.bridge.get_session(conv_id)
                         _effective_launch_config = _effective_launch_config_base
                         _resume_ext_id = (

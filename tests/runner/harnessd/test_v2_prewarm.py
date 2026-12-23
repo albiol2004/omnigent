@@ -1,0 +1,241 @@
+"""Tests for v2 session prewarming, settings invalidation, bounds, and expiry."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from omnigent.runner.harnessd import (
+    HarnessdClient,
+    HarnessdSessionBridge,
+    HarnessdV2SessionRunner,
+    SessionLaunchConfig,
+)
+from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer, _RpcErrorSignal
+
+_CAPS: tuple[str, ...] = (
+    "structured-harness-v1",
+    "event-ack-v2",
+    "harness-v2:claude",
+    "harness-v2:codex",
+    "harness-v2:cursor",
+    "harness-v2:agy",
+)
+
+
+async def _shutdown_dispatcher(dispatcher: RunnerEventDispatcher) -> None:
+    for worker in list(dispatcher._workers):
+        worker.cancel()
+    if dispatcher._workers:
+        await asyncio.gather(*dispatcher._workers, return_exceptions=True)
+
+
+async def _noop_poster(_sid: str, _payload: dict[str, Any]) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_prewarm_reuses_unchanged_config_and_invalidates_on_setting_change() -> None:
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock(initial=10.0)
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(
+                bridge,
+                clock=clock,
+                sleep=clock.sleep,
+                max_prewarmed_sessions=4,
+                prewarm_idle_ttl_s=300.0,
+            )
+            try:
+                base = SessionLaunchConfig(
+                    session_id="sess-pw",
+                    harness="cursor",
+                    cwd="/work/repo",
+                    model="model-a",
+                    reasoning_effort="low",
+                    permission_mode="default",
+                )
+                result = await runner.prewarm_session_config(base)
+                assert result is not None
+                opens = [p for m, p in server.received_calls if m == "session.open"]
+                assert len(opens) == 1
+                assert opens[0]["prewarm"] is True
+
+                # Unchanged settings reuse the prewarmed session without reopening.
+                assert runner.needs_session_open("sess-pw", base) is False
+
+                # Any change to model, effort, permission, or workspace invalidates prewarm.
+                changed_variants = [
+                    SessionLaunchConfig(
+                        session_id="sess-pw",
+                        harness="cursor",
+                        cwd="/work/repo",
+                        model="model-b",
+                        reasoning_effort="low",
+                        permission_mode="default",
+                    ),
+                    SessionLaunchConfig(
+                        session_id="sess-pw",
+                        harness="cursor",
+                        cwd="/work/repo",
+                        model="model-a",
+                        reasoning_effort="high",
+                        permission_mode="default",
+                    ),
+                    SessionLaunchConfig(
+                        session_id="sess-pw",
+                        harness="cursor",
+                        cwd="/work/repo",
+                        model="model-a",
+                        reasoning_effort="low",
+                        permission_mode="plan",
+                    ),
+                    SessionLaunchConfig(
+                        session_id="sess-pw",
+                        harness="cursor",
+                        cwd="/work/other",
+                        model="model-a",
+                        reasoning_effort="low",
+                        permission_mode="default",
+                    ),
+                ]
+                for variant in changed_variants:
+                    assert runner.needs_session_open("sess-pw", variant) is True
+
+                # Real open applies the new model and promotes out of prewarmed state.
+                await runner.open_session_config(changed_variants[0])
+                opens = [p for m, p in server.received_calls if m == "session.open"]
+                assert len(opens) == 2
+                assert opens[1]["model"] == "model-b"
+                assert "prewarm" not in opens[1]
+                assert runner.needs_session_open("sess-pw", changed_variants[0]) is False
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_bound_and_expiry_with_injected_clock() -> None:
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock(initial=100.0)
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(
+                bridge,
+                clock=clock,
+                sleep=clock.sleep,
+                max_prewarmed_sessions=2,
+                prewarm_idle_ttl_s=300.0,
+            )
+            try:
+                cfg1 = SessionLaunchConfig(session_id="s1", harness="agy", cwd="/w")
+                cfg2 = SessionLaunchConfig(session_id="s2", harness="agy", cwd="/w")
+                cfg3 = SessionLaunchConfig(session_id="s3", harness="agy", cwd="/w")
+
+                await runner.prewarm_session_config(cfg1)
+                await clock.advance(10.0)
+                await runner.prewarm_session_config(cfg2)
+                await clock.advance(10.0)
+                # Opening s3 exceeds bound (2): oldest prewarmed (s1) is closed.
+                await runner.prewarm_session_config(cfg3)
+                closes = [p for m, p in server.received_calls if m == "session.close"]
+                assert closes == [{"session_id": "s1", "reason": "prewarm_bound_evicted"}]
+
+                # Promote s2 via non-prewarm open so it is exempt from TTL expiry.
+                await runner.open_session_config(cfg2)
+
+                # Advance past s3's TTL; s3 expires while promoted s2 stays open.
+                await clock.advance(300.0)
+                assert runner.needs_session_open("s3", cfg3) is True
+                assert runner.needs_session_open("s2", cfg2) is False
+                expired = await runner.evict_expired_prewarmed()
+                assert expired == ["s3"]
+                closes = [p for m, p in server.received_calls if m == "session.close"]
+                assert closes == [
+                    {"session_id": "s1", "reason": "prewarm_bound_evicted"},
+                    {"session_id": "s3", "reason": "prewarm_expired"},
+                ]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_skips_cleanly_when_daemon_rejects() -> None:
+    def reject_prewarm(params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("prewarm") is True:
+            raise _RpcErrorSignal(
+                -32603,
+                "Prewarm skipped under memory pressure",
+                {"code": "prewarm_skipped"},
+            )
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{params['session_id']}",
+            "reattached": False,
+            "fresh_owed": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+            "child_pid": 4242,
+        }
+
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    server.custom_handlers["session.open"] = reject_prewarm
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                cfg = SessionLaunchConfig(session_id="s-mem", harness="codex", cwd="/w")
+                assert await runner.prewarm_session_config(cfg) is None
+                assert runner.needs_session_open("s-mem", cfg) is True
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

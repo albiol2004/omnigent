@@ -95,6 +95,8 @@ _DEFAULT_RECONNECT_INITIAL_DELAY_S = 0.1
 _DEFAULT_RECONNECT_MAX_DELAY_S = 5.0
 _DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
 _DEFAULT_RECONNECT_WAIT_TIMEOUT_S = 10.0
+_DEFAULT_MAX_PREWARMED_SESSIONS = 4
+_DEFAULT_PREWARM_IDLE_TTL_S = 300.0
 _CANCEL_APPROVAL_TIMEOUT_S = 5.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
 _POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
@@ -702,6 +704,18 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return _validate_isolated_env(isolated)
 
 
+def _launch_config_fingerprint(config: SessionLaunchConfig) -> str:
+    """Digest launch-critical settings so prewarmed sessions invalidate on any change."""
+    params = config.to_wire_params()
+    params.pop("prewarm", None)
+    params.pop("native_usage_baseline", None)
+    params.pop("session_id", None)
+    encoded = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class HarnessdV2SessionRunner:
     """Runs v2-routed harness sessions over ``omg-harnessd``."""
 
@@ -714,6 +728,8 @@ class HarnessdV2SessionRunner:
         reconnect_max_delay_s: float = _DEFAULT_RECONNECT_MAX_DELAY_S,
         reconnect_backoff_factor: float = _DEFAULT_RECONNECT_BACKOFF_FACTOR,
         reconnect_wait_timeout_s: float = _DEFAULT_RECONNECT_WAIT_TIMEOUT_S,
+        max_prewarmed_sessions: int = _DEFAULT_MAX_PREWARMED_SESSIONS,
+        prewarm_idle_ttl_s: float = _DEFAULT_PREWARM_IDLE_TTL_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -724,6 +740,11 @@ class HarnessdV2SessionRunner:
         self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
         self._session_open_generations: dict[str, int] = {}
         self._pending_permission_modes: dict[str, str] = {}
+        self._prewarmed_sessions: dict[str, tuple[str, float]] = {}
+        self._prewarm_tasks: dict[str, asyncio.Task[SessionOpenResult | None]] = {}
+        self._session_open_locks: dict[str, asyncio.Lock] = {}
+        self._max_prewarmed_sessions = max(0, max_prewarmed_sessions)
+        self._prewarm_idle_ttl_s = max(0.0, prewarm_idle_ttl_s)
         self._turn_waiters: dict[tuple[str, str], asyncio.Future[SessionEventEnvelope]] = {}
         self._reconnect_initial_delay_s = reconnect_initial_delay_s
         self._reconnect_max_delay_s = reconnect_max_delay_s
@@ -759,17 +780,122 @@ class HarnessdV2SessionRunner:
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
 
-    def needs_session_open(self, session_id: str) -> bool:
+    def needs_session_open(
+        self,
+        session_id: str,
+        launch_config: SessionLaunchConfig | None = None,
+    ) -> bool:
         """Return whether *session_id* must be opened or reopened on the current connection."""
         if self._bridge.get_session(session_id) is None:
             return True
         if not self._client.connected:
             return True
-        return self._session_open_generations.get(session_id) != self._client.connection_generation
+        if self._session_open_generations.get(session_id) != self._client.connection_generation:
+            return True
+        prewarmed = self._prewarmed_sessions.get(session_id)
+        if prewarmed is not None:
+            saved_fp, prewarmed_at = prewarmed
+            if (self._clock() - prewarmed_at) >= self._prewarm_idle_ttl_s:
+                return True
+            if launch_config is not None and _launch_config_fingerprint(launch_config) != saved_fp:
+                return True
+        return False
 
     def mark_session_closed(self, session_id: str) -> None:
         """Record that *session_id* is no longer open in the daemon."""
         self._session_open_generations.pop(session_id, None)
+        self._prewarmed_sessions.pop(session_id, None)
+
+    def register_prewarm_task(
+        self,
+        session_id: str,
+        task: asyncio.Task[SessionOpenResult | None],
+    ) -> None:
+        """Track an in-flight prewarm task so turn startup waits instead of duplicating."""
+        self._prewarm_tasks[session_id] = task
+
+        def _cleanup(done: asyncio.Task[SessionOpenResult | None]) -> None:
+            if self._prewarm_tasks.get(session_id) is done:
+                self._prewarm_tasks.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def await_prewarm(self, session_id: str) -> None:
+        """Wait for any in-flight prewarm task for *session_id* without raising its error."""
+        task = self._prewarm_tasks.get(session_id)
+        if task is None or task.done():
+            return
+        with contextlib.suppress(BaseException):
+            await task
+
+    async def _evict_prewarmed_session(self, session_id: str, *, reason: str) -> None:
+        self.mark_session_closed(session_id)
+        if self._client.connected:
+            with contextlib.suppress(HarnessdError, OSError, TimeoutError):
+                await self._client.session_close(session_id, reason=reason)
+
+    async def evict_expired_prewarmed(self) -> list[str]:
+        """Close prewarmed sessions that exceeded ``prewarm_idle_ttl_s``."""
+        now = self._clock()
+        expired = [
+            sid
+            for sid, (_fp, prewarmed_at) in list(self._prewarmed_sessions.items())
+            if (now - prewarmed_at) >= self._prewarm_idle_ttl_s
+        ]
+        for sid in expired:
+            await self._evict_prewarmed_session(sid, reason="prewarm_expired")
+        return expired
+
+    async def prewarm_session_config(
+        self,
+        config: SessionLaunchConfig,
+        *,
+        match_config: SessionLaunchConfig | None = None,
+    ) -> SessionOpenResult | None:
+        """Best-effort prewarm of an idle v2 session before its first user message."""
+        if self._closed or self._max_prewarmed_sessions <= 0:
+            return None
+        session_id = config.session_id
+        lock = self._session_open_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            await self.evict_expired_prewarmed()
+            if self._closed or session_id in self._turn_waiters:
+                return None
+            fp = _launch_config_fingerprint(match_config if match_config is not None else config)
+            existing = self._prewarmed_sessions.get(session_id)
+            if (
+                existing is not None
+                and existing[0] == fp
+                and not self.needs_session_open(session_id)
+            ):
+                return None
+            if (
+                existing is None
+                and self._bridge.get_session(session_id) is not None
+                and not self.needs_session_open(session_id)
+            ):
+                return None
+            while len(self._prewarmed_sessions) >= self._max_prewarmed_sessions:
+                oldest_sid = min(
+                    self._prewarmed_sessions,
+                    key=lambda sid: self._prewarmed_sessions[sid][1],
+                )
+                if oldest_sid == session_id:
+                    break
+                await self._evict_prewarmed_session(oldest_sid, reason="prewarm_bound_evicted")
+            try:
+                result = await self.open_session_config(replace(config, prewarm=True))
+            except (HarnessdError, OSError, TimeoutError, ValueError) as exc:
+                _logger.debug(
+                    "Skipping v2 prewarm for session %s: %s",
+                    session_id,
+                    exc,
+                    extra={"session_id": session_id},
+                )
+                return None
+            if not self._closed and session_id not in self._turn_waiters:
+                self._prewarmed_sessions[session_id] = (fp, self._clock())
+            return result
 
     def set_pending_permission_mode(self, session_id: str, mode: str) -> None:
         """Queue an accepted permission/approval mode to be applied on the next turn."""
@@ -959,6 +1085,7 @@ class HarnessdV2SessionRunner:
             sandbox_mode=config.sandbox_mode,
             approval_policy=config.approval_policy,
             additional_dirs=config.additional_dirs,
+            prewarm=config.prewarm,
         )
 
     async def open_session(
@@ -986,6 +1113,7 @@ class HarnessdV2SessionRunner:
         sandbox_mode: str | None = None,
         approval_policy: str | None = None,
         additional_dirs: Sequence[str] | None = None,
+        prewarm: bool = False,
     ) -> SessionOpenResult:
         """Open or resume a routable v2 harness session on ``omg-harnessd``."""
         canonical = normalize_v2_harness_id(harness)
@@ -1023,6 +1151,7 @@ class HarnessdV2SessionRunner:
                 sandbox_mode=sandbox_mode,
                 approval_policy=approval_policy,
                 additional_dirs=additional_dirs,
+                prewarm=prewarm,
             )
 
         is_known_session = (
@@ -1077,6 +1206,8 @@ class HarnessdV2SessionRunner:
             additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
         )
         self._session_open_generations[session_id] = self._client.connection_generation
+        if not prewarm:
+            self._prewarmed_sessions.pop(session_id, None)
         return result
 
     async def run_turn_config(self, config: TurnRequestConfig) -> SessionEventEnvelope:
@@ -1107,6 +1238,7 @@ class HarnessdV2SessionRunner:
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
+        self._prewarmed_sessions.pop(session_id, None)
         if not self._client.connected:
             if not await self.wait_for_connected():
                 raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
@@ -1523,6 +1655,7 @@ class HarnessdV2SessionRunner:
 
     def _on_client_disconnected(self, error: BaseException | None) -> None:
         reason = str(error) if error is not None else "omg-harnessd disconnected"
+        self._prewarmed_sessions.clear()
         self._fail_all_waiters(HarnessdDisconnectedError(reason))
         self._schedule_reconnect()
 

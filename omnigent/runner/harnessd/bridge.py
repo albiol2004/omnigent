@@ -2023,6 +2023,7 @@ class HarnessdSessionBridge:
         sandbox_mode: str | None = None,
         approval_policy: str | None = None,
         additional_dirs: Sequence[str] | None = None,
+        prewarm: bool = False,
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
         state = self._ensure_session(session_id)
@@ -2068,6 +2069,7 @@ class HarnessdSessionBridge:
                 sandbox_mode=sandbox_mode,
                 approval_policy=approval_policy,
                 additional_dirs=additional_dirs,
+                prewarm=prewarm,
             )
 
             if not result.reattached or result.external_session_id is not None:

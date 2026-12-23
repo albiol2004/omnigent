@@ -624,6 +624,7 @@ class HarnessdClient:
         sandbox_mode: str | None = None,
         approval_policy: str | None = None,
         additional_dirs: Sequence[str] | None = None,
+        prewarm: bool = False,
     ) -> SessionOpenResult:
         """Send ``session.open`` to create or reattach a kept harness session."""
         config = SessionLaunchConfig(
@@ -649,6 +650,7 @@ class HarnessdClient:
             sandbox_mode=sandbox_mode,
             approval_policy=approval_policy,
             additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
+            prewarm=prewarm,
         )
         return await self.session_open_config(config)
 

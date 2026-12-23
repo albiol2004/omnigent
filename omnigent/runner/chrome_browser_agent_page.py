@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import difflib
 import json
 import re
 import time
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
@@ -20,6 +20,7 @@ from omnigent.runner.chrome_browser_agent_input import BrowserActionError, PageS
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_agent import _AgentTab
+    from omnigent.runner.chrome_browser_agent_watch import TabWatch
 
 # Waiting for a page to settle after an action: network and DOM quiet, within a limit.
 _SETTLE_QUIET_S: float = 0.15
@@ -36,40 +37,58 @@ _MAX_FIND_CHARS: Final[int] = 4000
 _MAX_FIND_MATCHES: Final[int] = 30
 _MAX_VALUE_CHARS: Final[int] = 10_000
 _SIDE_MARK: Final[re.Pattern[str]] = re.compile(r" \[(?:above|below|left|right)\]$")
-_REF: Final[re.Pattern[str]] = re.compile(r"\[ref=(\d+)\]")
+_SCROLL: Final[re.Pattern[str]] = re.compile(r"viewport: (\d+)")
+# The most a page's own count of refs may move the tab's floor at once.
+_MAX_REF_STEP: Final[int] = 1_000_000
 _WAIT_KEYS: Final[tuple[str, ...]] = ("text", "text_gone", "selector", "url", "network_idle")
 
 # Per tab, the first ref a new document may give, so a ref is never reused in the tab.
 ref_floors: dict[str, int] = {}
 
 
-async def read_snapshot(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
-    """The page's snapshot; refs carry on from the tab's earlier documents."""
-    script_args = {**args, "first_ref": ref_floors.get(tab.target_id, 1)}
-    value = await tab.run_script(await tab.build("browser", "snapshot", script_args))
+async def read_snapshot(
+    tab: _AgentTab, args: Mapping[str, Any], *, keep_refs: bool = False
+) -> dict[str, Any]:
+    """
+    The page's snapshot; refs carry on from the tab's earlier documents.
+
+    :param keep_refs: Keep ``line_refs``, the refs each line gave, to compare by.
+    """
+    floor = ref_floors.get(tab.target_id, 1)
+    value = await tab.run_script(
+        await tab.build("browser", "snapshot", {**args, "first_ref": floor})
+    )
     try:
         data = json.loads(value)
     except (TypeError, ValueError) as exc:
         raise BrowserActionError(f"snapshot parse failed: {exc}") from exc
     if isinstance(next_ref := data.pop("next_ref", None), int):
-        ref_floors[tab.target_id] = next_ref
+        ref_floors[tab.target_id] = min(max(next_ref, floor), floor + _MAX_REF_STEP)
+    if not keep_refs:
+        data.pop("line_refs", None)
     return data
 
 
 async def try_read_tree(tab: _AgentTab) -> dict[str, Any] | None:
     """The whole snapshot, or ``None`` when the page can't be read right now."""
     try:
-        data = await read_snapshot(tab, {"limit": _WHOLE_TREE})
+        data = await read_snapshot(tab, {"limit": _WHOLE_TREE}, keep_refs=True)
     except (BrowserActionError, CdpCommandError, TimeoutError):
         return None
     return data if isinstance(data.get("tree"), str) else None
 
 
+async def settle_network(watch: TabWatch, end: float | None = None) -> None:
+    """Wait briefly for the tab's network to go quiet."""
+    end = end or time.monotonic() + _SETTLE_MAX_S
+    while not watch.network_idle(_SETTLE_QUIET_S) and time.monotonic() < end:
+        await asyncio.sleep(_POLL_S)
+
+
 async def settle_page(tab: _AgentTab) -> None:
     """Wait briefly for the network, then the DOM, to go quiet. Never fails."""
     end = time.monotonic() + _SETTLE_MAX_S
-    while not tab.watch.network_idle(_SETTLE_QUIET_S) and time.monotonic() < end:
-        await asyncio.sleep(_POLL_S)
+    await settle_network(tab.watch, end)
     with contextlib.suppress(BrowserActionError, CdpCommandError, TimeoutError):
         await tab.follow_document()
         quiet_ms = int(_SETTLE_QUIET_S * 1000)
@@ -88,11 +107,16 @@ async def settle_page(tab: _AgentTab) -> None:
         )
 
 
-def _lines(tree: str) -> list[str]:
-    """A tree's lines as compared: without the viewport line, indent or side marks."""
+_Line = tuple[str, list[int]]
+
+
+def _lines(snapshot: Mapping[str, Any]) -> list[_Line]:
+    """A snapshot's lines as compared, without the viewport line, indent or side marks."""
+    tree = str(snapshot.get("tree", "")).split("\n")
+    refs = snapshot.get("line_refs") or []
     return [
-        _SIDE_MARK.sub("", line.strip())
-        for line in tree.split("\n")
+        (_SIDE_MARK.sub("", line.strip()), refs[index] if index < len(refs) else [])
+        for index, line in enumerate(tree)
         if not line.startswith("viewport: ") and line.strip() != "…"
     ]
 
@@ -111,33 +135,82 @@ def _capped(lines: list[str], size: int, more: str) -> str:
     return "\n".join(kept)
 
 
+def _diff(old: list[_Line], new: list[_Line]) -> list[str]:
+    """
+    Changed (~) and added (+) lines, then removed (-) ones, in time linear in the lines.
+
+    Lines pair by a ref they share, else by identical text. It runs on the event loop,
+    so no quadratic matching: a page chooses how many lines it has.
+    """
+    start = 0
+    while start < min(len(old), len(new)) and old[start] == new[start]:
+        start += 1
+    end = 0
+    while end < min(len(old), len(new)) - start and old[-1 - end] == new[-1 - end]:
+        end += 1
+    old, new = old[start : len(old) - end], new[start : len(new) - end]
+    by_ref = {ref: index for index, (_text, refs) in enumerate(old) for ref in refs}
+    used = [False] * len(old)
+    marks: list[str | None] = [None] * len(new)
+    paired = [False] * len(new)
+    for at, (text, refs) in enumerate(new):
+        for ref in refs:
+            index = by_ref.get(ref)
+            if index is not None and not used[index]:
+                used[index] = paired[at] = True
+                if old[index][0] != text:
+                    marks[at] = f"~ {text}"
+                break
+    by_text: defaultdict[str, deque[int]] = defaultdict(deque)
+    for index, (text, _refs) in enumerate(old):
+        by_text[text].append(index)
+    for at, (text, _refs) in enumerate(new):
+        if paired[at]:
+            continue
+        same = by_text.get(text)
+        while same and used[same[0]]:
+            same.popleft()
+        if same:
+            used[same.popleft()] = True
+        else:
+            marks[at] = f"+ {text}"
+    changed = [mark for mark in marks if mark is not None]
+    changed += [f"- {text}" for index, (text, _refs) in enumerate(old) if not used[index]]
+    if not changed and old != new:
+        return ["lines moved"]
+    return changed
+
+
+def _scrolled_to(snapshot: Mapping[str, Any]) -> str | None:
+    first = str(snapshot.get("tree", "")).split("\n", 1)[0]
+    found = _SCROLL.match(first)
+    return found.group(1) if found else None
+
+
 def describe_changes(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
     """What an action did to the snapshot: added, changed (~) and removed (-) lines."""
     if after is None:
         return "couldn't read the page after the action; call browser_snapshot"
     more = "… more; browser_snapshot shows the whole page"
     if before is None or before.get("snapshot_id") != after.get("snapshot_id"):
-        return "new page:\n" + _capped(_lines(after["tree"]), _MAX_CHANGES_CHARS, more)
-    old, new = _lines(before["tree"]), _lines(after["tree"])
-    added: list[str] = []
-    removed: list[str] = []
-    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
-    for tag, old_from, old_to, new_from, new_to in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        gone = old[old_from:old_to]
-        for line in new[new_from:new_to]:
-            refs = set(_REF.findall(line))
-            was = next((each for each in gone if refs & set(_REF.findall(each))), None)
-            if was is None:
-                added.append(f"+ {line}")
-            else:
-                gone.remove(was)
-                added.append(f"~ {line}")
-        removed += [f"- {line}" for line in gone]
-    if not added and not removed:
+        head = (
+            "new page:\n"
+            if before is not None
+            else "couldn't read the page before the action; it now reads:\n"
+        )
+        return head + _capped([text for text, _ in _lines(after)], _MAX_CHANGES_CHARS, more)
+    changed = _diff(_lines(before), _lines(after))
+    if _scrolled_to(before) != _scrolled_to(after):
+        changed.insert(0, "~ scrolled, " + str(after.get("tree", "")).split("\n", 1)[0])
+    if not changed:
         return "no visible change"
-    return _capped(added + removed, _MAX_CHANGES_CHARS, more)
+    return _capped(changed, _MAX_CHANGES_CHARS, more)
+
+
+def cap_changes(lines: list[str]) -> str:
+    """Several steps' changes, within the size one action's may have."""
+    more = "… more; browser_snapshot shows the whole page"
+    return _capped(lines, _MAX_CHANGES_CHARS, more)
 
 
 def wait_seconds(args: Mapping[str, Any]) -> float:

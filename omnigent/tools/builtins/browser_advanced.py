@@ -418,7 +418,7 @@ class BrowserEvaluateTool(_HostChromeTool):
     _NAME = "browser_evaluate"
     _DESCRIPTION = (
         "Run JavaScript in the page and get its value as JSON: an expression, or a body "
-        "with `return`. For reading exactly what you need."
+        "with `return`. For reading exactly what you need; it can also change the page."
     )
     _PROPERTIES = {"script": {"type": "string"}}
     _REQUIRED = ("script",)

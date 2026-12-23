@@ -58,6 +58,7 @@ from omnigent.runner.chrome_browser_agent_watch import (
     WatchesStopped,
     ensure_tab_watch,
     has_tab_watches,
+    neutral,
     response_error,
     tab_watch,
     trim_tab_watches,
@@ -69,6 +70,7 @@ from omnigent.runner.chrome_browser_state import (
     read_state,
 )
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+from omnigent.runtime.mcp_tool_result import decode_mcp_image_result, encode_mcp_image_result
 from omnigent.tools.browser_agent_tools import BrowserAgentToolsMode
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 
@@ -95,10 +97,14 @@ _DIALOG_GRACE_S: Final[float] = 0.25
 _EFFECT_ACTIONS: Final[frozenset[str]] = frozenset(
     {"click", "drag", "type", "press_key", "select_option", "check"}
 ) | frozenset({"navigate", "go_back", "go_forward", "reload"})
+# Actions that can set the page going but report no changes: it settles after them too.
+_SETTLING_ACTIONS: Final[frozenset[str]] = frozenset({"evaluate", "hover", "scroll"})
 _MAX_STEPS: Final[int] = 20
+_BUSY_SESSION_ERROR: Final[str] = (
+    "another browser call of this session is still running; try again once it returns"
+)
 _REACHED_BLOCKED: Final[str] = "the page reached an address agents can't open"
 # What a whole browser_run may take.
-_RUN_DEADLINE_S: Final[float] = 90.0
 # What the protocol says when a pinned node's page (its execution context) is gone.
 _GONE_OBJECT: Final[re.Pattern[str]] = re.compile(
     r"Could not find object|Cannot find context|context was destroyed|Inspected target navigated",
@@ -178,7 +184,8 @@ def _mode_error(
     """Why the session's mode refuses this call, before anything reaches Chrome."""
     if mode != "trusted":
         return None
-    if tool_name not in BROWSER_TOOL_NAMES:
+    # Without browser_dialog an alert would leave the tab stuck.
+    if tool_name not in BROWSER_TOOL_NAMES and tool_name != "browser_dialog":
         return f"{tool_name} isn't available in this session: {_SWITCH_OFF}"
     if tool_name == "browser_click" and ("button" in args or "double_click" in args):
         return (
@@ -707,7 +714,10 @@ class _AgentTab:
         """The page's address and title."""
         expression = "JSON.stringify({url: location.href, title: document.title})"
         value = (await self.evaluate(expression)).get("value")
-        return json.loads(value) if isinstance(value, str) else {}
+        where = json.loads(value) if isinstance(value, str) else {}
+        if "title" in where:
+            where["title"] = neutral(str(where["title"]))
+        return where
 
 
 _Action = Callable[[_AgentTab, Mapping[str, Any]], Awaitable[dict[str, Any]]]
@@ -750,11 +760,6 @@ async def _snapshot(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
     if any(key not in {"ref", "snapshot_id", "mode", "from", "urls"} for key in args):
         raise BrowserActionError("Unsupported browser action argument")
     return {"ok": True, "data": await page_reads.read_snapshot(tab, args)}
-
-
-async def _whole_tree(tab: _AgentTab, _args: Mapping[str, Any]) -> dict[str, Any]:
-    """The snapshot browser_run compares before and after its steps."""
-    return {"ok": True, "data": await page_reads.try_read_tree(tab)}
 
 
 async def _where(tab: _AgentTab, _args: Mapping[str, Any]) -> dict[str, Any]:
@@ -1028,6 +1033,9 @@ async def run_host_chrome_browser_action(
         return _error(
             f"{tool_name} isn't available in the host's Chrome browser yet; use {supported}"
         )
+    if tool_name == "browser_run":
+        # A run here would skip the server's policies: see run_browser_steps.
+        return _error("browser_run makes each step as its own tool call")
     endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
     state_path = state_file if state_file is not None else configured_state_file()
     if endpoint is None or state_path is None:
@@ -1048,31 +1056,23 @@ async def run_host_chrome_browser_action(
         await asyncio.wait_for(lock.acquire(), timeout=_ACTION_DEADLINE_S)
     except TimeoutError:
         _logger.warning("Host Chrome %s waited out its time behind another action", tool_name)
-        return _error(_PAGE_TIMEOUT_ERROR)
+        return _error(_BUSY_SESSION_ERROR)
 
-    async def call(
-        name: str,
-        call_args: Mapping[str, Any],
-        *,
-        action: _Action | None = None,
-        deadline: float,
-        effects: bool,
-    ) -> str:
-        """One tool, or one step of a run, under the lock."""
+    try:
         seconds = _ACTION_DEADLINE_S
-        if name == "browser_wait":
+        if tool_name == "browser_wait":
             try:
-                seconds = max(seconds, page_reads.wait_seconds(call_args) + 5.0)
+                seconds = max(seconds, page_reads.wait_seconds(args) + 5.0)
             except BrowserActionError as exc:
                 return _error(str(exc))
-        deadline = min(deadline, time.monotonic() + seconds)
+        deadline = called + seconds
         try:
             # The whole action, setup included, within its time (and a page load's).
             async with asyncio.timeout(max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S):
                 return await _perform(
-                    name,
-                    action or _ACTIONS.get(name.removeprefix("browser_")),
-                    call_args,
+                    tool_name,
+                    _ACTIONS.get(tool_name.removeprefix("browser_")),
+                    args,
                     ownership,
                     endpoint=endpoint,
                     state_path=state_path,
@@ -1080,18 +1080,10 @@ async def run_host_chrome_browser_action(
                     deadline=deadline,
                     admitted=admitted,
                     mode=mode,
-                    effects=effects,
                 )
         except TimeoutError:
-            _logger.warning("Host Chrome %s ran out of time", name)
+            _logger.warning("Host Chrome %s ran out of time", tool_name)
             return _error(_PAGE_TIMEOUT_ERROR)
-
-    try:
-        if tool_name == "browser_run":
-            return await _run_steps(args, mode, call, deadline=called + _RUN_DEADLINE_S)
-        waits = tool_name == "browser_wait"
-        longest = called + (page_reads.MAX_WAIT_S + 5.0 if waits else _ACTION_DEADLINE_S)
-        return await call(tool_name, args, deadline=longest, effects=True)
     finally:
         lock.release()
         if has_tab_watches():
@@ -1122,57 +1114,73 @@ def _parse_steps(
     return parsed
 
 
-async def _run_steps(
+async def run_browser_steps(
     args: Mapping[str, Any],
     mode: BrowserAgentToolsMode,
-    call: Callable[..., Awaitable[str]],
-    *,
-    deadline: float,
+    call_tool: Callable[[str, dict[str, Any]], Awaitable[str]],
 ) -> str:
-    """Run the steps in order until one fails; report the last and what changed overall."""
+    """
+    ``browser_run``: each step as its own tool call, until one fails or is denied.
+
+    :param call_tool: Makes one call the way the agent's own would be made, so tool
+        policies and approvals see it, and no lock or deadline is held while they do.
+    :returns: The last step's data and what the steps changed; after a screenshot,
+        its image with the same summary.
+    """
     try:
         steps = _parse_steps(args, mode)
     except BrowserActionError as exc:
         return _error(str(exc))
-
-    async def peek() -> tuple[dict[str, Any] | None, str]:
-        output = json.loads(
-            await call(
-                "browser_snapshot", {}, action=_whole_tree, deadline=deadline, effects=False
-            )
-        )
-        data = output.get("data")
-        readable = isinstance(data, dict) and "tree" in data
-        return (data if readable else None), str(output.get("error", ""))
-
-    before, error = await peek()
-    if error.startswith(_REACHED_BLOCKED):
-        # The page was just closed for what it reached: no step runs on what replaced it.
-        return _error(error)
     done: list[str] = []
-    result: dict[str, Any] = {}
-    for name, step_args in steps:
-        if time.monotonic() >= deadline:
-            result = {"ok": False, "error": "the run's time ran out"}
-        else:
-            result = json.loads(await call(name, step_args, deadline=deadline, effects=False))
-        if not result.get("ok"):
+    changes: list[str] = []
+    new_tabs: list[Any] = []
+    page: dict[str, Any] = {}
+    last: Any = None
+    failure: str | None = None
+    image: list[dict[str, Any]] = []
+    for number, (name, step_args) in enumerate(steps, 1):
+        try:
+            output = await call_tool(name, dict(step_args))
+        except RuntimeError as exc:
+            output = json.dumps({"error": str(exc)})
+        try:
+            result = json.loads(output)
+        except ValueError:
+            # Not a tool result: a policy replaced it with its notice.
+            result = {"error": output}
+        if (shot := decode_mcp_image_result(result)) is not None and not shot.is_error:
+            image = shot.content
+        elif not isinstance(result, dict) or result.get("ok") is not True:
+            reason = result.get("error") if isinstance(result, dict) else output
+            failure = f"step {number} ({name}) failed: {reason}"
             break
+        else:
+            last = result.get("data")
+            if isinstance(last, dict):
+                last = dict(last)
+                page.update({k: last[k] for k in ("url", "title", "snapshot_id") if k in last})
+                new_tabs += last.pop("new_tabs", [])
+                change = last.pop("changes", None)
+                if isinstance(change, str) and change != "no visible change":
+                    if change.startswith("new page:"):
+                        changes.clear()
+                    changes += change.split("\n")
         done.append(name)
-    after, _error_text = await peek()
-    data: dict[str, Any] = {"completed": done}
-    if (last := result.get("data")) is not None:
+    data: dict[str, Any] = {"completed": done, **page}
+    if last is not None:
         data["last"] = last
-    if after is not None:
-        data["changes"] = page_reads.describe_changes(before, after)
-        data.update({key: after[key] for key in ("url", "title", "snapshot_id") if key in after})
-    output: dict[str, Any] = {"ok": bool(result.get("ok")), "data": data}
-    if not result.get("ok"):
-        number = len(done) + 1
-        output["error"] = f"step {number} ({steps[number - 1][0]}) failed: {result.get('error')}"
-    elif "data_url" in result:
-        output["data_url"] = result["data_url"]
-    return json.dumps(output)
+    if changes:
+        data["changes"] = page_reads.cap_changes(changes)
+    if new_tabs:
+        data["new_tabs"] = new_tabs
+    summary: dict[str, Any] = {"ok": failure is None, "data": data}
+    if failure is not None:
+        summary["error"] = failure
+    if image:
+        return encode_mcp_image_result(
+            [{"type": "text", "text": json.dumps(summary)}, *image], is_error=False
+        )
+    return json.dumps(summary)
 
 
 async def _manage_tabs(
@@ -1223,7 +1231,7 @@ async def _manage_tabs(
             else:
                 entry["url"] = address
                 if vouched:
-                    entry["title"] = str(target.get("title", ""))
+                    entry["title"] = neutral(str(target.get("title", "")))
             tabs.append(entry)
         return {"ok": True, "data": {"tabs": tabs}}
     if verb == "new":
@@ -1300,6 +1308,7 @@ async def _act(
     args: Mapping[str, Any],
     *,
     effects: bool,
+    settle: bool = False,
 ) -> tuple[dict[str, Any], BrowserActionError | None]:
     """Run *action* and, if asked, add what it changed once the page settles."""
     before = None
@@ -1314,6 +1323,8 @@ async def _act(
     except BrowserActionError as exc:
         return {}, exc
     if not effects:
+        if settle:
+            await page_reads.settle_page(tab)
         return result, None
     await page_reads.settle_page(tab)
     after = None
@@ -1370,7 +1381,6 @@ async def _perform(
     deadline: float,
     admitted: int,
     mode: BrowserAgentToolsMode,
-    effects: bool,
 ) -> str:
     """One action on the session's tab, its result JSON; the session's lock is held."""
     session_id = ownership.session_id
@@ -1411,7 +1421,10 @@ async def _perform(
         if mode != "trusted":
             await watch.record_console()
         if tool_name == "browser_dialog":
-            return json.dumps(await _answer_dialog(watch, args))
+            answered = await _answer_dialog(watch, args)
+            # The page's script carries on: give what it asks for time to arrive.
+            await page_reads.settle_network(watch)
+            return json.dumps(answered)
         if watch.dialog is not None:
             return _error(await _paused_on_dialog(watch))
         assert action is not None
@@ -1421,7 +1434,7 @@ async def _perform(
         tab = _AgentTab(cdp, page_session_id, target_id, deadline=deadline, watch=watch)
         name = tool_name.removeprefix("browser_")
         leaves_page = name in _LEAVING_ACTIONS
-        effects = effects and name in _EFFECT_ACTIONS
+        effects = name in _EFFECT_ACTIONS
         timeout = max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S
 
         def check_connections() -> None:
@@ -1435,7 +1448,14 @@ async def _perform(
             await tab.open()
             if not leaves_page:
                 await _refuse_unseen_page(tab, watch)
-            result, failed = await _act(tab, ownership, action, args, effects=effects)
+            result, failed = await _act(
+                tab,
+                ownership,
+                action,
+                args,
+                effects=effects,
+                settle=name in _SETTLING_ACTIONS,
+            )
             # A failure goes through the same checks as a result: its text can be the page's.
             await tab.settle()
             if tab.connection_error is not None:

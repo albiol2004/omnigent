@@ -457,3 +457,29 @@ async def test_screenshot_normalizes_base64_without_changing_image_bytes() -> No
         == "data:image/png;base64," + _TINY_PNG_BASE64
     )
     assert body["data_url"] == "data:image/png;base64," + wrapped
+
+
+async def test_an_older_desktop_app_gets_the_plain_snapshot() -> None:
+    sent: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/browser/action_request"):
+            return httpx.Response(200, json={})
+        sent.append(json.loads(request.content)["args"])
+        if sent[-1]:
+            error = "Unsupported browser action argument"
+            return httpx.Response(200, json={"ok": False, "error": error})
+        return httpx.Response(200, json={"ok": True, "data": {"tree": "t"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(respond)
+    ) as client:
+        output = await _execute_browser_tool(
+            "browser_snapshot",
+            {"mode": "interactive"},
+            server_client=client,
+            conversation_id="session-a",
+        )
+
+    assert sent == [{"mode": "interactive"}, {}]
+    assert json.loads(output)["ok"] is True

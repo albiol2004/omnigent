@@ -138,7 +138,10 @@ const DESCRIBE_JS =
   `const describe = (node) => { if (!node || !node.tagName) return 'nothing'; ` +
   `let d = '<' + node.tagName.toLowerCase() + (node.id ? '#' + node.id : '') + ` +
   `[...node.classList].slice(0, 2).map((c) => '.' + c).join('') + '>'; ` +
-  `const t = (node.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 40); ` +
+  `const masked = [node, ...node.querySelectorAll('*')].some((n) => { ` +
+  `const s = n.ownerDocument.defaultView.getComputedStyle(n).getPropertyValue('-webkit-text-security'); ` +
+  `return !!s && s !== 'none'; }); ` +
+  `const t = masked ? '' : (node.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 40); ` +
   `return t ? d + ' "' + t + '"' : d; }; `;
 
 /** In-page: see through open shadow roots and same-origin frames. `inTop` turns

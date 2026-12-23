@@ -2162,6 +2162,23 @@ async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
     await _finish(viewer, task)
 
 
+async def test_a_dialog_the_agents_action_opened_waits_for_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_AGENT_DIALOG_WAIT_S", 0.05)
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    with chrome_browser.agent_acting_tab("page-1"):
+        chrome.emit("Page.javascriptDialogOpening", {"type": "confirm", "message": "Delete?"})
+        await _settle()
+        assert chrome.sent("Page.handleJavaScriptDialog") == []
+    # Unanswered, it goes the way it always has.
+    await poll_until_async(lambda: chrome.sent("Page.handleJavaScriptDialog"), timeout_s=5)
+    assert chrome.sent("Page.handleJavaScriptDialog") == [{"accept": False}]
+    await _finish(viewer, task)
+
+
 async def test_chrome_going_away_mid_stream_ends_the_session_as_unreachable() -> None:
     chrome = _FakeChrome()
     _viewer, task = await _start(chrome)

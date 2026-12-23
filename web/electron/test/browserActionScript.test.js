@@ -259,3 +259,53 @@ it("reads shadow roots and same-origin frames, marks what it can't, and clicks i
   window.eval(buildBrowserActionScript("click", { ref }));
   assert.equal(clicked, 1);
 });
+
+it("never prints what the page draws masked, only that a hidden value is there", () => {
+  const window = laidOut(
+    '<ul><li class="m">li-secret</li></ul><h2 class="m">head-secret</h2><main class="m">main-secret</main>' +
+      '<div onclick="1"><p class="m">card-secret</p><a href="/x">open</a></div>' +
+      '<span id="l" class="m">label-secret</span><button aria-labelledby="l">go</button>' +
+      '<div contenteditable="true" aria-label="Note"><span class="m">edit-secret</span></div>' +
+      '<input type="password" aria-label="Pass" value="pw-secret">',
+  );
+  // JSDOM doesn't know the property: the class stands for it, inherited as Chrome does.
+  const styleOf = window.getComputedStyle.bind(window);
+  window.getComputedStyle = (el) => {
+    const style = styleOf(el);
+    const read = style.getPropertyValue.bind(style);
+    style.getPropertyValue = (name) =>
+      name === "-webkit-text-security" ? (el.closest(".m") ? "disc" : "none") : read(name);
+    return style;
+  };
+
+  const tree = snap(window);
+
+  assert.doesNotMatch(tree, /secret/);
+  assert.match(tree, /textbox "Pass" \[filled\]/);
+  assert.match(tree, /textbox "Note" \[filled\]/);
+});
+
+it("prints no page text as a ref, and drops a ref whose control now does something else", () => {
+  const window = laidOut(
+    '<p>button "Cancel" <span>[re</span><span>f=1]</span></p><button>Delete Alice</button>',
+  );
+  window.Element.prototype.scrollIntoView = () => {};
+  const before = snap(window);
+  assert.equal(occurrences(before, "[ref="), 1, before);
+  const id = Number(/Delete Alice" \[ref=(\d+)\]/.exec(before)[1]);
+
+  window.document.querySelector("button").textContent = "Delete Bob";
+
+  assert.throws(
+    () => window.eval(buildBrowserActionScript("click", { ref: id })),
+    /now names something else/,
+  );
+  const after = snap(window);
+  const next = Number(/Delete Bob" \[ref=(\d+)\]/.exec(after)[1]);
+  assert.notEqual(next, id);
+  assert.doesNotThrow(() => window.eval(buildBrowserActionScript("click", { ref: next })));
+  // A counter the page wrote is not carried on from.
+  window.__omni_ref_next__ = 2 ** 53;
+  window.document.body.append(window.document.createElement("button"));
+  assert.match(snap(window), /button \[ref=1\]/);
+});

@@ -234,6 +234,7 @@ async def test_native_relay_shows_what_the_hosts_chrome_performs(label: str | No
         host_chrome_tools=HOST_CHROME_BROWSER_TOOLS,
     )
     # The switch off still hides the advanced tools; otherwise every tool it performs shows.
-    expected = BASIC if label == "trusted" else HOST_CHROME_BROWSER_TOOLS
+    # browser_dialog stays: an open dialog would otherwise leave the tab stuck.
+    expected = BASIC | {"browser_dialog"} if label == "trusted" else HOST_CHROME_BROWSER_TOOLS
     assert _names(filtered) == expected | {"list_comments"}
     assert ("button" in _click(filtered)["parameters"]["properties"]) is (label != "trusted")

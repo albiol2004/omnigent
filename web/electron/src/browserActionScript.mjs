@@ -135,7 +135,12 @@ function snapshotPage(options) {
   }
   const refs = window.__omni_refs__;
   const ids = window.__omni_ref_ids__;
-  window.__omni_ref_next__ = Math.max(window.__omni_ref_next__ || 1, options.first_ref || 1);
+  // The page can write the counter too: only a plausible one carries on.
+  const first = options.first_ref || 1;
+  const counted = window.__omni_ref_next__;
+  const plausible = Number.isSafeInteger(counted) && counted > first && counted <= first + 1000000;
+  window.__omni_ref_next__ = plausible ? counted : first;
+  for (const [id, entry] of refs) if (!(entry.held || entry).deref()) refs.delete(id);
   if (options.snapshot_id !== undefined && options.snapshot_id !== window.__omni_snapshot_id__) {
     throw new Error(
       "snapshot " + options.snapshot_id + " was superseded (the page changed) — call browser_snapshot again",
@@ -183,7 +188,11 @@ function snapshotPage(options) {
     "button", "input", "select", "textarea", "img", "font", "nobr",
   ]);
 
-  const clean = (text) => String(text).replace(/\s+/g, " ").trim();
+  // Page text can't print what reads as this snapshot's own marks.
+  const FORGED = /\[(?=\s*(?:ref=|value=|options:|(?:checked|unchecked|mixed|disabled|expanded|collapsed|selected|filled|above|below|left|right)\]))/g;
+  const neutral = (text) =>
+    text.replace(FORGED, "(").replace(/…(?=\s*cut:)/g, "...").replace(/viewport:/g, "viewport :");
+  const clean = (text) => neutral(String(text).replace(/\s+/g, " ").trim());
   const clip = (text, size) => (text.length > size ? text.slice(0, size - 1) + "…" : text);
   const tagOf = (el) => (el.tagName || "").toLowerCase();
 
@@ -227,10 +236,9 @@ function snapshotPage(options) {
     return clean(text);
   }
   const shownText = (node) =>
-    node.getAttribute("aria-label") ||
-    (typeof node.innerText === "string" ? node.innerText : node.textContent) ||
-    node.getAttribute("alt") ||
-    "";
+    node.getAttribute("aria-label") || contentName(node, 0, { nodes: 500 }) || node.getAttribute("alt") || "";
+  const holdsSecured = (el) =>
+    [...el.querySelectorAll("*")].some((child) => secured(window.getComputedStyle(child)));
   // A name the page gives in an attribute; `within` omits one the content repeats.
   function givenName(el, within) {
     const label = el.getAttribute("aria-label");
@@ -294,8 +302,13 @@ function snapshotPage(options) {
       else if (aria === "true" || aria === "false") state = aria === "true" ? " [checked]" : " [unchecked]";
     }
     let value = "";
-    if (tag === "textarea" || (tag === "input" && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden|password)$/i.test(el.type || "text"))) {
-      if (el.value && !masked(el)) value = String(el.value);
+    // A hidden value is only said to be there, not even how long it is.
+    let filled = false;
+    if (tag === "textarea" || (tag === "input" && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden)$/i.test(el.type || "text"))) {
+      if (el.value) {
+        if (el.type === "password" || masked(el)) filled = true;
+        else value = String(el.value);
+      }
     } else if (tag === "input" && el.type === "range") {
       value = String(el.value);
     } else if (tag === "select") {
@@ -303,9 +316,13 @@ function snapshotPage(options) {
       value = chosen.join(", ");
       const all = [...el.options].map((option) => clip(clean(option.label || option.textContent), 40));
       state += " [options: " + all.slice(0, 12).join(" | ") + (all.length > 12 ? " | … " + (all.length - 12) + " more" : "") + "]";
-    } else if (role === "textbox" && tag !== "input" && !masked(el)) {
-      value = String(typeof el.innerText === "string" ? el.innerText : el.textContent).trim();
+    } else if (role === "textbox" && tag !== "input") {
+      const written = String(typeof el.innerText === "string" ? el.innerText : el.textContent).trim();
+      if (written && (masked(el) || holdsSecured(el))) filled = true;
+      else value = written;
     }
+    value = neutral(value);
+    if (filled) state = " [filled]" + state;
     // Whole, unlike a name: the agent compares it with what it typed.
     if (value) state = " [value=" + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + "…" : value) + "]" + state;
     if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") state += " [disabled]";
@@ -359,7 +376,7 @@ function snapshotPage(options) {
     const side = frameSide ?? sideOf(from);
     for (let part of joined) {
       if (!part.el) {
-        part = part.replace(/\s+/g, " ");
+        part = neutral(part.replace(/\s+/g, " "));
         while (part.length > PIECE) {
           const space = part.lastIndexOf(" ", PIECE);
           const cut = space > PIECE / 2 ? space : PIECE;
@@ -383,7 +400,12 @@ function snapshotPage(options) {
     if (!owner) owner = from;
     parts.push(part);
   };
-  const control = (el, head) => ({ el, head });
+  // `named`: a control whose ref stands for its role and name too.
+  const control = (el, head, named = false) => ({ el, head, named });
+  const signature = (el) => {
+    const role = roleOf(el) || "clickable";
+    return role + "\n" + controlName(el, role);
+  };
 
   const childrenOf = (el) => {
     if (el.shadowRoot) return el.shadowRoot.childNodes;
@@ -469,7 +491,12 @@ function snapshotPage(options) {
 
   function walk(node, block) {
     if (node.nodeType === 3) {
-      if (!interactiveOnly) add(node.textContent, block);
+      if (interactiveOnly || !node.textContent.trim()) {
+        if (!interactiveOnly) add(node.textContent, block);
+        return;
+      }
+      const host = node.parentElement || node.getRootNode().host;
+      add(host && secured(window.getComputedStyle(host)) ? "•••" : node.textContent, block);
       return;
     }
     if (node.nodeType !== 1) return;
@@ -544,7 +571,7 @@ function snapshotPage(options) {
         return end();
       }
       if (!shown) {
-        add(control(el, "label " + JSON.stringify(clip(contentName(el, 0, { nodes: 100 }), NAME))), inBlock);
+        add(control(el, "label " + JSON.stringify(clip(contentName(el, 0, { nodes: 100 }), NAME)), true), inBlock);
         return end();
       }
     }
@@ -571,18 +598,20 @@ function snapshotPage(options) {
         (!semantic || name.endsWith("…") || el.querySelector("a[href],button,input,select,textarea"));
       if (holds) {
         const bare = semantic ? role : "clickable";
-        section(el, [control(el, bare)], () => walkChildren(el, el), true);
+        section(el, [control(el, bare, true)], () => walkChildren(el, el), true);
         return;
       }
       let target = "";
       if (role === "link" && el.getAttribute("href") && (options.urls || !name)) {
         const href = el.href && el.href.startsWith(location.origin + "/") ? el.href.slice(location.origin.length) : el.href || "";
-        target = " -> " + clip(href, options.urls ? 200 : 60);
+        target = " -> " + neutral(clip(href, options.urls ? 200 : 60));
       }
       // A field reads on a line of its own.
       const field = /^(textbox|searchbox|combobox)$/.test(role || "");
       if (field) flush();
-      add(control(el, head + target), inline ? block : el);
+      // A field's name may follow what is typed in it; any other control's says what it does.
+      const changes = /^(textbox|searchbox|combobox|slider|spinbutton)$/.test(role || "");
+      add(control(el, head + target, !changes), inline ? block : el);
       if (field) flush();
       return end();
     }
@@ -638,7 +667,7 @@ function snapshotPage(options) {
       add("•••", inBlock);
       return end();
     }
-    if (tag === "pre" && !interactiveOnly && !el.querySelector("a[href],button")) {
+    if (tag === "pre" && !interactiveOnly && !el.querySelector("a[href],button") && !holdsSecured(el)) {
       for (const text of el.textContent.split("\n")) {
         add(text, el);
         flush();
@@ -680,13 +709,27 @@ function snapshotPage(options) {
     for (let i = from; i < lines.length; i++) if (!keep(i)) break;
   }
 
-  const give = (el) => {
-    let id = ids.get(el);
-    if (!id) {
-      id = window.__omni_ref_next__++;
-      ids.set(el, id);
+  const give = ({ el, named }) => {
+    const shown = named ? signature(el) : null;
+    let known = ids.get(el);
+    // An element reused for something else (a recycled row) is a new target.
+    if (!known || (shown !== null && known.shown !== null && known.shown !== shown)) {
+      known = { id: window.__omni_ref_next__++, shown };
+      ids.set(el, known);
     }
-    refs.set(id, new WeakRef(el));
+    const { id } = known;
+    const held = new WeakRef(el);
+    // Resolving refuses an element that no longer says what was shown for the ref.
+    refs.set(id, {
+      held,
+      deref() {
+        const node = held.deref();
+        if (node && node.isConnected && shown !== null && signature(node) !== shown) {
+          throw new Error("ref " + id + " now names something else than you were shown — call browser_snapshot again");
+        }
+        return node;
+      },
+    });
     return id;
   };
   const scrollTop = Math.max(0, Math.round(window.scrollY || 0));
@@ -695,6 +738,8 @@ function snapshotPage(options) {
     document.body ? document.body.scrollHeight : 0,
     scrollTop + viewHeight,
   );
+  // Which refs each line gave, for the runner to compare snapshots by.
+  const lineRefs = [[]];
   const out = ["viewport: " + scrollTop + "–" + (scrollTop + viewHeight) + " of " + pageHeight + "px"];
   let left = 0;
   let next = -1;
@@ -709,19 +754,26 @@ function snapshotPage(options) {
       }
       continue;
     }
-    if (gap) out.push("…");
+    if (gap) {
+      out.push("…");
+      lineRefs.push([]);
+    }
     gap = false;
     let text = "";
+    const given = [];
     for (const part of line.parts) {
       if (!part.el) text += part;
       else {
         if (text && !/[\s([{"'“‘]$/.test(text)) text += " ";
-        text += (part.head ? part.head + " " : "") + "[ref=" + give(part.el) + "]";
+        const id = give(part);
+        given.push(id);
+        text += (part.head ? part.head + " " : "") + "[ref=" + id + "]";
       }
     }
     text = text.trim() + (line.header ? ":" : "");
     if (line.side && !(line.parent !== -1 && lines[line.parent].side === line.side)) text += " [" + line.side + "]";
     out.push("  ".repeat(line.depth) + text);
+    lineRefs.push(given);
   }
   if (left > 0) {
     out.push("… cut: " + left + " of " + lines.length + ' lines left out; browser_snapshot {"from": ' + next + "} reads on");
@@ -730,10 +782,13 @@ function snapshotPage(options) {
   const result = {
     snapshot_id: window.__omni_snapshot_id__,
     url: window.location.href,
-    title: document.title,
+    title: clean(document.title),
     tree: out.join("\n"),
   };
-  if (options.first_ref !== undefined) result.next_ref = window.__omni_ref_next__;
+  if (options.first_ref !== undefined) {
+    result.next_ref = window.__omni_ref_next__;
+    result.line_refs = lineRefs;
+  }
   return JSON.stringify(result);
 }
 

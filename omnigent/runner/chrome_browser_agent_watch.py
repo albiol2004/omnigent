@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 import weakref
 from collections import OrderedDict, deque
@@ -31,7 +32,12 @@ from omnigent.runner.agent_navigation_policy import (
     check_agent_navigation,
     loopback_port,
 )
-from omnigent.runner.chrome_browser import CdpCommandError, CdpConnection, attach_to_tab
+from omnigent.runner.chrome_browser import (
+    CdpCommandError,
+    CdpConnection,
+    agent_acting_tab,
+    attach_to_tab,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -89,6 +95,18 @@ _SLOW_REQUEST_S: Final[float] = 3.0
 # Requests that stay open by design, and how long any other can hold up "network idle".
 _LASTING_REQUESTS: Final[frozenset[str]] = frozenset({"WebSocket", "EventSource", "Media", "Ping"})
 _STUCK_REQUEST_S: Final[float] = 10.0
+_MAX_PENDING_REQUESTS: Final[int] = 500
+# Page text that would read as a snapshot's own marks.
+_FORGED: Final[re.Pattern[str]] = re.compile(
+    r"\[(?=\s*(?:ref=|value=|options:|(?:checked|unchecked|mixed|disabled|expanded|collapsed"
+    r"|selected|filled|above|below|left|right)\]))"
+)
+
+
+def neutral(text: str) -> str:
+    """Page-written text, unable to pass for a ref or one of the snapshot's marks."""
+    text = _FORGED.sub("(", text)
+    return text.replace("… cut:", "... cut:").replace("viewport:", "viewport :")
 
 
 @dataclass
@@ -149,8 +167,8 @@ class TabWatch:
         self.dialogs: list[dict[str, str]] = []
         self._dialog_opened = asyncio.Event()
         self._dialog_closed = asyncio.Event()
-        # Requests under way: id -> (started, method, address, document).
-        self._requests: dict[str, tuple[float, str, str, str | None]] = {}
+        # Requests under way: (session, id) -> (started, method, address, document).
+        self._requests: dict[tuple[str, str], tuple[float, str, str, str | None]] = {}
         self._last_network = 0.0
         # (document, line) for console errors and warnings and failed or slow requests.
         self._logs: deque[tuple[str | None, str]] = deque(maxlen=_MAX_LOG_ENTRIES)
@@ -308,7 +326,8 @@ class TabWatch:
         self.dialogs = []
         self.blocked_document_error = None
         try:
-            yield
+            with agent_acting_tab(self.target_id):
+                yield
         finally:
             self._acting -= 1
 
@@ -507,6 +526,8 @@ class TabWatch:
                         return
                     # One of the tab's frames or workers went away; the tab is still here.
                     self._children.discard(str(detached))
+                    for key in [k for k in self._requests if k[0] == detached]:
+                        del self._requests[key]
                     continue
                 if method == "Inspector.detached" and event_session == self._session_id:
                     return
@@ -519,7 +540,7 @@ class TabWatch:
                 elif event_session == self._session_id:
                     self._handle(str(method), params)
                 elif event_session in self._children:
-                    self._handle_child(str(method), params)
+                    self._handle_child(str(method), params, str(event_session))
         finally:
             self._end()
             # The tab or Chrome went away: release the connection and pending checks too.
@@ -528,19 +549,19 @@ class TabWatch:
             await self._cdp.close()
             self.closed = True
 
-    def _record_activity(self, method: str, params: Mapping[str, Any]) -> None:
+    def _record_activity(self, method: str, params: Mapping[str, Any], session_id: str) -> None:
         """Track dialogs, requests under way and what browser_logs reports."""
         if method == "Page.javascriptDialogOpening":
             self.dialog = {
                 "type": str(params.get("type", "")),
-                "message": str(params.get("message", ""))[:_MAX_LOG_CHARS],
+                "message": neutral(str(params.get("message", ""))[:_MAX_LOG_CHARS]),
             }
             self.dialogs.append(self.dialog)
             self._dialog_opened.set()
         elif method == "Page.javascriptDialogClosed":
             self._close_dialog()
         elif method.startswith("Network."):
-            self._record_request(method, params)
+            self._record_request(method, params, session_id)
         elif method == "Runtime.consoleAPICalled":
             kind = params.get("type")
             if kind in {"error", "warning", "assert"}:
@@ -555,13 +576,15 @@ class TabWatch:
             text = str(exception.get("description") or details.get("text", ""))
             self._log(self._current_loader, f"uncaught: {text.split(chr(10), 1)[0]}")
 
-    def _record_request(self, method: str, params: Mapping[str, Any]) -> None:
-        request_id = str(params.get("requestId"))
+    def _record_request(self, method: str, params: Mapping[str, Any], session_id: str) -> None:
+        request_id = (session_id, str(params.get("requestId")))
         now = time.monotonic()
         if method == "Network.requestWillBeSent":
             if params.get("type") not in _LASTING_REQUESTS:
                 request = params.get("request", {})
                 self._last_network = now
+                if len(self._requests) >= _MAX_PENDING_REQUESTS:
+                    del self._requests[next(iter(self._requests))]
                 self._requests[request_id] = (
                     now,
                     str(request.get("method", "GET")),
@@ -587,10 +610,10 @@ class TabWatch:
                 self._log(loader, f"slow request: {verb} {url} took {now - since:.1f}s")
 
     def _log(self, loader_id: str | None, line: str) -> None:
-        self._logs.append((loader_id, line[:_MAX_LOG_CHARS]))
+        self._logs.append((loader_id, neutral(line[:_MAX_LOG_CHARS])))
 
     def _handle(self, method: str, params: Mapping[str, Any]) -> None:
-        self._record_activity(method, params)
+        self._record_activity(method, params, self._session_id)
         if method == "Page.frameNavigated":
             frame = params.get("frame", {})
             if frame.get("id") == self._main_frame_id and frame.get("loaderId"):
@@ -612,10 +635,10 @@ class TabWatch:
             self._websocket_checks.add(task)
             task.add_done_callback(self._websocket_checks.discard)
 
-    def _handle_child(self, method: str, params: Mapping[str, Any]) -> None:
+    def _handle_child(self, method: str, params: Mapping[str, Any], session_id: str) -> None:
         """A frame's or worker's traffic counts against the page showing it."""
         if method.startswith("Network."):
-            self._record_request(method, {**params, "loaderId": self._current_loader})
+            self._record_request(method, {**params, "loaderId": self._current_loader}, session_id)
         if method == "Network.responseReceived":
             self._judge_response({**params, "type": "Other", "frameId": None})
         elif method == "Network.requestWillBeSent" and isinstance(

@@ -255,7 +255,10 @@ def filter_browser_agent_tool_schemas(
     kept: list[dict[str, Any]] = []
     for schema in schemas:
         name = _schema_function(schema).get("name")
-        if name in ADVANCED_BROWSER_TOOL_NAMES:
+        # Kept in "trusted" mode too: an open dialog would otherwise leave the tab stuck.
+        if name in ADVANCED_BROWSER_TOOL_NAMES and not (
+            mode == "trusted" and name == "browser_dialog"
+        ):
             continue
         if name in _ADVANCED_TAILS:
             schema = (

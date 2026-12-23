@@ -542,6 +542,19 @@ def _is_daemon_unavailable_or_unsupported_harness_error(exc: BaseException) -> b
     return False
 
 
+def _compose_launch_body_instructions(
+    harness_name: str | None,
+    spec: AgentSpec | None,
+    per_request_instructions: str | None = None,
+) -> str | None:
+    """Build ``harness_body["instructions"]`` identically for prewarm and turn 1."""
+    if spec is None:
+        return None
+    if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
+        return build_instructions_nullable(spec, per_request_instructions, [])
+    return build_instructions(spec, per_request_instructions, [])
+
+
 def _should_delegate_harness_v2(harness_name: str | None) -> bool:
     """Return whether *harness_name* matches the ``OMNIGENT_HARNESS_V2`` env gate.
 
@@ -5352,12 +5365,15 @@ def create_runner_app(
                     if _pw_spec_entry is not None:
                         with contextlib.suppress(OmnigentError, httpx.HTTPError, RuntimeError):
                             _pw_skills = await _resolve_session_skills(session_id)
+                    _pw_spec = _unwrap_resolved_spec(_pw_spec_entry) if _pw_spec_entry else None
+                    _pw_instr = _compose_launch_body_instructions(_pw_harness, _pw_spec)
+                    _pw_body: dict[str, object] = {"instructions": _pw_instr} if _pw_instr else {}
                     _pw_base_cfg, _pw_turn_cfg, _pw_snap = await resolve_v2_configs_with_snapshot(
                         session_id=session_id,
                         turn_id="prewarm",
                         harness_name=_pw_harness,
                         cwd=_pw_cwd,
-                        body={},
+                        body=_pw_body,
                         spec_entry=_pw_spec_entry,
                         spawn_env=_pw_env,
                         server_client=server_client,
@@ -8701,16 +8717,9 @@ def create_runner_app(
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
-            if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
-                instructions = build_instructions_nullable(
-                    cached_spec, _raw_per_request_instructions, []
-                )
-            else:
-                instructions = build_instructions(
-                    cached_spec,
-                    _raw_per_request_instructions,
-                    [],
-                )
+            instructions = _compose_launch_body_instructions(
+                harness_name, cached_spec, _raw_per_request_instructions
+            )
             # Warn once per (conversation, harness, delivery) if the agent has
             # authored instructions but the harness can't deliver them.
             if _authored_bg and harness_name:

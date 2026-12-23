@@ -7,14 +7,21 @@ from typing import Any
 
 import pytest
 
+from omnigent.runner.app import _compose_launch_body_instructions
 from omnigent.runner.harnessd import (
     HarnessdClient,
     HarnessdSessionBridge,
     HarnessdV2SessionRunner,
     SessionLaunchConfig,
 )
+from omnigent.runner.harnessd.config_resolver import resolve_v2_configs_with_snapshot
 from omnigent.runner.harnessd.v2_router import should_prewarm_v2_session
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_instructions,
+)
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.harnessd._fake_daemon import FakeClock, FakeHarnessdServer, _RpcErrorSignal
 
 _CAPS: tuple[str, ...] = (
@@ -289,3 +296,98 @@ def test_should_prewarm_v2_session_rules(
     }
     kwargs.update(overrides)
     assert should_prewarm_v2_session(**kwargs) is expected
+
+
+@pytest.mark.parametrize(
+    "harness_name,canonical",
+    [
+        ("codex-native", "codex"),
+        ("claude-native", "claude"),
+        ("cursor-native", "cursor"),
+        ("antigravity-native", "agy"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prewarm_instructions_match_turn1_and_invalidate_on_change(
+    harness_name: str, canonical: str
+) -> None:
+    session_id = f"sess-instr-{canonical}"
+    spec = AgentSpec(
+        spec_version="1",
+        name=f"test-{canonical}",
+        description="test agent",
+        instructions="Agent base instructions.",
+        executor=ExecutorSpec(type="native", config={"harness": harness_name}),
+    )
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    remember_session_instructions(session_id, "Project instructions v1.")
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                pw_instr = _compose_launch_body_instructions(harness_name, spec)
+                pw_body: dict[str, Any] = {"instructions": pw_instr} if pw_instr else {}
+                pw_cfg, _, _ = await resolve_v2_configs_with_snapshot(
+                    session_id=session_id,
+                    turn_id="prewarm",
+                    harness_name=harness_name,
+                    cwd="/work/repo",
+                    body=pw_body,
+                    spec_entry=spec,
+                    spawn_env=None,
+                    server_client=None,
+                )
+                assert await runner.prewarm_session_config(pw_cfg) is not None
+
+                # Turn 1 with identical inputs produces zero changed keys and reuses.
+                t1_instr = _compose_launch_body_instructions(harness_name, spec)
+                t1_body: dict[str, Any] = {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                    **({"instructions": t1_instr} if t1_instr else {}),
+                }
+                t1_cfg, _, _ = await resolve_v2_configs_with_snapshot(
+                    session_id=session_id,
+                    turn_id="turn-1",
+                    harness_name=harness_name,
+                    cwd="/work/repo",
+                    body=t1_body,
+                    spec_entry=spec,
+                    spawn_env=None,
+                    server_client=None,
+                )
+                assert runner.needs_session_open(session_id, t1_cfg) is False
+
+                # Changed project/session instructions invalidate strictly.
+                remember_session_instructions(session_id, "Project instructions v2.")
+                t1_changed_cfg, _, _ = await resolve_v2_configs_with_snapshot(
+                    session_id=session_id,
+                    turn_id="turn-1",
+                    harness_name=harness_name,
+                    cwd="/work/repo",
+                    body=t1_body,
+                    spec_entry=spec,
+                    spawn_env=None,
+                    server_client=None,
+                )
+                assert runner.needs_session_open(session_id, t1_changed_cfg) is True
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        forget_session_instructions(session_id)
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

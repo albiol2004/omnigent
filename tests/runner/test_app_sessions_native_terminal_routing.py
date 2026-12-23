@@ -1395,3 +1395,107 @@ async def test_ensure_terminal_respects_per_session_v2_decision(
     else:
         assert resp.json().get("status") != "v2_managed"
         assert auto_create_calls == [sid]
+
+
+def test_failure_events_carry_input_id_and_combined_input_ids() -> None:
+    """``response.failed`` and ``external_session_status`` name the exact input id(s)."""
+    from omnigent.runner.app import _attach_event_failure_input_ids, _response_failed_payload
+    from omnigent.runner.harnessd.bridge import SessionEventEnvelope, translate_session_events
+
+    id_a = "a" * 32
+    id_b = "b" * 32
+
+    single = _response_failed_payload(
+        {"code": "pane_dead", "message": "exited", "undelivered": True},
+        source="harness",
+        input_identity={"input_stable_id": id_a},
+    )
+    assert single["response"]["error"]["input_id"] == id_a  # type: ignore[index]
+    assert single["error"]["input_id"] == id_a  # type: ignore[index]
+    assert single["input_stable_id"] == id_a
+
+    combined = _response_failed_payload(
+        {"code": "turn_failed", "message": "boom"},
+        source="harness",
+        input_identity={"input_stable_id": id_b},
+        input_ids=[id_a, id_b, id_a],
+    )
+    assert combined["response"]["error"]["input_ids"] == [id_a, id_b]  # type: ignore[index]
+    assert "input_id" not in combined["response"]["error"]  # type: ignore[index]
+    assert "input_stable_id" not in combined
+
+    raw_failed: dict[str, object] = {
+        "type": "response.failed",
+        "response": {"status": "failed", "error": {"code": "err", "message": "boom"}},
+        "error": {"code": "err", "message": "boom"},
+    }
+    _attach_event_failure_input_ids(raw_failed, [id_a])
+    assert raw_failed["response"]["error"]["input_id"] == id_a  # type: ignore[index]
+    assert raw_failed["error"]["input_id"] == id_a  # type: ignore[index]
+
+    no_id = _response_failed_payload({"code": "err", "message": "old runner"})
+    assert "input_id" not in no_id["error"]  # type: ignore[index]
+    assert "input_ids" not in no_id["error"]  # type: ignore[index]
+
+    env = SessionEventEnvelope(
+        session_id="s1",
+        seq=1,
+        ts_ms=1_700_000_000_000,
+        event={
+            "type": "turn.done",
+            "turn_id": "t1",
+            "turn_edge_id": "e1",
+            "status": "failed",
+            "error": {"code": "daemon_error", "message": "boom"},
+        },
+    )
+    translated = translate_session_events(env, harness="claude", turn_input_id=id_a)
+    assert len(translated) == 1
+    assert translated[0]["type"] == "external_session_status"
+    assert translated[0]["data"]["error"]["input_id"] == id_a
+
+    translated_no_id = translate_session_events(env, harness="claude")
+    assert "input_id" not in translated_no_id[0]["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_on_proxy_stream_end_publishes_input_id_in_session_status() -> None:
+    """``session.status: failed`` carries only the failed turn's input id(s)."""
+    id_a = "a" * 32
+    id_b = "b" * 32
+    session_id = "c" * 32
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+        )
+        app.state.session_event_queues.pop(session_id, None)
+
+        app.state.on_proxy_stream_end(
+            session_id,
+            error={"code": "boom", "message": "failed"},
+            input_ids=[id_a],
+        )
+        app.state.on_proxy_stream_end(
+            session_id,
+            error={"code": "boom", "message": "combined failed"},
+            input_ids=[id_a, id_b],
+        )
+        queue = app.state.session_event_queues[session_id]
+        events = []
+        while not queue.empty():
+            evt = queue.get_nowait()
+            if evt is not None:
+                events.append(evt)
+        statuses = [evt for evt in events if evt.get("type") == "session.status"]
+        assert len(statuses) == 2
+        assert statuses[0]["error"]["input_id"] == id_a  # type: ignore[index]
+        assert "input_ids" not in statuses[0]["error"]  # type: ignore[index]
+        assert statuses[1]["error"]["input_ids"] == [id_a, id_b]  # type: ignore[index]
+        assert "input_id" not in statuses[1]["error"]  # type: ignore[index]
+        app.state.session_event_queues.pop(session_id, None)

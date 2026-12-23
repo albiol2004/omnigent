@@ -15,6 +15,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import time
 from bisect import bisect_left, bisect_right
 from collections import deque
@@ -1155,13 +1156,20 @@ class SessionUsageAccumulator:
         }
 
 
-def _failure_fields(error: dict[str, Any]) -> dict[str, Any]:
+def _failure_fields(
+    error: dict[str, Any],
+    *,
+    input_id: str | None = None,
+) -> dict[str, Any]:
     """Return the status fields that carry a failed turn's reason.
 
     The broker shows the user ``output``, as the v1 forwarders send it. Without it the
     reason is lost, or replaced with the assistant's last message for Codex.
     """
-    fields: dict[str, Any] = {"error": dict(error)}
+    err = dict(error)
+    if input_id is not None:
+        err.setdefault("input_id", input_id)
+    fields: dict[str, Any] = {"error": err}
     message = error.get("message")
     if isinstance(message, str) and message.strip():
         fields["output"] = message
@@ -1176,6 +1184,7 @@ def translate_session_events(
     harness: str | None = None,
     usage_accumulator: SessionUsageAccumulator | None = None,
     injected_fork_preamble: str | None = None,
+    turn_input_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Translate a daemon ``session.event`` into zero or more broker ``event.batch`` payloads."""
     event = envelope.event
@@ -1265,7 +1274,7 @@ def translate_session_events(
         if raw_status == "completed":
             done_data["turn_completed"] = True
         if isinstance(event.get("error"), dict):
-            done_data.update(_failure_fields(event["error"]))
+            done_data.update(_failure_fields(event["error"], input_id=turn_input_id))
         return [{"type": "external_session_status", "data": done_data}]
 
     if event_type == "turn.cancelled":
@@ -1599,6 +1608,7 @@ class SessionBridgeState:
     external_session_id: str | None = None
     active_turn_id: str | None = None
     pending_start_turn_ids: set[str] = field(default_factory=set)
+    turn_input_ids: dict[str, str] = field(default_factory=dict)
     settled_before_start_turn_ids: set[str] = field(default_factory=set)
     settled_lost_turn_ids: deque[str] = field(default_factory=lambda: deque(maxlen=16))
     status: str = "idle"
@@ -2312,6 +2322,8 @@ class HarnessdSessionBridge:
         prior_status = state.status
         state.active_turn_id = turn_id
         state.status = "running"
+        if isinstance(idempotency_key, str) and re.fullmatch(r"[0-9a-f]{32}", idempotency_key):
+            state.turn_input_ids[turn_id] = idempotency_key
         state.pending_start_turn_ids.add(turn_id)
         state.settled_before_start_turn_ids.discard(turn_id)
         state.turn_unwind_events.pop(turn_id, None)
@@ -2663,6 +2675,11 @@ class HarnessdSessionBridge:
             if emit_status and not already_settled:
                 if failed_turn_id is not None:
                     state.settled_lost_turn_ids.append(failed_turn_id)
+                failed_input_id = (
+                    state.turn_input_ids.pop(failed_turn_id, None)
+                    if failed_turn_id is not None
+                    else None
+                )
                 if not state.halted and not self._dispatcher.is_session_halted(session_id):
                     fail_payload: dict[str, Any] = {
                         "type": "external_session_status",
@@ -2675,7 +2692,8 @@ class HarnessdSessionBridge:
                             ),
                             "reason": reason,
                             **_failure_fields(
-                                {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE}
+                                {"code": "daemon_lost", "message": DAEMON_RESTARTED_MESSAGE},
+                                input_id=failed_input_id,
                             ),
                         },
                     }
@@ -3235,11 +3253,22 @@ class HarnessdSessionBridge:
             state.ack_tracker.register(envelope.seq)
             self._commit_local_seq(state, envelope.seq)
             return
+        turn_input_id = (
+            state.turn_input_ids.pop(raw_turn_id_for_preamble, None)
+            if isinstance(raw_turn_id_for_preamble, str)
+            and event_type in ("turn.done", "turn.cancelled")
+            else (
+                state.turn_input_ids.get(raw_turn_id_for_preamble)
+                if isinstance(raw_turn_id_for_preamble, str)
+                else None
+            )
+        )
         broker_events = translate_session_events(
             envelope,
             harness=state.harness,
             usage_accumulator=state.usage_accumulator,
             injected_fork_preamble=injected_prefix,
+            turn_input_id=turn_input_id,
         )
         if not broker_events:
             if event_type in (

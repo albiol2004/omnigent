@@ -1379,21 +1379,84 @@ def _is_context_overflow_error(
     return 128000, 128001, None
 
 
+def _extract_input_ids(
+    input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Return deduplicated validated ``input_stable_id`` values preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if input_ids is not None:
+        for candidate in input_ids:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            validated = input_attributes({"input_stable_id": candidate}).get("input_stable_id")
+            if isinstance(validated, str) and validated not in seen:
+                seen.add(validated)
+                out.append(validated)
+    if not out and input_identity is not None:
+        validated = input_attributes(
+            {
+                **input_identity,
+                "input_stable_id": input_identity.get("input_stable_id")
+                or input_identity.get("stable_id"),
+            }
+        ).get("input_stable_id")
+        if isinstance(validated, str):
+            out.append(validated)
+    return out
+
+
+def _attach_error_input_ids(
+    error: dict[str, object],
+    input_ids: Sequence[str] | None,
+) -> dict[str, object]:
+    """Attach ``error.input_id`` (single) or ``error.input_ids`` (combined) without overwriting."""
+    if not input_ids:
+        return error
+    if len(input_ids) == 1:
+        error.setdefault("input_id", input_ids[0])
+    else:
+        error.setdefault("input_ids", list(input_ids))
+    return error
+
+
+def _attach_event_failure_input_ids(
+    event: dict[str, object],
+    input_ids: Sequence[str] | None,
+) -> None:
+    """Attach ``input_id`` / ``input_ids`` onto a ``response.failed`` event's error object(s)."""
+    if not input_ids or event.get("type") != "response.failed":
+        return
+    response = event.get("response")
+    if isinstance(response, dict):
+        resp_error = response.get("error")
+        if isinstance(resp_error, dict):
+            _attach_error_input_ids(resp_error, input_ids)
+    top_error = event.get("error")
+    if isinstance(top_error, dict):
+        _attach_error_input_ids(top_error, input_ids)
+
+
 def _response_failed_payload(
     error: Mapping[str, object],
     source: str = "execution",
     *,
     input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
     failure_error = {**_normalize_turn_error(error), **error}
+    resolved_ids = _extract_input_ids(input_identity, input_ids)
+    _attach_error_input_ids(failure_error, resolved_ids)
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
         "response": {"status": "failed", "error": failure_error},
         "error": failure_error,
     }
-    payload.update(input_attributes(input_identity))
+    if len(resolved_ids) <= 1:
+        payload.update(input_attributes(input_identity))
     return payload
 
 
@@ -1402,6 +1465,7 @@ def _response_failed_event(
     source: str = "execution",
     *,
     input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
 ) -> bytes:
     """
     Encode one ``response.failed`` SSE frame.
@@ -1423,6 +1487,7 @@ def _response_failed_event(
             error,
             source=source,
             input_identity=input_identity,
+            input_ids=input_ids,
         )
     )
     return f"event: response.failed\ndata: {payload}\n\n".encode()
@@ -2713,6 +2778,8 @@ def create_runner_app(
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, _TakenInputIds] = {}
+    # Validated input_stable_id values owned by each session's active turn (all combined inputs).
+    _turn_input_ids: dict[str, list[str]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -5763,6 +5830,7 @@ def create_runner_app(
         _ingest_next_seq.pop(session_id, None)
         _ingest_now_serving.pop(session_id, None)
         _turn_pending_ids.pop(session_id, None)
+        _turn_input_ids.pop(session_id, None)
         ingest_cond = _ingest_cond.pop(session_id, None)
         if ingest_cond is not None:
             # Wake waiters on the dropped gate, so a cancelled ticket's
@@ -6448,6 +6516,7 @@ def create_runner_app(
                 taken.stored.pop(identity, None)
 
     def _release_taken_turn(conv_id: str) -> None:
+        _turn_input_ids.pop(conv_id, None)
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
             taken.clear()
@@ -6475,6 +6544,20 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        combined_ids = _extract_input_ids(
+            input_ids=[
+                sid
+                for turn_input in turn_inputs
+                if isinstance(
+                    sid := turn_input.get("input_stable_id") or turn_input.get("stable_id"),
+                    str,
+                )
+            ]
+        )
+        if combined_ids:
+            _turn_input_ids[conv_id] = combined_ids
+        else:
+            _turn_input_ids.pop(conv_id, None)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
         for turn_input in turn_inputs:
@@ -6602,6 +6685,7 @@ def create_runner_app(
         suppress_status: bool = False,
         native_acceptance: NativeTurnAcceptance | None = None,
         acceptance_request: _subagent_work._ChildAcceptanceRequest | None = None,
+        input_ids: Sequence[str] | None = None,
     ) -> None:
         # Harness children record PRs without a server client; report them as the turn ends.
         pr_reports.notify(conv_id)
@@ -6620,6 +6704,9 @@ def create_runner_app(
             )
             return
 
+        _failed_input_ids = _extract_input_ids(
+            input_ids=input_ids if input_ids is not None else _turn_input_ids.get(conv_id)
+        )
         _active_turns.pop(conv_id, None)
         if target_turn is not None:
             target_turn.mark_ended()
@@ -6673,7 +6760,8 @@ def create_runner_app(
                 # The resend failed, so no resend is in flight any more.
                 hold.resent = False
             _requeue_refused_wake(conv_id, error)
-            normalized_error = _normalize_turn_error(error)
+            normalized_error: dict[str, object] = dict(_normalize_turn_error(error))
+            _attach_error_input_ids(normalized_error, _failed_input_ids)
             if not _suppress_status:
                 _publish_turn_status(
                     conv_id,
@@ -8614,12 +8702,14 @@ def create_runner_app(
                 error: dict[str, object] = {"message": f"turn setup failed: {detail}"}
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
-                    if identity:
+                    turn_ids = _turn_input_ids.get(conv)
+                    if identity or turn_ids:
                         _publish_event(
                             conv,
                             _response_failed_payload(
                                 {**error, "undelivered": True},
                                 input_identity=identity,
+                                input_ids=turn_ids,
                             ),
                         )
                 _on_proxy_stream_end(conv, error=error)
@@ -9023,6 +9113,7 @@ def create_runner_app(
                     heal_err,
                     source="harness",
                     input_identity=_input_identity(harness_body),
+                    input_ids=_turn_input_ids.get(conv),
                 ),
             )
             _on_proxy_stream_end(conv, error=heal_err)
@@ -9133,13 +9224,15 @@ def create_runner_app(
                 extra={"session_id": conv},
             )
             identity = _input_identity(harness_body)
-            if identity:
+            turn_ids = _turn_input_ids.get(conv)
+            if identity or turn_ids:
                 _publish_event(
                     conv,
                     _response_failed_payload(
                         {**error, "undelivered": True},
                         source="harness",
                         input_identity=identity,
+                        input_ids=turn_ids,
                     ),
                 )
             _on_proxy_stream_end(conv, error=error)
@@ -11039,6 +11132,12 @@ def create_runner_app(
                                         )
                                     ):
                                         event.update(turn_input_identity)
+                                        _attach_event_failure_input_ids(
+                                            event,
+                                            _extract_input_ids(
+                                                turn_input_identity, _turn_input_ids.get(conv_id)
+                                            ),
+                                        )
                                         _publish_event(conv_id, event)
                                         yield _encode_sse_event(event)
                                 continue
@@ -11136,6 +11235,16 @@ def create_runner_app(
                                                 _turn_pending_ids.setdefault(
                                                     conv_id, _TakenInputIds()
                                                 )[_pending_id] = _taken_input(_m)
+                                            _inj_ids = _extract_input_ids(
+                                                input_identity=_input_identity(_m)
+                                            )
+                                            if _inj_ids:
+                                                _existing_ids = _turn_input_ids.setdefault(
+                                                    conv_id, []
+                                                )
+                                                for _inj_id in _inj_ids:
+                                                    if _inj_id not in _existing_ids:
+                                                        _existing_ids.append(_inj_id)
                                             _session_histories.setdefault(conv_id, []).append(
                                                 {
                                                     "type": "message",
@@ -11494,6 +11603,12 @@ def create_runner_app(
                                 )
                             ) and turn_input_identity:
                                 event.update(turn_input_identity)
+                                _attach_event_failure_input_ids(
+                                    event,
+                                    _extract_input_ids(
+                                        turn_input_identity, _turn_input_ids.get(conv_id)
+                                    ),
+                                )
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()

@@ -2225,6 +2225,9 @@ def create_app(
 
         :returns: None.
         """
+        _cleanup_v2 = getattr(app.state, "cleanup_v2_listeners", None)
+        if callable(_cleanup_v2):
+            _cleanup_v2()
         _v2_lifecycle = getattr(app.state, "harnessd_v2_lifecycle", None)
         if _v2_lifecycle is not None:
             app.state.harnessd_v2_lifecycle = None

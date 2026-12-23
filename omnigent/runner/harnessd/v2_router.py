@@ -57,7 +57,10 @@ from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
     HarnessdError,
     HarnessdProtocolError,
+    HarnessdSessionNotFoundError,
     HarnessdSocketSecurityError,
+    HarnessdTurnStateError,
+    is_session_not_open_refusal,
 )
 from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
@@ -95,6 +98,17 @@ _DEFAULT_RECONNECT_INITIAL_DELAY_S = 0.1
 _DEFAULT_RECONNECT_MAX_DELAY_S = 5.0
 _DEFAULT_RECONNECT_BACKOFF_FACTOR = 2.0
 _DEFAULT_RECONNECT_WAIT_TIMEOUT_S = 10.0
+_DEFAULT_MAX_PREWARMED_SESSIONS = 4
+_DEFAULT_PREWARM_IDLE_TTL_S = 300.0
+_PREWARM_EXCLUDED_LABELS: frozenset[str] = frozenset(
+    {
+        "omnigent.scheduled_task_origin",
+        "omnigent.scheduled_task_run",
+        "omnigent.scheduled_task_initial_run",
+        "omnigent.scheduled_task_launch",
+    }
+)
+_PREWARM_EXCLUDED_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 _CANCEL_APPROVAL_TIMEOUT_S = 5.0
 _TERMINAL_TURN_EVENTS: frozenset[str] = frozenset({"turn.done", "turn.cancelled"})
 _POLICY_TOOL_ENVELOPE_KEYS: frozenset[str] = frozenset(
@@ -702,6 +716,73 @@ def _extract_isolated_tui_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return _validate_isolated_env(isolated)
 
 
+def should_prewarm_v2_session(
+    *,
+    harness_name: str | None,
+    status: str,
+    has_history: bool,
+    execution_seen: bool,
+    forward_in_flight: bool,
+    recovery_turn: str | None,
+    has_spec: bool,
+    sub_agent_name: str | None = None,
+    parent_session_id: str | None = None,
+    execution_source: str | None = None,
+    labels: Mapping[str, str] | None = None,
+    session_adapter_pin: str | None = None,
+    external_session_id: str | None = None,
+) -> bool:
+    """Whether session init should prewarm a new empty user chat on ``omg-harnessd``.
+
+    Skips old chats being viewed, active/recovering chats, sub-agents,
+    scheduled/automation runs whose first message is already on the way,
+    forks carrying history, and sessions pinned to v1 or resuming a vendor ID.
+    """
+    if not has_spec or not isinstance(harness_name, str) or not harness_name:
+        return False
+    if harness_name.strip().lower() == "cursor":
+        return False
+    if status != "idle" or has_history or execution_seen or forward_in_flight:
+        return False
+    if recovery_turn not in (None, "none"):
+        return False
+    if sub_agent_name or parent_session_id:
+        return False
+    if execution_source == "automation":
+        return False
+    if external_session_id:
+        return False
+    if session_adapter_pin == "v1":
+        return False
+    if labels:
+        if labels.get("omnigent.runner.adapter") == "v1":
+            return False
+        if labels.get("omnigent.fork.carry_history") == "1":
+            return False
+        if any(
+            key in _PREWARM_EXCLUDED_LABELS or key.startswith(_PREWARM_EXCLUDED_LABEL_PREFIX)
+            for key in labels
+        ):
+            return False
+    return should_route_harness_v2(harness_name)
+
+
+def _canonical_launch_params(config: SessionLaunchConfig) -> dict[str, Any]:
+    params = config.to_wire_params()
+    params.pop("prewarm", None)
+    params.pop("native_usage_baseline", None)
+    params.pop("session_id", None)
+    return params
+
+
+def _launch_config_fingerprint(config: SessionLaunchConfig) -> str:
+    """Digest launch-critical settings so prewarmed sessions invalidate on any change."""
+    encoded = json.dumps(
+        _canonical_launch_params(config), sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class HarnessdV2SessionRunner:
     """Runs v2-routed harness sessions over ``omg-harnessd``."""
 
@@ -714,6 +795,8 @@ class HarnessdV2SessionRunner:
         reconnect_max_delay_s: float = _DEFAULT_RECONNECT_MAX_DELAY_S,
         reconnect_backoff_factor: float = _DEFAULT_RECONNECT_BACKOFF_FACTOR,
         reconnect_wait_timeout_s: float = _DEFAULT_RECONNECT_WAIT_TIMEOUT_S,
+        max_prewarmed_sessions: int = _DEFAULT_MAX_PREWARMED_SESSIONS,
+        prewarm_idle_ttl_s: float = _DEFAULT_PREWARM_IDLE_TTL_S,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -723,7 +806,14 @@ class HarnessdV2SessionRunner:
         self._session_harnesses: dict[str, str] = {}
         self._session_launch_configs: dict[str, SessionLaunchConfig] = {}
         self._session_open_generations: dict[str, int] = {}
+        self._session_reopen_epochs: dict[str, int] = {}
         self._pending_permission_modes: dict[str, str] = {}
+        self._prewarmed_sessions: dict[str, tuple[str, float, dict[str, Any]]] = {}
+        self._prewarm_tasks: dict[str, asyncio.Task[SessionOpenResult | None]] = {}
+        self._prewarm_open_sent: set[str] = set()
+        self._session_open_locks: dict[str, asyncio.Lock] = {}
+        self._max_prewarmed_sessions = max(0, max_prewarmed_sessions)
+        self._prewarm_idle_ttl_s = max(0.0, prewarm_idle_ttl_s)
         self._turn_waiters: dict[tuple[str, str], asyncio.Future[SessionEventEnvelope]] = {}
         self._reconnect_initial_delay_s = reconnect_initial_delay_s
         self._reconnect_max_delay_s = reconnect_max_delay_s
@@ -759,17 +849,170 @@ class HarnessdV2SessionRunner:
         self._unregister_disconnect()
         self._fail_all_waiters(HarnessdDisconnectedError("HarnessdV2SessionRunner closed"))
 
-    def needs_session_open(self, session_id: str) -> bool:
+    def needs_session_open(
+        self,
+        session_id: str,
+        launch_config: SessionLaunchConfig | None = None,
+    ) -> bool:
         """Return whether *session_id* must be opened or reopened on the current connection."""
         if self._bridge.get_session(session_id) is None:
             return True
         if not self._client.connected:
             return True
-        return self._session_open_generations.get(session_id) != self._client.connection_generation
+        if self._session_open_generations.get(session_id) != self._client.connection_generation:
+            return True
+        prewarmed = self._prewarmed_sessions.get(session_id)
+        if prewarmed is not None:
+            saved_fp, prewarmed_at, saved_params = prewarmed
+            if (self._clock() - prewarmed_at) >= self._prewarm_idle_ttl_s:
+                _logger.info(
+                    "Prewarmed v2 session %s expired; reopening",
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                return True
+            if launch_config is not None:
+                new_fp = _launch_config_fingerprint(launch_config)
+                if new_fp != saved_fp:
+                    new_params = _canonical_launch_params(launch_config)
+                    changed_keys = sorted(
+                        key
+                        for key in set(saved_params) | set(new_params)
+                        if saved_params.get(key) != new_params.get(key)
+                    )
+                    _logger.info(
+                        "Prewarmed v2 session %s invalidated by changed keys=%s",
+                        session_id,
+                        changed_keys,
+                        extra={"session_id": session_id},
+                    )
+                    return True
+        return False
+
+    def has_real_session(self, session_id: str) -> bool:
+        """Return whether *session_id* has an opened non-prewarmed session."""
+        if session_id in self._prewarmed_sessions:
+            return False
+        return (
+            session_id in self._session_launch_configs
+            or self._bridge.get_session(session_id) is not None
+        )
+
+    def _drop_prewarmed_state(self, session_id: str) -> None:
+        self.mark_session_closed(session_id)
+        self._session_launch_configs.pop(session_id, None)
+        self._session_harnesses.pop(session_id, None)
+        self._session_envs.pop(session_id, None)
+        self._bridge.discard_session(session_id)
 
     def mark_session_closed(self, session_id: str) -> None:
         """Record that *session_id* is no longer open in the daemon."""
         self._session_open_generations.pop(session_id, None)
+        self._prewarmed_sessions.pop(session_id, None)
+
+    def register_prewarm_task(
+        self,
+        session_id: str,
+        task: asyncio.Task[SessionOpenResult | None],
+    ) -> None:
+        """Track an in-flight prewarm task so turn startup waits instead of duplicating."""
+        self._prewarm_tasks[session_id] = task
+
+        def _cleanup(done: asyncio.Task[SessionOpenResult | None]) -> None:
+            if self._prewarm_tasks.get(session_id) is done:
+                self._prewarm_tasks.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    def cancel_prewarm(self, session_id: str) -> None:
+        """Stop waiting on prewarm so the first message never blocks behind it.
+
+        If prewarm has not sent ``session.open`` yet, cancel the task. If
+        ``session.open`` is already on the wire, leave it so ``omg-harnessd``
+        joins the real open with it in the session queue.
+        """
+        task = self._prewarm_tasks.pop(session_id, None)
+        if task is None or task.done():
+            return
+        if session_id not in self._prewarm_open_sent:
+            task.cancel()
+
+    async def _evict_prewarmed_session(self, session_id: str, *, reason: str) -> None:
+        self.mark_session_closed(session_id)
+        if self._client.connected:
+            with contextlib.suppress(HarnessdError, OSError, TimeoutError):
+                await self._client.session_close(session_id, reason=reason)
+
+    async def evict_expired_prewarmed(self) -> list[str]:
+        """Close prewarmed sessions that exceeded ``prewarm_idle_ttl_s``."""
+        now = self._clock()
+        expired = [
+            sid
+            for sid, (_fp, prewarmed_at, _params) in list(self._prewarmed_sessions.items())
+            if (now - prewarmed_at) >= self._prewarm_idle_ttl_s
+        ]
+        for sid in expired:
+            await self._evict_prewarmed_session(sid, reason="prewarm_expired")
+        return expired
+
+    async def prewarm_session_config(
+        self,
+        config: SessionLaunchConfig,
+        *,
+        match_config: SessionLaunchConfig | None = None,
+    ) -> SessionOpenResult | None:
+        """Best-effort prewarm of an idle v2 session before its first user message."""
+        if self._closed or self._max_prewarmed_sessions <= 0:
+            return None
+        session_id = config.session_id
+        lock = self._session_open_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            await self.evict_expired_prewarmed()
+            if self._closed or session_id in self._turn_waiters:
+                return None
+            fp = _launch_config_fingerprint(match_config if match_config is not None else config)
+            existing = self._prewarmed_sessions.get(session_id)
+            if (
+                existing is not None
+                and existing[0] == fp
+                and not self.needs_session_open(session_id)
+            ):
+                return None
+            if (
+                existing is None
+                and self._bridge.get_session(session_id) is not None
+                and not self.needs_session_open(session_id)
+            ):
+                return None
+            while len(self._prewarmed_sessions) >= self._max_prewarmed_sessions:
+                oldest_sid = min(
+                    self._prewarmed_sessions,
+                    key=lambda sid: self._prewarmed_sessions[sid][1],
+                )
+                if oldest_sid == session_id:
+                    break
+                await self._evict_prewarmed_session(oldest_sid, reason="prewarm_bound_evicted")
+            self._prewarm_open_sent.add(session_id)
+            try:
+                result = await self.open_session_config(replace(config, prewarm=True))
+            except (HarnessdError, OSError, TimeoutError, ValueError) as exc:
+                _logger.debug(
+                    "Skipping v2 prewarm for session %s (%s)",
+                    session_id,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+                return None
+            finally:
+                self._prewarm_open_sent.discard(session_id)
+            if not self._closed and session_id not in self._turn_waiters:
+                match_cfg = match_config if match_config is not None else config
+                self._prewarmed_sessions[session_id] = (
+                    fp,
+                    self._clock(),
+                    _canonical_launch_params(match_cfg),
+                )
+            return result
 
     def set_pending_permission_mode(self, session_id: str, mode: str) -> None:
         """Queue an accepted permission/approval mode to be applied on the next turn."""
@@ -959,6 +1202,7 @@ class HarnessdV2SessionRunner:
             sandbox_mode=config.sandbox_mode,
             approval_policy=config.approval_policy,
             additional_dirs=config.additional_dirs,
+            prewarm=config.prewarm,
         )
 
     async def open_session(
@@ -986,6 +1230,7 @@ class HarnessdV2SessionRunner:
         sandbox_mode: str | None = None,
         approval_policy: str | None = None,
         additional_dirs: Sequence[str] | None = None,
+        prewarm: bool = False,
     ) -> SessionOpenResult:
         """Open or resume a routable v2 harness session on ``omg-harnessd``."""
         canonical = normalize_v2_harness_id(harness)
@@ -1023,17 +1268,17 @@ class HarnessdV2SessionRunner:
                 sandbox_mode=sandbox_mode,
                 approval_policy=approval_policy,
                 additional_dirs=additional_dirs,
+                prewarm=prewarm,
             )
 
-        is_known_session = (
-            session_id in self._session_launch_configs
-            or self._bridge.get_session(session_id) is not None
-        )
+        is_known_session = self.has_real_session(session_id)
         if not self._client.connected:
             if is_known_session:
                 if not await self.wait_for_connected():
                     raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
             else:
+                if session_id in self._prewarmed_sessions:
+                    self._drop_prewarmed_state(session_id)
                 await self._client.connect()
         try:
             result = await open_bridge_session()
@@ -1042,6 +1287,8 @@ class HarnessdV2SessionRunner:
                 if not await self.wait_for_connected():
                     raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE) from None
             else:
+                if session_id in self._prewarmed_sessions:
+                    self._drop_prewarmed_state(session_id)
                 await self._client.connect()
             result = await open_bridge_session()
         # Replace isolated TUI env and harness on every open/reopen so stale
@@ -1051,7 +1298,9 @@ class HarnessdV2SessionRunner:
             self._session_envs[session_id] = isolated
         else:
             self._session_envs.pop(session_id, None)
-        saved_ext_id = result.external_session_id or external_session_id
+        saved_ext_id = external_session_id if prewarm else (
+            result.external_session_id or external_session_id
+        )
         self._session_launch_configs[session_id] = SessionLaunchConfig(
             session_id=session_id,
             harness=canonical,
@@ -1077,6 +1326,11 @@ class HarnessdV2SessionRunner:
             additional_dirs=tuple(additional_dirs) if additional_dirs is not None else None,
         )
         self._session_open_generations[session_id] = self._client.connection_generation
+        self._session_reopen_epochs[session_id] = (
+            self._session_reopen_epochs.get(session_id, 0) + 1
+        )
+        if not prewarm:
+            self._prewarmed_sessions.pop(session_id, None)
         return result
 
     async def run_turn_config(self, config: TurnRequestConfig) -> SessionEventEnvelope:
@@ -1093,6 +1347,22 @@ class HarnessdV2SessionRunner:
             resend=config.resend,
         )
 
+    def _saved_resume_config(self, session_id: str) -> SessionLaunchConfig | None:
+        saved_config = self._session_launch_configs.get(session_id)
+        if saved_config is None:
+            return None
+        state = self._bridge.get_session(session_id)
+        ext_id = (
+            state.resume_external_session_id(saved_config.external_session_id)
+            if state is not None
+            else saved_config.external_session_id
+        )
+        return (
+            replace(saved_config, external_session_id=ext_id)
+            if ext_id != saved_config.external_session_id
+            else saved_config
+        )
+
     async def run_turn(
         self,
         session_id: str,
@@ -1107,23 +1377,18 @@ class HarnessdV2SessionRunner:
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
+        if session_id in self._prewarmed_sessions:
+            saved_pw = self._session_launch_configs.get(session_id)
+            if saved_pw is not None and self._client.connected:
+                await self.open_session_config(replace(saved_pw, prewarm=False))
+            else:
+                self._prewarmed_sessions.pop(session_id, None)
         if not self._client.connected:
             if not await self.wait_for_connected():
                 raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
         if self._session_open_generations.get(session_id) != self._client.connection_generation:
-            saved_config = self._session_launch_configs.get(session_id)
-            if saved_config is not None:
-                state = self._bridge.get_session(session_id)
-                ext_id = (
-                    state.resume_external_session_id(saved_config.external_session_id)
-                    if state is not None
-                    else saved_config.external_session_id
-                )
-                resume_config = (
-                    replace(saved_config, external_session_id=ext_id)
-                    if ext_id != saved_config.external_session_id
-                    else saved_config
-                )
+            resume_config = self._saved_resume_config(session_id)
+            if resume_config is not None:
                 await self.open_session_config(resume_config)
         effective_permission_mode = permission_mode
         consumed_pending_mode: str | None = None
@@ -1139,17 +1404,50 @@ class HarnessdV2SessionRunner:
         waiter: asyncio.Future[SessionEventEnvelope] = loop.create_future()
         self._turn_waiters[key] = waiter
         try:
-            await self._bridge.start_turn(
-                session_id,
-                turn_id,
-                prompt,
-                input_items=input_items,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                permission_mode=effective_permission_mode,
-                idempotency_key=idempotency_key,
-                resend=resend,
-            )
+            reopen_epoch_before = self._session_reopen_epochs.get(session_id, 0)
+            try:
+                await self._bridge.start_turn(
+                    session_id,
+                    turn_id,
+                    prompt,
+                    input_items=input_items,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    permission_mode=effective_permission_mode,
+                    idempotency_key=idempotency_key,
+                    resend=resend,
+                )
+            except (HarnessdSessionNotFoundError, HarnessdTurnStateError) as exc:
+                if not is_session_not_open_refusal(exc):
+                    raise
+                # Serialize concurrent reopens so two refused turn.start calls only open once.
+                lock = self._session_open_locks.setdefault(session_id, asyncio.Lock())
+                async with lock:
+                    if self._session_reopen_epochs.get(session_id, 0) == reopen_epoch_before:
+                        resume_config = self._saved_resume_config(session_id)
+                        if resume_config is None:
+                            raise
+                        _logger.warning(
+                            "v2 turn.start refused because session %s is not open (%s); "
+                            "reopening once and retrying turn %s",
+                            session_id,
+                            exc,
+                            turn_id,
+                            extra={"session_id": session_id},
+                        )
+                        self.mark_session_closed(session_id)
+                        await self.open_session_config(resume_config)
+                await self._bridge.start_turn(
+                    session_id,
+                    turn_id,
+                    prompt,
+                    input_items=input_items,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    permission_mode=effective_permission_mode,
+                    idempotency_key=idempotency_key,
+                    resend=resend,
+                )
             return await waiter
         except BaseException:
             if consumed_pending_mode is not None:
@@ -1523,6 +1821,8 @@ class HarnessdV2SessionRunner:
 
     def _on_client_disconnected(self, error: BaseException | None) -> None:
         reason = str(error) if error is not None else "omg-harnessd disconnected"
+        for sid in list(self._prewarmed_sessions):
+            self._drop_prewarmed_state(sid)
         self._fail_all_waiters(HarnessdDisconnectedError(reason))
         self._schedule_reconnect()
 
@@ -1741,6 +2041,187 @@ def _map_agy_ask_question_verdict_content(
     return mapped_content
 
 
+_CURSOR_QUESTION_FALLBACK_SKIP = "__ask_question_skip__"
+
+
+@dataclass(frozen=True)
+class _CursorSchemaQuestion:
+    key: str
+    question_text: str
+    is_multi_select: bool
+    label_to_id: dict[str, str]
+    ids: frozenset[str]
+
+
+def _parse_cursor_question_params(
+    params: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[_CursorSchemaQuestion]] | None:
+    """Parse Cursor ``ask_question`` or fallback-question params into UI cards and reverse map."""
+    if params.get("kind") != "question":
+        return None
+    schema = params.get("requested_schema")
+    raw_questions = schema.get("questions") if isinstance(schema, Mapping) else None
+    if isinstance(raw_questions, list) and raw_questions:
+        ui_questions: list[dict[str, Any]] = []
+        cursor_questions: list[_CursorSchemaQuestion] = []
+        for raw_q in raw_questions:
+            if not isinstance(raw_q, Mapping):
+                return None
+            qid = raw_q.get("id")
+            prompt = raw_q.get("question") or raw_q.get("prompt")
+            raw_options = raw_q.get("options")
+            if (
+                not isinstance(qid, str)
+                or not qid
+                or not isinstance(prompt, str)
+                or not prompt
+                or not isinstance(raw_options, list)
+                or not raw_options
+            ):
+                return None
+            ui_options: list[dict[str, str]] = []
+            label_to_id: dict[str, str] = {}
+            ids: set[str] = set()
+            for raw_opt in raw_options:
+                if not isinstance(raw_opt, Mapping):
+                    return None
+                opt_id = raw_opt.get("id")
+                opt_label = raw_opt.get("label")
+                if not isinstance(opt_id, str) or not opt_id or not isinstance(opt_label, str):
+                    return None
+                label = _unique_choice_label(opt_label or opt_id, label_to_id)
+                ui_options.append({"label": label})
+                label_to_id[label] = opt_id
+                ids.add(opt_id)
+            is_multi = raw_q.get("multiSelect") is True or raw_q.get("allowMultiple") is True
+            ui_questions.append(
+                {
+                    "id": qid,
+                    "question": prompt,
+                    "options": ui_options,
+                    "multiSelect": is_multi,
+                    # Cursor rejects any option id not in the offered list.
+                    "isOther": False,
+                }
+            )
+            cursor_questions.append(
+                _CursorSchemaQuestion(
+                    key=qid,
+                    question_text=prompt,
+                    is_multi_select=is_multi,
+                    label_to_id=label_to_id,
+                    ids=frozenset(ids),
+                )
+            )
+        return ui_questions, cursor_questions
+
+    raw_options = params.get("options")
+    if not isinstance(raw_options, list) or not any(
+        isinstance(opt, Mapping) and opt.get("optionId") == _CURSOR_QUESTION_FALLBACK_SKIP
+        for opt in raw_options
+    ):
+        return None
+    ui_options = []
+    label_to_id = {}
+    ids = set()
+    for raw_opt in raw_options:
+        if not isinstance(raw_opt, Mapping):
+            continue
+        opt_id = raw_opt.get("optionId")
+        if not isinstance(opt_id, str) or not opt_id or opt_id == _CURSOR_QUESTION_FALLBACK_SKIP:
+            continue
+        raw_label = raw_opt.get("name") or raw_opt.get("label") or opt_id
+        label = _unique_choice_label(str(raw_label), label_to_id)
+        ui_options.append({"label": label})
+        label_to_id[label] = opt_id
+        ids.add(opt_id)
+    if not ui_options:
+        return None
+    raw_prompt = params.get("message") or params.get("title") or params.get("tool_name")
+    prompt = (
+        raw_prompt.strip()
+        if isinstance(raw_prompt, str) and raw_prompt.strip()
+        else "Choose an option"
+    )
+    return (
+        [
+            {
+                "id": "optionId",
+                "question": prompt,
+                "options": ui_options,
+                "multiSelect": False,
+                "isOther": False,
+            }
+        ],
+        [
+            _CursorSchemaQuestion(
+                key="optionId",
+                question_text=prompt,
+                is_multi_select=False,
+                label_to_id=label_to_id,
+                ids=frozenset(ids),
+            )
+        ],
+    )
+
+
+def _map_cursor_question_verdict_content(
+    raw_content: Mapping[str, Any],
+    schema_questions: Sequence[_CursorSchemaQuestion],
+) -> dict[str, Any]:
+    mapped_content: dict[str, Any] = {}
+    consumed_keys: set[str] = set()
+    for spec in schema_questions:
+        if spec.key in raw_content:
+            value = raw_content[spec.key]
+            consumed_keys.add(spec.key)
+        elif spec.question_text in raw_content:
+            value = raw_content[spec.question_text]
+            consumed_keys.add(spec.question_text)
+        else:
+            continue
+        if value is None:
+            continue
+        if spec.is_multi_select:
+            entries = value if isinstance(value, list) else [value]
+            mapped_list: list[Any] = []
+            for entry in entries:
+                if isinstance(entry, str):
+                    mapped_list.append(spec.label_to_id.get(entry, entry))
+                elif entry is not None:
+                    mapped_list.append(entry)
+            mapped_content[spec.key] = mapped_list
+        elif isinstance(value, str):
+            mapped_content[spec.key] = spec.label_to_id.get(value, value)
+        else:
+            mapped_content[spec.key] = value
+    for extra_key, extra_val in raw_content.items():
+        if extra_key not in consumed_keys and extra_val is not None:
+            mapped_content[extra_key] = extra_val
+    return mapped_content
+
+
+def _parse_cursor_plan_params(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Parse Cursor ``create_plan`` params into a card title and ``exit_plan_mode`` payload."""
+    if params.get("kind") != "plan":
+        return None
+    raw_input = params.get("input")
+    plan_input = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+    raw_plan = plan_input.get("plan")
+    if not isinstance(raw_plan, str) or not raw_plan.strip():
+        raw_prompt = params.get("prompt")
+        if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+            return None
+        plan_input["plan"] = raw_prompt
+    raw_title = params.get("title")
+    title = (
+        raw_title.strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else "Cursor Plan"
+    )
+    return title, plan_input
+
+
 class BrokerApprovalProxy:
     """Broker-backed approval proxy calling broker approval/elicitation hooks.
 
@@ -1784,6 +2265,14 @@ class BrokerApprovalProxy:
         del turn_id
         parsed_agy_question = _parse_agy_ask_question_schema(params)
         agy_questions: list[_AgySchemaQuestion] | None = None
+        cursor_questions: list[_CursorSchemaQuestion] | None = None
+        is_cursor = elicitation_id.startswith("elicit_cursor_")
+        parsed_cursor_question = _parse_cursor_question_params(params) if is_cursor else None
+        parsed_cursor_plan = (
+            _parse_cursor_plan_params(params)
+            if is_cursor and parsed_cursor_question is None
+            else None
+        )
         if parsed_agy_question is not None:
             ui_questions, agy_questions = parsed_agy_question
             body: dict[str, Any] = {
@@ -1799,6 +2288,33 @@ class BrokerApprovalProxy:
                 },
             }
             url = f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+        elif parsed_cursor_question is not None:
+            ui_questions, cursor_questions = parsed_cursor_question
+            raw_title = params.get("title")
+            message = (
+                raw_title.strip()
+                if isinstance(raw_title, str) and raw_title.strip()
+                else "Cursor is asking a question"
+            )
+            body = {
+                "elicitation_id": elicitation_id,
+                "operation_type": "question",
+                "message": message,
+                "ask_user_question": {"questions": ui_questions},
+                "content_preview": "AskUserQuestion("
+                + json.dumps({"questions": ui_questions})
+                + ")",
+            }
+            url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
+        elif parsed_cursor_plan is not None:
+            plan_title, plan_input = parsed_cursor_plan
+            body = {
+                "elicitation_id": elicitation_id,
+                "operation_type": "plan",
+                "message": plan_title,
+                "exit_plan_mode": plan_input,
+            }
+            url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
         else:
             tool = str(params.get("tool_name") or params.get("tool") or "tool")
             raw_message = params.get("message")
@@ -1808,21 +2324,34 @@ class BrokerApprovalProxy:
             elif isinstance(raw_title, str) and raw_title.strip():
                 message = raw_title.strip()
             else:
-                message = f"Harness wants approval to run {tool}"
-            body = {
-                "elicitation_id": elicitation_id,
-                "agent": "Harness",
-                "message": message,
-                "policy_name": "native_permission",
-                "content_preview": json.dumps(
-                    {"request_digest": request_digest, "params": params},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            }
-            url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
-        if elicitation_id.startswith("elicit_agy_"):
-            # agy is told "no" (or "skipped") and carries on, so a decline must not stop the turn.
+                subject = "Cursor" if is_cursor else "Harness"
+                message = f"{subject} wants approval to run {tool}"
+            content_preview = json.dumps(
+                {"request_digest": request_digest, "params": params},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if is_cursor:
+                body = {
+                    "elicitation_id": elicitation_id,
+                    "operation_type": "tool",
+                    "message": message,
+                    "content_preview": content_preview,
+                }
+                url = f"/v1/sessions/{session_id}/hooks/cursor-permission-request"
+            else:
+                body = {
+                    "elicitation_id": elicitation_id,
+                    "agent": "Harness",
+                    "message": message,
+                    "policy_name": "native_permission",
+                    "content_preview": content_preview,
+                }
+                url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
+        if elicitation_id.startswith(
+            ("elicit_agy_", "elicit_cursor_", "elicit_codex_", "elicit_claude_")
+        ):
+            # They get the refusal as the call's result and carry on; don't stop the turn.
             body["interrupt_on_decline"] = False
         req_timeout = httpx.Timeout(
             self._timeout_s,
@@ -1948,8 +2477,15 @@ class BrokerApprovalProxy:
         mapped_content: dict[str, Any] | None = (
             dict(raw_content) if isinstance(raw_content, Mapping) else None
         )
-        if raw_action == "accept" and agy_questions and mapped_content is not None:
-            mapped_content = _map_agy_ask_question_verdict_content(mapped_content, agy_questions)
+        if raw_action == "accept" and mapped_content is not None:
+            if agy_questions:
+                mapped_content = _map_agy_ask_question_verdict_content(
+                    mapped_content, agy_questions
+                )
+            elif cursor_questions:
+                mapped_content = _map_cursor_question_verdict_content(
+                    mapped_content, cursor_questions
+                )
         return ApprovalVerdict(action=raw_action, content=mapped_content)
 
     async def cancel_approval(

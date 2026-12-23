@@ -48,6 +48,7 @@ _CLAUDE_META_FILENAME = "claude-meta.json"
 _FORK_PREAMBLE_DELIVERED_FILE = "fork_preamble.delivered"
 _LEADING_SLASH_COMMAND_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_:-]*(?:\s|$)")
 _SUPPORTED_SEED_HARNESSES: frozenset[str] = frozenset({"claude", "codex"})
+FORK_PREAMBLE_HARNESSES: frozenset[str] = frozenset({"agy", "cursor"})
 
 
 class ForkSeedError(RuntimeError):
@@ -176,13 +177,18 @@ def is_slash_command_prompt(prompt: str) -> bool:
     return bool(_LEADING_SLASH_COMMAND_RE.match(prompt.lstrip()))
 
 
-def is_agy_fork_preamble_delivered(bridge_dir: Path) -> bool:
-    """Return True once the agy fork preamble has completed delivery or was empty."""
+def uses_fork_preamble(harness: str | None) -> bool:
+    """Return True when a v2 harness receives forked history as a text preamble."""
+    return normalize_v2_harness_id(harness or "") in FORK_PREAMBLE_HARNESSES
+
+
+def is_fork_preamble_delivered(bridge_dir: Path) -> bool:
+    """Return True once the fork preamble has completed delivery or was empty."""
     return (bridge_dir / _FORK_PREAMBLE_DELIVERED_FILE).is_file()
 
 
-def mark_agy_fork_preamble_delivered(bridge_dir: Path) -> None:
-    """Persist that the agy fork preamble is done and clear any pending preamble file."""
+def mark_fork_preamble_delivered(bridge_dir: Path) -> None:
+    """Persist that the fork preamble is done and clear any pending preamble file."""
     _ensure_private_dir(bridge_dir)
     marker_path = bridge_dir / _FORK_PREAMBLE_DELIVERED_FILE
     tmp: Path | None = None
@@ -202,6 +208,9 @@ def mark_agy_fork_preamble_delivered(bridge_dir: Path) -> None:
         if tmp is not None:
             _unlink_quietly(tmp)
     clear_fork_preamble(bridge_dir)
+
+
+is_agy_fork_preamble_delivered = is_fork_preamble_delivered
 
 
 def _exclude_current_turn_item(
@@ -234,7 +243,7 @@ def _exclude_current_turn_item(
     return filtered
 
 
-async def prepare_agy_fork_preamble(
+async def prepare_fork_preamble(
     *,
     session_id: str,
     harness: str,
@@ -247,30 +256,31 @@ async def prepare_agy_fork_preamble(
     server_client: httpx.AsyncClient | None = None,
     bridge_dir: Path | None = None,
 ) -> tuple[str | None, Path | None]:
-    """Build or reuse the persisted fork preamble for a v2 ``agy`` session.
+    """Build or reuse the persisted fork preamble for a v2 preamble-fork session.
 
     Returns ``(preamble, bridge_dir)`` when the caller must wrap the outgoing turn
     prompt, or ``(None, None)`` when no preamble applies. Raises
     :class:`ForkSeedError` when history cannot be fetched or written.
     """
-    if normalize_v2_harness_id(harness) != "agy":
+    canonical = normalize_v2_harness_id(harness)
+    if canonical is None or canonical not in FORK_PREAMBLE_HARNESSES:
         return None, None
     label_map = labels if isinstance(labels, Mapping) else extract_session_labels(snapshot)
     if label_map.get(FORK_CARRY_HISTORY_LABEL_KEY) != "1":
         return None, None
-    # A command such as /compact must reach agy verbatim. The history is still saved now, because
-    # the command creates agy's conversation id and a later turn no longer looks new.
+    # A command such as /compact must reach the agent verbatim. The history is still saved now,
+    # because the command can create the external session id and a later turn no longer looks new.
     is_command = is_slash_command_prompt(prompt)
     resolved_bridge_dir = (
         bridge_dir
         if bridge_dir is not None
         else resolve_v2_bridge_dir(
-            "agy", session_id, spawn_env=launch_config.env, labels=label_map
+            canonical, session_id, spawn_env=launch_config.env, labels=label_map
         )
     )
     if resolved_bridge_dir is None:
         return None, None
-    if await asyncio.to_thread(is_agy_fork_preamble_delivered, resolved_bridge_dir):
+    if await asyncio.to_thread(is_fork_preamble_delivered, resolved_bridge_dir):
         return None, None
     existing_preamble = await asyncio.to_thread(read_fork_preamble, resolved_bridge_dir)
     if existing_preamble:
@@ -303,7 +313,8 @@ async def prepare_agy_fork_preamble(
         )
     except Exception as exc:
         _logger.warning(
-            "Could not load Antigravity fork history for v2 session %s",
+            "Could not load %s fork history for v2 session %s",
+            canonical,
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
@@ -318,7 +329,7 @@ async def prepare_agy_fork_preamble(
     preamble = _cursor_fork_history_preamble(filtered_items)
     if not preamble:
         try:
-            await asyncio.to_thread(mark_agy_fork_preamble_delivered, resolved_bridge_dir)
+            await asyncio.to_thread(mark_fork_preamble_delivered, resolved_bridge_dir)
         except OSError as exc:
             raise ForkSeedError(FORK_SEED_ERROR_MESSAGE) from exc
         return None, None
@@ -616,16 +627,19 @@ async def seed_v2_fork_history(
 
 __all__ = [
     "DEFAULT_CODEX_MODEL_PROVIDER",
+    "FORK_PREAMBLE_HARNESSES",
     "FORK_SEED_ERROR_MESSAGE",
     "ForkSeedError",
     "extract_session_labels",
     "is_agy_fork_preamble_delivered",
+    "is_fork_preamble_delivered",
     "is_slash_command_prompt",
-    "mark_agy_fork_preamble_delivered",
-    "prepare_agy_fork_preamble",
+    "mark_fork_preamble_delivered",
+    "prepare_fork_preamble",
     "resolve_claude_fork_config_dir",
     "resolve_codex_fork_home",
     "resolve_codex_model_provider",
     "seed_v2_fork_history",
     "should_seed_v2_fork",
+    "uses_fork_preamble",
 ]

@@ -63,6 +63,16 @@ from omnigent.harnesses.codex_native.bridge import (
 from omnigent.harnesses.codex_native.main import (
     _codex_turn_context_policy_fields_from_launch_args,
 )
+from omnigent.harnesses.cursor_native.bridge import (
+    BRIDGE_DIR_ENV_VAR as CURSOR_NATIVE_BRIDGE_DIR_ENV_VAR,
+)
+from omnigent.harnesses.cursor_native.bridge import (
+    bridge_dir_for_session_id as cursor_bridge_dir_for_session_id,
+)
+from omnigent.harnesses.cursor_native.bridge import (
+    build_mcp_config as build_cursor_mcp_config,
+)
+from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
 from omnigent.harnesses.opencode_native.bridge import (
     OPENCODE_NATIVE_BRIDGE_DIR_ENV_VAR,
 )
@@ -90,6 +100,7 @@ from omnigent.runner.harnessd.protocol import (
 )
 from omnigent.runner.native.orchestration import (
     _claude_native_model_from_spec,
+    _cursor_native_model_from_spec,
     _factory_launch_args,
     _fetch_native_launch_snapshot,
     _native_startup_instructions,
@@ -112,6 +123,7 @@ _V2_ENV_PASSTHROUGH_PREFIXES: tuple[str, ...] = (
     "OMNIGENT_CODEX_",
     "OMNIGENT_CLAUDE_",
     "OMNIGENT_AGY_",
+    "OMNIGENT_CURSOR_",
 )
 CLAUDE_USER_CONFIG_DIR_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR"
 CLAUDE_USER_CONFIG_DIR_UNSET_ENV_VAR = "OMNIGENT_CLAUDE_USER_CONFIG_DIR_UNSET"
@@ -359,6 +371,11 @@ def _resolve_bridge_dir_for_harness(
             return Path(env_dir)
         bridge_id = label_map.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
         return agy_bridge_dir_for_bridge_id(bridge_id)
+    if canonical_harness == "cursor":
+        env_dir = env_map.get(CURSOR_NATIVE_BRIDGE_DIR_ENV_VAR)
+        if env_dir:
+            return Path(env_dir)
+        return cursor_bridge_dir_for_session_id(session_id)
     return None
 
 
@@ -433,8 +450,82 @@ def resolve_v2_mcp_config(
                         agy_servers[str(name)] = dict(entry)
         return {"mcpServers": agy_servers} if agy_servers else None
 
+    if canonical == "cursor":
+        # User global/project servers keep coming from Cursor itself; send only spec + relay.
+        cursor_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
+        if include_omnigent_mcp and bridge_dir is not None:
+            omnigent_cfg = build_cursor_mcp_config(bridge_dir)
+            raw_servers = omnigent_cfg.get("mcpServers")
+            if isinstance(raw_servers, Mapping):
+                for name, entry in raw_servers.items():
+                    if isinstance(entry, Mapping):
+                        cursor_servers[str(name)] = dict(entry)
+        return {"mcpServers": cursor_servers} if cursor_servers else None
+
     fallback_servers = _spec_mcp_servers_to_standard_dict(spec_servers)
     return {"mcpServers": fallback_servers} if fallback_servers else None
+
+
+def _cursor_launch_model_arg(args: object) -> str | None:
+    """Return the effective ``--model`` / ``-m`` value from Cursor launch args."""
+    if not isinstance(args, Sequence) or isinstance(args, (str, bytes)):
+        return None
+    str_args = [arg for arg in args if isinstance(arg, str)]
+    model: str | None = None
+    index = 0
+    while index < len(str_args):
+        arg = str_args[index]
+        if arg == "--":
+            break
+        if arg in ("--model", "-m") and index + 1 < len(str_args):
+            value = _non_empty_str(str_args[index + 1])
+            if value is not None:
+                model = value
+            index += 2
+            continue
+        for prefix in ("--model=", "-m="):
+            if arg.startswith(prefix):
+                value = _non_empty_str(arg[len(prefix) :])
+                if value is not None:
+                    model = value
+                break
+        index += 1
+    return model
+
+
+def _cursor_launch_permission_mode(args: Sequence[str] | None) -> str | None:
+    """Extract the Cursor permission mode from persisted CLI launch args."""
+    if not args:
+        return None
+    if cursor_launch_args_enable_yolo(list(args)):
+        return "yolo"
+    cursor_modes = PERMISSION_LAUNCH_ARGS.get("cursor-native", {})
+    mode: str | None = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        if arg == "--auto-review":
+            mode = "auto-review"
+            index += 1
+            continue
+        if arg == "--plan":
+            mode = "plan"
+            index += 1
+            continue
+        if arg == "--mode" and index + 1 < len(args):
+            candidate = args[index + 1]
+            if candidate in cursor_modes:
+                mode = candidate
+            index += 2
+            continue
+        if arg.startswith("--mode="):
+            candidate = arg[len("--mode=") :]
+            if candidate in cursor_modes:
+                mode = candidate
+        index += 1
+    return mode
 
 
 def resolve_v2_model(
@@ -452,6 +543,11 @@ def resolve_v2_model(
         return _claude_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
     if canonical_harness == "opencode":
         return _opencode_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
+    if canonical_harness == "cursor":
+        launch_model = _cursor_launch_model_arg(snapshot.get("terminal_launch_args"))
+        if launch_model is not None:
+            return launch_model
+        return _cursor_native_model_from_spec(spec_entry)  # type: ignore[arg-type]
     spec = _unwrap_resolved_spec(spec_entry)  # type: ignore[arg-type]
     if spec is not None:
         executor = getattr(spec, "executor", None)
@@ -488,6 +584,39 @@ def resolve_v2_reasoning_effort(
             _logger.warning("Ignoring unsupported Codex reasoning_effort %r", candidate)
             return None
     return candidate
+
+
+_CURSOR_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
+    {"yolo", "bypassPermissions", "bypass", "full-access"}
+)
+_CURSOR_PERMISSION_STRICTNESS: dict[str, int] = {
+    "plan": 0,
+    "ask": 0,
+    "default": 1,
+    "dontAsk": 1,
+    "auto-review": 2,
+    "yolo": 3,
+}
+
+
+def _normalize_cursor_permission_mode(raw: str) -> str | None:
+    """Normalize a Cursor permission mode alias to its canonical name."""
+    if raw == "auto":
+        return "auto-review"
+    if raw in _CURSOR_PERMISSION_STRICTNESS:
+        return raw
+    return None
+
+
+def _stricter_cursor_permission_mode(first: str, second: str | None) -> str:
+    """Return the stricter of two canonical Cursor permission modes."""
+    if second is None:
+        return first
+    return (
+        first
+        if _CURSOR_PERMISSION_STRICTNESS[first] <= _CURSOR_PERMISSION_STRICTNESS[second]
+        else second
+    )
 
 
 _CODEX_DISALLOWED_PERMISSION_MODES: frozenset[str] = frozenset(
@@ -675,6 +804,11 @@ def v2_permission_refusal_reason(
             )
         return None
 
+    if canonical_harness == "cursor":
+        if permission_mode in _CURSOR_DISALLOWED_PERMISSION_MODES:
+            return f'Cursor permission_mode "{permission_mode}" is refused by omg-harnessd'
+        return None
+
     return None
 
 
@@ -720,11 +854,43 @@ def resolve_v2_permission_settings(
         if isinstance(executor_config, Mapping)
         else None
     )
+    if (
+        canonical_harness == "cursor"
+        and spec_mode is None
+        and isinstance(executor_config, Mapping)
+    ):
+        spec_mode = _non_empty_str(executor_config.get("exec_mode"))
     explicit_mode = (
         _non_empty_str(body.get("permission_mode"))
         or _non_empty_str(snapshot.get("permission_mode"))
         or spec_mode
     )
+
+    if canonical_harness == "cursor":
+        launch_mode = _cursor_launch_permission_mode(launch_args)
+        # Explicit user choice (this turn, then persisted session) beats launch args.
+        later_choice = _non_empty_str(body.get("permission_mode")) or _non_empty_str(
+            snapshot.get("permission_mode")
+        )
+        if later_choice is not None:
+            normalized = _normalize_cursor_permission_mode(later_choice)
+            mode: str | None = (
+                normalized
+                if normalized is not None
+                else _stricter_cursor_permission_mode("default", launch_mode)
+            )
+        elif launch_mode is not None:
+            mode = launch_mode
+        elif spec_mode is not None:
+            mode = _normalize_cursor_permission_mode(spec_mode)
+        else:
+            mode = None
+        if role_enforced and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise OmnigentError(
+                "A Factory role's session can't use a mode that skips approval",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return mode, None, None
 
     if canonical_harness == "claude":
         mode = claude_launch_permission_mode(launch_args)

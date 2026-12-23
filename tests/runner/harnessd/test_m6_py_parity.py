@@ -1088,8 +1088,10 @@ async def test_role_policy_bypass_rejected_at_request_boundary(
         await server.stop()
 
 
+@pytest.mark.parametrize("earlier_message_waits", [False, True])
 async def test_steer_race_during_session_open_and_rejected_steer_during_teardown(
     monkeypatch: pytest.MonkeyPatch,
+    earlier_message_waits: bool,
 ) -> None:
     """Finding 4: no steer during session.open; rejected steer returns 409 instead of 500."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
@@ -1191,19 +1193,20 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
                     first_task = asyncio.create_task(_first_turn())
                     await open_entered.wait()
 
-                    # Message arriving during session.open must NOT call turn.steer.
-                    during_open = await http_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={
-                            "type": "message",
-                            "harness": "codex-native",
-                            "content": [{"type": "text", "text": "too early"}],
-                        },
-                    )
-                    assert during_open.status_code == 202
-                    assert during_open.json()["status"] == "buffered"
-                    assert not [m for m, _ in server.received_calls if m == "turn.steer"]
-                    assert process_manager.get_client_calls == 0
+                    if earlier_message_waits:
+                        # Message arriving during session.open must NOT call turn.steer.
+                        during_open = await http_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "too early"}],
+                            },
+                        )
+                        assert during_open.status_code == 202
+                        assert during_open.json()["status"] == "buffered"
+                        assert not [m for m, _ in server.received_calls if m == "turn.steer"]
+                        assert process_manager.get_client_calls == 0
 
                     release_open.set()
                     await turn_started.wait()
@@ -1221,9 +1224,14 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
                             "content": [{"type": "text", "text": "late steer"}],
                         },
                     )
-                    assert rejected.status_code == 409
-                    assert rejected.json()["error"] == "turn_not_steerable"
-                    assert rejected.json()["turn_id"]
+                    if earlier_message_waits:
+                        # Must not overtake the message that is still waiting.
+                        assert rejected.status_code == 202
+                        assert rejected.json()["status"] == "buffered"
+                    else:
+                        assert rejected.status_code == 409
+                        assert rejected.json()["error"] == "turn_not_steerable"
+                        assert rejected.json()["turn_id"]
 
                     release_turn.set()
                     raw_sse = await first_task
@@ -2222,6 +2230,590 @@ async def test_dead_v2_steer_falls_back_once_and_generation_change_recovers_stuc
                     assert steered_turns == []
                     assert len(started_turns) == 2
                     assert started_turns[1]["prompt"] == "recover-stuck-gen"
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize("reopen_error_code", [RPC_ERR_TURN_STATE, -32000])
+async def test_v2_turn_reopen_failure_persists_user_message_and_emits_error(
+    monkeypatch: pytest.MonkeyPatch,
+    reopen_error_code: int,
+) -> None:
+    """When turn.start is refused and reopen also fails, save the user message and emit error."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        EventAckFrame,
+        EventBatchFrame,
+        decode_frame,
+    )
+    from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    fail_reopen = False
+    open_count = 0
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal open_count
+        open_count += 1
+        if fail_reopen:
+            if reopen_error_code == RPC_ERR_TURN_STATE:
+                raise _RpcErrorSignal(
+                    RPC_ERR_TURN_STATE,
+                    f"Session {params['session_id']} child process has exited",
+                )
+            raise _RpcErrorSignal(-32000, "spawn boom")
+        return {
+            "session_id": params["session_id"],
+            "reattached": False,
+            "external_session_id": "ext-reopen-fail",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        raise _RpcErrorSignal(
+            RPC_ERR_TURN_STATE,
+            f"Session {params['session_id']} child process has exited",
+        )
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def _send(raw: str) -> None:
+        frame = decode_frame(raw)
+        if isinstance(frame, EventBatchFrame):
+            sent_events.extend(frame.events)
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(_send)
+    process_manager = _NoV1ProcessManager()
+    session_id = f"sess-reopen-fail-{reopen_error_code}"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                await runner.open_session(session_id, "codex", "/tmp/work")
+                fail_reopen = True
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "must never vanish"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert '"type": "response.failed"' in resp.text
+                expected_code = (
+                    "daemon_lost"
+                    if reopen_error_code == RPC_ERR_TURN_STATE
+                    else "harness_v2_error"
+                )
+                assert f'"code": "{expected_code}"' in resp.text
+                assert open_count == 2
+                saved_user_msgs = [
+                    ev
+                    for ev in sent_events
+                    if ev.get("type") == "external_conversation_item"
+                    and ev.get("data", {}).get("item_data", {}).get("role") == "user"
+                ]
+                assert len(saved_user_msgs) == 1
+                assert (
+                    "must never vanish"
+                    in str(saved_user_msgs[0]["data"]["item_data"]["content"])
+                )
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_reopen_failure_with_broker_refusal_warns_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug: a message the broker refused to save was reported as saved."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        EventAckFrame,
+        EventBatchFrame,
+        decode_frame,
+    )
+    from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    fail_reopen = False
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        if fail_reopen:
+            raise _RpcErrorSignal(-32000, "spawn boom")
+        return {
+            "session_id": params["session_id"],
+            "reattached": False,
+            "external_session_id": "ext-refuse-persist",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": 0,
+        }
+
+    async def handle_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        raise _RpcErrorSignal(
+            RPC_ERR_TURN_STATE,
+            f"Session {params['session_id']} child process has exited",
+        )
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def _send(raw: str) -> None:
+        frame = decode_frame(raw)
+        if isinstance(frame, EventBatchFrame):
+            if any(
+                ev.get("type") == "external_conversation_item" for ev in frame.events
+            ):
+                dispatcher.acknowledge(
+                    EventAckFrame(
+                        frame.id, applied=0, error="session_moved", outcome="moved", status=409
+                    )
+                )
+                return
+            dispatcher.acknowledge(
+                EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+            )
+
+    dispatcher.ready(_send)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-persist-refused"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                await runner.open_session(session_id, "codex", "/tmp/work")
+                fail_reopen = True
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "keep me"}],
+                        },
+                    )
+                assert resp.status_code == 200
+                assert '"type": "response.failed"' in resp.text
+                assert "could not be saved to the history" in resp.text
+                state = bridge.get_session(session_id)
+                assert state is not None
+                assert not state.persisted_user_message_sources
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_message_queues_behind_buffered_message_instead_of_steering_ahead(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """New messages must queue behind older buffered messages instead of steering past them."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
+    release_turn_1 = asyncio.Event()
+    turn_1_started = asyncio.Event()
+    idle_both_delivered = asyncio.Event()
+    started_prompts: list[str] = []
+    started_by_session: dict[str, list[str]] = {}
+    steered_prompts: list[str] = []
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        sid = params["session_id"]
+        started_prompts.append(params["prompt"])
+        session_prompts = started_by_session.setdefault(sid, [])
+        session_prompts.append(params["prompt"])
+        seq = len(started_prompts)
+        if sid == "sess-order-buffer" and len(session_prompts) == 1:
+            turn_1_started.set()
+            await release_turn_1.wait()
+        await server.emit_session_event(
+            sid,
+            seq,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-order-{seq}",
+            },
+            writer=writer,
+        )
+        if sid == "sess-order-idle" and len(session_prompts) >= 2:
+            idle_both_delivered.set()
+        return {
+            "session_id": sid,
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_steer(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        steered_prompts.append(params["prompt"])
+        return {"session_id": params["session_id"], "steered": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.steer"] = handle_turn_steer
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-order-buffer"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            codex_spec = ResolvedSpec(
+                spec=AgentSpec(
+                    name="codex-order",
+                    spec_version=1,
+                    executor=ExecutorSpec(
+                        type="omnigent",
+                        config={"harness": "codex-native"},
+                    ),
+                ),
+                workdir=tmp_path,
+            )
+
+            async def _spec_resolver(_agent_id: str, _sid: str | None = None) -> ResolvedSpec:
+                return codex_spec
+
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                spec_resolver=_spec_resolver,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+
+                    async def _first_turn() -> None:
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "agent_id": "codex-order",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "first"}],
+                            },
+                        ) as resp:
+                            assert resp.status_code == 200
+                            async for _ in resp.aiter_text():
+                                pass
+
+                    first_task = asyncio.create_task(_first_turn())
+                    started_wait = asyncio.create_task(turn_1_started.wait())
+                    done, _pending = await asyncio.wait(
+                        {started_wait, first_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if started_wait not in done:
+                        started_wait.cancel()
+                        await first_task
+                        raise AssertionError("first_task exited before turn_1_started")
+
+                    # Older message M1 is already waiting in the per-session buffer.
+                    app.state.session_message_buffers[session_id] = [
+                        {
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "buffered-m1"}],
+                        }
+                    ]
+
+                    # M2 arrives while turn 1 is active and steerable; must queue behind M1.
+                    m2_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "newer-m2"}],
+                        },
+                    )
+                    assert m2_resp.status_code == 202
+                    assert m2_resp.json()["status"] == "buffered"
+                    assert steered_prompts == []
+                    queued = app.state.session_message_buffers[session_id]
+                    assert [m["content"][0]["text"] for m in queued] == [
+                        "buffered-m1",
+                        "newer-m2",
+                    ]
+
+                    release_turn_1.set()
+                    await first_task
+
+                    # Also cover the window after turn end before _drain_next_turn runs:
+                    # queued-b arrives while queued-a is buffered and session has no active turn.
+                    idle_sid = "sess-order-idle"
+                    await runner.open_session(idle_sid, "codex", "/tmp/work")
+                    init_resp = await http_client.post(
+                        "/v1/sessions",
+                        json={
+                            "session_id": idle_sid,
+                            "agent_id": "codex-order",
+                            "workdir": "/tmp/work",
+                        },
+                    )
+                    assert init_resp.status_code in (200, 201)
+                    app.state.session_message_buffers[idle_sid] = [
+                        {
+                            "type": "message",
+                            "agent_id": "codex-order",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "queued-a"}],
+                        }
+                    ]
+                    m3_resp = await http_client.post(
+                        f"/v1/sessions/{idle_sid}/events",
+                        json={
+                            "type": "message",
+                            "agent_id": "codex-order",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "queued-b"}],
+                        },
+                    )
+                    assert m3_resp.status_code == 202
+                    assert m3_resp.json()["status"] == "buffered"
+                    await asyncio.wait_for(idle_both_delivered.wait(), timeout=5.0)
+                    assert started_by_session[idle_sid] == ["queued-a", "queued-b"]
+                    assert not app.state.session_message_buffers.get(idle_sid)
+                    assert steered_prompts == []
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_v2_message_delivered_after_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message sent right after STOP (interrupt) is delivered once and completes cleanly."""
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    server = _ConcurrentFakeHarnessdServer(capabilities=_V2_CAPS)
+    turn_1_started = asyncio.Event()
+    turn_1_cancelled = asyncio.Event()
+    started_prompts: list[str] = []
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        started_prompts.append(params["prompt"])
+        seq = len(started_prompts)
+        if seq == 1:
+            turn_1_started.set()
+            await turn_1_cancelled.wait()
+            await server.emit_session_event(
+                params["session_id"],
+                seq,
+                {
+                    "type": "turn.cancelled",
+                    "turn_id": params["turn_id"],
+                    "reason": "interrupt",
+                    "turn_edge_id": f"edge-stop-{seq}",
+                },
+                writer=writer,
+            )
+        else:
+            await server.emit_session_event(
+                params["session_id"],
+                seq,
+                {
+                    "type": "turn.done",
+                    "turn_id": params["turn_id"],
+                    "status": "completed",
+                    "turn_edge_id": f"edge-stop-{seq}",
+                },
+                writer=writer,
+            )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        _params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_1_cancelled.set()
+        return {"accepted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    process_manager = _NoV1ProcessManager()
+    session_id = "sess-after-stop"
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://broker.test",
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, json=_V2_BROKER_BODY)
+                ),
+            ) as broker,
+            HarnessdClient(
+                socket_path=server.socket_path,
+                token_path=server.token_path,
+            ) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=httpx.ASGITransport(app=app),
+                ) as http_client:
+
+                    async def _first_turn() -> None:
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "before-stop"}],
+                            },
+                        ) as resp:
+                            assert resp.status_code == 200
+                            async for _ in resp.aiter_text():
+                                pass
+
+                    first_task = asyncio.create_task(_first_turn())
+                    await turn_1_started.wait()
+                    stop_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert stop_resp.status_code in (200, 202, 204)
+                    await first_task
+
+                    after_resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events?stream=true",
+                        json={
+                            "type": "message",
+                            "harness": "codex-native",
+                            "content": [{"type": "text", "text": "after-stop"}],
+                        },
+                    )
+                    assert after_resp.status_code == 200
+                    assert '"type": "response.completed"' in after_resp.text
+                    assert started_prompts == ["before-stop", "after-stop"]
             finally:
                 runner.close()
                 await bridge.close()

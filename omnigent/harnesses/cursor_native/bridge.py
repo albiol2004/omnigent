@@ -44,6 +44,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -401,10 +402,14 @@ def write_mcp_bridge_config(bridge_dir: Path) -> None:
     _ensure_secure_bridge_dir(bridge_dir)
     config_path = bridge_dir / _BRIDGE_CONFIG_FILE
     if config_path.exists():
+        if not stat.S_ISREG(config_path.lstat().st_mode):
+            raise RuntimeError(f"Refusing non-regular bridge config file: {config_path}")
+        os.chmod(config_path, 0o600)
         return
     payload = {"token": secrets.token_urlsafe(32)}
     tmp = bridge_dir / (_BRIDGE_CONFIG_FILE + ".tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
     os.replace(tmp, config_path)
 
 

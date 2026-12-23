@@ -3,11 +3,21 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+from omnigent.spec import codex_plugin_skills
+from omnigent.spec.codex_plugin_skills import (
+    _CACHE_TTL_SECONDS,
+    _FAILURE_BACKOFF_SECONDS,
+    discover_codex_plugin_skills,
+    refresh_codex_plugin_inventory,
+    reset_plugin_inventory_cache,
+    wait_for_background_refresh,
+)
 from omnigent.spec.skill_sources import SkillSourceContext, resolve_harness_skills
 
 
@@ -21,12 +31,20 @@ def _skill(root: Path, name: str = "review", *, hidden: bool = False) -> Path:
     return directory
 
 
-def _plugin(codex_home: Path, name: str = "toolkit", version: str = "1.0.0") -> Path:
+def _plugin(
+    codex_home: Path, name: str = "toolkit", version: str = "1.0.0", *, enabled: bool = True
+) -> Path:
     root = codex_home / "plugins" / "cache" / "market" / name / version
     (root / ".codex-plugin").mkdir(parents=True)
     (root / ".codex-plugin" / "plugin.json").write_text(
         json.dumps({"name": name, "version": version})
     )
+    if enabled:
+        config_path = codex_home / "config.toml"
+        header = f'[plugins."{name}@market"]'
+        existing = config_path.read_text() if config_path.exists() else ""
+        if header not in existing:
+            config_path.write_text(f"{existing}{header}\nenabled = true\n")
     return root
 
 
@@ -46,6 +64,17 @@ def _inventory(cli: Mock, *entries: dict[str, object]) -> None:
     cli.return_value = subprocess.CompletedProcess(
         [], 0, stdout=json.dumps({"installed": entries, "available": [_entry("uninstalled")]})
     )
+
+
+@pytest.fixture(autouse=True)
+def clean_cache(monkeypatch: pytest.MonkeyPatch):
+    wait_for_background_refresh(timeout=10.0)
+    now = [100.0]
+    monkeypatch.setattr(codex_plugin_skills, "_clock", lambda: now[0])
+    reset_plugin_inventory_cache()
+    yield now
+    wait_for_background_refresh(timeout=2.0)
+    reset_plugin_inventory_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -72,7 +101,11 @@ def _discover(
     *,
     codex_home: Path | None = None,
     warnings: list[str] | None = None,
+    sync: bool = False,
 ) -> dict[str, Path | None]:
+    target = codex_home if codex_home is not None else home / ".codex"
+    if sync:
+        refresh_codex_plugin_inventory(target)
     ctx = SkillSourceContext(
         roots=(),
         home=home,
@@ -81,7 +114,219 @@ def _discover(
         codex_home=codex_home,
         warnings=warnings,
     )
-    return {s.name: s.skill_dir for s in resolve_harness_skills(ctx, "codex-native")}
+    result = {s.name: s.skill_dir for s in resolve_harness_skills(ctx, "codex-native")}
+    if sync:
+        wait_for_background_refresh()
+    return result
+
+
+def test_first_call_never_waits_for_hanging_inventory(tmp_path: Path, codex_cli: Mock) -> None:
+    codex_home = tmp_path / ".codex"
+    skill = _skill(_plugin(codex_home) / "skills")
+    started = threading.Event()
+    release = threading.Event()
+
+    def hang(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        started.set()
+        release.wait(timeout=5.0)
+        return subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"installed": [_entry()], "available": []})
+        )
+
+    codex_cli.side_effect = hang
+    try:
+        # Must return immediately with on-disk skills even though codex never answers.
+        assert _discover(tmp_path) == {"toolkit:review": skill}
+        assert started.wait(timeout=1.0)
+        # Subsequent call during hang still returns immediately without spawning again.
+        assert _discover(tmp_path) == {"toolkit:review": skill}
+        assert codex_cli.call_count == 1
+    finally:
+        release.set()
+        assert wait_for_background_refresh(timeout=2.0)
+
+
+def test_config_and_cache_changes_invalidate_without_losing_skills(
+    tmp_path: Path, codex_cli: Mock, clean_cache: list[float]
+) -> None:
+    codex_home = tmp_path / ".codex"
+    old_skill = _skill(_plugin(codex_home, version="1.0.0") / "skills")
+    _inventory(codex_cli, _entry(version="1.0.0"))
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": old_skill}
+    assert codex_cli.call_count == 1
+
+    # Unchanged fingerprint within TTL reuses cache without spawning CLI.
+    assert _discover(tmp_path) == {"toolkit:review": old_skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 1
+
+    # New version appears on disk: returns last-known list immediately and refreshes in background.
+    new_skill = _skill(_plugin(codex_home, version="2.0.0") / "skills")
+    _inventory(codex_cli, _entry(version="2.0.0"))
+    assert _discover(tmp_path) == {"toolkit:review": old_skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 2
+    assert _discover(tmp_path) == {"toolkit:review": new_skill}
+
+    # Changing config.toml disables toolkit immediately, even before background refresh completes.
+    (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = false\n')
+    _inventory(codex_cli, _entry(version="2.0.0", enabled=False))
+    assert _discover(tmp_path) == {}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 3
+    assert _discover(tmp_path) == {}
+
+    # Re-enabling starts a refresh immediately and restores skills once refreshed.
+    (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = true\n')
+    _inventory(codex_cli, _entry(version="2.0.0", enabled=True))
+    assert _discover(tmp_path) == {}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 4
+    assert _discover(tmp_path) == {"toolkit:review": new_skill}
+
+    # TTL expiry with injected clock triggers a background refresh even without file changes.
+    clean_cache[0] += _CACHE_TTL_SECONDS + 1.0
+    assert _discover(tmp_path) == {"toolkit:review": new_skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 5
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disabled",
+        "entry-removed",
+        "folder-removed",
+        "skill-removed",
+        "skill-changed",
+        "skill-renamed",
+    ],
+)
+def test_cached_skill_state_table_with_failing_refresh(
+    tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, case: str
+) -> None:
+    import shutil
+
+    codex_home = tmp_path / ".codex"
+    plugin_dir = _plugin(codex_home, "toolkit", "1.0.0")
+    skill_dir = _skill(plugin_dir / "skills")
+    _inventory(codex_cli, _entry("toolkit", "1.0.0"))
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": skill_dir}
+
+    codex_cli.side_effect = subprocess.TimeoutExpired("codex", 5)
+    loaded_skills.side_effect = RuntimeError("unavailable")
+
+    if case == "disabled":
+        (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = false\n')
+    elif case == "entry-removed":
+        (codex_home / "config.toml").write_text("")
+    elif case == "folder-removed":
+        shutil.rmtree(plugin_dir)
+    elif case == "skill-removed":
+        (skill_dir / "SKILL.md").unlink()
+    elif case == "skill-changed":
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: review\ndescription: updated description\n---\nUpdated body\n"
+        )
+    elif case == "skill-renamed":
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: audit\ndescription: renamed description\n---\nRenamed body\n"
+        )
+
+    ctx = SkillSourceContext((), tmp_path, "all", None, codex_home=codex_home)
+    skills = resolve_harness_skills(ctx, "codex-native")
+    assert wait_for_background_refresh()
+    if case == "skill-changed":
+        assert [s.name for s in skills] == ["toolkit:review"]
+        assert skills[0].description == "updated description"
+        assert skills[0].content == "Updated body"
+    elif case == "skill-renamed":
+        assert [s.name for s in skills] == ["toolkit:audit"]
+        assert skills[0].description == "renamed description"
+        assert skills[0].content == "Renamed body"
+    else:
+        assert skills == []
+
+
+def test_single_flight_refresh_runs_one_process_at_a_time(tmp_path: Path, codex_cli: Mock) -> None:
+    home_a = tmp_path / "a"
+    home_b = tmp_path / "b"
+    _skill(_plugin(home_a) / "skills")
+    _skill(_plugin(home_b) / "skills")
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            entered.set()
+        try:
+            release.wait(timeout=2.0)
+        finally:
+            with lock:
+                active -= 1
+        return subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps({"installed": [_entry()], "available": []})
+        )
+
+    codex_cli.side_effect = slow
+    try:
+        discover_codex_plugin_skills(home_a, "all")
+        assert entered.wait(timeout=1.0)
+        discover_codex_plugin_skills(home_b, "all")
+        discover_codex_plugin_skills(home_a, "all")
+    finally:
+        release.set()
+        assert wait_for_background_refresh(timeout=2.0)
+
+    assert max_active == 1
+
+
+def test_disk_scan_honors_disabled_plugin_in_config(tmp_path: Path) -> None:
+    codex_home = tmp_path / ".codex"
+    enabled = _skill(_plugin(codex_home, "keep") / "skills")
+    _skill(_plugin(codex_home, "drop", enabled=False) / "skills")
+    (codex_home / "config.toml").write_text(
+        '[plugins."keep@market"]\nenabled = true\n[plugins."drop@market"]\nenabled = false\n'
+    )
+
+    assert _discover(tmp_path) == {"keep:review": enabled}
+
+
+def test_failure_backoff_with_injected_clock(
+    tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, clean_cache: list[float]
+) -> None:
+    codex_home = tmp_path / ".codex"
+    skill = _skill(_plugin(codex_home) / "skills")
+    codex_cli.side_effect = subprocess.TimeoutExpired("codex", 5)
+    loaded_skills.side_effect = RuntimeError("unavailable")
+
+    warnings: list[str] = []
+    # Cold start falls back to on-disk scan and schedules refresh.
+    assert _discover(tmp_path, warnings=warnings) == {"toolkit:review": skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 1
+
+    # Before backoff elapses, no new subprocess is spawned and disk skills remain available.
+    clean_cache[0] += _FAILURE_BACKOFF_SECONDS - 1.0
+    warnings = []
+    assert _discover(tmp_path, warnings=warnings) == {"toolkit:review": skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 1
+    assert len(warnings) == 1
+
+    # After backoff elapses, a retry is scheduled.
+    _inventory(codex_cli, _entry())
+    codex_cli.side_effect = None
+    clean_cache[0] += 2.0
+    assert _discover(tmp_path) == {"toolkit:review": skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 2
 
 
 def test_enabled_plugin_skills_keep_namespaces_and_standalone_skills(
@@ -98,7 +343,7 @@ def test_enabled_plugin_skills_keep_namespaces_and_standalone_skills(
     )
 
     warnings: list[str] = []
-    assert _discover(tmp_path, warnings=warnings) == {
+    assert _discover(tmp_path, warnings=warnings, sync=True) == {
         "review": standalone,
         "toolkit:review": first,
         "other:review": second,
@@ -113,9 +358,9 @@ def test_plugin_updates_follow_the_inventory_version(tmp_path: Path, codex_cli: 
     _skill(_plugin(codex_home, version="99.0.0") / "skills", "unused")
 
     _inventory(codex_cli, _entry(version="1.9.0"))
-    assert _discover(tmp_path) == {"toolkit:review": old}
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": old}
     _inventory(codex_cli, _entry(version="1.10.0"))
-    assert _discover(tmp_path) == {"toolkit:review": new}
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": new}
 
 
 @pytest.mark.parametrize(
@@ -163,15 +408,16 @@ def test_plugin_manifest_skill_paths(tmp_path: Path, paths: str | list[str]) -> 
             expected.add("toolkit:extra")
     else:
         expected.add("toolkit:default")
-    assert set(_discover(tmp_path)) == expected
+    assert set(_discover(tmp_path, sync=True)) == expected
 
 
 def test_plugin_skill_uses_frontmatter_name(tmp_path: Path) -> None:
     codex_home = tmp_path / ".codex"
     directory = _skill(_plugin(codex_home) / "skills")
-    directory.rename(directory.with_name("directory-name"))
+    renamed = directory.with_name("directory-name")
+    directory.rename(renamed)
 
-    assert _discover(tmp_path) == {"toolkit:review": directory.with_name("directory-name")}
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": renamed}
 
 
 def test_plugin_manifest_can_point_to_a_single_skill(tmp_path: Path) -> None:
@@ -182,10 +428,10 @@ def test_plugin_manifest_can_point_to_a_single_skill(tmp_path: Path) -> None:
         json.dumps({"name": "toolkit", "skills": "./skills/review"})
     )
 
-    assert _discover(tmp_path) == {"toolkit:review": skill}
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": skill}
 
     (skill / "SKILL.md").write_text("---\nname: [\n---\n")
-    assert _discover(tmp_path) == {}
+    assert _discover(tmp_path, sync=True) == {}
 
 
 def test_plugin_inventory_uses_session_home_and_workspace(tmp_path: Path, codex_cli: Mock) -> None:
@@ -193,6 +439,7 @@ def test_plugin_inventory_uses_session_home_and_workspace(tmp_path: Path, codex_
     skill = _skill(_plugin(codex_home) / "skills")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    refresh_codex_plugin_inventory(codex_home, cwd=workspace)
     ctx = SkillSourceContext(
         roots=(workspace,),
         home=tmp_path,
@@ -208,6 +455,7 @@ def test_plugin_inventory_uses_session_home_and_workspace(tmp_path: Path, codex_
     assert args == (["/test/codex", "plugin", "list", "--json"],)
     assert kwargs["env"]["CODEX_HOME"] == str(codex_home)
     assert kwargs["cwd"] == workspace
+    assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["timeout"] == 5
 
 
@@ -260,7 +508,7 @@ def test_unavailable_plugin_inventory_keeps_standalone_and_enabled_plugin_skills
     if failure is not None:
         expected["toolkit:review"] = enabled
     with caplog.at_level(logging.INFO, logger="omnigent.spec.codex_plugin_skills"):
-        assert _discover(tmp_path, warnings=warnings) == expected
+        assert _discover(tmp_path, warnings=warnings, sync=True) == expected
     logged = [
         (record.levelno, record.getMessage())
         for record in caplog.records
@@ -274,7 +522,6 @@ def test_unavailable_plugin_inventory_keeps_standalone_and_enabled_plugin_skills
         assert logged == [(logging.WARNING, message)]
     else:
         loaded_skills.assert_called_once_with("/test/codex", codex_home, codex_home, errors=[])
-        # Codex's loaded catalog stands in for the inventory, so nothing is missing.
         assert warnings == []
         assert [level for level, _ in logged] == [logging.INFO]
         assert logged[0][1].startswith("Codex plugin inventory unavailable: ")
@@ -287,6 +534,9 @@ def test_unavailable_inventory_uses_codex_selected_version_and_name(
     codex_home = tmp_path / ".codex"
     _skill(_plugin(codex_home, version="99.0.0") / "skills", "unused")
     selected = _skill(_plugin(codex_home, version="local") / "skills", "directory-name")
+    (selected / "SKILL.md").write_text(
+        "---\nname: selected\ndescription: selected description\n---\nInstructions\n"
+    )
     hidden = _skill(selected.parent, "hidden", hidden=True)
     loaded_skills.return_value = [
         {"name": "toolkit:selected", "path": str(selected / "SKILL.md"), "enabled": True},
@@ -294,58 +544,56 @@ def test_unavailable_inventory_uses_codex_selected_version_and_name(
     ]
     codex_cli.side_effect = subprocess.CalledProcessError(1, "codex")
 
-    assert _discover(tmp_path, skills_filter) == {"toolkit:selected": selected}
+    assert _discover(tmp_path, skills_filter, sync=True) == {"toolkit:selected": selected}
     assert _discover(tmp_path, ["missing"]) == {}
 
 
 @pytest.mark.parametrize(
-    "failure,summary,logged",
+    "failure,summary",
     [
         (
             FileNotFoundError(2, "No such file or directory", "/private/bin/codex"),
-            "`codex plugin list` could not be run",
-            "[Errno 2] No such file or directory: '/private/bin/codex'",
+            "`codex plugin list` could not be run (FileNotFoundError)",
         ),
-        (subprocess.TimeoutExpired("codex", 5), "`codex plugin list` timed out after 5s", ""),
-        (subprocess.CalledProcessError(2, "codex"), "`codex plugin list` exited 2", ""),
+        (subprocess.TimeoutExpired("codex", 5), "`codex plugin list` timed out after 5s"),
+        (subprocess.CalledProcessError(2, "codex"), "`codex plugin list` exited 2"),
         (
             subprocess.CalledProcessError(
-                1, "codex", stderr="Error: bad /Users/alice/.codex/config.toml\n  line 3\n"
+                1, "codex", stderr="Error: secret-token /Users/alice/.codex/config.toml\n"
             ),
             "`codex plugin list` exited 1",
-            "Error: bad /Users/alice/.codex/config.toml line 3",
         ),
     ],
 )
-def test_unavailable_plugin_sources_keep_standalone_skills_and_warn(
+def test_unavailable_plugin_sources_keep_last_known_and_standalone_skills_and_warn(
     tmp_path: Path,
     codex_cli: Mock,
     loaded_skills: Mock,
     caplog: pytest.LogCaptureFixture,
     failure: Exception,
     summary: str,
-    logged: str,
 ) -> None:
     codex_home = tmp_path / ".codex"
     standalone = _skill(codex_home / "skills")
-    _skill(_plugin(codex_home) / "skills")
+    disk_skill = _skill(_plugin(codex_home) / "skills")
     codex_cli.side_effect = failure
-    catalog_error = "Codex skills/list connection failed: refused"
-    loaded_skills.side_effect = RuntimeError(catalog_error)
+    loaded_skills.side_effect = RuntimeError("secret-catalog-detail")
     warnings: list[str] = []
 
     with caplog.at_level(logging.WARNING, logger="omnigent.spec.codex_plugin_skills"):
-        assert _discover(tmp_path, warnings=warnings) == {"review": standalone}
+        assert _discover(tmp_path, warnings=warnings, sync=True) == {
+            "review": standalone,
+            "toolkit:review": disk_skill,
+        }
 
-    # The menu learns what failed without host paths; the host log keeps the output.
     message = (
-        f"Codex plugin skills unavailable: {summary} and `codex app-server` could not list skills"
+        f"Codex plugin skills unavailable: {summary} and "
+        "`codex app-server` could not list skills (RuntimeError)"
     )
-    assert warnings == [f"{message}; see the host log for details."]
+    assert warnings == [f"{message}."]
+    assert "secret" not in warnings[0]
     assert "/" not in warnings[0]
-    assert [record.getMessage() for record in caplog.records] == [
-        f"{message}: {logged}; {catalog_error}" if logged else f"{message}: {catalog_error}"
-    ]
+    assert [record.getMessage() for record in caplog.records] == [message]
 
 
 def test_loaded_skill_errors_keep_found_skills_and_warn(
@@ -353,44 +601,44 @@ def test_loaded_skill_errors_keep_found_skills_and_warn(
 ) -> None:
     codex_home = tmp_path / ".codex"
     enabled = _skill(_plugin(codex_home) / "skills")
-    codex_cli.side_effect = subprocess.CalledProcessError(1, "codex", stderr="Error: bad\n")
-    config_error = "/Users/alice/.codex/config.toml: failed to reload config"
+    codex_cli.side_effect = subprocess.CalledProcessError(1, "codex", stderr="secret stderr\n")
 
     def partial_catalog(*_args: object, errors: list[str]) -> list[dict[str, object]]:
-        errors.append(config_error)
+        errors.append("/Users/alice/.codex/config.toml: secret detail")
         return [{"name": "toolkit:review", "path": str(enabled / "SKILL.md"), "enabled": True}]
 
     loaded_skills.side_effect = partial_catalog
     warnings: list[str] = []
 
     with caplog.at_level(logging.WARNING, logger="omnigent.spec.codex_plugin_skills"):
-        assert _discover(tmp_path, warnings=warnings) == {"toolkit:review": enabled}
+        assert _discover(tmp_path, warnings=warnings, sync=True) == {"toolkit:review": enabled}
 
     message = (
         "Codex plugin skills may be incomplete: `codex plugin list` exited 1 and "
-        "`codex app-server` reported errors loading skills"
+        "`codex app-server` reported 1 error(s) loading skills"
     )
-    assert warnings == [f"{message}; see the host log for details."]
-    assert [record.getMessage() for record in caplog.records] == [
-        f"{message}: Error: bad; {config_error}"
-    ]
+    assert warnings == [f"{message}."]
+    assert [record.getMessage() for record in caplog.records] == [message]
 
 
 @pytest.mark.parametrize("failure", [OSError(), TimeoutError(), RuntimeError(), ValueError()])
-def test_failed_loaded_skill_query_keeps_standalone_skills(
+def test_failed_loaded_skill_query_keeps_standalone_and_disk_skills(
     tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, failure: Exception
 ) -> None:
     codex_home = tmp_path / ".codex"
     standalone = _skill(codex_home / "skills")
-    _skill(_plugin(codex_home) / "skills")
+    disk_skill = _skill(_plugin(codex_home) / "skills")
     codex_cli.side_effect = subprocess.CalledProcessError(1, "codex")
     loaded_skills.side_effect = failure
     warnings: list[str] = []
 
-    assert _discover(tmp_path, warnings=warnings) == {"review": standalone}
+    assert _discover(tmp_path, warnings=warnings, sync=True) == {
+        "review": standalone,
+        "toolkit:review": disk_skill,
+    }
     assert warnings == [
         "Codex plugin skills unavailable: `codex plugin list` exited 1 and "
-        "`codex app-server` could not list skills; see the host log for details."
+        f"`codex app-server` could not list skills ({type(failure).__name__})."
     ]
 
 
@@ -400,7 +648,6 @@ def test_missing_codex_without_a_plugin_cache_does_not_warn(
     monkeypatch.setattr("omnigent.inner.codex_executor._find_codex_cli", lambda: None)
     standalone = _skill(tmp_path / ".codex" / "skills")
     warnings: list[str] = []
-    # Without a plugin cache there are no plugin skills to miss.
     assert _discover(tmp_path, warnings=warnings) == {"review": standalone}
     assert warnings == []
     codex_cli.assert_not_called()
@@ -409,14 +656,14 @@ def test_missing_codex_without_a_plugin_cache_does_not_warn(
 def test_unavailable_plugin_sources_without_a_collector_only_log(
     tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    _skill(_plugin(tmp_path / ".codex") / "skills")
+    disk_skill = _skill(_plugin(tmp_path / ".codex") / "skills")
     codex_cli.side_effect = subprocess.CalledProcessError(1, "codex")
     loaded_skills.side_effect = TimeoutError()
     with caplog.at_level(logging.WARNING, logger="omnigent.spec.codex_plugin_skills"):
-        assert _discover(tmp_path) == {}
+        assert _discover(tmp_path, sync=True) == {"toolkit:review": disk_skill}
     assert [record.getMessage() for record in caplog.records] == [
         "Codex plugin skills unavailable: `codex plugin list` exited 1 and "
-        "`codex app-server` could not list skills: TimeoutError"
+        "`codex app-server` could not list skills (TimeoutError)"
     ]
 
 
@@ -424,15 +671,18 @@ def test_loaded_skill_query_uses_workspace_and_preserves_healthy_inventory(
     tmp_path: Path, codex_cli: Mock, loaded_skills: Mock
 ) -> None:
     codex_home = tmp_path / ".codex"
-    _skill(_plugin(codex_home) / "skills")
+    disk_skill = _skill(_plugin(codex_home) / "skills")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    refresh_codex_plugin_inventory(codex_home, cwd=workspace)
     ctx = SkillSourceContext((workspace,), tmp_path, "all", None, codex_home=codex_home)
     assert len(resolve_harness_skills(ctx, "codex-native")) == 1
     loaded_skills.assert_not_called()
     codex_cli.side_effect = subprocess.CalledProcessError(1, "codex")
+    refresh_codex_plugin_inventory(codex_home, cwd=workspace)
     assert resolve_harness_skills(ctx, "codex-native") == []
     loaded_skills.assert_called_once_with("/test/codex", codex_home, workspace, errors=[])
+    assert disk_skill.exists()
 
 
 def test_loaded_skill_query_skips_unreadable_plugin(
@@ -447,20 +697,20 @@ def test_loaded_skill_query_skips_unreadable_plugin(
         {"name": "toolkit:review", "path": str(good / "SKILL.md"), "enabled": True},
     ]
     codex_cli.side_effect = subprocess.CalledProcessError(1, "codex")
-    assert _discover(tmp_path) == {"toolkit:review": good}
+    assert _discover(tmp_path, sync=True) == {"toolkit:review": good}
 
 
 @pytest.mark.parametrize("output", ["{", "[]", '{"installed": {}}', '{"installed": [null, {}]}'])
 def test_malformed_plugin_inventory(
     tmp_path: Path, codex_cli: Mock, loaded_skills: Mock, output: str
 ) -> None:
-    _skill(_plugin(tmp_path / ".codex") / "skills")
+    disk_skill = _skill(_plugin(tmp_path / ".codex") / "skills")
     codex_cli.return_value = subprocess.CompletedProcess([], 0, stdout=output)
     loaded_skills.side_effect = RuntimeError("unavailable")
     warnings: list[str] = []
-    assert _discover(tmp_path, warnings=warnings) == {}
-    # Unreadable output is a discovery failure; entries that merely fail validation are skipped.
     unreadable = not output.startswith('{"installed": [')
+    expected = {"toolkit:review": disk_skill} if unreadable else {}
+    assert _discover(tmp_path, warnings=warnings, sync=True) == expected
     assert loaded_skills.call_count == len(warnings) == int(unreadable)
 
 
@@ -475,4 +725,4 @@ def test_bad_plugin_manifest_does_not_hide_other_plugins(
     _skill(_plugin(codex_home, "healthy") / "skills")
     _inventory(codex_cli, _entry(), _entry("healthy"))
 
-    assert set(_discover(tmp_path)) == {"healthy:review"}
+    assert set(_discover(tmp_path, sync=True)) == {"healthy:review"}

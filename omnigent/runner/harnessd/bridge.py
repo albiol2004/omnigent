@@ -10,6 +10,7 @@ reconciliation, and detached PTY proxying.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -23,10 +24,6 @@ from typing import Any, Literal, Protocol
 
 import httpx
 
-from omnigent.harnesses.cursor_native.bridge import (
-    FORK_HISTORY_OPEN_TAG,
-    strip_fork_preamble,
-)
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
@@ -57,7 +54,10 @@ from omnigent.runner.harnessd.protocol import (
     parse_usage_baseline,
 )
 from omnigent.runner.harnessd.pty_proxy import HarnessdPtyProxy
-from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    _is_applied_ack,
+)
 from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame
 
 _logger = logging.getLogger(__name__)
@@ -65,6 +65,45 @@ _logger = logging.getLogger(__name__)
 _BROKER_SESSION_STATUS_VALUES: frozenset[str] = frozenset({"idle", "running", "waiting", "failed"})
 _TURN_STATUS_IDLE_OUTCOMES: frozenset[str] = frozenset({"completed", "cancelled", "done"})
 _TURN_STATUS_FAILED_OUTCOMES: frozenset[str] = frozenset({"error", "policy_denied"})
+
+
+def is_user_turn_item(item: object) -> bool:
+    """Return True for a native user message ``turn.item`` across all v2 harnesses."""
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("kind") == "user_message" or item.get("type") == "userMessage":
+        return True
+    return item.get("type") == "text" and item.get("role") == "user"
+
+
+def _user_content_fingerprint(content: Sequence[Any]) -> tuple[str, int]:
+    """Return ``(normalized_text, attachment_count)`` for normalized user content blocks."""
+    texts: list[str] = []
+    attachments = 0
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        btype = block.get("type")
+        if btype in ("text", "input_text") and isinstance(block.get("text"), str):
+            texts.append(block["text"])
+        elif isinstance(btype, str):
+            attachments += 1
+    return ("\n".join(texts).strip(), attachments)
+
+
+def _is_orphan_unknown_turn_status(event: Mapping[str, Any]) -> bool:
+    """Return True when ``turn.status`` uses the sentinel ``unknown`` turn id for active state."""
+    turn_id = event.get("turn_id")
+    stripped = turn_id.strip() if isinstance(turn_id, str) else ""
+    if stripped != "unknown":
+        return False
+    raw_status = str(event.get("status", ""))
+    return (
+        raw_status != "idle"
+        and raw_status != "failed"
+        and raw_status not in _TURN_STATUS_IDLE_OUTCOMES
+        and raw_status not in _TURN_STATUS_FAILED_OUTCOMES
+    )
 
 
 def _normalize_turn_status(raw_status: str, turn_id: Any) -> str:
@@ -310,34 +349,49 @@ def _stable_codex_message_source_id(
     return source_id
 
 
-def _strip_leading_fork_preamble(text: str) -> str:
-    """Remove a leading fork-history block while leaving normal user text intact."""
-    if not text.startswith(FORK_HISTORY_OPEN_TAG):
-        return text
-    stripped = strip_fork_preamble(text)
-    if stripped.startswith("\n\n"):
-        return stripped[2:]
-    return stripped.lstrip("\r\n")
+def _strip_injected_fork_preamble(
+    text: str,
+    injected_prefix: str | None,
+) -> tuple[str, bool]:
+    """Remove only the exact fork-history prefix this runner added to the turn."""
+    if not injected_prefix or not text.startswith(injected_prefix):
+        return text, False
+    return text[len(injected_prefix) :], True
 
 
 def _normalize_codex_user_content(
     raw_content: Any,
     *,
     raw_text: Any = None,
+    injected_fork_preamble: str | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Codex ``userMessage`` content blocks to broker ``input_text`` blocks."""
     blocks: list[dict[str, Any]] = []
-    if isinstance(raw_content, list):
+    checked_first_text = False
+    # The runner hands over tuples, harnessd events carry lists.
+    if isinstance(raw_content, (list, tuple)):
         for block in raw_content:
             if not isinstance(block, Mapping):
                 continue
             btype = block.get("type")
             if btype in ("text", "input_text") and isinstance(block.get("text"), str):
-                blocks.append({"type": "input_text", "text": block["text"]})
+                raw_block_text = block["text"]
+                if not checked_first_text:
+                    checked_first_text = True
+                    text, did_strip = _strip_injected_fork_preamble(
+                        raw_block_text, injected_fork_preamble
+                    )
+                    if did_strip and not text:
+                        continue
+                else:
+                    text = raw_block_text
+                blocks.append({"type": "input_text", "text": text})
             elif isinstance(btype, str):
                 blocks.append(dict(block))
     if not blocks and isinstance(raw_text, str) and raw_text:
-        blocks.append({"type": "input_text", "text": raw_text})
+        text, _did_strip = _strip_injected_fork_preamble(raw_text, injected_fork_preamble)
+        if text:
+            blocks.append({"type": "input_text", "text": text})
     return blocks
 
 
@@ -565,6 +619,7 @@ def _normalize_turn_items_for_broker(
     turn_id: str | None,
     event_item_id: str | None = None,
     harness: str | None = None,
+    injected_fork_preamble: str | None = None,
 ) -> list[dict[str, Any]]:
     """Normalize an ACP, Codex, or Claude ``turn.item`` payload to ``omg-broker``'s schema.
 
@@ -768,7 +823,9 @@ def _normalize_turn_items_for_broker(
     elif kind == "user_message" or (item_type_tag == "text" and data.get("role") == "user"):
         raw_text = data.get("text")
         if isinstance(raw_text, str):
-            raw_text = _strip_leading_fork_preamble(raw_text)
+            raw_text, _did_strip = _strip_injected_fork_preamble(
+                raw_text, injected_fork_preamble
+            )
         normalized = {
             "item_type": "message",
             "item_data": {
@@ -776,6 +833,7 @@ def _normalize_turn_items_for_broker(
                 "content": _normalize_codex_user_content(
                     data.get("content") or data.get("input_items"),
                     raw_text=raw_text,
+                    injected_fork_preamble=injected_fork_preamble,
                 ),
             },
         }
@@ -1119,6 +1177,7 @@ def translate_session_events(
     *,
     harness: str | None = None,
     usage_accumulator: SessionUsageAccumulator | None = None,
+    injected_fork_preamble: str | None = None,
 ) -> list[dict[str, Any]]:
     """Translate a daemon ``session.event`` into zero or more broker ``event.batch`` payloads."""
     event = envelope.event
@@ -1144,6 +1203,7 @@ def translate_session_events(
             turn_id=turn_id if isinstance(turn_id, str) else None,
             event_item_id=event_item_id if isinstance(event_item_id, str) else None,
             harness=effective_harness,
+            injected_fork_preamble=injected_fork_preamble,
         )
         return [{"type": "external_conversation_item", "data": data} for data in items]
 
@@ -1180,6 +1240,8 @@ def translate_session_events(
             not (isinstance(raw_subagent_id, str) and raw_subagent_id)
             and _is_child_turn_status_event(event)
         ):
+            return []
+        if _is_orphan_unknown_turn_status(event):
             return []
         raw_status = str(event.get("status", "running"))
         normalized = _normalize_turn_status(raw_status, event.get("turn_id"))
@@ -1552,6 +1614,12 @@ class SessionBridgeState:
     buffered_open_events: list[SessionEventEnvelope] = field(default_factory=list)
     last_usage: UsageSnapshot | None = None
     usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
+    injected_fork_preambles: dict[str, str] = field(default_factory=dict)
+    persisted_user_message_sources: set[str] = field(default_factory=set)
+    persisted_user_message_fingerprints: deque[tuple[str, str, int]] = field(
+        default_factory=lambda: deque(maxlen=8)
+    )
+    effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
     ack_tracker: AckFloorTracker = field(default_factory=AckFloorTracker)
@@ -1801,6 +1869,10 @@ class HarnessdSessionBridge:
         """Return tracked state for *session_id*, if registered."""
         return self._sessions.get(session_id)
 
+    def discard_session(self, session_id: str) -> None:
+        """Drop tracked bridge state for *session_id* (used for stale prewarms)."""
+        self._sessions.pop(session_id, None)
+
     def was_turn_loss_settled(self, session_id: str, turn_id: str | None) -> bool:
         """Return whether *turn_id* was already settled as lost/failed by the bridge."""
         if not turn_id:
@@ -1838,6 +1910,117 @@ class HarnessdSessionBridge:
         state.halted = False
         state.halted_reason = None
         return self._dispatcher.rebind_session(session_id)
+
+    def record_injected_fork_preamble(
+        self, session_id: str, turn_id: str, preamble_prefix: str
+    ) -> None:
+        """Record the exact fork-history prefix prepended to *turn_id* for provenance stripping."""
+        if not preamble_prefix:
+            return
+        state = self._ensure_session(session_id)
+        if len(state.injected_fork_preambles) >= 32:
+            oldest = next(iter(state.injected_fork_preambles))
+            state.injected_fork_preambles.pop(oldest, None)
+        state.injected_fork_preambles[turn_id] = preamble_prefix
+
+    def has_turn_user_message(self, session_id: str, turn_id: str) -> bool:
+        """Return whether a turn's user message is saved or still being saved."""
+        state = self._sessions.get(session_id)
+        return state is not None and (
+            f"acp:{turn_id}:user:0" in state.persisted_user_message_sources
+        )
+
+    async def persist_turn_user_message(
+        self,
+        session_id: str,
+        turn_id: str,
+        prompt: str,
+        *,
+        input_items: Sequence[Any] | None = None,
+        timeout_s: float = 0.5,
+    ) -> bool:
+        """Persist a turn's user message once without blocking failure reporting."""
+        state = self._ensure_session(session_id)
+        content = _normalize_codex_user_content(
+            input_items,
+            raw_text=prompt,
+            injected_fork_preamble=state.injected_fork_preambles.get(turn_id),
+        )
+        if not content:
+            return False
+        source_id = f"acp:{turn_id}:user:0"
+        if source_id in state.persisted_user_message_sources:
+            return False
+        if state.halted or self._dispatcher.is_session_halted(session_id):
+            return False
+        payload: dict[str, Any] = {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "user", "content": content},
+                "source_id": source_id,
+                "turn_id": turn_id,
+            },
+        }
+        state.persisted_user_message_sources.add(source_id)
+        fingerprint = (turn_id, *_user_content_fingerprint(content))
+        if fingerprint in state.persisted_user_message_fingerprints:
+            state.persisted_user_message_fingerprints.remove(fingerprint)
+        state.persisted_user_message_fingerprints.append(fingerprint)
+
+        def _rollback_persisted() -> None:
+            state.persisted_user_message_sources.discard(source_id)
+            with contextlib.suppress(ValueError):
+                state.persisted_user_message_fingerprints.remove(fingerprint)
+
+        async def _submit() -> bool:
+            try:
+                ack = await self._dispatcher.submit(session_id, [payload])
+            except asyncio.CancelledError:
+                _rollback_persisted()
+                raise
+            except Exception:
+                _rollback_persisted()
+                _logger.warning(
+                    "Could not persist user message for refused turn session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                return False
+            if not _is_applied_ack(ack, 1):
+                _rollback_persisted()
+                _logger.warning(
+                    "Broker did not apply user message for refused turn "
+                    "session=%s turn=%s outcome=%s status=%s applied=%s",
+                    session_id,
+                    turn_id,
+                    ack.outcome,
+                    ack.status,
+                    ack.applied,
+                    extra={"session_id": session_id},
+                )
+                return False
+            return True
+
+        task = asyncio.create_task(
+            _submit(),
+            name=f"harnessd-persist-user-{session_id}-{turn_id}",
+        )
+        self._track_task(task)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+        except TimeoutError:
+            _logger.warning(
+                "Timed out waiting %.2fs to persist user message session=%s turn=%s; "
+                "continuing in background",
+                timeout_s,
+                session_id,
+                turn_id,
+                extra={"session_id": session_id},
+            )
+            return False
 
     async def open_session_config(self, config: SessionLaunchConfig) -> SessionOpenResult:
         """Open or reattach a session from a typed :class:`SessionLaunchConfig`."""
@@ -1891,9 +2074,15 @@ class HarnessdSessionBridge:
         sandbox_mode: str | None = None,
         approval_policy: str | None = None,
         additional_dirs: Sequence[str] | None = None,
+        prewarm: bool = False,
     ) -> SessionOpenResult:
         """Open or reattach a session on ``omg-harnessd`` and seed local bridge state."""
-        state = self._ensure_session(session_id)
+        defer_register = prewarm and session_id not in self._sessions
+        state = (
+            SessionBridgeState(session_id=session_id)
+            if defer_register
+            else self._ensure_session(session_id)
+        )
         if state.harness is not None and state.harness != harness:
             self.reset_session_external_ids(session_id)
         state.harness = harness
@@ -1936,9 +2125,17 @@ class HarnessdSessionBridge:
                 sandbox_mode=sandbox_mode,
                 approval_policy=approval_policy,
                 additional_dirs=additional_dirs,
+                prewarm=prewarm,
             )
 
-            if not result.reattached or result.external_session_id is not None:
+            if defer_register:
+                existing_state = self._sessions.get(session_id)
+                if existing_state is None:
+                    self._sessions[session_id] = state
+                else:
+                    state = existing_state
+
+            if not prewarm and (not result.reattached or result.external_session_id is not None):
                 if (
                     result.external_session_id
                     and result.external_session_id in state.rejected_external_session_ids
@@ -1987,7 +2184,8 @@ class HarnessdSessionBridge:
         except Exception:
             state.open_in_flight = max(0, state.open_in_flight - 1)
             open_released = True
-            await self._drain_buffered_open_events(state)
+            if self._sessions.get(session_id) is state:
+                await self._drain_buffered_open_events(state)
             raise
         finally:
             if not open_released:
@@ -2180,8 +2378,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
-            state.active_turn_id = None
-            state.status = "idle"
+            if target_turn_id is None or state.active_turn_id == target_turn_id:
+                state.active_turn_id = None
+                state.status = "idle"
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -2222,8 +2421,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
-            state.active_turn_id = None
-            state.status = "idle"
+            if target_turn_id is None or state.active_turn_id == target_turn_id:
+                state.active_turn_id = None
+                state.status = "idle"
             return CancelTurnResult(
                 session_id=session_id,
                 turn_id=target_turn_id,
@@ -2294,8 +2494,9 @@ class HarnessdSessionBridge:
         turn_id: str | None,
         reason: str,
     ) -> None:
-        state.active_turn_id = None
-        state.status = "idle"
+        if turn_id is None or state.active_turn_id == turn_id:
+            state.active_turn_id = None
+            state.status = "idle"
         if state.halted or self._dispatcher.is_session_halted(state.session_id):
             return
         await self._post_session_interrupted(state.session_id, turn_id=turn_id)
@@ -2654,6 +2855,7 @@ class HarnessdSessionBridge:
                 state.http_task.cancel()
                 tasks.append(state.http_task)
             state.http_idle.set()
+            state.persisted_user_message_fingerprints.clear()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -2770,6 +2972,7 @@ class HarnessdSessionBridge:
             initial_obs = envelope.event.get("initial_observation")
             poster = self._session_event_poster
             settings_payloads: list[dict[str, Any]] = []
+            effort_action: Literal["set", "clear"] | None = None
             if poster is not None:
                 if isinstance(perm_mode, str) and perm_mode in {
                     "acceptEdits",
@@ -2812,13 +3015,22 @@ class HarnessdSessionBridge:
                     "max",
                     "ultra",
                 }:
+                    effort_action = "set"
                     settings_payloads.append(
                         {
                             "type": "external_reasoning_effort_change",
                             "data": {"reasoning_effort": effort},
                         }
                     )
-            if settings_payloads and poster is not None:
+                elif (
+                    "reasoning_effort" in envelope.event
+                    and effort is None
+                    and perm_mode is None
+                    and approval_mode is None
+                    and initial_obs is None
+                ):
+                    effort_action = "clear"
+            if (settings_payloads or effort_action == "clear") and poster is not None:
                 posted_count = 0
 
                 async def _post_settings() -> bool:
@@ -2826,6 +3038,17 @@ class HarnessdSessionBridge:
                     while posted_count < len(settings_payloads):
                         await poster(session_id, settings_payloads[posted_count])
                         posted_count += 1
+                    if effort_action == "set":
+                        state.effort_cleared_reported = False
+                    elif effort_action == "clear" and not state.effort_cleared_reported:
+                        await poster(
+                            session_id,
+                            {
+                                "type": "external_reasoning_effort_change",
+                                "data": {"reasoning_effort": None},
+                            },
+                        )
+                        state.effort_cleared_reported = True
                     if self._on_settings_applied is not None:
                         maybe_awaitable = self._on_settings_applied(
                             session_id,
@@ -3001,20 +3224,68 @@ class HarnessdSessionBridge:
                 turn_id=raw_turn_id if isinstance(raw_turn_id, str) else None,
             )
 
+        raw_turn_id_for_preamble = envelope.event.get("turn_id")
+        injected_prefix = (
+            state.injected_fork_preambles.get(raw_turn_id_for_preamble)
+            if isinstance(raw_turn_id_for_preamble, str)
+            else None
+        )
+        raw_ev_source_id = envelope.event.get("source_id")
+        if (
+            target_session_id is None
+            and event_type == "turn.item"
+            and isinstance(raw_ev_source_id, str)
+            and raw_ev_source_id in state.persisted_user_message_sources
+        ):
+            state.ack_tracker.register(envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
+            return
         broker_events = translate_session_events(
             envelope,
             harness=state.harness,
             usage_accumulator=state.usage_accumulator,
+            injected_fork_preamble=injected_prefix,
         )
         if not broker_events:
-            if event_type in ("turn.item", "turn.delta", "session.model_reported", "usage.report"):
+            if event_type in (
+                "turn.item",
+                "turn.delta",
+                "session.model_reported",
+                "usage.report",
+            ) or (event_type == "turn.status" and _is_orphan_unknown_turn_status(envelope.event)):
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
+            return
+        if (
+            target_session_id is None
+            and event_type == "turn.item"
+            and state.persisted_user_message_fingerprints
+            and is_user_turn_item(envelope.event.get("item"))
+            and any(
+                isinstance((data := ev.get("data")), Mapping)
+                and isinstance((ev_turn_id := data.get("turn_id")), str)
+                and isinstance((item_data := data.get("item_data")), Mapping)
+                and isinstance((content := item_data.get("content")), list)
+                and (ev_turn_id, *_user_content_fingerprint(content))
+                in state.persisted_user_message_fingerprints
+                for ev in broker_events
+            )
+        ):
+            state.ack_tracker.register(envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
             return
         if target_session_id is None and event_type == "turn.item":
             raw_source_id = envelope.event.get("source_id")
             if isinstance(raw_source_id, str) and raw_source_id:
                 state.last_item_id = raw_source_id
+            ev_item = envelope.event.get("item")
+            if (
+                isinstance(ev_item, Mapping)
+                and ev_item.get("kind") == "user_message"
+                and isinstance(raw_source_id, str)
+                and raw_source_id
+            ):
+                state.persisted_user_message_sources.add(raw_source_id)
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
             use_http = (
@@ -3252,7 +3523,7 @@ class HarnessdSessionBridge:
         event = envelope.event
         event_type = envelope.event_type
         if event_type == "turn.status":
-            if _is_child_turn_status_event(event):
+            if _is_child_turn_status_event(event) or _is_orphan_unknown_turn_status(event):
                 return
             raw_status = str(event.get("status", ""))
             turn_id = event.get("turn_id")

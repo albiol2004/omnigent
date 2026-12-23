@@ -475,6 +475,7 @@ class SessionLaunchConfig:
     sandbox_mode: str | None = None
     approval_policy: str | None = None
     additional_dirs: tuple[str, ...] | None = None
+    prewarm: bool = False
 
     def to_wire_params(self) -> dict[str, Any]:
         """Serialize to snake_case ``session.open`` params, omitting ``None`` fields."""
@@ -543,6 +544,8 @@ class SessionLaunchConfig:
             params["approval_policy"] = self.approval_policy
         if self.additional_dirs is not None:
             params["additional_dirs"] = list(self.additional_dirs)
+        if self.prewarm:
+            params["prewarm"] = True
         return params
 
 

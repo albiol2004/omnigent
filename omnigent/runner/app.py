@@ -547,8 +547,13 @@ def _should_delegate_harness_v2(harness_name: str | None) -> bool:
 
     Reads ``OMNIGENT_HARNESS_V2`` (and ``OMNIGENT_DSH_ACP_ENABLED`` for DeepSeek)
     live on every call. Defaults to ``DEFAULT_V2_HARNESSES`` when unset.
+
+    The Cursor SDK harness (``"cursor"``) always stays on v1: its executor
+    gates every tool with a fail-closed ``preToolUse`` policy hook, while v2
+    only sees the calls Cursor asks approval for. ``cursor-native`` never had
+    that hook, so it may move.
     """
-    if not harness_name:
+    if not harness_name or harness_name.strip().lower() == "cursor":
         return False
     return should_route_harness_v2(harness_name)
 
@@ -5322,6 +5327,7 @@ def create_runner_app(
                 external_session_id=_pw_ext_id,
             )
             and isinstance(harness_name, str)
+            and _should_delegate_harness_v2(harness_name)
             and _prewarm_v2_runner.v2_availability_reason(harness_name) is None
         ):
             _pw_harness = harness_name

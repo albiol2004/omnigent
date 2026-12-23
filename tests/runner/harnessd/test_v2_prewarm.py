@@ -269,6 +269,9 @@ async def test_prewarm_skips_cleanly_when_daemon_rejects(code: int, message: str
         ({"labels": {"omnigent.runner.adapter": "v1"}}, False),
         ({"session_adapter_pin": "v1"}, False),
         ({"external_session_id": "ext-123"}, False),
+        ({"harness_name": "cursor"}, False),
+        ({"harness_name": " cursor "}, False),
+        ({"harness_name": "cursor-native"}, True),
     ],
 )
 def test_should_prewarm_v2_session_rules(

@@ -737,6 +737,8 @@ def should_prewarm_v2_session(
     """
     if not has_spec or not isinstance(harness_name, str) or not harness_name:
         return False
+    if harness_name.strip().lower() == "cursor":
+        return False
     if status != "idle" or has_history or execution_seen or forward_in_flight:
         return False
     if recovery_turn not in (None, "none"):

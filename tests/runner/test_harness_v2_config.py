@@ -206,3 +206,15 @@ def test_claude_account_switch_v2_flag_defaults_off_and_only_enables_on_truthy(
     assert is_claude_account_switch_v2_enabled() is True
     monkeypatch.setenv(CLAUDE_ACCOUNT_SWITCH_V2_ENV_VAR, "0")
     assert is_claude_account_switch_v2_enabled() is False
+
+
+@pytest.mark.parametrize("enabled", ["cursor", "all"])
+def test_cursor_sdk_stays_on_v1_where_its_policy_hook_runs(
+    monkeypatch: pytest.MonkeyPatch, enabled: str
+) -> None:
+    """Moving the SDK harness to v2 would let tools run past an Omnigent deny."""
+    from omnigent.runner.app import _should_delegate_harness_v2
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, enabled)
+    assert _should_delegate_harness_v2("cursor") is False
+    assert _should_delegate_harness_v2("cursor-native") is True

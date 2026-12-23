@@ -762,3 +762,445 @@ async def test_bridge_ignores_orphan_unknown_turn_status_after_turn_done_and_ack
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.parametrize("control_type", ["interrupt", "stop_session"])
+async def test_autonomous_turn_adopted_and_stoppable(
+    monkeypatch: pytest.MonkeyPatch,
+    control_type: str,
+) -> None:
+    """Autonomous daemon turn (auto_*) is adopted as _V2Turn on running and stopped cleanly."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "claude")
+    session_id = f"sess-auto-{control_type}"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    interrupts: list[dict[str, Any]] = []
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        interrupts.append(params)
+        await server.emit_session_event(
+            params["session_id"],
+            2,
+            {
+                "type": "turn.cancelled",
+                "turn_id": params.get("turn_id", ""),
+                "turn_edge_id": f"turn:{params.get('turn_id', '')}:cancelled",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        return {"session_id": params["session_id"], "interrupted": True}
+
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, "claude-native", broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                await bridge.open_session(session_id, "claude", "/tmp")
+                await server.emit_session_event(
+                    session_id,
+                    1,
+                    {"type": "turn.status", "turn_id": "auto_123", "status": "running"},
+                )
+                await yield_loop(5)
+
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+                    resp = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": control_type},
+                    )
+                    assert resp.status_code == 204
+
+                state = bridge.get_session(session_id)
+                assert state is not None
+                await state.forward_queue.join()
+                assert len(interrupts) == 1, interrupts
+                assert interrupts[0]["turn_id"] == "auto_123"
+                assert state.status == "idle"
+                assert state.active_turn_id is None
+                texts = _user_texts(broker_posts, dispatcher)
+                assert texts == ["[Request interrupted by user]"], texts
+            finally:
+                app.state.unregister_v2_lifecycle_listener()
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("harness", "source_prefix", "item_factory", "two_phase"),
+    [
+        (
+            "cursor-native",
+            "cursor-ext",
+            lambda text, item_id, _phase: {
+                "kind": "user_message",
+                "role": "user",
+                "text": text,
+                "item_id": item_id,
+            },
+            False,
+        ),
+        (
+            "antigravity-native",
+            "agy-ext",
+            lambda text, item_id, _phase: {
+                "kind": "user_message",
+                "role": "user",
+                "text": text,
+                "item_id": item_id,
+            },
+            False,
+        ),
+        (
+            "claude-native",
+            "claude",
+            lambda text, item_id, _phase: {
+                "type": "text",
+                "role": "user",
+                "text": text,
+                "item_id": item_id,
+            },
+            False,
+        ),
+        (
+            "codex-native",
+            "codex",
+            lambda text, item_id, phase: {
+                "type": "userMessage",
+                "id": item_id,
+                "phase": phase,
+                "content": [{"type": "text", "text": text}],
+            },
+            True,
+        ),
+    ],
+)
+async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    source_prefix: str,
+    item_factory: Any,
+    two_phase: bool,
+) -> None:
+    """Late native echo (any source_id) drops once; two-phase Codex and steering handled."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor,agy,claude,codex")
+    session_id = f"sess-late-echo-{harness}"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    start_entered = asyncio.Event()
+    release_start = asyncio.Event()
+    captured_turn_id: list[str] = []
+    seq = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        captured_turn_id.append(params["turn_id"])
+        start_entered.set()
+        await release_start.wait()
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        tid = params.get("turn_id", "")
+        # Emit late native echo(es) with a completely different source_id AFTER fallback persisted.
+        if two_phase:
+            for phase in ("started", "completed"):
+                seq += 1
+                await server.emit_session_event(
+                    session_id,
+                    seq,
+                    {
+                        "type": "turn.item",
+                        "turn_id": tid,
+                        "source_id": f"{source_prefix}:{tid}:user:u1:{phase}",
+                        "item": item_factory("first-late", "u1", phase),
+                    },
+                    writer=writer,
+                )
+        else:
+            seq += 1
+            await server.emit_session_event(
+                session_id,
+                seq,
+                {
+                    "type": "turn.item",
+                    "turn_id": tid,
+                    "source_id": f"{source_prefix}:{tid}:user:u1:text:0",
+                    "item": item_factory("first-late", "u1", "completed"),
+                },
+                writer=writer,
+            )
+        # Emit a steered user item for the same turn_id with a different item_id: must be stored!
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.item",
+                "turn_id": tid,
+                "source_id": f"{source_prefix}:{tid}:user:u2:text:0",
+                "item": item_factory("steered-msg", "u2", "completed"),
+            },
+            writer=writer,
+        )
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.cancelled",
+                "turn_id": tid,
+                "turn_edge_id": f"turn:{tid}:cancelled",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_start.set()
+        return {"session_id": session_id, "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, harness, broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream() -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": "first-late"}],
+                            },
+                        ) as resp:
+                            assert resp.status_code == 200
+                            async for chunk in resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    turn_task = asyncio.create_task(_stream())
+                    await start_entered.wait()
+                    stop = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert stop.status_code == 204
+                    raw_sse = await turn_task
+                    assert "response.cancelled" in raw_sse
+
+                state = bridge.get_session(session_id)
+                assert state is not None
+                await state.forward_queue.join()
+                bg = [t for t in bridge._background_tasks if not t.done()]
+                if bg:
+                    await asyncio.gather(*bg, return_exceptions=True)
+
+                texts = _user_texts(broker_posts, dispatcher)
+                assert texts.count("first-late") == 1, texts
+                assert texts.count("steered-msg") == 1, texts
+                assert texts.index("first-late") < texts.index("[Request interrupted by user]")
+            finally:
+                app.state.unregister_v2_lifecycle_listener()
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize("control_type", ["interrupt", "stop_session"])
+async def test_streaming_pre_open_stop_concurrent_with_new_message(
+    monkeypatch: pytest.MonkeyPatch,
+    control_type: str,
+) -> None:
+    """Concurrent stop during streaming session.open cancels only turn 1; NEW completes."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor")
+    session_id = f"sess-stream-preopen-{control_type}"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    open_entered = asyncio.Event()
+    release_open = asyncio.Event()
+    turn_starts: list[dict[str, Any]] = []
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        if not open_entered.is_set():
+            open_entered.set()
+            await release_open.wait()
+        return {
+            "session_id": params["session_id"],
+            "external_session_id": f"ext-{session_id}",
+            "reattached": False,
+            "ack_floor": 0,
+            "latest_seq": 0,
+        }
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        turn_starts.append(params)
+        await server.emit_session_event(
+            session_id,
+            1,
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"turn:{params['turn_id']}:done",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": session_id,
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_turn_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    dispatcher.persist_gate = asyncio.Event()
+    dispatcher.persist_entered = asyncio.Event()
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, "cursor-native", broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream(text: str) -> list[dict[str, Any]]:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": "cursor-native",
+                                "content": [{"type": "text", "text": text}],
+                            },
+                        ) as resp:
+                            assert resp.status_code == 200
+                            async for chunk in resp.aiter_text():
+                                chunks.append(chunk)
+                        return [
+                            json.loads(line.removeprefix("data: "))
+                            for line in "".join(chunks).splitlines()
+                            if line.startswith("data: ")
+                        ]
+
+                    t1 = asyncio.create_task(_stream("first-preopen"))
+                    await open_entered.wait()
+                    stop_task = asyncio.create_task(
+                        http_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": control_type},
+                        )
+                    )
+                    await dispatcher.persist_entered.wait()
+                    release_open.set()
+                    sse1 = await t1
+                    assert sse1[-1]["type"] == "response.cancelled"
+                    # Start NEW while OLD's stop is still awaiting persist_gate!
+                    t2 = asyncio.create_task(_stream("new-after-preopen"))
+                    await yield_loop(5)
+                    dispatcher.persist_gate.set()
+                    assert (await stop_task).status_code == 204
+                    sse2 = await t2
+                    assert sse2[-1]["type"] == "response.completed", sse2
+                    assert [p["prompt"] for p in turn_starts] == ["new-after-preopen"]
+                    texts = _user_texts(broker_posts, dispatcher)
+                    assert texts.count("first-preopen") == 1, texts
+            finally:
+                app.state.unregister_v2_lifecycle_listener()
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

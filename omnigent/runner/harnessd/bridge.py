@@ -66,6 +66,15 @@ _TURN_STATUS_IDLE_OUTCOMES: frozenset[str] = frozenset({"completed", "cancelled"
 _TURN_STATUS_FAILED_OUTCOMES: frozenset[str] = frozenset({"error", "policy_denied"})
 
 
+def is_user_turn_item(item: object) -> bool:
+    """Return True for a native user message ``turn.item`` across all v2 harnesses."""
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("kind") == "user_message" or item.get("type") == "userMessage":
+        return True
+    return item.get("type") == "text" and item.get("role") == "user"
+
+
 def _is_orphan_unknown_turn_status(event: Mapping[str, Any]) -> bool:
     """Return True when ``turn.status`` uses the sentinel ``unknown`` turn id for active state."""
     turn_id = event.get("turn_id")
@@ -1810,6 +1819,7 @@ class HarnessdSessionBridge:
         self._external_session_id_in_flight: set[str] = set()
         self._child_to_parent_session: dict[str, str] = {}
         self._tunnel_supports_model_change: bool | None = None
+        self._user_echo_filter: Callable[[str, str | None, str | None], bool] | None = None
 
         self._unregister_event = client.register_event_listener(self._on_session_event)
         self._unregister_applied = dispatcher.register_applied_listener(self._on_ack_applied)
@@ -1833,6 +1843,13 @@ class HarnessdSessionBridge:
     def pty_proxy(self) -> HarnessdPtyProxy:
         """Detached PTY proxy for ``direct_attach`` integration."""
         return self._pty_proxy
+
+    def set_user_echo_filter(
+        self,
+        callback: Callable[[str, str | None, str | None], bool] | None,
+    ) -> None:
+        """Install a hook that drops a turn's late first user echo after fallback persist."""
+        self._user_echo_filter = callback
 
     def get_session(self, session_id: str) -> SessionBridgeState | None:
         """Return tracked state for *session_id*, if registered."""
@@ -3169,6 +3186,26 @@ class HarnessdSessionBridge:
             state.ack_tracker.register(envelope.seq)
             self._commit_local_seq(state, envelope.seq)
             return
+        if (
+            target_session_id is None
+            and event_type == "turn.item"
+            and is_user_turn_item(envelope.event.get("item"))
+            and self._user_echo_filter is not None
+        ):
+            raw_item = envelope.event.get("item")
+            raw_item_id = (
+                raw_item.get("item_id") or raw_item.get("id")
+                if isinstance(raw_item, Mapping)
+                else None
+            )
+            if self._user_echo_filter(
+                session_id,
+                raw_turn_id_for_preamble if isinstance(raw_turn_id_for_preamble, str) else None,
+                raw_item_id if isinstance(raw_item_id, str) else None,
+            ):
+                state.ack_tracker.register(envelope.seq)
+                self._commit_local_seq(state, envelope.seq)
+                return
         broker_events = translate_session_events(
             envelope,
             harness=state.harness,

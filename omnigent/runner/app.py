@@ -136,6 +136,7 @@ from omnigent.runner.bounded_queue import (
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
+from omnigent.runner.harnessd.bridge import is_user_turn_item
 from omnigent.runner.harnessd.config_resolver import (
     _merge_v2_spawn_env,
     _resolve_plugins_and_setting_sources,
@@ -2025,6 +2026,8 @@ def create_runner_app(
         was_submitted: bool = False
         harness_settled: bool = False
         message_stored: bool = False
+        fallback_drop_pending: bool = False
+        dropped_user_echo_item_id: str | None = None
         stop_requested: bool = False
         stop_reason: str | None = None
         interrupt_forwarded: bool = False
@@ -5826,11 +5829,66 @@ def create_runner_app(
         )
 
     def _is_v2_user_item(item: object) -> bool:
-        if not isinstance(item, Mapping):
+        return is_user_turn_item(item)
+
+    def _consume_fallback_user_echo(
+        session_id: str,
+        turn_id: str | None,
+        item_id: str | None,
+    ) -> bool:
+        """Drop a turn's first late native user echo (and its completion phase) after fallback."""
+        turn = _v2_turns.get(session_id)
+        if turn is None:
             return False
-        if item.get("kind") == "user_message" or item.get("type") == "userMessage":
+        if turn_id is not None and turn.turn_id != turn_id:
+            return False
+        if turn.fallback_drop_pending:
+            turn.fallback_drop_pending = False
+            turn.dropped_user_echo_item_id = item_id or None
             return True
-        return item.get("type") == "text" and item.get("role") == "user"
+        return bool(item_id and turn.dropped_user_echo_item_id == item_id)
+
+    def _adopt_v2_daemon_turn(
+        session_id: str,
+        turn_id: str,
+    ) -> _V2Turn | None:
+        """Adopt an autonomous daemon turn (e.g. ``auto_*``) into ``_v2_turns``."""
+        stripped = turn_id.strip()
+        if not stripped or stripped in ("unknown", "unassigned"):
+            return None
+        existing = _v2_turns.get(session_id)
+        if existing is not None and existing.state != "ended":
+            return existing
+        turn = _V2Turn(
+            session_id=session_id,
+            turn_id=stripped,
+            epoch=_turn_bind_epoch.get(session_id, 0),
+            state="started",
+            was_submitted=True,
+            message_stored=True,
+        )
+        _v2_turns[session_id] = turn
+        return turn
+
+    def _on_v2_lifecycle_event(envelope: SessionEventEnvelope) -> None:
+        event_type = envelope.event_type
+        session_id = envelope.session_id
+        if event_type == "turn.status":
+            subagent_id = envelope.event.get("subagent_id")
+            if isinstance(subagent_id, str) and subagent_id:
+                return
+            if envelope.event.get("status") != "running":
+                return
+            turn_id = envelope.event.get("turn_id")
+            if isinstance(turn_id, str):
+                _adopt_v2_daemon_turn(session_id, turn_id)
+        elif event_type in ("turn.done", "turn.cancelled"):
+            turn_id = envelope.event.get("turn_id")
+            turn = _v2_turns.get(session_id)
+            if turn is not None and isinstance(turn_id, str) and turn.turn_id == turn_id:
+                turn.mark_ended(harness_settled=True)
+                if not turn.body and not turn.fallback_drop_pending:
+                    _v2_turns.pop(session_id, None)
 
     def _ensure_v2_turn(
         conv_id: str,
@@ -5882,6 +5940,7 @@ def create_runner_app(
         if not prompt and not input_items:
             return
         turn.mark_message_stored()
+        turn.fallback_drop_pending = True
         await v2_runner.bridge.persist_turn_user_message(
             turn.session_id,
             turn.turn_id,
@@ -6406,13 +6465,14 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         if target_turn is not None:
             target_turn.mark_ended()
-            if _v2_turns.get(conv_id) is target_turn:
+            if _v2_turns.get(conv_id) is target_turn and not target_turn.fallback_drop_pending:
                 _v2_turns.pop(conv_id, None)
         elif (current_turn := _v2_turns.get(conv_id)) is not None and (
             current_turn.epoch == _turn_bind_epoch.get(conv_id, 0)
         ):
             current_turn.mark_ended()
-            _v2_turns.pop(conv_id, None)
+            if not current_turn.fallback_drop_pending:
+                _v2_turns.pop(conv_id, None)
         _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         # A claude-sdk `/compact` turn that ended without emitting
@@ -6726,6 +6786,14 @@ def create_runner_app(
         captured_turn = _v2_turns.get(conv_id)
         if captured_turn is None and had_live_turn:
             captured_turn = _ensure_v2_turn(conv_id, body=saved_body)
+        if (captured_turn is None or captured_turn.state == "ended") and not had_live_turn:
+            v2_runner: HarnessdV2SessionRunner | None = getattr(
+                app.state, "harnessd_v2_runner", None
+            )
+            if v2_runner is not None and v2_runner.has_active_turn(conv_id):
+                bridge_state = v2_runner.bridge.get_session(conv_id)
+                if bridge_state is not None and isinstance(bridge_state.active_turn_id, str):
+                    captured_turn = _adopt_v2_daemon_turn(conv_id, bridge_state.active_turn_id)
         if captured_turn is not None:
             # Mark stopped without signalling interrupt_event yet so persistence completes
             # before turn_stream exits and before turn.interrupt is forwarded.
@@ -10285,7 +10353,7 @@ def create_runner_app(
                         interrupt_task.cancel()
                         await asyncio.gather(interrupt_task, return_exceptions=True)
                     _v2_turn.mark_ended()
-                    if _v2_turns.get(conv_id) is _v2_turn:
+                    if _v2_turns.get(conv_id) is _v2_turn and not _v2_turn.fallback_drop_pending:
                         _v2_turns.pop(conv_id, None)
                     if _turn_message_bodies.get(conv_id) is body:
                         _turn_message_bodies.pop(conv_id, None)
@@ -13574,6 +13642,11 @@ def create_runner_app(
     app.state.withdraw_session_compactions = _withdraw_session_compactions
     app.state.should_delegate_harness_v2 = _should_delegate_harness_v2
     app.state.harnessd_v2_runner = harnessd_v2_runner
+    if harnessd_v2_runner is not None:
+        harnessd_v2_runner.bridge.set_user_echo_filter(_consume_fallback_user_echo)
+        app.state.unregister_v2_lifecycle_listener = (
+            harnessd_v2_runner.client.register_event_listener(_on_v2_lifecycle_event)
+        )
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(

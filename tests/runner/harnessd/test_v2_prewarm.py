@@ -439,3 +439,50 @@ async def test_prewarm_instructions_match_turn1_and_invalidate_on_change(
         forget_session_instructions(session_id)
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_hanging_prewarm_never_blocks_turn_and_caller_cancel_propagates() -> None:
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                hang = asyncio.Event()
+
+                async def never_finishes() -> None:
+                    await hang.wait()
+
+                pw_task = asyncio.create_task(never_finishes())
+                runner.register_prewarm_task("s-hang", pw_task)
+                await asyncio.sleep(0)
+
+                # Cancelling prewarm returns immediately and cancels the task before open.
+                runner.cancel_prewarm("s-hang")
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(pw_task, timeout=1.0)
+
+                # Caller cancellation during run_turn propagates (never swallowed).
+                turn_task = asyncio.create_task(runner.run_turn("s-hang", "t-cancel", "hi"))
+                await asyncio.sleep(0.05)
+                turn_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await turn_task
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

@@ -5403,9 +5403,9 @@ def create_runner_app(
                     )
                 except Exception as exc:  # noqa: BLE001 — best-effort prewarm never breaks init
                     _logger.debug(
-                        "Skipping v2 prewarm for session %s: %s",
+                        "Skipping v2 prewarm for session %s (%s)",
                         session_id,
-                        exc,
+                        type(exc).__name__,
                         extra={"session_id": session_id},
                     )
                     return None
@@ -9974,7 +9974,7 @@ def create_runner_app(
                                 _effective_turn_config,
                                 prompt=f"{_wrapped_prefix}{_effective_turn_config.prompt}",
                             )
-                    await v2_runner.await_prewarm(conv_id)
+                    v2_runner.cancel_prewarm(conv_id)
                     _can_fallback_on_open = (
                         conv_id not in _v2_turn_started_sessions
                         and v2_runner.bridge.get_session(conv_id) is None

@@ -60,6 +60,7 @@ def _inventory(cli: Mock, *entries: dict[str, object]) -> None:
 
 @pytest.fixture(autouse=True)
 def clean_cache(monkeypatch: pytest.MonkeyPatch):
+    wait_for_background_refresh(timeout=10.0)
     now = [100.0]
     monkeypatch.setattr(codex_plugin_skills, "_clock", lambda: now[0])
     reset_plugin_inventory_cache()
@@ -159,21 +160,58 @@ def test_config_and_cache_changes_invalidate_without_losing_skills(
     assert codex_cli.call_count == 2
     assert _discover(tmp_path) == {"toolkit:review": new_skill}
 
-    # Changing config.toml invalidates cache too.
+    # Changing config.toml disables toolkit immediately, even before background refresh completes.
     (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = false\n')
     _inventory(codex_cli, _entry(version="2.0.0", enabled=False))
-    assert _discover(tmp_path) == {"toolkit:review": new_skill}
+    assert _discover(tmp_path) == {}
     assert wait_for_background_refresh()
     assert codex_cli.call_count == 3
     assert _discover(tmp_path) == {}
 
-    # TTL expiry with injected clock triggers a background refresh even without file changes.
+    # Re-enabling starts a refresh immediately and restores skills once refreshed.
+    (codex_home / "config.toml").write_text('[plugins."toolkit@market"]\nenabled = true\n')
     _inventory(codex_cli, _entry(version="2.0.0", enabled=True))
-    clean_cache[0] += _CACHE_TTL_SECONDS + 1.0
     assert _discover(tmp_path) == {}
     assert wait_for_background_refresh()
     assert codex_cli.call_count == 4
     assert _discover(tmp_path) == {"toolkit:review": new_skill}
+
+    # TTL expiry with injected clock triggers a background refresh even without file changes.
+    clean_cache[0] += _CACHE_TTL_SECONDS + 1.0
+    assert _discover(tmp_path) == {"toolkit:review": new_skill}
+    assert wait_for_background_refresh()
+    assert codex_cli.call_count == 5
+
+
+def test_disabled_or_removed_plugin_never_reappears_even_when_refresh_fails(
+    tmp_path: Path, codex_cli: Mock, loaded_skills: Mock
+) -> None:
+    import shutil
+
+    codex_home = tmp_path / ".codex"
+    keep_dir = _plugin(codex_home, "keep", "1.0.0")
+    keep_skill = _skill(keep_dir / "skills")
+    drop_dir = _plugin(codex_home, "drop", "1.0.0")
+    _skill(drop_dir / "skills")
+    _inventory(codex_cli, _entry("keep"), _entry("drop"))
+    assert _discover(tmp_path, sync=True) == {
+        "keep:review": keep_skill,
+        "drop:review": drop_dir / "skills" / "review",
+    }
+
+    # Disable "drop" and fail the background refresh: "drop" must never reappear.
+    (codex_home / "config.toml").write_text('[plugins."drop@market"]\nenabled = false\n')
+    codex_cli.side_effect = subprocess.TimeoutExpired("codex", 5)
+    loaded_skills.side_effect = RuntimeError("unavailable")
+    assert _discover(tmp_path) == {"keep:review": keep_skill}
+    assert wait_for_background_refresh()
+    assert _discover(tmp_path) == {"keep:review": keep_skill}
+
+    # Remove "keep" directory from cache and fail refresh: "keep" disappears immediately.
+    shutil.rmtree(keep_dir)
+    assert _discover(tmp_path) == {}
+    assert wait_for_background_refresh()
+    assert _discover(tmp_path) == {}
 
 
 def test_single_flight_refresh_runs_one_process_at_a_time(tmp_path: Path, codex_cli: Mock) -> None:

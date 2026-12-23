@@ -806,6 +806,7 @@ class HarnessdV2SessionRunner:
         self._pending_permission_modes: dict[str, str] = {}
         self._prewarmed_sessions: dict[str, tuple[str, float, dict[str, Any]]] = {}
         self._prewarm_tasks: dict[str, asyncio.Task[SessionOpenResult | None]] = {}
+        self._prewarm_open_sent: set[str] = set()
         self._session_open_locks: dict[str, asyncio.Lock] = {}
         self._max_prewarmed_sessions = max(0, max_prewarmed_sessions)
         self._prewarm_idle_ttl_s = max(0.0, prewarm_idle_ttl_s)
@@ -903,13 +904,18 @@ class HarnessdV2SessionRunner:
 
         task.add_done_callback(_cleanup)
 
-    async def await_prewarm(self, session_id: str) -> None:
-        """Wait for any in-flight prewarm task for *session_id* without raising its error."""
-        task = self._prewarm_tasks.get(session_id)
+    def cancel_prewarm(self, session_id: str) -> None:
+        """Stop waiting on prewarm so the first message never blocks behind it.
+
+        If prewarm has not sent ``session.open`` yet, cancel the task. If
+        ``session.open`` is already on the wire, leave it so ``omg-harnessd``
+        joins the real open with it in the session queue.
+        """
+        task = self._prewarm_tasks.pop(session_id, None)
         if task is None or task.done():
             return
-        with contextlib.suppress(BaseException):
-            await task
+        if session_id not in self._prewarm_open_sent:
+            task.cancel()
 
     async def _evict_prewarmed_session(self, session_id: str, *, reason: str) -> None:
         self.mark_session_closed(session_id)
@@ -966,16 +972,19 @@ class HarnessdV2SessionRunner:
                 if oldest_sid == session_id:
                     break
                 await self._evict_prewarmed_session(oldest_sid, reason="prewarm_bound_evicted")
+            self._prewarm_open_sent.add(session_id)
             try:
                 result = await self.open_session_config(replace(config, prewarm=True))
             except (HarnessdError, OSError, TimeoutError, ValueError) as exc:
                 _logger.debug(
-                    "Skipping v2 prewarm for session %s: %s",
+                    "Skipping v2 prewarm for session %s (%s)",
                     session_id,
-                    exc,
+                    type(exc).__name__,
                     extra={"session_id": session_id},
                 )
                 return None
+            finally:
+                self._prewarm_open_sent.discard(session_id)
             if not self._closed and session_id not in self._turn_waiters:
                 match_cfg = match_config if match_config is not None else config
                 self._prewarmed_sessions[session_id] = (

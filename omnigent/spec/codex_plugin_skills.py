@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -28,9 +29,17 @@ _INVENTORY_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
+class _CachedPluginSkill:
+    spec: SkillSpec
+    marketplace: str | None = None
+    plugin: str | None = None
+    version: str | None = None
+
+
+@dataclass(frozen=True)
 class _InventoryCacheEntry:
     fingerprint: tuple[object, ...]
-    skills: tuple[SkillSpec, ...]
+    skills: tuple[_CachedPluginSkill, ...]
     fetched_at: float
     last_attempt_at: float
     authoritative: bool
@@ -67,9 +76,18 @@ def _stat_sig(path: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
+def _config_sig(path: Path) -> tuple[int, int, str] | None:
+    try:
+        st = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, digest)
+
+
 def _cache_fingerprint(codex_home: Path) -> tuple[object, ...]:
-    """Build a lightweight stat-only fingerprint for config and plugin cache state."""
-    entries: list[object] = [("config", _stat_sig(codex_home / "config.toml"))]
+    """Build a lightweight fingerprint for config content and plugin cache state."""
+    entries: list[object] = [("config", _config_sig(codex_home / "config.toml"))]
     cache = codex_home / "plugins" / "cache"
     entries.append(("cache", _stat_sig(cache)))
     if not cache.is_dir():
@@ -262,7 +280,7 @@ def _loaded_plugin_skills(
     skills_filter: str | list[str],
     cwd: Path | None,
     errors: list[str],
-) -> list[SkillSpec]:
+) -> list[_CachedPluginSkill]:
     """Use Codex's effective configuration and version selection when inventory fails.
 
     Failures Codex reports while loading skills are appended to ``errors``.
@@ -274,12 +292,15 @@ def _loaded_plugin_skills(
     skills = loaded_codex_skills(codex_path, codex_home, cwd or codex_home, errors=errors)
     cache = (codex_home / "plugins" / "cache").resolve()
     filter_names = set(skills_filter) if isinstance(skills_filter, list) else None
-    out: list[SkillSpec] = []
+    out: list[_CachedPluginSkill] = []
     for skill in skills:
         name, path = skill.get("name"), skill.get("path")
         if skill.get("enabled") is not True or not isinstance(name, str):
             continue
-        if not isinstance(path, str) or not Path(path).resolve().is_relative_to(cache):
+        if not isinstance(path, str):
+            continue
+        resolved = Path(path).resolve()
+        if not resolved.is_relative_to(cache):
             continue
         if (
             filter_names is not None
@@ -292,19 +313,31 @@ def _loaded_plugin_skills(
         except (OmnigentError, OSError, yaml.YAMLError) as exc:
             _log.warning("Could not read loaded Codex skill %r: %s", name, exc)
             continue
-        out.append(replace(spec, name=name, display_name=None))
+        rel_parts = resolved.relative_to(cache).parts
+        marketplace = rel_parts[0] if len(rel_parts) >= 3 else None
+        plugin = rel_parts[1] if len(rel_parts) >= 3 else None
+        version = rel_parts[2] if len(rel_parts) >= 3 else None
+        out.append(
+            _CachedPluginSkill(
+                spec=replace(spec, name=name, display_name=None),
+                marketplace=marketplace,
+                plugin=plugin,
+                version=version,
+            )
+        )
     return out
 
 
-def _skills_from_plugins(cache: Path, plugins: list[object]) -> list[SkillSpec]:
-    out: list[SkillSpec] = []
+def _skills_from_plugins(cache: Path, plugins: list[object]) -> list[_CachedPluginSkill]:
+    out: list[_CachedPluginSkill] = []
     for plugin in plugins:
         if not isinstance(plugin, dict) or plugin.get("enabled") is not True:
             continue
         parts = [plugin.get(key) for key in ("marketplaceName", "name", "version")]
         if not all(_is_path_segment(part) for part in parts):
             continue
-        root = cache.joinpath(*cast(list[str], parts))
+        mp_name, plugin_name, version = cast(list[str], parts)
+        root = cache.joinpath(mp_name, plugin_name, version)
         manifest_path = root / ".codex-plugin" / "plugin.json"
         if not manifest_path.is_file():
             manifest_path = root / ".claude-plugin" / "plugin.json"
@@ -332,10 +365,43 @@ def _skills_from_plugins(cache: Path, plugins: list[object]) -> list[SkillSpec]:
                 # Codex keys plugin skills by frontmatter name, not directory.
                 base = spec.display_name or spec.name
                 name = f"{namespace}:{base}"
-                out.append(replace(spec, name=name, display_name=None))
+                out.append(
+                    _CachedPluginSkill(
+                        spec=replace(spec, name=name, display_name=None),
+                        marketplace=mp_name,
+                        plugin=plugin_name,
+                        version=version,
+                    )
+                )
             for detail in skipped:
                 _log.warning("Plugin %r: skipped skill: %s", namespace, detail)
     return out
+
+
+def _filter_cached_entries_against_current_state(
+    codex_home: Path, cached: tuple[_CachedPluginSkill, ...]
+) -> tuple[_CachedPluginSkill, ...]:
+    """Drop skills disabled in current ``config.toml`` or removed from ``plugins/cache``."""
+    cache = codex_home / "plugins" / "cache"
+    disabled = _read_disabled_plugins(codex_home)
+    out: list[_CachedPluginSkill] = []
+    for item in cached:
+        if item.plugin is not None:
+            if item.plugin in disabled:
+                continue
+            if item.marketplace is not None and f"{item.plugin}@{item.marketplace}" in disabled:
+                continue
+        if item.marketplace is not None and item.plugin is not None and item.version is not None:
+            if not (cache / item.marketplace / item.plugin / item.version).is_dir():
+                continue
+        out.append(item)
+    return tuple(out)
+
+
+def _filter_cached_against_current_state(
+    codex_home: Path, cached: tuple[_CachedPluginSkill, ...]
+) -> list[SkillSpec]:
+    return [item.spec for item in _filter_cached_entries_against_current_state(codex_home, cached)]
 
 
 def _filter_plugin_skills(
@@ -363,7 +429,7 @@ def _run_inventory_refresh(
     cache = cache_key / "plugins" / "cache"
     now = _clock()
     warning: tuple[str, str] | None = None
-    skills: tuple[SkillSpec, ...]
+    skills: tuple[_CachedPluginSkill, ...]
     authoritative = False
     last_failed = False
 
@@ -387,11 +453,11 @@ def _run_inventory_refresh(
             last_failed = True
             with _cache_lock:
                 existing = _inventory_cache.get(cache_key)
-                skills = (
-                    existing.skills
-                    if existing is not None
-                    else tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
-                )
+                prev_skills = existing.skills if existing is not None else None
+            if prev_skills is not None:
+                skills = _filter_cached_entries_against_current_state(cache_key, prev_skills)
+            else:
+                skills = tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
         else:
             skills = tuple(loaded)
             authoritative = True
@@ -440,34 +506,37 @@ def refresh_codex_plugin_inventory(
         return None
     fingerprint = _cache_fingerprint(cache_key)
     entry = _run_inventory_refresh(cache_key, codex_path, cwd, fingerprint)
-    return entry.skills
+    return tuple(_filter_cached_against_current_state(cache_key, entry.skills))
 
 
 def _refresh_worker() -> None:
     global _active_refresh_key, _pending_refresh, _refresh_running, _refresh_thread
-    while True:
+    try:
+        while True:
+            with _refresh_lock:
+                item = _pending_refresh
+                _pending_refresh = None
+                if item is None:
+                    return
+                _active_refresh_key = (item[0], item[3])
+            cache_key, codex_path, cwd, fingerprint = item
+            try:
+                _run_inventory_refresh(cache_key, codex_path, cwd, fingerprint)
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                RuntimeError,
+                TimeoutError,
+                yaml.YAMLError,
+                OmnigentError,
+            ):
+                _log.exception("Background Codex plugin inventory refresh failed")
+    finally:
         with _refresh_lock:
-            item = _pending_refresh
-            _pending_refresh = None
-            if item is None:
-                _active_refresh_key = None
-                _refresh_running = False
-                _refresh_thread = None
-                return
-            _active_refresh_key = (item[0], item[3])
-        cache_key, codex_path, cwd, fingerprint = item
-        try:
-            _run_inventory_refresh(cache_key, codex_path, cwd, fingerprint)
-        except (
-            OSError,
-            subprocess.SubprocessError,
-            ValueError,
-            RuntimeError,
-            TimeoutError,
-            yaml.YAMLError,
-            OmnigentError,
-        ):
-            _log.exception("Background Codex plugin inventory refresh failed")
+            _active_refresh_key = None
+            _refresh_running = False
+            _refresh_thread = None
 
 
 def _schedule_background_refresh(
@@ -547,7 +616,8 @@ def discover_codex_plugin_skills(
             warnings.append(
                 f"{message}; see the host log for details." if detail else f"{message}."
             )
-        return _filter_plugin_skills(entry.skills, skills_filter)
+        current_skills = _filter_cached_against_current_state(cache_key, entry.skills)
+        return _filter_plugin_skills(current_skills, skills_filter)
 
     # Cold start: scan on-disk plugin cache immediately and refresh in background.
     disk_skills = tuple(_skills_from_plugins(cache, _scan_plugins_on_disk(cache_key)))
@@ -563,4 +633,5 @@ def discover_codex_plugin_skills(
             ),
         )
     _schedule_background_refresh(cache_key, codex_path, cwd, fingerprint)
-    return _filter_plugin_skills(disk_skills, skills_filter)
+    current = _filter_cached_against_current_state(cache_key, disk_skills)
+    return _filter_plugin_skills(current, skills_filter)

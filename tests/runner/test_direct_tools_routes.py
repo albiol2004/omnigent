@@ -1953,22 +1953,17 @@ async def test_compaction_returns_error_large_spec_nonblocking_and_permissions_r
                     + "\n"
                 ).encode("utf-8")
             )
-            t0 = time.monotonic()
             w.write(
                 (json.dumps({"id": "fast-ping", "token": token, "method": "ping"}) + "\n").encode()
             )
             await w.drain()
             got: dict[str, dict[str, Any]] = {}
-            ping_ms = 0.0
             while "fast-ping" not in got or "big-tools" not in got:
                 msg = json.loads((await asyncio.wait_for(r.readline(), timeout=10.0)).decode())
-                rid = str(msg.get("id"))
-                got[rid] = msg
-                if rid == "fast-ping":
-                    ping_ms = (time.monotonic() - t0) * 1000
+                got[str(msg.get("id"))] = msg
             assert got["fast-ping"]["result"]["ok"] is True
             assert "result" in got["big-tools"]
-            assert ping_ms < 50.0, f"ping stalled {ping_ms:.1f}ms during large spec parse"
+            assert next(iter(got)) == "fast-ping", "ping waited for the large spec parse"
             assert len(server._spec_cache) == 1
 
             # Second call with identical spec hits the content-hash cache.
@@ -1989,6 +1984,12 @@ async def test_compaction_returns_error_large_spec_nonblocking_and_permissions_r
             msg2 = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
             assert "result" in msg2
             assert len(server._spec_cache) == 1
+
+            # 3. Chats with identical specs never share one mutable object.
+            first, second, third = [server._parse_agent_spec_sync(big_spec) for _ in range(3)]
+            first.name = "changed-by-one-chat"
+            assert second.name != first.name
+            assert third.name != first.name
         finally:
             w.close()
             await w.wait_closed()

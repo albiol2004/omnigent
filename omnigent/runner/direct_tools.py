@@ -24,6 +24,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import copy
 import hashlib
 import hmac
 import json
@@ -1044,7 +1045,8 @@ class DirectToolsServer:
             cached = self._spec_cache.get(digest)
             if cached is not None:
                 self._spec_cache.move_to_end(digest)
-                return cached
+                # Specs are mutable: every chat gets its own copy.
+                return copy.deepcopy(cached)
         import yaml
 
         from omnigent.spec.parser import parse
@@ -1057,7 +1059,7 @@ class DirectToolsServer:
             )
             parsed = parse(temp_root, expand_env=False)
         with self._spec_cache_lock:
-            self._spec_cache[digest] = parsed
+            self._spec_cache[digest] = copy.deepcopy(parsed)
             self._spec_cache.move_to_end(digest)
             while len(self._spec_cache) > MAX_SPEC_CACHE_ENTRIES:
                 self._spec_cache.popitem(last=False)

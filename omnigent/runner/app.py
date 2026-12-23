@@ -6061,7 +6061,7 @@ def create_runner_app(
                 turn.turn_id,
                 prompt,
                 input_items=input_items,
-            )
+            ) or v2_runner.bridge.has_turn_user_message(turn.session_id, turn.turn_id)
             if saved:
                 turn.mark_message_stored()
             return saved
@@ -10396,7 +10396,7 @@ def create_runner_app(
                     _unsaved_note = (
                         ""
                         if (_msg_saved or _v2_turn.message_stored)
-                        else " Your message could not be saved to history yet."
+                        else " Your message could not be saved to the history."
                     )
                     if is_dead_session_or_turn_error(exc):
                         _logger.warning(
@@ -10458,7 +10458,7 @@ def create_runner_app(
                     _unsaved_note = (
                         ""
                         if (_msg_saved or _v2_turn.message_stored)
-                        else " Your message could not be saved to history yet."
+                        else " Your message could not be saved to the history."
                     )
                     _logger.exception(
                         "omg-harnessd v2 turn failed for %s",

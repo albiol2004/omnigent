@@ -1088,8 +1088,10 @@ async def test_role_policy_bypass_rejected_at_request_boundary(
         await server.stop()
 
 
+@pytest.mark.parametrize("earlier_message_waits", [False, True])
 async def test_steer_race_during_session_open_and_rejected_steer_during_teardown(
     monkeypatch: pytest.MonkeyPatch,
+    earlier_message_waits: bool,
 ) -> None:
     """Finding 4: no steer during session.open; rejected steer returns 409 instead of 500."""
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
@@ -1191,19 +1193,20 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
                     first_task = asyncio.create_task(_first_turn())
                     await open_entered.wait()
 
-                    # Message arriving during session.open must NOT call turn.steer.
-                    during_open = await http_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={
-                            "type": "message",
-                            "harness": "codex-native",
-                            "content": [{"type": "text", "text": "too early"}],
-                        },
-                    )
-                    assert during_open.status_code == 202
-                    assert during_open.json()["status"] == "buffered"
-                    assert not [m for m, _ in server.received_calls if m == "turn.steer"]
-                    assert process_manager.get_client_calls == 0
+                    if earlier_message_waits:
+                        # Message arriving during session.open must NOT call turn.steer.
+                        during_open = await http_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={
+                                "type": "message",
+                                "harness": "codex-native",
+                                "content": [{"type": "text", "text": "too early"}],
+                            },
+                        )
+                        assert during_open.status_code == 202
+                        assert during_open.json()["status"] == "buffered"
+                        assert not [m for m, _ in server.received_calls if m == "turn.steer"]
+                        assert process_manager.get_client_calls == 0
 
                     release_open.set()
                     await turn_started.wait()
@@ -1221,9 +1224,14 @@ async def test_steer_race_during_session_open_and_rejected_steer_during_teardown
                             "content": [{"type": "text", "text": "late steer"}],
                         },
                     )
-                    assert rejected.status_code == 409
-                    assert rejected.json()["error"] == "turn_not_steerable"
-                    assert rejected.json()["turn_id"]
+                    if earlier_message_waits:
+                        # Must not overtake the message that is still waiting.
+                        assert rejected.status_code == 202
+                        assert rejected.json()["status"] == "buffered"
+                    else:
+                        assert rejected.status_code == 409
+                        assert rejected.json()["error"] == "turn_not_steerable"
+                        assert rejected.json()["turn_id"]
 
                     release_turn.set()
                     raw_sse = await first_task
@@ -2362,10 +2370,10 @@ async def test_v2_turn_reopen_failure_persists_user_message_and_emits_error(
         await server.stop()
 
 
-async def test_v2_reopen_failure_with_broker_refusal_queues_retry_and_warns_user(
+async def test_v2_reopen_failure_with_broker_refusal_warns_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When broker refuses persistence on reopen failure, warn user and replay with same id."""
+    """Bug: a message the broker refused to save was reported as saved."""
     from omnigent.runner.transports.ws_tunnel.frames import (
         EventAckFrame,
         EventBatchFrame,
@@ -2376,8 +2384,6 @@ async def test_v2_reopen_failure_with_broker_refusal_queues_retry_and_warns_user
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
     server = FakeHarnessdServer(capabilities=_V2_CAPS)
     fail_reopen = False
-    refuse_persist = True
-    sent_events: list[dict[str, Any]] = []
 
     async def handle_open(
         _method: str,
@@ -2414,7 +2420,7 @@ async def test_v2_reopen_failure_with_broker_refusal_queues_retry_and_warns_user
     async def _send(raw: str) -> None:
         frame = decode_frame(raw)
         if isinstance(frame, EventBatchFrame):
-            if refuse_persist and any(
+            if any(
                 ev.get("type") == "external_conversation_item" for ev in frame.events
             ):
                 dispatcher.acknowledge(
@@ -2423,7 +2429,6 @@ async def test_v2_reopen_failure_with_broker_refusal_queues_retry_and_warns_user
                     )
                 )
                 return
-            sent_events.extend(frame.events)
             dispatcher.acknowledge(
                 EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
             )
@@ -2463,32 +2468,15 @@ async def test_v2_reopen_failure_with_broker_refusal_queues_retry_and_warns_user
                         json={
                             "type": "message",
                             "harness": "codex-native",
-                            "content": [{"type": "text", "text": "retry me later"}],
+                            "content": [{"type": "text", "text": "keep me"}],
                         },
                     )
                 assert resp.status_code == 200
                 assert '"type": "response.failed"' in resp.text
-                assert "could not be saved to history yet" in resp.text
+                assert "could not be saved to the history" in resp.text
                 state = bridge.get_session(session_id)
                 assert state is not None
-                assert len(state.pending_user_message_payloads) == 1
-                queued_source_id = next(iter(state.pending_user_message_payloads))
-
-                # Once broker accepts writes again, flush replays the exact same source_id once.
-                refuse_persist = False
-                dispatcher.clear_session_halt(session_id)
-                state.halted = False
-                flushed = await bridge.flush_pending_user_messages(session_id)
-                assert flushed == 1
-                assert not state.pending_user_message_payloads
-                saved_user_msgs = [
-                    ev
-                    for ev in sent_events
-                    if ev.get("type") == "external_conversation_item"
-                    and ev.get("data", {}).get("item_data", {}).get("role") == "user"
-                ]
-                assert len(saved_user_msgs) == 1
-                assert saved_user_msgs[0]["data"]["source_id"] == queued_source_id
+                assert not state.persisted_user_message_sources
             finally:
                 runner.close()
                 await bridge.close()

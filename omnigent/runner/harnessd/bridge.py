@@ -1619,9 +1619,6 @@ class SessionBridgeState:
     persisted_user_message_fingerprints: deque[tuple[str, str, int]] = field(
         default_factory=lambda: deque(maxlen=8)
     )
-    pending_user_message_payloads: dict[str, tuple[dict[str, Any], tuple[str, str, int]]] = field(
-        default_factory=dict
-    )
     effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
@@ -1926,77 +1923,12 @@ class HarnessdSessionBridge:
             state.injected_fork_preambles.pop(oldest, None)
         state.injected_fork_preambles[turn_id] = preamble_prefix
 
-    async def _submit_user_message_payload(
-        self,
-        state: SessionBridgeState,
-        source_id: str,
-        turn_id: str,
-        payload: dict[str, Any],
-        fingerprint: tuple[str, str, int],
-    ) -> bool:
-        state.persisted_user_message_sources.add(source_id)
-        if fingerprint in state.persisted_user_message_fingerprints:
-            state.persisted_user_message_fingerprints.remove(fingerprint)
-        state.persisted_user_message_fingerprints.append(fingerprint)
-
-        def _rollback_persisted() -> None:
-            state.persisted_user_message_sources.discard(source_id)
-            with contextlib.suppress(ValueError):
-                state.persisted_user_message_fingerprints.remove(fingerprint)
-            state.pending_user_message_payloads[source_id] = (payload, fingerprint)
-
-        try:
-            ack = await self._dispatcher.submit(state.session_id, [payload])
-        except asyncio.CancelledError:
-            _rollback_persisted()
-            raise
-        except Exception:
-            _rollback_persisted()
-            _logger.warning(
-                "Could not persist user message for refused turn session=%s turn=%s",
-                state.session_id,
-                turn_id,
-                exc_info=True,
-                extra={"session_id": state.session_id},
-            )
-            return False
-        if not _is_applied_ack(ack, 1):
-            _rollback_persisted()
-            _logger.warning(
-                "Broker did not apply user message for refused turn "
-                "session=%s turn=%s outcome=%s status=%s applied=%s",
-                state.session_id,
-                turn_id,
-                ack.outcome,
-                ack.status,
-                ack.applied,
-                extra={"session_id": state.session_id},
-            )
-            return False
-        state.pending_user_message_payloads.pop(source_id, None)
-        return True
-
-    async def flush_pending_user_messages(self, session_id: str) -> int:
-        """Retry user messages whose earlier persistence attempt failed or hit a halted bridge."""
+    def has_turn_user_message(self, session_id: str, turn_id: str) -> bool:
+        """Return whether a turn's user message is saved or still being saved."""
         state = self._sessions.get(session_id)
-        if state is None or not state.pending_user_message_payloads:
-            return 0
-        if state.halted or self._dispatcher.is_session_halted(session_id):
-            return 0
-        flushed = 0
-        for source_id, (payload, fingerprint) in list(state.pending_user_message_payloads.items()):
-            if source_id in state.persisted_user_message_sources:
-                state.pending_user_message_payloads.pop(source_id, None)
-                continue
-            turn_id = str(payload.get("data", {}).get("turn_id", ""))
-            ok = await self._submit_user_message_payload(
-                state, source_id, turn_id, payload, fingerprint
-            )
-            if ok:
-                flushed += 1
-            else:
-                break
-        return flushed
+        return state is not None and (
+            f"acp:{turn_id}:user:0" in state.persisted_user_message_sources
+        )
 
     async def persist_turn_user_message(
         self,
@@ -2019,6 +1951,8 @@ class HarnessdSessionBridge:
         source_id = f"acp:{turn_id}:user:0"
         if source_id in state.persisted_user_message_sources:
             return False
+        if state.halted or self._dispatcher.is_session_halted(session_id):
+            return False
         payload: dict[str, Any] = {
             "type": "external_conversation_item",
             "data": {
@@ -2028,13 +1962,50 @@ class HarnessdSessionBridge:
                 "turn_id": turn_id,
             },
         }
+        state.persisted_user_message_sources.add(source_id)
         fingerprint = (turn_id, *_user_content_fingerprint(content))
-        if state.halted or self._dispatcher.is_session_halted(session_id):
-            state.pending_user_message_payloads[source_id] = (payload, fingerprint)
-            return False
+        if fingerprint in state.persisted_user_message_fingerprints:
+            state.persisted_user_message_fingerprints.remove(fingerprint)
+        state.persisted_user_message_fingerprints.append(fingerprint)
+
+        def _rollback_persisted() -> None:
+            state.persisted_user_message_sources.discard(source_id)
+            with contextlib.suppress(ValueError):
+                state.persisted_user_message_fingerprints.remove(fingerprint)
+
+        async def _submit() -> bool:
+            try:
+                ack = await self._dispatcher.submit(session_id, [payload])
+            except asyncio.CancelledError:
+                _rollback_persisted()
+                raise
+            except Exception:
+                _rollback_persisted()
+                _logger.warning(
+                    "Could not persist user message for refused turn session=%s turn=%s",
+                    session_id,
+                    turn_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                return False
+            if not _is_applied_ack(ack, 1):
+                _rollback_persisted()
+                _logger.warning(
+                    "Broker did not apply user message for refused turn "
+                    "session=%s turn=%s outcome=%s status=%s applied=%s",
+                    session_id,
+                    turn_id,
+                    ack.outcome,
+                    ack.status,
+                    ack.applied,
+                    extra={"session_id": session_id},
+                )
+                return False
+            return True
 
         task = asyncio.create_task(
-            self._submit_user_message_payload(state, source_id, turn_id, payload, fingerprint),
+            _submit(),
             name=f"harnessd-persist-user-{session_id}-{turn_id}",
         )
         self._track_task(task)
@@ -2232,9 +2203,6 @@ class HarnessdSessionBridge:
 
         await self._drain_buffered_open_events(state)
 
-        if not prewarm and state.pending_user_message_payloads:
-            await self.flush_pending_user_messages(session_id)
-
         if needs_tail_replay:
             await self.attach_session(
                 session_id,
@@ -2345,8 +2313,6 @@ class HarnessdSessionBridge:
     ) -> dict[str, Any]:
         """Start a turn on ``omg-harnessd`` and track it as active."""
         state = self._ensure_session(session_id)
-        if state.pending_user_message_payloads:
-            await self.flush_pending_user_messages(session_id)
         prior_active_turn_id = state.active_turn_id
         prior_status = state.status
         state.active_turn_id = turn_id
@@ -2861,8 +2827,6 @@ class HarnessdSessionBridge:
             await self._flush_http_queue(state)
             if state.pending_external_session_id is not None:
                 await self._flush_pending_external_session_id(state)
-            if state.pending_user_message_payloads:
-                await self.flush_pending_user_messages(state.session_id)
         while self._background_tasks:
             pending = [task for task in self._background_tasks if not task.done()]
             if not pending:

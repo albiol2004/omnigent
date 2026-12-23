@@ -1464,18 +1464,22 @@ async def test_session_id_mismatch_refused_without_execution(tmp_path: Path) -> 
             assert status == 400
             assert b"MARKER_B" not in b"".join(chunks)
 
+            # context.session_id mismatch also returns 400 without creating/mutating chat-c.
             writer.write(
                 (
                     json.dumps(
                         {
-                            "id": "mm-tool",
+                            "id": "mm-ctx",
                             "token": token,
-                            "method": "tools/call",
+                            "method": "http/request",
                             "params": {
-                                "session_id": "chat-a",
-                                "name": "sys_os_shell",
-                                "arguments": {"session_id": "chat-b", "command": "echo LEAK"},
-                                "workspace": str(repo_a),
+                                "method": "GET",
+                                "path": (
+                                    "/v1/sessions/chat-a/resources/environments/default/changes"
+                                ),
+                                "query": "",
+                                "headers": [],
+                                "context": {"session_id": "chat-c", "workspace": str(repo_a)},
                             },
                         }
                     )
@@ -1483,15 +1487,126 @@ async def test_session_id_mismatch_refused_without_execution(tmp_path: Path) -> 
                 ).encode("utf-8")
             )
             await writer.drain()
-            tool_resp = json.loads(
-                (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode()
-            )
-            assert tool_resp["error"]["code"] == -32000
-            assert "session_id" in tool_resp["error"]["message"]
+            ctx_status = 0
+            while True:
+                msg = json.loads((await asyncio.wait_for(reader.readline(), timeout=2.0)).decode())
+                if msg.get("kind") == "http.head":
+                    ctx_status = int(msg["status"])
+                elif msg.get("kind") == "http.end":
+                    break
+            assert ctx_status == 400
             assert "chat-a" not in server._sessions
+            assert "chat-c" not in server._sessions
         finally:
             writer.close()
             await writer.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_cross_session_tool_arguments_preserve_caller_identity(tmp_path: Path) -> None:
+    """Bug caught: refusing target session_id/conversation_id breaks cross-chat tools."""
+    from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
+    caller_id = "11111111-1111-4111-8111-111111111111"
+    target_id = "22222222-2222-4222-8222-222222222222"
+    schemas = build_native_relay_tool_schemas(None, resolution_failed=False)
+    derived: list[tuple[str, str, dict[str, Any]]] = []
+    for schema in schemas:
+        name = str(schema.get("name") or "")
+        params = schema.get("input_schema") or schema.get("parameters") or {}
+        props = params.get("properties") or {}
+        target_key = (
+            "session_id"
+            if "session_id" in props
+            else ("conversation_id" if "conversation_id" in props else "")
+        )
+        if not target_key:
+            continue
+        args: dict[str, Any] = {target_key: target_id}
+        if name == "sys_session_message":
+            args["message"] = "hello"
+        elif name == "sys_session_link_pr":
+            args["url"] = "https://github.com/example/repo/pull/1"
+        elif name == "sys_session_update":
+            args["title"] = "Updated"
+        derived.append((name, target_key, args))
+    assert len(derived) >= 5, f"expected >=5 cross-session tools, got {derived}"
+
+    seen: list[tuple[str, str, str]] = []
+
+    def _broker_handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, str(req.url), req.headers.get("authorization") or ""))
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "id": target_id,
+                "data": [],
+                "agent_id": "ag-1",
+                "scripted_sessions": True,
+                "session_organize_source_checks": True,
+                "session_move_source_checks": True,
+                "session_archive_runner_checks": True,
+            },
+        )
+
+    repo_a = tmp_path / "repo-a"
+    repo_a.mkdir()
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "target-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        sess_a = server._get_or_create_session(caller_id)
+        sess_a.broker_url = "http://broker.test"
+        sess_a.auth_token = "AUTH_A"
+        sess_a.owner = "owner-a"
+        sess_a.workspace = str(repo_a)
+        sess_a.http_client = httpx.AsyncClient(
+            base_url="http://broker.test",
+            headers={"Authorization": "Bearer AUTH_A"},
+            transport=httpx.MockTransport(_broker_handler),
+        )
+
+        r, w = await asyncio.open_unix_connection(
+            str(sock_path), limit=direct_tools.MAX_LINE_BYTES
+        )
+        try:
+            for name, _target_key, args in derived:
+                seen.clear()
+                w.write(
+                    (
+                        json.dumps(
+                            {
+                                "id": f"call-{name}",
+                                "token": token,
+                                "method": "tools/call",
+                                "params": {
+                                    "session_id": caller_id,
+                                    "name": name,
+                                    "arguments": args,
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                await w.drain()
+                resp = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
+                assert "result" in resp, f"{name}: unexpected RPC error {resp}"
+                assert "does not match session_id" not in resp["result"]["output"]
+                target_hex = target_id.replace("-", "")
+                assert any(
+                    auth == "Bearer AUTH_A" and target_hex in url.replace("-", "")
+                    for _m, url, auth in seen
+                ), f"{name}: expected caller AUTH_A targeting {target_id}, got {seen}"
+        finally:
+            w.close()
+            await w.wait_closed()
     finally:
         server._shutdown_event.set()
         await asyncio.wait_for(serve_task, timeout=5.0)
@@ -1610,10 +1725,16 @@ async def test_per_chat_env_labels_and_private_empty_workspace(
             token,
             "POST",
             "/v1/sessions/chat-a/resources/environments/default/shell",
-            body=json.dumps({"command": "echo $CHAT_ENV_MARKER"}).encode("utf-8"),
+            body=json.dumps(
+                {
+                    "command": (
+                        "echo \"VAL=$CHAT_ENV_MARKER\"; tr '\\0' ' ' < /proc/$$/cmdline; echo"
+                    )
+                }
+            ).encode("utf-8"),
             context={
                 "workspace": str(repo_a),
-                "env": {"CHAT_ENV_MARKER": "ENV_A"},
+                "env": {"CHAT_ENV_MARKER": "SECRET_ENV_A"},
                 "labels": {"omnigent.client_surface": "web"},
                 "owner": "owner-a",
             },
@@ -1632,7 +1753,10 @@ async def test_per_chat_env_labels_and_private_empty_workspace(
             req_id="env-b",
         )
         assert st_a == 200 and st_b == 200
-        assert json.loads(body_a)["stdout"].strip() == "ENV_A"
+        stdout_a = json.loads(body_a)["stdout"]
+        assert "VAL=SECRET_ENV_A" in stdout_a
+        assert "export CHAT_ENV_MARKER" not in stdout_a
+        assert stdout_a.count("SECRET_ENV_A") == 1
         assert json.loads(body_b)["stdout"].strip() == "ENV_B"
         assert "CHAT_ENV_MARKER" not in os.environ
         assert server._sessions["chat-a"].resource_registry.client_surface("chat-a") == "web"

@@ -31,7 +31,6 @@ import os
 import re
 import resource
 import secrets
-import shlex
 import signal
 import socket
 import stat
@@ -55,7 +54,6 @@ MAX_STREAMED_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB cap per streamed reque
 MAX_SEARCH_REGISTRIES_PER_SESSION = 8
 MAX_CONCURRENT_BACKGROUND_TITLES = 2
 _SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)(?:/|$)")
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CODEX_TITLE_CONFIG_OVERRIDES: tuple[str, ...] = (
     'approval_policy="never"',
     "features.unified_exec=false",
@@ -495,31 +493,16 @@ def _verify_socket_dir(socket_path: Path) -> None:
     verify_private_socket_dir(socket_path)
 
 
-def _apply_shell_env_prefix(
-    command: str,
-    env: dict[str, str],
-    previous_keys: set[str],
-) -> tuple[str, set[str]]:
-    """Prepend POSIX export/unset statements for per-chat env without touching os.environ."""
-    current = {k: v for k, v in env.items() if _ENV_NAME_RE.match(k)}
-    removed = sorted(previous_keys - set(current))
-    parts: list[str] = []
-    if removed:
-        parts.append("unset " + " ".join(removed))
-    if current:
-        parts.append("export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in current.items()))
-    if not parts:
-        return command, set()
-    return "; ".join(parts) + "; " + command, set(current)
-
-
 def _resolve_verified_session_id(
     params: dict[str, Any],
     *,
     raw_path: str | None = None,
-    tool_args: dict[str, Any] | None = None,
 ) -> str:
-    """Resolve one session id and refuse mismatches across path, params, context, and args."""
+    """Resolve one caller session id and refuse mismatches across path, params, and context.
+
+    Tool arguments (e.g. ``sys_session_message``'s ``session_id``) name the tool's
+    target and may legitimately refer to another chat.
+    """
     from urllib.parse import unquote
 
     param_sid = str(params.get("session_id") or "").strip()
@@ -534,13 +517,7 @@ def _resolve_verified_session_id(
     seen = [sid for sid in (path_sid, param_sid, ctx_sid) if sid]
     if len(set(seen)) > 1:
         raise ValueError("session_id mismatch between path, params, and context")
-    resolved = seen[0] if seen else ""
-    if tool_args is not None and resolved:
-        for arg_key in ("session_id", "conversation_id"):
-            val = tool_args.get(arg_key)
-            if isinstance(val, str) and val.strip() and val.strip() != resolved:
-                raise ValueError(f"{arg_key} in tool arguments does not match session_id")
-    return resolved
+    return seen[0] if seen else ""
 
 
 def _peer_uid_allowed(sock: socket.socket) -> bool:
@@ -587,7 +564,6 @@ class _SessionState:
     agent_spec_raw: dict[str, Any] | None = None
     labels: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
-    applied_shell_env_keys: set[str] = field(default_factory=set)
     permissions: dict[str, Any] = field(default_factory=dict)
     inbox: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
     async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = field(default_factory=dict)
@@ -630,7 +606,6 @@ class _SessionState:
         self.fs_registry = None
         self.fs_registry_root = None
         self.search_fs_registries.clear()
-        self.applied_shell_env_keys.clear()
 
     def get_http_client(self) -> Any:
         if self.http_client is not None:
@@ -921,16 +896,11 @@ class DirectToolsServer:
                         }
                     },
                 )
+            from omnigent.inner.os_env import shell_extra_env_scope
+
             sess = self._sessions.get(session_id)
-            if sess is not None and sess.env:
-                command, sess.applied_shell_env_keys = _apply_shell_env_prefix(
-                    command, sess.env, sess.applied_shell_env_keys
-                )
-            elif sess is not None and sess.applied_shell_env_keys:
-                command, sess.applied_shell_env_keys = _apply_shell_env_prefix(
-                    command, {}, sess.applied_shell_env_keys
-                )
-            result = await _run_os_env_async(env.shell, command, timeout)
+            with shell_extra_env_scope(sess.env if sess is not None else None):
+                result = await _run_os_env_async(env.shell, command, timeout)
             return JSONResponse(
                 status_code=200,
                 content={
@@ -1731,7 +1701,7 @@ class DirectToolsServer:
 
             raw_args = params.get("arguments")
             arguments = raw_args if isinstance(raw_args, dict) else {}
-            session_id = _resolve_verified_session_id(params, tool_args=arguments)
+            session_id = _resolve_verified_session_id(params)
             if not session_id:
                 raise ValueError("session_id is required")
             tool_name = str(params.get("name") or "").strip()
@@ -1766,31 +1736,12 @@ class DirectToolsServer:
                 if refusal:
                     return {"output": json.dumps({"error": refusal})}
 
+            from omnigent.inner.os_env import shell_extra_env_scope
+
             terminal_registry = self._ensure_terminal_registry()
             resource_registry = sess.ensure_resource_registry()
             fs_registry = self._resolve_session_fs_registry_sync(session_id)
             cwd_path = self._session_cwd_path(sess)
-            exec_args = dict(arguments)
-            if (
-                tool_name == "sys_os_shell"
-                and isinstance(exec_args.get("command"), str)
-                and (sess.env or sess.applied_shell_env_keys)
-            ):
-                exec_args["command"], sess.applied_shell_env_keys = _apply_shell_env_prefix(
-                    exec_args["command"], sess.env, sess.applied_shell_env_keys
-                )
-            elif (
-                tool_name == "sys_call_async"
-                and exec_args.get("tool") == "sys_os_shell"
-                and isinstance(exec_args.get("arguments"), dict)
-                and isinstance(exec_args["arguments"].get("command"), str)
-                and (sess.env or sess.applied_shell_env_keys)
-            ):
-                nested = dict(exec_args["arguments"])
-                nested["command"], sess.applied_shell_env_keys = _apply_shell_env_prefix(
-                    nested["command"], sess.env, sess.applied_shell_env_keys
-                )
-                exec_args["arguments"] = nested
 
             def _publish_event(_conv_id: str, _ev: Any) -> None:
                 # Events emitted during direct tool execution go via broker REST when needed.
@@ -1814,31 +1765,32 @@ class DirectToolsServer:
                     return {"error": "broker_url unavailable"}
                 return {"requested": True, "session_id": target_session_id}
 
-            output = await execute_tool(
-                tool_name=tool_name,
-                arguments=json.dumps(exec_args),
-                server_client=sess.get_http_client(),
-                terminal_registry=terminal_registry,
-                resource_registry=resource_registry,
-                agent_spec=spec,
-                conversation_id=session_id,
-                task_id=session_id,
-                agent_id=sess.agent_id,
-                agent_name=getattr(spec, "name", None) if spec is not None else None,
-                runner_workspace=cwd_path,
-                local_tool_workdir=cwd_path,
-                mcp_manager=None,
-                session_inbox=sess.inbox,
-                session_async_tasks=sess.async_tasks,
-                harness_client=None,
-                publish_event=_publish_event,
-                filesystem_registry=fs_registry,
-                effective_harness=sess.harness,
-                wake_on_async_result=_wake_on_async_result,
-                request_compaction=_request_compaction,
-                caller_user_id=sess.owner,
-                session_workspace=cwd_path,
-            )
+            with shell_extra_env_scope(sess.env):
+                output = await execute_tool(
+                    tool_name=tool_name,
+                    arguments=json.dumps(arguments),
+                    server_client=sess.get_http_client(),
+                    terminal_registry=terminal_registry,
+                    resource_registry=resource_registry,
+                    agent_spec=spec,
+                    conversation_id=session_id,
+                    task_id=session_id,
+                    agent_id=sess.agent_id,
+                    agent_name=getattr(spec, "name", None) if spec is not None else None,
+                    runner_workspace=cwd_path,
+                    local_tool_workdir=cwd_path,
+                    mcp_manager=None,
+                    session_inbox=sess.inbox,
+                    session_async_tasks=sess.async_tasks,
+                    harness_client=None,
+                    publish_event=_publish_event,
+                    filesystem_registry=fs_registry,
+                    effective_harness=sess.harness,
+                    wake_on_async_result=_wake_on_async_result,
+                    request_compaction=_request_compaction,
+                    caller_user_id=sess.owner,
+                    session_workspace=cwd_path,
+                )
             return {"output": output}
 
         if method == "claude_accounts/switch":

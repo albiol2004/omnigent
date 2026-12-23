@@ -7,12 +7,14 @@ import atexit
 import base64
 import codecs
 import contextlib
+import contextvars
 import errno
 import functools
 import json
 import locale
 import logging
 import os
+import re
 import select
 import shutil
 import stat
@@ -22,7 +24,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -654,7 +656,12 @@ class _HelperProcessClient:
             }
 
     def standalone_shell(
-        self, command: str, timeout: int, max_output: int, request: StandaloneShellRequest
+        self,
+        command: str,
+        timeout: int,
+        max_output: int,
+        request: StandaloneShellRequest,
+        extra_env: Mapping[str, str] | None = None,
     ) -> OpResult:
         """Prepare disposable shell resources without starting another file helper."""
         with self._lock:
@@ -675,6 +682,8 @@ class _HelperProcessClient:
                 try:
                     prepared = owner._prepare_locked()
                     env = _child_shell_env(prepared.env)
+                    if extra_env:
+                        env.update(extra_env)
                     _authorize_proxy_env(env, owner._egress_auth_token)
                     completed = request.run(
                         argv=_shell_argv(self.shell_path, command),
@@ -1443,6 +1452,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
         if invalid is not None:
             return invalid
         resolved_timeout = 120 if timeout is None else timeout
+        extra_env = _SHELL_EXTRA_ENV.get()
         from ._posix_shell_request import StandaloneShellRequest, supports_standalone_shell
 
         if (
@@ -1465,6 +1475,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
                         max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS, 5_000_000
                     ),
                     standalone,
+                    extra_env,
                 ),
             )
         request: dict[str, object] = {
@@ -1472,6 +1483,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
             "command": command,
             "timeout": resolved_timeout,
         }
+        if extra_env:
+            request["env"] = dict(extra_env)
         if max_output is not None:
             request["max_output"] = max_output
         result = await run_sync_on_thread(self._helper.request, request)
@@ -1815,12 +1828,21 @@ def _handle_helper_request(
             max_output_raw if isinstance(max_output_raw, int) else _MAX_TOOL_OUTPUT_CHARS,
             5_000_000,
         )
+        raw_env = request.get("env")
+        extra_env: dict[str, str] | None = None
+        if isinstance(raw_env, dict):
+            extra_env = {
+                k: v
+                for k, v in raw_env.items()
+                if isinstance(k, str) and isinstance(v, str) and _SHELL_ENV_NAME_RE.match(k)
+            } or None
         return _shell_impl(
             command=command,
             timeout=timeout,
             shell_path=shell_path,
             cwd=cwd,
             max_output=max_output,
+            extra_env=extra_env,
         )
 
     return {"error": f"Unsupported os_env helper operation: {op!r}"}
@@ -2377,6 +2399,7 @@ def _shell_impl(
     shell_path: str,
     cwd: Path,
     max_output: int = _MAX_TOOL_OUTPUT_CHARS,
+    extra_env: Mapping[str, str] | None = None,
 ) -> OpResult:
     """
     Execute a shell command and return its output.
@@ -2394,11 +2417,14 @@ def _shell_impl(
         characters.
     """
     argv = _shell_argv(shell_path, command)
+    child_env = _child_shell_env()
+    if extra_env:
+        child_env.update(extra_env)
     try:
         completed = run_isolated(
             argv,
             cwd=str(cwd),
-            env=_child_shell_env(),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
@@ -2565,6 +2591,31 @@ def _same_path(entry: str, root: Path) -> bool:
         return Path(entry).resolve() == root
     except OSError:
         return os.path.normpath(entry) == os.path.normpath(str(root))
+
+
+_SHELL_EXTRA_ENV: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
+    "os_env_shell_extra_env", default=None
+)
+_SHELL_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@contextlib.contextmanager
+def shell_extra_env_scope(env: Mapping[str, str] | None) -> Iterator[None]:
+    """Bind per-call shell env vars via process env instead of command text."""
+    filtered = (
+        {
+            str(k): str(v)
+            for k, v in env.items()
+            if isinstance(k, str) and isinstance(v, str) and _SHELL_ENV_NAME_RE.match(k)
+        }
+        if env
+        else None
+    )
+    token = _SHELL_EXTRA_ENV.set(filtered or None)
+    try:
+        yield
+    finally:
+        _SHELL_EXTRA_ENV.reset(token)
 
 
 def _child_shell_env(helper_env: Mapping[str, str] | None = None) -> dict[str, str]:

@@ -1884,3 +1884,114 @@ async def test_real_agent_spec_dict_parsed_and_socket_dir_refuses_bad_mode(
     finally:
         server._shutdown_event.set()
         await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_compaction_returns_error_large_spec_nonblocking_and_permissions_removed(
+    tmp_path: Path,
+) -> None:
+    """Bug caught: fake compaction success, 311ms ping stall on large spec, unused permissions."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    big_spec: dict[str, Any] = {
+        "spec_version": 1,
+        "name": "big-spec-agent",
+        "description": "Large spec for event-loop responsiveness",
+        "instructions": "X" * 600_000,
+        "executor": {"type": "omnigent", "model": "test-model"},
+        "os_env": {"type": "caller_process"},
+    }
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "rev2-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        r, w = await asyncio.open_unix_connection(
+            str(sock_path), limit=direct_tools.MAX_LINE_BYTES
+        )
+        try:
+            # 1. sys_session_compact returns an honest error, never {"requested": true}.
+            w.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "cmp-1",
+                            "token": token,
+                            "method": "tools/call",
+                            "params": {
+                                "session_id": "chat-cmp",
+                                "name": "sys_session_compact",
+                                "arguments": {},
+                                "broker_url": "http://broker.test",
+                                "workspace": str(repo),
+                                "permissions": {"allow": ["all"]},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await w.drain()
+            cmp_resp = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
+            cmp_out = json.loads(cmp_resp["result"]["output"])
+            assert "error" in cmp_out
+            assert cmp_out.get("requested") is not True
+            assert not hasattr(server._sessions["chat-cmp"], "permissions")
+
+            # 2. Large spec (600k chars) parses off the event loop and caches by content hash.
+            w.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "big-tools",
+                            "token": token,
+                            "method": "tools/list",
+                            "params": {"session_id": "chat-big", "spec": big_spec},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            t0 = time.monotonic()
+            w.write(
+                (json.dumps({"id": "fast-ping", "token": token, "method": "ping"}) + "\n").encode()
+            )
+            await w.drain()
+            got: dict[str, dict[str, Any]] = {}
+            ping_ms = 0.0
+            while "fast-ping" not in got or "big-tools" not in got:
+                msg = json.loads((await asyncio.wait_for(r.readline(), timeout=10.0)).decode())
+                rid = str(msg.get("id"))
+                got[rid] = msg
+                if rid == "fast-ping":
+                    ping_ms = (time.monotonic() - t0) * 1000
+            assert got["fast-ping"]["result"]["ok"] is True
+            assert "result" in got["big-tools"]
+            assert ping_ms < 50.0, f"ping stalled {ping_ms:.1f}ms during large spec parse"
+            assert len(server._spec_cache) == 1
+
+            # Second call with identical spec hits the content-hash cache.
+            w.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "big-tools-2",
+                            "token": token,
+                            "method": "tools/list",
+                            "params": {"session_id": "chat-big", "spec": big_spec},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await w.drain()
+            msg2 = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
+            assert "result" in msg2
+            assert len(server._spec_cache) == 1
+        finally:
+            w.close()
+            await w.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)

@@ -24,6 +24,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import hashlib
 import hmac
 import json
 import logging
@@ -38,6 +39,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +54,7 @@ DEFAULT_MAX_CONCURRENT_HTTP = 64
 HTTP_RESPONSE_CHUNK_BYTES = 256 * 1024  # 256 KiB per streamed frame
 MAX_STREAMED_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB cap per streamed request
 MAX_SEARCH_REGISTRIES_PER_SESSION = 8
+MAX_SPEC_CACHE_ENTRIES = 64
 MAX_CONCURRENT_BACKGROUND_TITLES = 2
 _SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)(?:/|$)")
 _CODEX_TITLE_CONFIG_OVERRIDES: tuple[str, ...] = (
@@ -564,7 +567,6 @@ class _SessionState:
     agent_spec_raw: dict[str, Any] | None = None
     labels: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
-    permissions: dict[str, Any] = field(default_factory=dict)
     inbox: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
     async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = field(default_factory=dict)
     http_client: Any = None  # Lazily created httpx.AsyncClient
@@ -668,6 +670,8 @@ class DirectToolsServer:
         self._fs_proxy = _PerSessionFilesystemRegistry(self)
         self._terminal_registry: Any = None
         self._title_runner: _DirectBackgroundTitleRunner | None = None
+        self._spec_cache: OrderedDict[str, Any] = OrderedDict()
+        self._spec_cache_lock = threading.Lock()
         self._http_app: Any = None
         self._active_http_session: contextvars.ContextVar[str | None] = contextvars.ContextVar(
             "direct_tools_active_session", default=None
@@ -734,9 +738,6 @@ class DirectToolsServer:
         raw_env = params.get("env")
         if isinstance(raw_env, dict):
             sess.env = {str(k): str(v) for k, v in raw_env.items()}
-        raw_perms = params.get("permissions")
-        if isinstance(raw_perms, dict):
-            sess.permissions = dict(raw_perms)
         return sess
 
     def _resolve_session_fs_registry_sync(self, session_id: str) -> Any:
@@ -801,13 +802,15 @@ class DirectToolsServer:
 
         async def _resolve_agent_spec(session_id: str) -> Any:
             sess = self._sessions.get(session_id)
-            return self._parse_agent_spec(sess.agent_spec_raw if sess is not None else None)
+            return await self._parse_agent_spec_async(
+                sess.agent_spec_raw if sess is not None else None
+            )
 
         async def _resolve_none(_session_id: str) -> Any:
             return None
 
         async def _resolve_fs_registry(session_id: str) -> Any:
-            return self._resolve_session_fs_registry_sync(session_id)
+            return await asyncio.to_thread(self._resolve_session_fs_registry_sync, session_id)
 
         def _session_harness_name(session_id: str) -> str | None:
             sess = self._sessions.get(session_id)
@@ -1033,9 +1036,15 @@ class DirectToolsServer:
         self._http_app = app
         return app
 
-    def _parse_agent_spec(self, raw_spec: dict[str, Any] | None) -> Any:
-        if not isinstance(raw_spec, dict):
-            return None
+    def _parse_agent_spec_sync(self, raw_spec: dict[str, Any]) -> Any:
+        digest = hashlib.sha256(
+            json.dumps(raw_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        with self._spec_cache_lock:
+            cached = self._spec_cache.get(digest)
+            if cached is not None:
+                self._spec_cache.move_to_end(digest)
+                return cached
         import yaml
 
         from omnigent.spec.parser import parse
@@ -1046,7 +1055,18 @@ class DirectToolsServer:
                 yaml.safe_dump(raw_spec, sort_keys=False),
                 encoding="utf-8",
             )
-            return parse(temp_root, expand_env=False)
+            parsed = parse(temp_root, expand_env=False)
+        with self._spec_cache_lock:
+            self._spec_cache[digest] = parsed
+            self._spec_cache.move_to_end(digest)
+            while len(self._spec_cache) > MAX_SPEC_CACHE_ENTRIES:
+                self._spec_cache.popitem(last=False)
+        return parsed
+
+    async def _parse_agent_spec_async(self, raw_spec: dict[str, Any] | None) -> Any:
+        if not isinstance(raw_spec, dict):
+            return None
+        return await asyncio.to_thread(self._parse_agent_spec_sync, raw_spec)
 
     def _session_cwd_path(self, sess: _SessionState) -> Path:
         if sess.workspace:
@@ -1691,7 +1711,7 @@ class DirectToolsServer:
                 else (sess.agent_spec_raw if sess is not None else None)
             )
             resolution_failed = bool(params.get("resolution_failed", False))
-            spec = self._parse_agent_spec(raw_spec)
+            spec = await self._parse_agent_spec_async(raw_spec)
             schemas = build_native_relay_tool_schemas(spec, resolution_failed=resolution_failed)
             tool_names = [s["name"] for s in schemas if isinstance(s.get("name"), str)]
             return {"schemas": schemas, "tool_names": tool_names}
@@ -1719,7 +1739,6 @@ class DirectToolsServer:
                 "spec",
                 "labels",
                 "env",
-                "permissions",
             )
             ctx_params = {
                 k: params[k]
@@ -1729,7 +1748,7 @@ class DirectToolsServer:
             }
             sess = await self._apply_session_context(session_id, ctx_params)
 
-            spec = self._parse_agent_spec(sess.agent_spec_raw)
+            spec = await self._parse_agent_spec_async(sess.agent_spec_raw)
             if spec is not None:
                 target = arguments.get("tool") if tool_name == "sys_call_async" else tool_name
                 refusal = _os_tool_refusal(target, spec) if isinstance(target, str) else None
@@ -1740,7 +1759,9 @@ class DirectToolsServer:
 
             terminal_registry = self._ensure_terminal_registry()
             resource_registry = sess.ensure_resource_registry()
-            fs_registry = self._resolve_session_fs_registry_sync(session_id)
+            fs_registry = await asyncio.to_thread(
+                self._resolve_session_fs_registry_sync, session_id
+            )
             cwd_path = self._session_cwd_path(sess)
 
             def _publish_event(_conv_id: str, _ev: Any) -> None:
@@ -1760,10 +1781,13 @@ class DirectToolsServer:
                     )
 
             def _request_compaction(target_session_id: str) -> dict[str, Any]:
-                target_sess = self._sessions.get(target_session_id)
-                if target_sess is None or not target_sess.broker_url:
-                    return {"error": "broker_url unavailable"}
-                return {"requested": True, "session_id": target_session_id}
+                return {
+                    "session_id": target_session_id,
+                    "error": (
+                        "sys_session_compact is unavailable in direct_tools helper; "
+                        "harnessd must trigger compaction directly."
+                    ),
+                }
 
             with shell_extra_env_scope(sess.env):
                 output = await execute_tool(

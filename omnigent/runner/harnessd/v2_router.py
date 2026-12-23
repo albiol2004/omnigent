@@ -1328,7 +1328,12 @@ class HarnessdV2SessionRunner:
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
-        self._prewarmed_sessions.pop(session_id, None)
+        if session_id in self._prewarmed_sessions:
+            saved_pw = self._session_launch_configs.get(session_id)
+            if saved_pw is not None and self._client.connected:
+                await self.open_session_config(replace(saved_pw, prewarm=False))
+            else:
+                self._prewarmed_sessions.pop(session_id, None)
         if not self._client.connected:
             if not await self.wait_for_connected():
                 raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)

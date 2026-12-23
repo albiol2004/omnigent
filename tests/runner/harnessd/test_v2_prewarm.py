@@ -253,6 +253,54 @@ async def test_prewarm_skips_cleanly_when_daemon_rejects(code: int, message: str
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_run_turn_claims_prewarmed_session_before_turn_start() -> None:
+    server = FakeHarnessdServer(capabilities=_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_noop_poster,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                cfg = SessionLaunchConfig(session_id="s-claim", harness="codex", cwd="/w")
+                assert await runner.prewarm_session_config(cfg) is not None
+                assert runner.needs_session_open("s-claim", cfg) is False
+
+                turn_task = asyncio.create_task(runner.run_turn("s-claim", "t1", "hi"))
+                await asyncio.sleep(0.05)
+                await server.emit_session_event(
+                    "s-claim", 1, {"type": "turn.done", "turn_id": "t1", "status": "completed"}
+                )
+                await asyncio.wait_for(turn_task, timeout=2.0)
+
+                methods = [
+                    (m, p.get("prewarm"))
+                    for m, p in server.received_calls
+                    if m != "daemon.hello"
+                ]
+                assert methods == [
+                    ("session.open", True),
+                    ("session.open", None),
+                    ("turn.start", None),
+                ]
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
 @pytest.mark.parametrize(
     "overrides,expected",
     [

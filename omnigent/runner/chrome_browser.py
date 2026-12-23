@@ -62,6 +62,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -565,6 +566,16 @@ def _short_text(value: object) -> str:
     return value if isinstance(value, str) and len(value) <= _MAX_KEY_FIELD_CHARS else ""
 
 
+# Command (4) and Command+Shift (12) shortcuts, by DOM key code.
+_MAC_EDITING_COMMANDS: Final = {
+    ("KeyA", 4): "selectAll",
+    ("KeyC", 4): "copy",
+    ("KeyX", 4): "cut",
+    ("KeyZ", 4): "undo",
+    ("KeyZ", 12): "redo",
+}
+
+
 def mouse_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     """
     Translate a viewer ``mouse`` message to ``Input.dispatchMouseEvent`` params.
@@ -593,10 +604,30 @@ def mouse_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     return params
 
 
-def key_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
+def mac_editing_commands(code: str, modifiers: int, platform: str = sys.platform) -> list[str]:
+    """
+    The edit commands a Command shortcut stands for in a Mac's Chrome.
+
+    macOS resolves these shortcuts in the app's menu, which a headless Chrome has not got: the
+    key alone reaches the page and edits nothing.
+
+    :param code: The DOM ``code`` of the key, e.g. ``"KeyA"``.
+    :param modifiers: DevTools modifier bits (Alt 1, Control 2, Meta 4, Shift 8).
+    :param platform: ``sys.platform`` of the machine Chrome runs on.
+    """
+    if platform != "darwin":
+        return []
+    command = _MAC_EDITING_COMMANDS.get((code, modifiers))
+    return [command] if command else []
+
+
+def key_event_params(
+    message: Mapping[str, Any], platform: str = sys.platform
+) -> dict[str, Any] | None:
     """
     Translate a viewer ``key`` message to ``Input.dispatchKeyEvent`` params.
 
+    :param platform: ``sys.platform`` of the machine Chrome runs on.
     :returns: The params, or ``None`` when the message is malformed.
     """
     event = message.get("event")
@@ -617,6 +648,10 @@ def key_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     if event_type == "keyDown":
         params["text"] = text
+    if event == "down" and (
+        commands := mac_editing_commands(params["code"], params["modifiers"], platform)
+    ):
+        params["commands"] = commands
     return params
 
 

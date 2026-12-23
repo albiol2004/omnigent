@@ -454,6 +454,27 @@ def test_key_event_params_only_inserts_text_on_a_press_that_carries_it() -> None
     assert key_event_params({"event": "press", "key": "a"}) is None
 
 
+@pytest.mark.parametrize(
+    ("platform", "code", "modifiers", "commands"),
+    [
+        ("darwin", "KeyA", 4, ["selectAll"]),
+        ("darwin", "KeyZ", 12, ["redo"]),
+        # Control+A is a Mac's "start of the line", and Command+K is the page's own.
+        ("darwin", "KeyA", 2, None),
+        ("darwin", "KeyK", 4, None),
+        ("linux", "KeyA", 4, None),
+    ],
+)
+def test_a_mac_command_shortcut_names_its_edit(
+    platform: str, code: str, modifiers: int, commands: list[str] | None
+) -> None:
+    message = {"key": code[-1].lower(), "code": code, "modifiers": modifiers}
+    down = key_event_params({"event": "down", **message}, platform)
+    up = key_event_params({"event": "up", **message}, platform)
+    assert down is not None and down.get("commands") == commands
+    assert up is not None and "commands" not in up
+
+
 def test_clamp_viewport_bounds_the_size() -> None:
     assert clamp_viewport(1280.4, 800) == (1280, 800)
     assert clamp_viewport(10, 99999) == (200, 2160)

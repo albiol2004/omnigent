@@ -15,6 +15,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -1011,6 +1012,25 @@ async def test_press_key_sends_a_real_key_and_refuses_paste(tmp_path: Path) -> N
         "ok": False,
         "error": "Control+v would paste the user's clipboard; type text with browser_type",
     }
+
+
+async def test_on_a_mac_the_agent_selects_all_but_leaves_the_users_clipboard_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        chrome_browser_agent_input,
+        "mac_editing_commands",
+        partial(chrome_browser.mac_editing_commands, platform="darwin"),
+    )
+    chrome = _AgentChrome()
+    for combo in ("Meta+a", "Meta+c", "Meta+x"):
+        await _run(chrome, "browser_press_key", {"key": combo}, tmp_path / "s")
+    pressed = {
+        key["code"]: key.get("commands")
+        for key in chrome.sent("Input.dispatchKeyEvent")
+        if key["type"] == "rawKeyDown" and key["code"].startswith("Key")
+    }
+    assert pressed == {"KeyA": ["selectAll"], "KeyC": None, "KeyX": None}
 
 
 async def test_the_viewer_is_held_back_only_while_the_agent_sends_input(

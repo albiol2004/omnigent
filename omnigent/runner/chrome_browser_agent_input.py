@@ -19,6 +19,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
+from omnigent.runner.chrome_browser import mac_editing_commands
+
 _BUTTON_BITS: Final[Mapping[str, int]] = {"left": 1, "right": 2, "middle": 4}
 _MODIFIER_BITS: Final[Mapping[str, int]] = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 _MODIFIER_KEYS: Final[Mapping[str, tuple[str, int]]] = {
@@ -537,6 +539,14 @@ async def press_key(page: AgentPage, args: Mapping[str, Any]) -> dict[str, Any]:
         down: dict[str, Any] = {"type": "keyDown" if text else "rawKeyDown", **key}
         if text:
             down.update(text=text, unmodifiedText=text)
+        # Headless Chrome shares the user's clipboard, so an agent's copy and cut stay inert.
+        commands = [
+            command
+            for command in mac_editing_commands(combo.code, modifiers)
+            if command not in {"copy", "cut"}
+        ]
+        if commands:
+            down["commands"] = commands
         await page.send_input("Input.dispatchKeyEvent", down)
         await page.send_input("Input.dispatchKeyEvent", {"type": "keyUp", **key})
     finally:

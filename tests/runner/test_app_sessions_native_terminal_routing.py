@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 from dataclasses import dataclass
@@ -1499,3 +1500,145 @@ async def test_on_proxy_stream_end_publishes_input_id_in_session_status() -> Non
         assert statuses[1]["error"]["input_ids"] == [id_a, id_b]  # type: ignore[index]
         assert "input_id" not in statuses[1]["error"]  # type: ignore[index]
         app.state.session_event_queues.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_ensure_terminal_stale_snapshot_does_not_override_v2_or_write_pin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stale v1 snapshot must not override a session that became v2 or write a v1 pin."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude")
+    sid_race = "aaaa1111bbbb2222cccc3333dddd4444"
+    sid_readonly = "eeee5555ffff66667777888899990000"
+    auto_create_calls: list[str] = []
+    snapshot_entered = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    race_snapshot_calls = 0
+
+    async def _handle(request: httpx.Request) -> httpx.Response:
+        nonlocal race_snapshot_calls
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_race}":
+            race_snapshot_calls += 1
+            if race_snapshot_calls == 1:
+                snapshot_entered.set()
+                await release_snapshot.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": "claude-native",
+                    "workspace": str(tmp_path),
+                    "labels": {"omnigent.runner.adapter": "v1"},
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_readonly}":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": "claude-native",
+                    "workspace": str(tmp_path),
+                    "labels": {"omnigent.runner.adapter": "v1"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async def _stub_auto_create(
+        session_id: str,
+        _resource_registry: object,
+        _publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        auto_create_calls.append(session_id)
+        return SessionResourceView(
+            id="terminal_claude_main",
+            type="terminal",
+            session_id=session_id,
+            name="re-created",
+        )
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native._auto_create_claude_terminal",
+        _stub_auto_create,
+    )
+
+    async def _resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        )
+
+    v2_runner = _RoutingV2RunnerStub()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            spec_resolver=_resolve,
+            harnessd_v2_runner=v2_runner,  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            stale_req = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{sid_race}/resources/terminals",
+                    json={
+                        "terminal": "claude",
+                        "session_key": "main",
+                        "ensure_native_terminal": True,
+                    },
+                )
+            )
+            await asyncio.wait_for(snapshot_entered.wait(), timeout=5.0)
+            # A live v2 session starts while the stale v1 snapshot is in flight.
+            v2_runner._v2_sessions.add(sid_race)
+            release_snapshot.set()
+            race_resp = await asyncio.wait_for(stale_req, timeout=5.0)
+            assert race_resp.status_code == 200, race_resp.text
+            assert race_resp.json()["status"] == "v2_managed"
+
+            # Stale v1 snapshot must not have written a v1 pin that overrides the live v2 session.
+            after_race = await client.post(
+                f"/v1/sessions/{sid_race}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert after_race.status_code == 200, after_race.text
+            assert after_race.json()["status"] == "v2_managed"
+            assert auto_create_calls == []
+
+            # A v1 snapshot must not write a sticky v1 pin either.
+            first_ro = await client.post(
+                f"/v1/sessions/{sid_readonly}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert first_ro.status_code == 200, first_ro.text
+            assert first_ro.json().get("status") != "v2_managed"
+            assert auto_create_calls == [sid_readonly]
+
+            v2_runner._v2_sessions.add(sid_readonly)
+            second_ro = await client.post(
+                f"/v1/sessions/{sid_readonly}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert second_ro.status_code == 200, second_ro.text
+            assert second_ro.json()["status"] == "v2_managed"

@@ -1114,8 +1114,8 @@ async def test_native_executors_mark_pre_typing_pane_gone_undelivered(
         assert out[0].undelivered is True, module.__name__
 
 
-def test_http_501_is_permanent_for_v2_and_unsupported_for_permission_mode_mirror() -> None:
-    """HTTP 501 Not Implemented must not be retried as a transient error."""
+def test_http_501_is_not_permanent_for_bridge_events_and_unsupported_for_permission_mode() -> None:
+    """HTTP 501 stays retryable for bridge events; permission-mode mirror skips it."""
     from omnigent.harnesses.claude_native.forwarder import _UNSUPPORTED_PERMISSION_MODE_STATUSES
     from omnigent.runner.harnessd.bridge import _is_permanent_http_error
 
@@ -1123,5 +1123,5 @@ def test_http_501_is_permanent_for_v2_and_unsupported_for_permission_mode_mirror
         def __init__(self, status_code: int) -> None:
             self.response = type("_Resp", (), {"status_code": status_code})()
 
-    assert _is_permanent_http_error(_StatusError(501)) is True
+    assert _is_permanent_http_error(_StatusError(501)) is False
     assert 501 in _UNSUPPORTED_PERMISSION_MODE_STATUSES

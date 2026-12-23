@@ -5386,3 +5386,88 @@ async def test_turn_input_ids_cleared_on_reject_synthetic_cancel_and_close() -> 
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_failed_turn_done_keeps_input_id_until_confirmed() -> None:
+    """Failed turn.done retains turn_input_ids across a failed POST until replay is applied."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    stable_id = "1" * 32
+    posted_batches: list[list[dict[str, Any]]] = []
+    fail_first_submit = True
+    original_submit = dispatcher.submit
+
+    async def flaky_submit(session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+        nonlocal fail_first_submit
+        if fail_first_submit:
+            fail_first_submit = False
+            posted_batches.append([dict(event) for event in events])
+            raise ConnectionError("post failed")
+        return await original_submit(session_id, events)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        posted_batches.append([dict(event) for event in frame.events])
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.submit = flaky_submit  # type: ignore[method-assign]
+    dispatcher.ready(send)
+    done_event = {
+        "type": "turn.done",
+        "turn_id": "turn-replay",
+        "status": "failed",
+        "error": {"code": "boom", "message": "failed"},
+    }
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-replay", "claude", "/tmp/work")
+                state = bridge.get_session("sess-replay")
+                assert state is not None
+
+                await bridge.start_turn(
+                    "sess-replay",
+                    "turn-replay",
+                    "hi",
+                    input_stable_id=stable_id,
+                )
+                assert state.turn_input_ids == {"turn-replay": stable_id}
+
+                await server.emit_session_event("sess-replay", 1, done_event)
+                await client.ping()
+                await bridge.flush()
+
+                assert len(posted_batches) == 1
+                assert posted_batches[0][0]["data"]["error"]["input_id"] == stable_id
+                assert state.turn_input_ids == {"turn-replay": stable_id}
+
+                ack = await bridge.forward_event_batch(
+                    "sess-replay",
+                    [
+                        SessionEventEnvelope(
+                            session_id="sess-replay",
+                            seq=1,
+                            ts_ms=1_700_000_000_001,
+                            event=done_event,
+                        )
+                    ],
+                )
+                assert ack is not None and ack.outcome == "applied"
+                assert len(posted_batches) == 2
+                assert posted_batches[1][0]["data"]["error"]["input_id"] == stable_id
+                assert state.turn_input_ids == {}
+                assert state.pending_turn_input_id_pops == {}
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

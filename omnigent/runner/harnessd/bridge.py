@@ -1606,7 +1606,9 @@ class SessionBridgeState:
     external_session_id: str | None = None
     active_turn_id: str | None = None
     pending_start_turn_ids: set[str] = field(default_factory=set)
+    # In-memory only: after a runner restart during a turn the id is missing ("unconfirmed").
     turn_input_ids: dict[str, str] = field(default_factory=dict)
+    pending_turn_input_id_pops: dict[int, str] = field(default_factory=dict)
     settled_before_start_turn_ids: set[str] = field(default_factory=set)
     settled_lost_turn_ids: deque[str] = field(default_factory=lambda: deque(maxlen=16))
     status: str = "idle"
@@ -2566,7 +2568,7 @@ class HarnessdSessionBridge:
             state.process_loss_count = max(state.process_loss_count, orphan.process_loss_count)
             state.active_turn_id = None
             state.status = "failed"
-            state.turn_input_ids.clear()
+            self._clear_turn_input_ids(state)
 
             await self._cancel_open_approvals_and_policies(
                 state,
@@ -2821,6 +2823,7 @@ class HarnessdSessionBridge:
         state = self._ensure_session(session_id)
         if state.halted or self._dispatcher.is_session_halted(session_id):
             state.halted = True
+            self._clear_turn_input_ids(state)
             return self._dispatcher.halted_ack(session_id)
 
         batch_entries: list[tuple[int, dict[str, Any]]] = []
@@ -2835,12 +2838,7 @@ class HarnessdSessionBridge:
                     turn_id=raw_turn_id if isinstance(raw_turn_id, str) else None,
                 )
             turn_input_id = (
-                state.turn_input_ids.pop(raw_turn_id, None)
-                if isinstance(raw_turn_id, str)
-                and envelope.event_type in ("turn.done", "turn.cancelled")
-                else (
-                    state.turn_input_ids.get(raw_turn_id) if isinstance(raw_turn_id, str) else None
-                )
+                state.turn_input_ids.get(raw_turn_id) if isinstance(raw_turn_id, str) else None
             )
             broker_events = translate_session_events(
                 envelope,
@@ -2848,9 +2846,17 @@ class HarnessdSessionBridge:
                 turn_input_id=turn_input_id,
             )
             if not broker_events:
+                if isinstance(raw_turn_id, str) and envelope.event_type in (
+                    "turn.done",
+                    "turn.cancelled",
+                ):
+                    state.turn_input_ids.pop(raw_turn_id, None)
                 continue
             state.ack_tracker.register(envelope.seq)
             state.remaining_events_by_seq[envelope.seq] = len(broker_events)
+            self._record_pending_turn_input_id_pop(
+                state, envelope.seq, envelope.event_type, raw_turn_id
+            )
             for broker_event in broker_events:
                 batch_entries.append((envelope.seq, broker_event))
 
@@ -2898,7 +2904,7 @@ class HarnessdSessionBridge:
                 tasks.append(state.http_task)
             state.http_idle.set()
             state.persisted_user_message_fingerprints.clear()
-            state.turn_input_ids.clear()
+            self._clear_turn_input_ids(state)
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -3298,14 +3304,9 @@ class HarnessdSessionBridge:
             self._commit_local_seq(state, envelope.seq)
             return
         turn_input_id = (
-            state.turn_input_ids.pop(raw_turn_id_for_preamble, None)
+            state.turn_input_ids.get(raw_turn_id_for_preamble)
             if isinstance(raw_turn_id_for_preamble, str)
-            and event_type in ("turn.done", "turn.cancelled")
-            else (
-                state.turn_input_ids.get(raw_turn_id_for_preamble)
-                if isinstance(raw_turn_id_for_preamble, str)
-                else None
-            )
+            else None
         )
         broker_events = translate_session_events(
             envelope,
@@ -3315,6 +3316,11 @@ class HarnessdSessionBridge:
             turn_input_id=turn_input_id,
         )
         if not broker_events:
+            if isinstance(raw_turn_id_for_preamble, str) and event_type in (
+                "turn.done",
+                "turn.cancelled",
+            ):
+                state.turn_input_ids.pop(raw_turn_id_for_preamble, None)
             if event_type in (
                 "turn.item",
                 "turn.delta",
@@ -3364,6 +3370,7 @@ class HarnessdSessionBridge:
                 return
         if state.halted or self._dispatcher.is_session_halted(session_id):
             state.halted = True
+            self._clear_turn_input_ids(state)
             return
         if envelope.seq in state.pending_forward_seqs:
             return
@@ -3371,6 +3378,9 @@ class HarnessdSessionBridge:
         state.ack_tracker.register(envelope.seq)
         state.pending_forward_seqs.add(envelope.seq)
         state.remaining_events_by_seq[envelope.seq] = len(broker_events)
+        self._record_pending_turn_input_id_pop(
+            state, envelope.seq, event_type, raw_turn_id_for_preamble
+        )
         state.forward_queue.put_nowait(
             [(envelope.seq, ev, target_session_id) for ev in broker_events]
         )
@@ -3687,6 +3697,7 @@ class HarnessdSessionBridge:
                     return
                 if state.halted or self._dispatcher.is_session_halted(state.session_id):
                     state.halted = True
+                    self._clear_turn_input_ids(state)
                     continue
                 grouped: list[tuple[str, list[tuple[int, dict[str, Any]]]]] = []
                 for seq, payload, target_override in items:
@@ -4262,6 +4273,12 @@ class HarnessdSessionBridge:
         if ack.outcome == "applied":
             if any(ev.get("type") == "external_model_change" for ev in payloads[: ack.applied]):
                 self._tunnel_supports_model_change = True
+            if ack.error is None:
+                applied_seqs = {seq for seq, _ in entries[: ack.applied]} - {
+                    seq for seq, _ in entries[ack.applied :]
+                }
+                for seq in applied_seqs:
+                    self._pop_turn_input_id_for_seq(state, seq)
             return ack
 
         if (
@@ -4289,8 +4306,34 @@ class HarnessdSessionBridge:
                 )
             return ack
 
+        if not ack.retryable and ack.outcome != "retry":
+            for seq, _ in entries:
+                self._pop_turn_input_id_for_seq(state, seq)
         self._discard_uncommitted_entries(state, payloads)
         return ack
+
+    def _record_pending_turn_input_id_pop(
+        self,
+        state: SessionBridgeState,
+        seq: int,
+        event_type: str,
+        turn_id: Any,
+    ) -> None:
+        if (
+            isinstance(turn_id, str)
+            and event_type in ("turn.done", "turn.cancelled")
+            and turn_id in state.turn_input_ids
+        ):
+            state.pending_turn_input_id_pops[seq] = turn_id
+
+    def _pop_turn_input_id_for_seq(self, state: SessionBridgeState, seq: int) -> None:
+        turn_id = state.pending_turn_input_id_pops.pop(seq, None)
+        if turn_id is not None:
+            state.turn_input_ids.pop(turn_id, None)
+
+    def _clear_turn_input_ids(self, state: SessionBridgeState) -> None:
+        state.turn_input_ids.clear()
+        state.pending_turn_input_id_pops.clear()
 
     def _discard_uncommitted_entries(
         self,
@@ -4309,6 +4352,7 @@ class HarnessdSessionBridge:
         if ack.outcome in ("moved", "not_found") or ack.status in (409, 404):
             state.halted = True
             state.halted_reason = ack.outcome or str(ack.status)
+            self._clear_turn_input_ids(state)
             self._drain_halted_queue(state)
 
     def _drain_halted_queue(self, state: SessionBridgeState) -> None:
@@ -4369,6 +4413,7 @@ class HarnessdSessionBridge:
                     continue
                 state.remaining_events_by_seq.pop(seq, None)
             state.ack_tracker.mark_committed(seq)
+            self._pop_turn_input_id_for_seq(state, seq)
         state.last_broker_committed_seq = max(
             state.last_broker_committed_seq,
             max(committed_seqs),

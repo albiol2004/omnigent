@@ -5063,3 +5063,137 @@ async def test_turn_done_and_cancelled_cancel_matching_open_policies() -> None:
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_subagent_event_http_501_is_retried() -> None:
+    """A 501 on a sub-agent event must be retried instead of permanently dropped."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    attempts = 0
+    delivered: list[dict[str, Any]] = []
+
+    async def _post_event(_sid: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        if payload["type"] == "external_subagent_start":
+            attempts += 1
+            if attempts == 1:
+                raise _FakeHttpError(501)
+            delivered.append(payload)
+            return {"child_session_id": "child-501"}
+        delivered.append(payload)
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=2,
+            )
+            try:
+                await bridge.open_session("sess-501-sub", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-501-sub",
+                    1,
+                    {
+                        "type": "subagent.started",
+                        "harness": "claude",
+                        "subagent_id": "sub-501",
+                        "agent_type": "Explore",
+                        "description": "retry 501",
+                    },
+                )
+                await client.ping()
+                await clock.wait_until_sleeping()
+                await clock.advance(1.0)
+                await bridge.flush()
+
+                assert attempts == 2
+                assert [ev["type"] for ev in delivered] == ["external_subagent_start"]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_permission_mode_http_501_not_repeated_and_other_settings_sent() -> None:
+    """A 501 on external_permission_mode_change skips only that setting without retrying."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    posted: list[tuple[str, dict[str, Any]]] = []
+    perm_attempts = 0
+
+    async def _post_event(sid: str, payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal perm_attempts
+        if payload["type"] == "external_permission_mode_change":
+            perm_attempts += 1
+            raise _FakeHttpError(501)
+        posted.append((sid, payload))
+        return {"queued": False}
+
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(
+                client,
+                dispatcher,
+                session_event_poster=_post_event,
+                clock=clock,
+                sleep=clock.sleep,
+                http_retry_base_s=1.0,
+                http_retry_max_s=4.0,
+                http_max_retries=2,
+            )
+            try:
+                await bridge.open_session("sess-501-perm", "claude", "/tmp/work")
+                await server.emit_session_event(
+                    "sess-501-perm",
+                    1,
+                    {
+                        "type": "session.settings_applied",
+                        "permission_mode": "auto",
+                        "initial_observation": True,
+                        "approval_mode": "ask-for-approval",
+                        "reasoning_effort": "high",
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                assert perm_attempts == 1
+                assert posted == [
+                    (
+                        "sess-501-perm",
+                        {
+                            "type": "external_codex_approval_mode_change",
+                            "data": {"approval_mode": "ask-for-approval"},
+                        },
+                    ),
+                    (
+                        "sess-501-perm",
+                        {
+                            "type": "external_reasoning_effort_change",
+                            "data": {"reasoning_effort": "high"},
+                        },
+                    ),
+                ]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

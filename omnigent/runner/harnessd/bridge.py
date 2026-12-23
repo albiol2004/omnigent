@@ -1523,11 +1523,9 @@ def _http_status_code(exc: BaseException) -> int | None:
 
 
 def _is_permanent_http_error(exc: BaseException) -> bool:
-    """Return True for non-retryable 4xx HTTP errors (excluding 408/429) and 501."""
+    """Return True for non-retryable 4xx HTTP errors (excluding 408 and 429)."""
     status = _http_status_code(exc)
-    return status is not None and (
-        (400 <= status < 500 and status not in (408, 429)) or status == 501
-    )
+    return status is not None and 400 <= status < 500 and status not in (408, 429)
 
 
 def _is_indefinite_retry_http_error(exc: BaseException) -> bool:
@@ -3031,7 +3029,21 @@ class HarnessdSessionBridge:
                 async def _post_settings() -> bool:
                     nonlocal posted_count
                     while posted_count < len(settings_payloads):
-                        await poster(session_id, settings_payloads[posted_count])
+                        payload = settings_payloads[posted_count]
+                        try:
+                            await poster(session_id, payload)
+                        except Exception as exc:
+                            if (
+                                payload.get("type") == "external_permission_mode_change"
+                                and _http_status_code(exc) == 501
+                            ):
+                                _logger.warning(
+                                    "Broker does not support external_permission_mode_change "
+                                    "for session=%s (HTTP 501); skipping",
+                                    session_id,
+                                )
+                            else:
+                                raise
                         posted_count += 1
                     if effort_action == "set":
                         state.effort_cleared_reported = False

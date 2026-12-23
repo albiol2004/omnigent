@@ -2639,29 +2639,32 @@ def create_runner_app(
     ) -> bool:
         """Return whether *conv_id* owns a v2 session rather than a v1 native pane."""
         v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
-        if v2_runner is None or _session_adapter_pins.get(conv_id) == "v1":
+        if v2_runner is None:
             return False
-        if _has_live_v1_client(conv_id):
-            _session_adapter_pins[conv_id] = "v1"
-            return False
-        if _is_v2_session(conv_id):
-            return True
-        if _session_broker_adapters.get(conv_id) == "v1":
-            _session_adapter_pins[conv_id] = "v1"
-            return False
+
+        def _from_memory() -> bool | None:
+            if _session_adapter_pins.get(conv_id) == "v1":
+                return False
+            if _has_live_v1_client(conv_id):
+                return False
+            if _is_v2_session(conv_id):
+                return True
+            if _session_broker_adapters.get(conv_id) == "v1":
+                return False
+            return None
+
+        decided = _from_memory()
+        if decided is not None:
+            return decided
         if server_client is not None:
             snapshot = await _session_snapshot(conv_id)
+            # Re-read in-memory state after awaiting so a stale snapshot never
+            # overrides a concurrent pin or live v1/v2 session.
+            decided = _from_memory()
+            if decided is not None:
+                return decided
             if snapshot.ok:
-                if snapshot.runner_adapter == "v2":
-                    _session_broker_adapters[conv_id] = "v2"
-                    return True
-                if snapshot.runner_adapter == "v1":
-                    _session_broker_adapters[conv_id] = "v1"
-                    _session_adapter_pins[conv_id] = "v1"
-                    return False
-                # Missing label on a broker snapshot = pre-M1 v1 session.
-                _session_adapter_pins[conv_id] = "v1"
-                return False
+                return snapshot.runner_adapter == "v2"
             if snapshot.status_code != 404:
                 # Snapshot unavailable: avoid spawning a v1 pane before the turn fails closed.
                 return True

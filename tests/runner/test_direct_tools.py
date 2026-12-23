@@ -15,7 +15,13 @@ from omnigent.runner.direct_tools import TOKEN_ENV_VAR, DirectToolsServer
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
 
 
-async def _rpc(sock_path: Path, token: str, method: str, params: dict[str, object] | None = None, req_id: str = "1") -> dict[str, object]:
+async def _rpc(
+    sock_path: Path,
+    token: str,
+    method: str,
+    params: dict[str, object] | None = None,
+    req_id: str = "1",
+) -> dict[str, object]:
     reader, writer = await asyncio.open_unix_connection(str(sock_path))
     try:
         req = {"id": req_id, "token": token, "method": method, "params": params or {}}
@@ -30,7 +36,7 @@ async def _rpc(sock_path: Path, token: str, method: str, params: dict[str, objec
 
 @pytest.mark.asyncio
 async def test_direct_tools_socket_permissions_auth_and_tool_list_parity(tmp_path: Path) -> None:
-    """Bug caught: insecure socket permissions, unauthenticated calls, or drifted tool schemas vs Python runner."""
+    """Bug caught: insecure socket permissions, unauthenticated calls, or drifted schemas."""
     sock_dir = tmp_path / "dt"
     sock_path = sock_dir / "tools.sock"
     token = "test-secret-token-xyz"
@@ -51,7 +57,7 @@ async def test_direct_tools_socket_permissions_auth_and_tool_list_parity(tmp_pat
         assert pong["result"]["idle_safe"] is True  # type: ignore[index]
         assert pong["result"]["rss_bytes"] > 0  # type: ignore[index]
 
-        # Register session & verify tools/list equals build_native_relay_tool_schemas(None) exactly.
+        # Register session & verify tools/list equals build_native_relay_tool_schemas(None).
         await _rpc(
             sock_path,
             token,

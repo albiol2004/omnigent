@@ -215,7 +215,7 @@ _REJECTED_API_RETRY_STATUSES = frozenset({401, 403})
 # Statuses with which a server rejects an ``external_permission_mode_change``
 # whose mode it does not know (a server older than this bridge). Unlike a
 # transport failure, the rejection does not clear on its own.
-_UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422})
+_UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422, 501})
 # Pause before offering a rejected mode again, so a server upgraded under a
 # live runner picks the observation up without a footer change.
 _REJECTED_PERMISSION_MODE_RETRY_S = 300.0

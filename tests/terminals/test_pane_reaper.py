@@ -846,3 +846,147 @@ async def test_busy_live_harness_no_signals_is_reapable() -> None:
         process_manager=_FakePM(has_session=True, has_active_turn=False), now=1000.0
     )
     assert busy is False
+
+
+async def test_reaped_v1_antigravity_pane_recreated_before_next_message_with_v2_flag_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """After reaping an idle v1 agy pane with the v2 flag on, the next message recreates it."""
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from tests.runner.conftest import (
+        _FakeProcessManager,
+        _runner_client,
+        _ScriptedHarnessClient,
+    )
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,antigravity,cursor")
+    conv = "abcdef0123456789abcdef0123456789"
+    order: list[str] = []
+
+    class _StubV2Runner:
+        def __init__(self) -> None:
+            self.bridge = self
+            self.client = self
+            self.connected = True
+
+        def register_event_listener(self, _listener: object) -> Callable[[], None]:
+            return lambda: None
+
+        def needs_session_open(self, _session_id: str) -> bool:
+            return False
+
+        def get_session(self, _session_id: str) -> None:
+            return None
+
+        def v2_availability_reason(self, _harness_id: str) -> str | None:
+            return None
+
+    class _OrderClient(_ScriptedHarnessClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.forwarded = asyncio.Event()
+            self.forward_count = 0
+
+        def stream(
+            self, method: str, url: str, *, json: dict[str, object], timeout: object
+        ) -> object:
+            self.forward_count += 1
+            order.append("forward")
+            self.forwarded.set()
+            return super().stream(method, url, json=json, timeout=timeout)
+
+    async def _stub_auto_create(
+        session_id: str,
+        _resource_registry: object,
+        _publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        order.append("recreate")
+        return SessionResourceView(
+            id="terminal_antigravity_main",
+            type="terminal",
+            session_id=session_id,
+            name="antigravity",
+        )
+
+    async def _noop_relay(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _resolver(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="agy-test",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "antigravity-native"}),
+        )
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv,
+                    "agent_id": "agent-test",
+                    "harness": "antigravity-native",
+                    "labels": {"omnigent.runner.adapter": "v1"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_antigravity_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native._auto_create_antigravity_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.app._ensure_comment_relay_started", _noop_relay, raising=False
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+
+    registry = TerminalRegistry()
+    instance = make_test_terminal_instance("antigravity", "main", tmp_path / "agy-pane")
+    registry._by_conversation[conv] = {("antigravity", "main"): instance}
+    pane = PaneRef(
+        conv, "terminal_antigravity_main", "antigravity", instance.socket_path, instance
+    )
+    harness_client = _OrderClient()
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+            spec_resolver=_resolver,
+            server_client=server_client,
+            terminal_registry=registry,
+            harnessd_v2_runner=_StubV2Runner(),  # type: ignore[arg-type]
+        )
+        await app.state.native_pane_reaper._reap(pane)
+        assert registry.get(conv, "antigravity", "main") is None
+
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "agy-test",
+                    "content": [{"type": "input_text", "text": "after reap"}],
+                    "harness": "antigravity-native",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(harness_client.forwarded.wait(), timeout=5.0)
+            active = app.state.active_turns.get(conv)
+            if active is not None:
+                await asyncio.wait_for(active, timeout=5.0)
+
+    assert order == ["recreate", "forward"]
+    assert harness_client.forward_count == 1

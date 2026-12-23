@@ -77,6 +77,7 @@ from omnigent.harness_aliases import (
     canonicalize_harness,
     hosts_repl_terminal,
     is_native_harness,
+    native_terminal_name,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
 from omnigent.harness_capabilities import InstructionDelivery
@@ -1378,21 +1379,84 @@ def _is_context_overflow_error(
     return 128000, 128001, None
 
 
+def _extract_input_ids(
+    input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Return deduplicated validated ``input_stable_id`` values preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    if input_ids is not None:
+        for candidate in input_ids:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            validated = input_attributes({"input_stable_id": candidate}).get("input_stable_id")
+            if isinstance(validated, str) and validated not in seen:
+                seen.add(validated)
+                out.append(validated)
+    if not out and input_identity is not None:
+        validated = input_attributes(
+            {
+                **input_identity,
+                "input_stable_id": input_identity.get("input_stable_id")
+                or input_identity.get("stable_id"),
+            }
+        ).get("input_stable_id")
+        if isinstance(validated, str):
+            out.append(validated)
+    return out
+
+
+def _attach_error_input_ids(
+    error: dict[str, object],
+    input_ids: Sequence[str] | None,
+) -> dict[str, object]:
+    """Attach ``error.input_id`` (single) or ``error.input_ids`` (combined) without overwriting."""
+    if not input_ids:
+        return error
+    if len(input_ids) == 1:
+        error.setdefault("input_id", input_ids[0])
+    else:
+        error.setdefault("input_ids", list(input_ids))
+    return error
+
+
+def _attach_event_failure_input_ids(
+    event: dict[str, object],
+    input_ids: Sequence[str] | None,
+) -> None:
+    """Attach ``input_id`` / ``input_ids`` onto a ``response.failed`` event's error object(s)."""
+    if not input_ids or event.get("type") != "response.failed":
+        return
+    response = event.get("response")
+    if isinstance(response, dict):
+        resp_error = response.get("error")
+        if isinstance(resp_error, dict):
+            _attach_error_input_ids(resp_error, input_ids)
+    top_error = event.get("error")
+    if isinstance(top_error, dict):
+        _attach_error_input_ids(top_error, input_ids)
+
+
 def _response_failed_payload(
     error: Mapping[str, object],
     source: str = "execution",
     *,
     input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
     failure_error = {**_normalize_turn_error(error), **error}
+    resolved_ids = _extract_input_ids(input_identity, input_ids)
+    _attach_error_input_ids(failure_error, resolved_ids)
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
         "response": {"status": "failed", "error": failure_error},
         "error": failure_error,
     }
-    payload.update(input_attributes(input_identity))
+    if len(resolved_ids) <= 1:
+        payload.update(input_attributes(input_identity))
     return payload
 
 
@@ -1401,6 +1465,7 @@ def _response_failed_event(
     source: str = "execution",
     *,
     input_identity: Mapping[str, object] | None = None,
+    input_ids: Sequence[str] | None = None,
 ) -> bytes:
     """
     Encode one ``response.failed`` SSE frame.
@@ -1422,6 +1487,7 @@ def _response_failed_event(
             error,
             source=source,
             input_identity=input_identity,
+            input_ids=input_ids,
         )
     )
     return f"event: response.failed\ndata: {payload}\n\n".encode()
@@ -2632,6 +2698,48 @@ def create_runner_app(
                 return False
         return False
 
+    async def _is_v2_session_for_terminal(
+        conv_id: str,
+        harness_name: str | None = None,
+    ) -> bool:
+        """Return whether *conv_id* owns a v2 session rather than a v1 native pane."""
+        v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
+        if v2_runner is None:
+            return False
+
+        def _from_memory() -> bool | None:
+            if _session_adapter_pins.get(conv_id) == "v1":
+                return False
+            if _has_live_v1_client(conv_id):
+                return False
+            if _is_v2_session(conv_id):
+                return True
+            if _session_broker_adapters.get(conv_id) == "v1":
+                return False
+            return None
+
+        decided = _from_memory()
+        if decided is not None:
+            return decided
+        if server_client is not None:
+            snapshot = await _session_snapshot(conv_id)
+            # Re-read in-memory state after awaiting so a stale snapshot never
+            # overrides a concurrent pin or live v1/v2 session.
+            decided = _from_memory()
+            if decided is not None:
+                return decided
+            if snapshot.ok:
+                return snapshot.runner_adapter == "v2"
+            if snapshot.status_code != 404:
+                # Snapshot unavailable: avoid spawning a v1 pane before the turn fails closed.
+                return True
+        effective_harness = harness_name or _session_harness_name(conv_id)
+        return bool(
+            effective_harness
+            and _should_delegate_harness_v2(effective_harness)
+            and v2_runner.v2_availability_reason(effective_harness) is None
+        )
+
     app.state.active_turns = _active_turns
     # Conversations whose claude-sdk `/compact` published an up-front
     # `response.compaction.in_progress`. Used to (a) swallow the executor's own
@@ -2673,6 +2781,8 @@ def create_runner_app(
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, _TakenInputIds] = {}
+    # Validated input_stable_id values owned by each session's active turn (all combined inputs).
+    _turn_input_ids: dict[str, list[str]] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -5723,6 +5833,7 @@ def create_runner_app(
         _ingest_next_seq.pop(session_id, None)
         _ingest_now_serving.pop(session_id, None)
         _turn_pending_ids.pop(session_id, None)
+        _turn_input_ids.pop(session_id, None)
         ingest_cond = _ingest_cond.pop(session_id, None)
         if ingest_cond is not None:
             # Wake waiters on the dropped gate, so a cancelled ticket's
@@ -6408,6 +6519,7 @@ def create_runner_app(
                 taken.stored.pop(identity, None)
 
     def _release_taken_turn(conv_id: str) -> None:
+        _turn_input_ids.pop(conv_id, None)
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
             taken.clear()
@@ -6435,6 +6547,20 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        combined_ids = _extract_input_ids(
+            input_ids=[
+                sid
+                for turn_input in turn_inputs
+                if isinstance(
+                    sid := turn_input.get("input_stable_id") or turn_input.get("stable_id"),
+                    str,
+                )
+            ]
+        )
+        if combined_ids:
+            _turn_input_ids[conv_id] = combined_ids
+        else:
+            _turn_input_ids.pop(conv_id, None)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
         for turn_input in turn_inputs:
@@ -6514,9 +6640,7 @@ def create_runner_app(
             return
         if process_manager is not None and process_manager.has_active_turn(conv_id):
             return
-        v2_runner: HarnessdV2SessionRunner | None = getattr(
-            app.state, "harnessd_v2_runner", None
-        )
+        v2_runner: HarnessdV2SessionRunner | None = getattr(app.state, "harnessd_v2_runner", None)
         if v2_runner is not None and v2_runner.has_active_turn(conv_id):
             return
         if _native_pane_status.get(conv_id) == "failed":
@@ -6564,6 +6688,7 @@ def create_runner_app(
         suppress_status: bool = False,
         native_acceptance: NativeTurnAcceptance | None = None,
         acceptance_request: _subagent_work._ChildAcceptanceRequest | None = None,
+        input_ids: Sequence[str] | None = None,
     ) -> None:
         # Harness children record PRs without a server client; report them as the turn ends.
         pr_reports.notify(conv_id)
@@ -6582,6 +6707,9 @@ def create_runner_app(
             )
             return
 
+        _failed_input_ids = _extract_input_ids(
+            input_ids=input_ids if input_ids is not None else _turn_input_ids.get(conv_id)
+        )
         _active_turns.pop(conv_id, None)
         if target_turn is not None:
             target_turn.mark_ended()
@@ -6635,7 +6763,8 @@ def create_runner_app(
                 # The resend failed, so no resend is in flight any more.
                 hold.resent = False
             _requeue_refused_wake(conv_id, error)
-            normalized_error = _normalize_turn_error(error)
+            normalized_error: dict[str, object] = dict(_normalize_turn_error(error))
+            _attach_error_input_ids(normalized_error, _failed_input_ids)
             if not _suppress_status:
                 _publish_turn_status(
                     conv_id,
@@ -8576,12 +8705,14 @@ def create_runner_app(
                 error: dict[str, object] = {"message": f"turn setup failed: {detail}"}
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
-                    if identity:
+                    turn_ids = _turn_input_ids.get(conv)
+                    if identity or turn_ids:
                         _publish_event(
                             conv,
                             _response_failed_payload(
                                 {**error, "undelivered": True},
                                 input_identity=identity,
+                                input_ids=turn_ids,
                             ),
                         )
                 _on_proxy_stream_end(conv, error=error)
@@ -8966,7 +9097,30 @@ def create_runner_app(
             and name not in _spec_names
         )
 
-        await _ensure_native_terminal_for_turn(conv, harness_name)
+        heal_error = await _ensure_native_terminal_for_turn(conv, harness_name)
+        if heal_error is not None:
+            heal_err: _JsonObject = {
+                "code": "terminal_recreate_failed",
+                "message": f"Could not re-create the native terminal: {heal_error}",
+                "undelivered": True,
+            }
+            _logger.error(
+                "turn bg error for %s: %s",
+                conv,
+                heal_err["message"],
+                extra={"session_id": conv},
+            )
+            _publish_event(
+                conv,
+                _response_failed_payload(
+                    heal_err,
+                    source="harness",
+                    input_identity=_input_identity(harness_body),
+                    input_ids=_turn_input_ids.get(conv),
+                ),
+            )
+            _on_proxy_stream_end(conv, error=heal_err)
+            return
 
         startup_envelope = _fresh_session_init_envelope(conv)
         startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
@@ -9073,13 +9227,15 @@ def create_runner_app(
                 extra={"session_id": conv},
             )
             identity = _input_identity(harness_body)
-            if identity:
+            turn_ids = _turn_input_ids.get(conv)
+            if identity or turn_ids:
                 _publish_event(
                     conv,
                     _response_failed_payload(
                         {**error, "undelivered": True},
                         source="harness",
                         input_identity=identity,
+                        input_ids=turn_ids,
                     ),
                 )
             _on_proxy_stream_end(conv, error=error)
@@ -9601,9 +9757,7 @@ def create_runner_app(
                     if selected_spec_entry is not None
                     else _session_spec_cache.get(conv_id) or _session_root_spec_cache.get(conv_id)
                 )
-                _perm_env = _merge_v2_spawn_env(
-                    spawn_env, canonical_harness=_canonical_for_perm
-                )
+                _perm_env = _merge_v2_spawn_env(spawn_env, canonical_harness=_canonical_for_perm)
                 _perm_user_login = bool(
                     _canonical_for_perm == "codex"
                     and _perm_env
@@ -9652,6 +9806,23 @@ def create_runner_app(
                     "detail": _turn_pin_error.detail,
                 },
             )
+        if (
+            not _turn_use_v2
+            and (_force_v1 or _permission_refusal_reason is not None)
+            and native_terminal_name(harness_name) is not None
+        ):
+            heal_error = await _ensure_native_terminal_for_turn(conv_id, harness_name)
+            if heal_error is not None:
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "error": {
+                            "code": "terminal_recreate_failed",
+                            "message": f"Could not re-create the native terminal: {heal_error}",
+                            "undelivered": True,
+                        }
+                    },
+                )
         if _turn_use_v2:
             _logger.info(
                 "Harness %r matches omg-harnessd v2 routing gate for session %s",
@@ -9914,8 +10085,7 @@ def create_runner_app(
                             and bool(body["reasoning_effort"].strip())  # type: ignore[union-attr]
                         )
                         or (
-                            isinstance(body.get("effort"), str)
-                            and bool(body["effort"].strip())  # type: ignore[union-attr]
+                            isinstance(body.get("effort"), str) and bool(body["effort"].strip())  # type: ignore[union-attr]
                         )
                     )
                     _prev_applied_model = _v2_session_applied_model.get(conv_id)
@@ -10107,10 +10277,12 @@ def create_runner_app(
                                                     f"session {conv_id} ({decision})"
                                                 ) from exc
                                         elif server_client is not None:
-                                            _fb_use_v2, _fb_adapter, fb_err = (
-                                                await _pin_v1_fallback(
-                                                    conv_id, _turn_snapshot_adapter
-                                                )
+                                            (
+                                                _fb_use_v2,
+                                                _fb_adapter,
+                                                fb_err,
+                                            ) = await _pin_v1_fallback(
+                                                conv_id, _turn_snapshot_adapter
                                             )
                                             if fb_err is not None:
                                                 raise RuntimeError(
@@ -10227,9 +10399,7 @@ def create_runner_app(
                                 and _effective_turn_config.model
                                 != _v2_session_applied_model.get(conv_id)
                             ):
-                                await v2_runner.set_model(
-                                    conv_id, _effective_turn_config.model
-                                )
+                                await v2_runner.set_model(conv_id, _effective_turn_config.model)
                                 _v2_session_applied_model[conv_id] = _effective_turn_config.model
                                 if _clear_cursor_effort_on_switch:
                                     _clear_v2_effort_caches(conv_id)
@@ -10965,6 +11135,12 @@ def create_runner_app(
                                         )
                                     ):
                                         event.update(turn_input_identity)
+                                        _attach_event_failure_input_ids(
+                                            event,
+                                            _extract_input_ids(
+                                                turn_input_identity, _turn_input_ids.get(conv_id)
+                                            ),
+                                        )
                                         _publish_event(conv_id, event)
                                         yield _encode_sse_event(event)
                                 continue
@@ -11062,6 +11238,16 @@ def create_runner_app(
                                                 _turn_pending_ids.setdefault(
                                                     conv_id, _TakenInputIds()
                                                 )[_pending_id] = _taken_input(_m)
+                                            _inj_ids = _extract_input_ids(
+                                                input_identity=_input_identity(_m)
+                                            )
+                                            if _inj_ids:
+                                                _existing_ids = _turn_input_ids.setdefault(
+                                                    conv_id, []
+                                                )
+                                                for _inj_id in _inj_ids:
+                                                    if _inj_id not in _existing_ids:
+                                                        _existing_ids.append(_inj_id)
                                             _session_histories.setdefault(conv_id, []).append(
                                                 {
                                                     "type": "message",
@@ -11420,6 +11606,12 @@ def create_runner_app(
                                 )
                             ) and turn_input_identity:
                                 event.update(turn_input_identity)
+                                _attach_event_failure_input_ids(
+                                    event,
+                                    _extract_input_ids(
+                                        turn_input_identity, _turn_input_ids.get(conv_id)
+                                    ),
+                                )
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()
@@ -11998,15 +12190,7 @@ def create_runner_app(
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
-                    _is_v2_session_active = (
-                        _v2_steer_runner is not None
-                        and _session_adapter_pins.get(conversation_id) != "v1"
-                        and (
-                            conversation_id in _v2_turns
-                            or _session_adapter_pins.get(conversation_id) == "v2"
-                            or _v2_steer_runner.bridge.get_session(conversation_id) is not None
-                        )
-                    )
+                    _is_v2_session_active = _is_v2_session(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
                     _can_forward = (
                         not _native
@@ -12659,9 +12843,7 @@ def create_runner_app(
                 normalized_model = (
                     model.strip() if isinstance(model, str) and model.strip() else None
                 )
-                is_cursor_model_change = (
-                    normalize_v2_harness_id(v2_model_harness) == "cursor"
-                )
+                is_cursor_model_change = normalize_v2_harness_id(v2_model_harness) == "cursor"
                 is_codex_combined = (
                     has_effort and normalize_v2_harness_id(v2_model_harness) == "codex"
                 )
@@ -13242,10 +13424,7 @@ def create_runner_app(
                 _v2_approval_harness == "agy"
                 and _elicit_id.startswith("elicit_agy_")
                 and not _elicit_id.startswith("elicit_agy_tui_")
-            ) or (
-                _v2_approval_harness == "cursor"
-                and _elicit_id.startswith("elicit_cursor_")
-            )
+            ) or (_v2_approval_harness == "cursor" and _elicit_id.startswith("elicit_cursor_"))
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
@@ -13485,6 +13664,7 @@ def create_runner_app(
         _ensure_session_registered=_ensure_session_registered,
         _goose_terminal_ensure_locks=_goose_terminal_ensure_locks,
         _hermes_terminal_ensure_locks=_hermes_terminal_ensure_locks,
+        _is_v2_session_for_terminal=_is_v2_session_for_terminal,
         _kimi_terminal_ensure_locks=_kimi_terminal_ensure_locks,
         _kiro_terminal_ensure_locks=_kiro_terminal_ensure_locks,
         _native_pane_names=_native_pane_names,
@@ -13794,6 +13974,7 @@ def create_runner_app(
     app.state.withdraw_session_compactions = _withdraw_session_compactions
     app.state.should_delegate_harness_v2 = _should_delegate_harness_v2
     app.state.harnessd_v2_runner = harnessd_v2_runner
+
     def _cleanup_v2_listeners() -> None:
         unregister = getattr(app.state, "unregister_v2_lifecycle_listener", None)
         if callable(unregister):

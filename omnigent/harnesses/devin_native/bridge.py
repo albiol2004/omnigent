@@ -1365,6 +1365,10 @@ def _paste_literal_text(socket_path: str, tmux_target: str, bridge_dir: Path, te
             os.unlink(paste_path)
 
 
+class DevinInputNotSent(RuntimeError):
+    """Raised before any keystroke reaches Devin (pane gone or unadvertised)."""
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -1380,7 +1384,10 @@ def inject_user_message(
     """
     if not content:
         raise RuntimeError("devin-native injection requires non-empty content")
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    try:
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    except RuntimeError as exc:
+        raise DevinInputNotSent(str(exc)) from exc
     _wait_for_forwarder_ready_if_required(
         bridge_dir,
         tmux_info=_read_bridge_json(bridge_dir, _TMUX_FILE) or {},
@@ -1389,7 +1396,7 @@ def inject_user_message(
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
+        raise DevinInputNotSent(
             "the Devin terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_devin_input_ready(socket_path, tmux_target, timeout_s=timeout_s)

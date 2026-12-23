@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 from dataclasses import dataclass
@@ -1272,3 +1273,372 @@ async def test_dead_registered_pane_close_does_not_restore_running(
     assert registry.get(sid, "claude", "main") is None, (
         "Stale entry must be removed from the registry"
     )
+
+
+class _RoutingV2RunnerStub:
+    """Minimal v2 runner stub for per-session terminal routing checks."""
+
+    def __init__(self, v2_sessions: set[str] | None = None) -> None:
+        self._v2_sessions = v2_sessions or set()
+        self.bridge = self
+        self.client = self
+        self.connected = True
+
+    def register_event_listener(self, _listener: object) -> Any:
+        return lambda: None
+
+    def needs_session_open(self, _session_id: str) -> bool:
+        return False
+
+    def get_session(self, session_id: str) -> object | None:
+        return object() if session_id in self._v2_sessions else None
+
+    def v2_availability_reason(self, _harness_id: str) -> str | None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_name",
+    ["antigravity", "claude", "codex", "cursor"],
+)
+@pytest.mark.parametrize(
+    ("flag_value", "runner_adapter", "expect_v2_managed"),
+    [
+        ("claude,codex,antigravity,cursor", "v1", False),
+        ("claude,codex,antigravity,cursor", None, False),
+        ("", "v2", True),
+    ],
+    ids=["flag_on_v1", "flag_on_pre_m1_v1", "flag_off_real_v2"],
+)
+async def test_ensure_terminal_respects_per_session_v2_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    terminal_name: str,
+    flag_value: str,
+    runner_adapter: str | None,
+    expect_v2_managed: bool,
+) -> None:
+    """``ensure_native_terminal`` uses the session's adapter decision, not the env flag."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", flag_value)
+    sid = "11223344556677889900aabbccddeeff"
+    auto_create_calls: list[str] = []
+    labels = {"omnigent.runner.adapter": runner_adapter} if runner_adapter is not None else {}
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid}":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": f"{terminal_name}-native",
+                    "workspace": str(tmp_path),
+                    "labels": labels,
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async def _stub_auto_create(
+        session_id: str,
+        _resource_registry: object,
+        _publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        auto_create_calls.append(session_id)
+        return SessionResourceView(
+            id=f"terminal_{terminal_name}_main",
+            type="terminal",
+            session_id=session_id,
+            name="re-created",
+        )
+
+    monkeypatch.setattr(
+        f"omnigent.runner.native.orchestration._auto_create_{terminal_name}_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        f"omnigent.runner.native._auto_create_{terminal_name}_terminal",
+        _stub_auto_create,
+    )
+
+    async def _resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": f"{terminal_name}-native"}),
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            spec_resolver=_resolve,
+            harnessd_v2_runner=_RoutingV2RunnerStub(),  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{sid}/resources/terminals",
+                json={
+                    "terminal": terminal_name,
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    if expect_v2_managed:
+        assert resp.json()["status"] == "v2_managed"
+        assert auto_create_calls == []
+    else:
+        assert resp.json().get("status") != "v2_managed"
+        assert auto_create_calls == [sid]
+
+
+def test_failure_events_carry_input_id_and_combined_input_ids() -> None:
+    """``response.failed`` and ``external_session_status`` name the exact input id(s)."""
+    from omnigent.runner.app import _attach_event_failure_input_ids, _response_failed_payload
+    from omnigent.runner.harnessd.bridge import SessionEventEnvelope, translate_session_events
+
+    id_a = "a" * 32
+    id_b = "b" * 32
+
+    single = _response_failed_payload(
+        {"code": "pane_dead", "message": "exited", "undelivered": True},
+        source="harness",
+        input_identity={"input_stable_id": id_a},
+    )
+    assert single["response"]["error"]["input_id"] == id_a  # type: ignore[index]
+    assert single["error"]["input_id"] == id_a  # type: ignore[index]
+    assert single["input_stable_id"] == id_a
+
+    combined = _response_failed_payload(
+        {"code": "turn_failed", "message": "boom"},
+        source="harness",
+        input_identity={"input_stable_id": id_b},
+        input_ids=[id_a, id_b, id_a],
+    )
+    assert combined["response"]["error"]["input_ids"] == [id_a, id_b]  # type: ignore[index]
+    assert "input_id" not in combined["response"]["error"]  # type: ignore[index]
+    assert "input_stable_id" not in combined
+
+    raw_failed: dict[str, object] = {
+        "type": "response.failed",
+        "response": {"status": "failed", "error": {"code": "err", "message": "boom"}},
+        "error": {"code": "err", "message": "boom"},
+    }
+    _attach_event_failure_input_ids(raw_failed, [id_a])
+    assert raw_failed["response"]["error"]["input_id"] == id_a  # type: ignore[index]
+    assert raw_failed["error"]["input_id"] == id_a  # type: ignore[index]
+
+    no_id = _response_failed_payload({"code": "err", "message": "old runner"})
+    assert "input_id" not in no_id["error"]  # type: ignore[index]
+    assert "input_ids" not in no_id["error"]  # type: ignore[index]
+
+    env = SessionEventEnvelope(
+        session_id="s1",
+        seq=1,
+        ts_ms=1_700_000_000_000,
+        event={
+            "type": "turn.done",
+            "turn_id": "t1",
+            "turn_edge_id": "e1",
+            "status": "failed",
+            "error": {"code": "daemon_error", "message": "boom"},
+        },
+    )
+    translated = translate_session_events(env, harness="claude", turn_input_id=id_a)
+    assert len(translated) == 1
+    assert translated[0]["type"] == "external_session_status"
+    assert translated[0]["data"]["error"]["input_id"] == id_a
+
+    translated_no_id = translate_session_events(env, harness="claude")
+    assert "input_id" not in translated_no_id[0]["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_on_proxy_stream_end_publishes_input_id_in_session_status() -> None:
+    """``session.status: failed`` carries only the failed turn's input id(s)."""
+    id_a = "a" * 32
+    id_b = "b" * 32
+    session_id = "c" * 32
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+        )
+        app.state.session_event_queues.pop(session_id, None)
+
+        app.state.on_proxy_stream_end(
+            session_id,
+            error={"code": "boom", "message": "failed"},
+            input_ids=[id_a],
+        )
+        app.state.on_proxy_stream_end(
+            session_id,
+            error={"code": "boom", "message": "combined failed"},
+            input_ids=[id_a, id_b],
+        )
+        queue = app.state.session_event_queues[session_id]
+        events = []
+        while not queue.empty():
+            evt = queue.get_nowait()
+            if evt is not None:
+                events.append(evt)
+        statuses = [evt for evt in events if evt.get("type") == "session.status"]
+        assert len(statuses) == 2
+        assert statuses[0]["error"]["input_id"] == id_a  # type: ignore[index]
+        assert "input_ids" not in statuses[0]["error"]  # type: ignore[index]
+        assert statuses[1]["error"]["input_ids"] == [id_a, id_b]  # type: ignore[index]
+        assert "input_id" not in statuses[1]["error"]  # type: ignore[index]
+        app.state.session_event_queues.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_ensure_terminal_stale_snapshot_does_not_override_v2_or_write_pin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A stale v1 snapshot must not override a session that became v2 or write a v1 pin."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude")
+    sid_race = "aaaa1111bbbb2222cccc3333dddd4444"
+    sid_readonly = "eeee5555ffff66667777888899990000"
+    auto_create_calls: list[str] = []
+    snapshot_entered = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    race_snapshot_calls = 0
+
+    async def _handle(request: httpx.Request) -> httpx.Response:
+        nonlocal race_snapshot_calls
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_race}":
+            race_snapshot_calls += 1
+            if race_snapshot_calls == 1:
+                snapshot_entered.set()
+                await release_snapshot.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": "claude-native",
+                    "workspace": str(tmp_path),
+                    "labels": {"omnigent.runner.adapter": "v1"},
+                },
+            )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid_readonly}":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": "claude-native",
+                    "workspace": str(tmp_path),
+                    "labels": {"omnigent.runner.adapter": "v1"},
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async def _stub_auto_create(
+        session_id: str,
+        _resource_registry: object,
+        _publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        auto_create_calls.append(session_id)
+        return SessionResourceView(
+            id="terminal_claude_main",
+            type="terminal",
+            session_id=session_id,
+            name="re-created",
+        )
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native._auto_create_claude_terminal",
+        _stub_auto_create,
+    )
+
+    async def _resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        )
+
+    v2_runner = _RoutingV2RunnerStub()
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            spec_resolver=_resolve,
+            harnessd_v2_runner=v2_runner,  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            stale_req = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{sid_race}/resources/terminals",
+                    json={
+                        "terminal": "claude",
+                        "session_key": "main",
+                        "ensure_native_terminal": True,
+                    },
+                )
+            )
+            await asyncio.wait_for(snapshot_entered.wait(), timeout=5.0)
+            # A live v2 session starts while the stale v1 snapshot is in flight.
+            v2_runner._v2_sessions.add(sid_race)
+            release_snapshot.set()
+            race_resp = await asyncio.wait_for(stale_req, timeout=5.0)
+            assert race_resp.status_code == 200, race_resp.text
+            assert race_resp.json()["status"] == "v2_managed"
+
+            # Stale v1 snapshot must not have written a v1 pin that overrides the live v2 session.
+            after_race = await client.post(
+                f"/v1/sessions/{sid_race}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert after_race.status_code == 200, after_race.text
+            assert after_race.json()["status"] == "v2_managed"
+            assert auto_create_calls == []
+
+            # A v1 snapshot must not write a sticky v1 pin either.
+            first_ro = await client.post(
+                f"/v1/sessions/{sid_readonly}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert first_ro.status_code == 200, first_ro.text
+            assert first_ro.json().get("status") != "v2_managed"
+            assert auto_create_calls == [sid_readonly]
+
+            v2_runner._v2_sessions.add(sid_readonly)
+            second_ro = await client.post(
+                f"/v1/sessions/{sid_readonly}/resources/terminals",
+                json={
+                    "terminal": "claude",
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+            assert second_ro.status_code == 200, second_ro.text
+            assert second_ro.json()["status"] == "v2_managed"

@@ -258,6 +258,10 @@ def _settle_pane(socket_path: str, tmux_target: str, *, timeout_s: float) -> Non
         previous = current
 
 
+class GooseInputNotSent(RuntimeError):
+    """Raised before any keystroke reaches Goose (pane gone or unadvertised)."""
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -280,13 +284,16 @@ def inject_user_message(
     """
     if not content:
         raise RuntimeError("goose-native injection requires non-empty content")
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    try:
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    except RuntimeError as exc:
+        raise GooseInputNotSent(str(exc)) from exc
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     # Fast-fail if the TUI already exited: otherwise _settle_pane polls a dead
     # pane for the full timeout and the web message is silently lost.
     if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
+        raise GooseInputNotSent(
             "goose terminal is no longer running (the TUI exited); restart the session"
         )
     _settle_pane(socket_path, tmux_target, timeout_s=timeout_s)

@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.entities.session_resources import SessionResourceView
@@ -761,3 +762,366 @@ async def test_turn_readvertises_live_pane_before_forwarding(
         "the turn was forwarded without a usable advertisement: "
         f"{harness_client.advertised_at_forward!r}"
     )
+
+
+class _StubV2Runner:
+    """Minimal v2 runner stub whose bridge holds only explicitly registered v2 sessions."""
+
+    def __init__(self, v2_sessions: set[str] | None = None) -> None:
+        self._v2_sessions = v2_sessions or set()
+        self.bridge = self
+        self.client = self
+        self.connected = True
+
+    def register_event_listener(self, _listener: object) -> Any:
+        return lambda: None
+
+    def needs_session_open(self, _session_id: str) -> bool:
+        return False
+
+    def get_session(self, session_id: str) -> object | None:
+        return object() if session_id in self._v2_sessions else None
+
+    def v2_availability_reason(self, _harness_id: str) -> str | None:
+        return None
+
+
+class _OrderProbeHarnessClient(_ScriptedHarnessClient):
+    """Record message forwards into a shared order log."""
+
+    def __init__(self, order: list[str]) -> None:
+        super().__init__([])
+        self._order = order
+        self.forwarded = asyncio.Event()
+        self.forward_count = 0
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        self.forward_count += 1
+        self._order.append("forward")
+        self.forwarded.set()
+        return super().stream(method, url, json=json, timeout=timeout)
+
+
+def _snapshot_client(
+    conv_id: str,
+    harness: str,
+    runner_adapter: str | None,
+) -> httpx.AsyncClient:
+    """Return a mock broker client serving one session snapshot with an adapter label."""
+    labels = {"omnigent.runner.adapter": runner_adapter} if runner_adapter is not None else {}
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": conv_id,
+                    "agent_id": "agent-test",
+                    "harness": harness,
+                    "labels": labels,
+                },
+            )
+        return httpx.Response(200, json={})
+
+    return httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    )
+
+
+@pytest.mark.asyncio
+async def test_v1_antigravity_turn_heals_reaped_pane_when_v2_flag_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A v1 antigravity session must re-create its reaped pane before forwarding a turn."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,antigravity,cursor")
+    conv_id = "f1e2d3c4b5a60718293a4b5c6d7e8f90"
+    order: list[str] = []
+    harness_client = _OrderProbeHarnessClient(order)
+
+    async def _stub_auto_create(
+        session_id: str,
+        resource_registry: object,
+        publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        del resource_registry, publish_event
+        assert session_id == conv_id
+        order.append("recreate")
+        return SessionResourceView(
+            id="terminal_antigravity_main",
+            type="terminal",
+            session_id=session_id,
+            name="antigravity",
+        )
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_antigravity_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native._auto_create_antigravity_terminal",
+        _stub_auto_create,
+    )
+
+    async def _noop_relay(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="agy-test",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "antigravity-native"}),
+        )
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._ensure_comment_relay_started", _noop_relay, raising=False
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    async with _snapshot_client(conv_id, "antigravity-native", "v1") as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+            spec_resolver=_resolver,
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            harnessd_v2_runner=_StubV2Runner(),  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "agy-test",
+                    "content": [{"type": "input_text", "text": "hello after idle"}],
+                    "harness": "antigravity-native",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            await asyncio.wait_for(harness_client.forwarded.wait(), timeout=5.0)
+            active = app.state.active_turns.get(conv_id)
+            if active is not None:
+                await asyncio.wait_for(active, timeout=5.0)
+
+    assert order == ["recreate", "forward"]
+    assert harness_client.forward_count == 1
+
+
+@pytest.mark.asyncio
+async def test_v1_recreate_failure_publishes_undelivered_without_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When pane re-creation fails, the turn fails undelivered with the real reason."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,antigravity,cursor")
+    conv_id = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    order: list[str] = []
+    harness_client = _OrderProbeHarnessClient(order)
+    published: list[dict[str, object]] = []
+
+    async def _failing_auto_create(*_args: object, **_kwargs: object) -> SessionResourceView:
+        order.append("recreate_failed")
+        raise RuntimeError("agy binary not found")
+
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_antigravity_terminal",
+        _failing_auto_create,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.native._auto_create_antigravity_terminal",
+        _failing_auto_create,
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return AgentSpec(
+            spec_version=1,
+            name="agy-test",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "antigravity-native"}),
+        )
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
+    )
+    async with _snapshot_client(conv_id, "antigravity-native", "v1") as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+            spec_resolver=_resolver,
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            harnessd_v2_runner=_StubV2Runner(),  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "agy-test",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                    "harness": "antigravity-native",
+                    "stable_id": "a" * 32,
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            active = app.state.active_turns.get(conv_id)
+            if active is not None:
+                await asyncio.wait_for(active, timeout=5.0)
+        queue = app.state.session_event_queues.get(conv_id)
+        while queue is not None and not queue.empty():
+            item = queue.get_nowait()
+            if item is not None:
+                published.append(dict(item))
+
+    assert order == ["recreate_failed"]
+    assert harness_client.forward_count == 0
+    failed = [ev for ev in published if ev.get("type") == "response.failed"]
+    assert failed, f"expected response.failed event, got {published!r}"
+    err = failed[-1].get("response", {})
+    assert isinstance(err, dict)
+    err_obj = err.get("error", {})
+    assert isinstance(err_obj, dict)
+    assert err_obj.get("undelivered") is True
+    assert err_obj.get("code") == "terminal_recreate_failed"
+    assert "Native Antigravity terminal failed to start" in str(err_obj.get("message", ""))
+    assert "Error ID:" in str(err_obj.get("message", ""))
+
+
+def test_is_v2_harness_tui_terminal_uses_session_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_is_v2_harness_tui_terminal`` follows per-session state, not the env flag."""
+    from omnigent.runner.resource_routes import _is_v2_harness_tui_terminal
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "claude,codex,antigravity,cursor")
+    assert (
+        _is_v2_harness_tui_terminal(
+            "terminal_antigravity_main",
+            session_harness="antigravity",
+            is_v2_session=False,
+        )
+        is False
+    )
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", "")
+    assert (
+        _is_v2_harness_tui_terminal(
+            "terminal_antigravity_main",
+            session_harness="antigravity",
+            is_v2_session=True,
+        )
+        is True
+    )
+    assert (
+        _is_v2_harness_tui_terminal(
+            "terminal_shell_main",
+            session_harness=None,
+            is_v2_session=True,
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_executors_mark_pre_typing_pane_gone_undelivered(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Dead-before-typing sets undelivered=True; ambiguous RuntimeError stays False."""
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.harnesses.cursor_native import bridge as cursor_bridge
+    from omnigent.harnesses.devin_native import bridge as devin_bridge
+    from omnigent.harnesses.goose_native import bridge as goose_bridge
+    from omnigent.harnesses.kimi_native import bridge as kimi_bridge
+    from omnigent.harnesses.kiro_native import bridge as kiro_bridge
+    from omnigent.inner import (
+        antigravity_native_executor,
+        cursor_native_executor,
+        devin_native_executor,
+        goose_native_executor,
+        kimi_native_executor,
+        kiro_native_executor,
+    )
+    from omnigent.inner.executor import ExecutorError
+
+    monkeypatch.setenv(agy_bridge.ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR, "conv_test")
+    agy_bridge.write_bridge_state(
+        tmp_path,
+        agy_bridge.AntigravityNativeBridgeState(
+            session_id="conv_test",
+            conversation_id="agy_conv_test",
+        ),
+    )
+    monkeypatch.setattr(
+        antigravity_native_executor,
+        "inject_user_message_via_tui",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            agy_bridge.AgyInputNotSent("the agy terminal is no longer running")
+        ),
+    )
+    agy_exec = antigravity_native_executor.AntigravityNativeExecutor(bridge_dir=tmp_path)
+    events = [ev async for ev in agy_exec.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is True
+
+    monkeypatch.setattr(
+        antigravity_native_executor,
+        "inject_user_message_via_tui",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("submit unconfirmed")),
+    )
+    events = [ev async for ev in agy_exec.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is False
+
+    for module, exec_cls, exc_cls in (
+        (
+            cursor_native_executor,
+            cursor_native_executor.CursorNativeExecutor,
+            cursor_bridge.CursorInputNotSent,
+        ),
+        (
+            devin_native_executor,
+            devin_native_executor.DevinNativeExecutor,
+            devin_bridge.DevinInputNotSent,
+        ),
+        (
+            goose_native_executor,
+            goose_native_executor.GooseNativeExecutor,
+            goose_bridge.GooseInputNotSent,
+        ),
+        (
+            kiro_native_executor,
+            kiro_native_executor.KiroNativeExecutor,
+            kiro_bridge.KiroInputNotSent,
+        ),
+        (
+            kimi_native_executor,
+            kimi_native_executor.KimiNativeExecutor,
+            kimi_bridge.KimiInputNotSent,
+        ),
+    ):
+        monkeypatch.setattr(
+            module,
+            "inject_user_message",
+            lambda *_args, _exc=exc_cls, **_kwargs: (_ for _ in ()).throw(_exc("pane exited")),
+        )
+        executor = exec_cls(bridge_dir=tmp_path)
+        out = [ev async for ev in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+        assert len(out) == 1 and isinstance(out[0], ExecutorError), module.__name__
+        assert out[0].undelivered is True, module.__name__
+
+
+def test_http_501_is_permanent_for_v2_and_unsupported_for_permission_mode_mirror() -> None:
+    """HTTP 501 Not Implemented must not be retried as a transient error."""
+    from omnigent.harnesses.claude_native.forwarder import _UNSUPPORTED_PERMISSION_MODE_STATUSES
+    from omnigent.runner.harnessd.bridge import _is_permanent_http_error
+
+    class _StatusError(Exception):
+        def __init__(self, status_code: int) -> None:
+            self.response = type("_Resp", (), {"status_code": status_code})()
+
+    assert _is_permanent_http_error(_StatusError(501)) is True
+    assert 501 in _UNSUPPORTED_PERMISSION_MODE_STATUSES

@@ -666,6 +666,10 @@ def _paste_literal_text(socket_path: str, tmux_target: str, bridge_dir: Path, te
             os.unlink(paste_path)
 
 
+class KiroInputNotSent(RuntimeError):
+    """Raised before any keystroke reaches Kiro (pane gone or unadvertised)."""
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -675,7 +679,10 @@ def inject_user_message(
     """Deliver a web-UI user message into the Kiro TUI via tmux typing."""
     if not content:
         raise RuntimeError("kiro-native injection requires non-empty content")
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    try:
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    except RuntimeError as exc:
+        raise KiroInputNotSent(str(exc)) from exc
     raw_info = _read_bridge_json(bridge_dir, _TMUX_FILE) or {}
     _wait_for_forwarder_ready_if_required(
         bridge_dir,
@@ -685,7 +692,7 @@ def inject_user_message(
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
+        raise KiroInputNotSent(
             "kiro terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_kiro_input_ready(socket_path, tmux_target, timeout_s=timeout_s)

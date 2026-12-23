@@ -65,6 +65,7 @@ from pathlib import Path
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyInputNotSent,
     AgyUserPromptPending,
     has_pending_user_prompt,
     inject_user_message_via_tui,
@@ -158,7 +159,7 @@ class AntigravityNativeExecutor(Executor):
         if not text:
             return False
         try:
-            outcome = await self._deliver(text)
+            outcome, _undelivered = await self._deliver(text)
         except AgyUserPromptPending:
             return False
         return outcome is None
@@ -261,7 +262,7 @@ class AntigravityNativeExecutor(Executor):
         hold_deadline: float | None = None
         while True:
             try:
-                outcome = await self._deliver(text)
+                outcome, undelivered = await self._deliver(text)
                 break
             except AgyUserPromptPending as exc:
                 if not exc.nothing_typed:
@@ -287,7 +288,7 @@ class AntigravityNativeExecutor(Executor):
                     )
                     return
         if outcome is not None:
-            yield ExecutorError(message=outcome)
+            yield ExecutorError(message=outcome, undelivered=undelivered)
         else:
             yield TurnComplete(response=None)
 
@@ -310,7 +311,7 @@ class AntigravityNativeExecutor(Executor):
         finally:
             self._holding_message = False
 
-    async def _deliver(self, text: str) -> str | None:
+    async def _deliver(self, text: str) -> tuple[str | None, bool]:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -340,8 +341,9 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
-        :returns: ``None`` on success, or a human-readable error string when the
-            turn could not be delivered to the TUI (e.g. the agy pane exited).
+        :returns: ``(None, False)`` on success, or ``(error_message, undelivered)``
+            when delivery failed. ``undelivered`` is ``True`` only when failure
+            happened before anything was typed into the agy pane.
         """
         async with self._send_lock:
             # The runner seeds bridge state before launching the terminal, so a
@@ -349,9 +351,9 @@ class AntigravityNativeExecutor(Executor):
             # as such.
             state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
             if state is None:
-                return "Antigravity native bridge state is missing"
+                return "Antigravity native bridge state is missing", True
             if not _session_is_active(state.session_id, self._request_session_id):
-                return "Antigravity native session is no longer active"
+                return "Antigravity native session is no longer active", True
             preamble = read_fork_preamble(self._bridge_dir)
             if preamble:
                 text = wrap_fork_preamble(preamble, text)
@@ -363,18 +365,18 @@ class AntigravityNativeExecutor(Executor):
                 )
             except AgyUserPromptPending:
                 raise
+            except AgyInputNotSent as exc:
+                return f"Could not deliver the turn to the agy TUI: {exc}", True
             except RuntimeError as exc:
-                # The TUI pane is gone / never advertised / the submit never
-                # started a turn. Surface it so the UI can prompt a restart
-                # rather than reporting a fake success the mirror never fills.
-                return f"Could not deliver the turn to the agy TUI: {exc}"
+                # Typing may already have started; do not claim undelivered.
+                return f"Could not deliver the turn to the agy TUI: {exc}", False
             if preamble:
                 clear_fork_preamble(self._bridge_dir)
             _logger.info(
                 "antigravity native delivered turn via TUI injection (session=%s)",
                 state.session_id,
             )
-            return None
+            return None, False
 
 
 def _bridge_dir_from_env() -> Path:

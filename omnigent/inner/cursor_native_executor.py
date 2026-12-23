@@ -18,6 +18,7 @@ from pathlib import Path
 
 from omnigent.harnesses.cursor_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
+    CursorInputNotSent,
     clear_fork_preamble,
     inject_user_message,
     read_fork_preamble,
@@ -105,6 +106,9 @@ class CursorNativeExecutor(Executor):
         try:
             async with self._inject_lock:
                 await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+        except CursorInputNotSent as exc:
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

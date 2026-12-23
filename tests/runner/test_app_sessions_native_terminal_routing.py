@@ -1272,3 +1272,126 @@ async def test_dead_registered_pane_close_does_not_restore_running(
     assert registry.get(sid, "claude", "main") is None, (
         "Stale entry must be removed from the registry"
     )
+
+
+class _RoutingV2RunnerStub:
+    """Minimal v2 runner stub for per-session terminal routing checks."""
+
+    def __init__(self, v2_sessions: set[str] | None = None) -> None:
+        self._v2_sessions = v2_sessions or set()
+        self.bridge = self
+        self.client = self
+        self.connected = True
+
+    def register_event_listener(self, _listener: object) -> Any:
+        return lambda: None
+
+    def needs_session_open(self, _session_id: str) -> bool:
+        return False
+
+    def get_session(self, session_id: str) -> object | None:
+        return object() if session_id in self._v2_sessions else None
+
+    def v2_availability_reason(self, _harness_id: str) -> str | None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_name",
+    ["antigravity", "claude", "codex", "cursor"],
+)
+@pytest.mark.parametrize(
+    ("flag_value", "runner_adapter", "expect_v2_managed"),
+    [
+        ("claude,codex,antigravity,cursor", "v1", False),
+        ("claude,codex,antigravity,cursor", None, False),
+        ("", "v2", True),
+    ],
+    ids=["flag_on_v1", "flag_on_pre_m1_v1", "flag_off_real_v2"],
+)
+async def test_ensure_terminal_respects_per_session_v2_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    terminal_name: str,
+    flag_value: str,
+    runner_adapter: str | None,
+    expect_v2_managed: bool,
+) -> None:
+    """``ensure_native_terminal`` uses the session's adapter decision, not the env flag."""
+    monkeypatch.setenv("OMNIGENT_HARNESS_V2", flag_value)
+    sid = "11223344556677889900aabbccddeeff"
+    auto_create_calls: list[str] = []
+    labels = {"omnigent.runner.adapter": runner_adapter} if runner_adapter is not None else {}
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{sid}":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": "agent-root",
+                    "harness": f"{terminal_name}-native",
+                    "workspace": str(tmp_path),
+                    "labels": labels,
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async def _stub_auto_create(
+        session_id: str,
+        _resource_registry: object,
+        _publish_event: object,
+        **_kwargs: object,
+    ) -> SessionResourceView:
+        auto_create_calls.append(session_id)
+        return SessionResourceView(
+            id=f"terminal_{terminal_name}_main",
+            type="terminal",
+            session_id=session_id,
+            name="re-created",
+        )
+
+    monkeypatch.setattr(
+        f"omnigent.runner.native.orchestration._auto_create_{terminal_name}_terminal",
+        _stub_auto_create,
+    )
+    monkeypatch.setattr(
+        f"omnigent.runner.native._auto_create_{terminal_name}_terminal",
+        _stub_auto_create,
+    )
+
+    async def _resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": f"{terminal_name}-native"}),
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://broker.test",
+        transport=httpx.MockTransport(_handle),
+    ) as server_client:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            server_client=server_client,
+            terminal_registry=TerminalRegistry(),
+            spec_resolver=_resolve,
+            harnessd_v2_runner=_RoutingV2RunnerStub(),  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                f"/v1/sessions/{sid}/resources/terminals",
+                json={
+                    "terminal": terminal_name,
+                    "session_key": "main",
+                    "ensure_native_terminal": True,
+                },
+            )
+
+    assert resp.status_code == 200, resp.text
+    if expect_v2_managed:
+        assert resp.json()["status"] == "v2_managed"
+        assert auto_create_calls == []
+    else:
+        assert resp.json().get("status") != "v2_managed"
+        assert auto_create_calls == [sid]

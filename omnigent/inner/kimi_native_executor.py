@@ -25,6 +25,7 @@ from pathlib import Path
 from omnigent.harnesses.kimi_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     KimiApprovalPendingError,
+    KimiInputNotSent,
     inject_user_message,
 )
 from omnigent.inner.executor import (
@@ -108,6 +109,9 @@ class KimiNativeExecutor(Executor):
                 raise PermanentLLMError(str(exc), code="kimi_approval_pending") from exc
             # Semantic Omnigent errors preserve retry classification through the adapter.
             raise RetryableLLMError(str(exc), code="connection_error") from exc
+        except KimiInputNotSent as exc:
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

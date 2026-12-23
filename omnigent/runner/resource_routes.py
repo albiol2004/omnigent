@@ -137,7 +137,7 @@ class _EnsureCommentRelayStartedFn(Protocol):
 class ResourceRoutes:
     """Resource-route helpers the rest of the runner app calls directly."""
 
-    ensure_native_terminal_for_turn: Callable[[str, str | None], Coroutine[Any, Any, None]]
+    ensure_native_terminal_for_turn: Callable[[str, str | None], Coroutine[Any, Any, str | None]]
     require_os_env: Callable[[str], Coroutine[Any, Any, AgentSpec | None]]
     resolve_conversation_id: Callable[[str], Coroutine[Any, Any, str | None]]
 
@@ -186,10 +186,10 @@ def _is_v2_harness_tui_terminal(
     terminal_id: str,
     *,
     session_harness: str | None,
+    is_v2_session: bool | None = None,
 ) -> bool:
     """Return whether *terminal_id* matches the session's main v2 harness TUI terminal."""
     from omnigent.runner.harness_v2_config import normalize_v2_harness_id
-    from omnigent.runner.harnessd.v2_router import should_route_harness_v2
 
     if not terminal_id.startswith("terminal_"):
         return False
@@ -197,11 +197,39 @@ def _is_v2_harness_tui_terminal(
     terminal_name, sep, session_key = remainder.partition("_")
     if not sep or not terminal_name or session_key != "main":
         return False
-    if not should_route_harness_v2(terminal_name):
+    normalized_terminal = normalize_v2_harness_id(terminal_name)
+    if normalized_terminal is None:
+        return False
+    if is_v2_session is None:
+        from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
+        if not should_route_harness_v2(terminal_name):
+            return False
+    elif not is_v2_session:
         return False
     if session_harness is not None:
-        return normalize_v2_harness_id(terminal_name) == normalize_v2_harness_id(session_harness)
+        return normalized_terminal == normalize_v2_harness_id(session_harness)
     return True
+
+
+def _ensure_error_message(resp: object, status: int) -> str:
+    """Extract a readable failure reason from a ``create_session_terminal`` response."""
+    raw_body = getattr(resp, "body", b"")
+    if isinstance(raw_body, (bytes, bytearray)) and raw_body:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"]:
+                return err["message"]
+            if isinstance(err, str) and err:
+                return err
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail:
+                return detail
+    return f"terminal ensure returned status {status}"
 
 
 async def _bridge_v2_tui_attach(
@@ -312,6 +340,8 @@ def register_resource_routes(
     _ensure_session_registered: Callable[[str], Coroutine[Any, Any, None]],
     _goose_terminal_ensure_locks: dict[str, asyncio.Lock],
     _hermes_terminal_ensure_locks: dict[str, asyncio.Lock],
+    _is_v2_session_for_terminal: Callable[[str, str | None], Coroutine[Any, Any, bool]]
+    | None = None,
     _kimi_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kiro_terminal_ensure_locks: dict[str, asyncio.Lock],
     _native_pane_names: Callable[[str], set[str]],
@@ -350,6 +380,20 @@ def register_resource_routes(
 
     async def _resolve_conversation_id(response_id: str) -> str | None:
         return _resp_to_conv.get(response_id)
+
+    async def _session_uses_v2_for_terminal(
+        session_id: str,
+        harness_name: str | None,
+    ) -> bool:
+        if _is_v2_session_for_terminal is not None:
+            return await _is_v2_session_for_terminal(session_id, harness_name)
+        from omnigent.runner.harnessd.v2_router import should_route_harness_v2
+
+        return (
+            getattr(app.state, "harnessd_v2_runner", None) is not None
+            and harness_name is not None
+            and should_route_harness_v2(harness_name)
+        )
 
     @app.get("/v1/sessions/{session_id}/resources")
     async def list_session_resources(
@@ -559,12 +603,7 @@ def register_resource_routes(
             # carried a spec (the CLI-wrapper launch path owns that case).
             and not (terminal_name == "antigravity" and body.get("spec"))
         ):
-            from omnigent.runner.harnessd.v2_router import should_route_harness_v2
-
-            if (
-                should_route_harness_v2(terminal_name)
-                and getattr(app.state, "harnessd_v2_runner", None) is not None
-            ):
+            if await _session_uses_v2_for_terminal(session_id, _ensure_agent.harness):
                 return JSONResponse(
                     status_code=200,
                     content={
@@ -946,7 +985,9 @@ def register_resource_routes(
             session_id=conv_id,
         )
 
-    async def _ensure_native_terminal_for_turn(conv_id: str, harness_name: str | None) -> None:
+    async def _ensure_native_terminal_for_turn(
+        conv_id: str, harness_name: str | None
+    ) -> str | None:
         """Re-create a reaped native pane before forwarding a turn (self-heal).
 
         The native-pane idle reaper may reclaim an idle pane while a session sits
@@ -968,33 +1009,34 @@ def register_resource_routes(
         short-name this can target has a matching
         ``ensure_native_terminal`` branch in ``create_session_terminal``
         (kept in lockstep with ``harness_aliases.NATIVE_HARNESSES``).
+
+        Returns ``None`` on success or no-op, or a human-readable error message
+        when re-creating the pane failed.
         """
         terminal_name = native_terminal_name(harness_name)
         if terminal_name is None:
-            return
-        from omnigent.runner.harnessd.v2_router import should_route_harness_v2
-
-        if should_route_harness_v2(terminal_name):
-            return
+            return None
+        if await _session_uses_v2_for_terminal(conv_id, harness_name):
+            return None
         terminal_registry = resource_registry.terminal_registry if resource_registry else None
         if terminal_registry is None:
-            return
+            return None
         instance = terminal_registry.get(conv_id, terminal_name, "main")
         if instance is not None and await instance.is_alive():
             if terminal_name == "claude":
                 # A live pane still needs its advertisement for message delivery.
                 await _readvertise_live_claude_pane(conv_id, instance, terminal_registry)
             if terminal_name != "codex":
-                return
+                return None
             terminal_id = terminal_resource_id("codex", "main")
             if (
                 resource_registry.terminal_resource_role(conv_id, terminal_id)
                 != CODEX_NATIVE_TERMINAL_ROLE
             ):
-                return
+                return None
             resource = await resource_registry.get_terminal_resource(conv_id, terminal_id)
             if resource is None or _is_runner_owned_codex_terminal(resource_registry, resource):
-                return
+                return None
             # The terminal ensure rechecks ownership under its launch lock.
         elif instance is not None:
             _logger.info(
@@ -1046,22 +1088,26 @@ def register_resource_routes(
                     ),
                 ),
             )
-        except Exception:
+        except Exception as exc:
             _logger.exception(
                 "native pane self-heal failed for conv=%s",
                 conv_id,
                 extra={"session_id": conv_id},
             )
-            return
+            return str(exc) or type(exc).__name__
         status = getattr(resp, "status_code", 200)
         if status >= 400:
+            reason = _ensure_error_message(resp, status)
             _logger.warning(
-                "native pane self-heal returned status %s for conv=%s (%s)",
+                "native pane self-heal returned status %s for conv=%s (%s): %s",
                 status,
                 conv_id,
                 terminal_name,
+                reason,
                 extra={"session_id": conv_id},
             )
+            return reason
+        return None
 
     @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}")
     async def get_session_terminal(
@@ -1586,11 +1632,16 @@ def register_resource_routes(
                 v2_runner = getattr(app.state, "harnessd_v2_runner", None)
                 if v2_runner is not None:
                     bridge_state = v2_runner.bridge.get_session(session_id)
-                    session_harness = bridge_state.harness if bridge_state is not None else None
+                    session_harness = (
+                        bridge_state.harness
+                        if bridge_state is not None
+                        else _session_harness_name(session_id)
+                    )
                     if _is_v2_harness_tui_terminal(
                         terminal_id,
                         session_harness=session_harness,
-                    ):
+                        is_v2_session=True,
+                    ) and await _session_uses_v2_for_terminal(session_id, session_harness):
                         await _bridge_v2_tui_attach(
                             websocket,
                             v2_runner,

@@ -823,9 +823,7 @@ def _normalize_turn_items_for_broker(
     elif kind == "user_message" or (item_type_tag == "text" and data.get("role") == "user"):
         raw_text = data.get("text")
         if isinstance(raw_text, str):
-            raw_text, _did_strip = _strip_injected_fork_preamble(
-                raw_text, injected_fork_preamble
-            )
+            raw_text, _did_strip = _strip_injected_fork_preamble(raw_text, injected_fork_preamble)
         normalized = {
             "item_type": "message",
             "item_data": {
@@ -1236,10 +1234,9 @@ def translate_session_events(
 
     if event_type == "turn.status":
         raw_subagent_id = event.get("subagent_id")
-        if (
-            not (isinstance(raw_subagent_id, str) and raw_subagent_id)
-            and _is_child_turn_status_event(event)
-        ):
+        if not (
+            isinstance(raw_subagent_id, str) and raw_subagent_id
+        ) and _is_child_turn_status_event(event):
             return []
         if _is_orphan_unknown_turn_status(event):
             return []
@@ -1357,9 +1354,7 @@ def translate_session_events(
                 includes_cr = _infer_input_includes_cache_read(
                     event, input_tokens, cache_read_tokens, harness
                 )
-                effective_input = (
-                    input_tokens if includes_cr else input_tokens + cache_read_tokens
-                )
+                effective_input = input_tokens if includes_cr else input_tokens + cache_read_tokens
                 effective_cache_read = (
                     min(cache_read_tokens, input_tokens) if includes_cr else cache_read_tokens
                 )
@@ -1528,9 +1523,11 @@ def _http_status_code(exc: BaseException) -> int | None:
 
 
 def _is_permanent_http_error(exc: BaseException) -> bool:
-    """Return True for non-retryable 4xx HTTP errors (excluding 408 and 429)."""
+    """Return True for non-retryable 4xx HTTP errors (excluding 408/429) and 501."""
     status = _http_status_code(exc)
-    return status is not None and 400 <= status < 500 and status not in (408, 429)
+    return status is not None and (
+        (400 <= status < 500 and status not in (408, 429)) or status == 501
+    )
 
 
 def _is_indefinite_retry_http_error(exc: BaseException) -> bool:
@@ -2144,9 +2141,7 @@ class HarnessdSessionBridge:
                 else:
                     state.external_session_id = result.external_session_id
                     if state.external_session_id:
-                        self._schedule_external_session_id_report(
-                            state, state.external_session_id
-                        )
+                        self._schedule_external_session_id_report(state, state.external_session_id)
             if not result.reattached:
                 state.submitted_by_id.clear()
                 state.submitted_fifo.clear()
@@ -3288,12 +3283,8 @@ class HarnessdSessionBridge:
                 state.persisted_user_message_sources.add(raw_source_id)
         if event_type == "session.model_reported" and self._model_report_poster is not None:
             state.ack_tracker.register(envelope.seq)
-            use_http = (
-                self._tunnel_supports_model_change is False
-                or (
-                    self._tunnel_supports_model_change is None
-                    and not self._dispatcher.is_ready
-                )
+            use_http = self._tunnel_supports_model_change is False or (
+                self._tunnel_supports_model_change is None and not self._dispatcher.is_ready
             )
             if use_http:
                 self._enqueue_pending_model_report(state, envelope.seq, broker_events[0])
@@ -3435,9 +3426,7 @@ class HarnessdSessionBridge:
 
         async def _post_subagent_start() -> bool:
             body = await poster(state.session_id, payload)
-            child_session_id = (
-                body.get("child_session_id") if isinstance(body, Mapping) else None
-            )
+            child_session_id = body.get("child_session_id") if isinstance(body, Mapping) else None
             if not isinstance(child_session_id, str) or not child_session_id:
                 raise RuntimeError(
                     f"{payload['type']} response missing child_session_id "
@@ -3495,9 +3484,7 @@ class HarnessdSessionBridge:
                 )
                 return True
 
-            self._enqueue_http_event(
-                state, envelope.seq, "subagent.status", _post_subagent_idle
-            )
+            self._enqueue_http_event(state, envelope.seq, "subagent.status", _post_subagent_idle)
             return
         raw_status = str(envelope.event.get("status") or "idle")
         normalized = raw_status if raw_status in _BROKER_SESSION_STATUS_VALUES else "idle"
@@ -3562,13 +3549,11 @@ class HarnessdSessionBridge:
             self._signal_turn_unwound(state, tid)
             if tid is not None and (
                 any(
-                    sid == state.session_id
-                    and (entry.turn_id is None or entry.turn_id == tid)
+                    sid == state.session_id and (entry.turn_id is None or entry.turn_id == tid)
                     for (sid, _), entry in self._open_approvals.items()
                 )
                 or any(
-                    sid == state.session_id
-                    and (entry.turn_id is None or entry.turn_id == tid)
+                    sid == state.session_id and (entry.turn_id is None or entry.turn_id == tid)
                     for (sid, _), entry in self._open_policies.items()
                 )
             ):
@@ -3592,13 +3577,11 @@ class HarnessdSessionBridge:
             self._signal_turn_unwound(state, tid)
             if tid is not None and (
                 any(
-                    sid == state.session_id
-                    and (entry.turn_id is None or entry.turn_id == tid)
+                    sid == state.session_id and (entry.turn_id is None or entry.turn_id == tid)
                     for (sid, _), entry in self._open_approvals.items()
                 )
                 or any(
-                    sid == state.session_id
-                    and (entry.turn_id is None or entry.turn_id == tid)
+                    sid == state.session_id and (entry.turn_id is None or entry.turn_id == tid)
                     for (sid, _), entry in self._open_policies.items()
                 )
             ):

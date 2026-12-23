@@ -834,6 +834,10 @@ def _settle_pane(
     )
 
 
+class KimiInputNotSent(RuntimeError):
+    """Raised before any keystroke reaches Kimi (pane gone or unadvertised)."""
+
+
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -868,15 +872,18 @@ def inject_user_message(
     _register_injection(bridge_dir, event)
     try:
         _raise_if_injection_cancelled(cancellation)
-        info = _wait_for_tmux_info(bridge_dir, timeout_s=_TMUX_READY_TIMEOUT_S)
+        try:
+            info = _wait_for_tmux_info(bridge_dir, timeout_s=_TMUX_READY_TIMEOUT_S)
+        except RuntimeError as exc:
+            raise KimiInputNotSent(str(exc)) from exc
         socket_path = info["socket_path"]
         tmux_target = info["tmux_target"]
         _raise_if_injection_cancelled(cancellation)
         # Fast-fail if the TUI already exited: otherwise _settle_pane polls a dead
         # pane for the full timeout and the web message is silently lost. A clear
-        # error lets run_turn surface ExecutorError so the UI can say "restart".
+        # error lets run_turn surface ExecutorError(undelivered=True).
         if not _session_alive(socket_path, tmux_target):
-            raise RuntimeError(
+            raise KimiInputNotSent(
                 "kimi terminal is no longer running (the TUI exited); restart the session"
             )
         _settle_pane(

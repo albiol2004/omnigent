@@ -1904,6 +1904,10 @@ class AgyUserPromptPending(RuntimeError):
         self.nothing_typed = nothing_typed
 
 
+class AgyInputNotSent(RuntimeError):
+    """Raised before any keystroke reaches agy (pane gone, unadvertised, or onboarding)."""
+
+
 _AGY_PENDING_PROMPT_MESSAGE = (
     "Answer the pending Antigravity question or permission request before sending a message."
 )
@@ -1995,7 +1999,7 @@ def _wait_for_agy_prompt_ready(
     while True:
         pane = _capture_pane(socket_path, tmux_target)
         if _is_first_run_setup_pane(pane):
-            raise RuntimeError(
+            raise AgyInputNotSent(
                 "agy is showing its first-run setup; run `agy` once on the host, finish setup, "
                 "and UNCHECK data sharing (checked by default)"
             )
@@ -2279,14 +2283,17 @@ def inject_user_message_via_tui(
     # readiness latency at timeout_s (the gates were previously each given a full
     # timeout_s, so a stuck launch cost 2x before delivery even began).
     deadline = time.monotonic() + timeout_s
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    try:
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    except RuntimeError as exc:
+        raise AgyInputNotSent(str(exc)) from exc
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
     # dead pane for the full timeout and the web message is silently lost. A clear
-    # error lets the executor surface an ExecutorError so the UI can say "restart".
+    # error lets the executor surface an ExecutorError(undelivered=True).
     if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
+        raise AgyInputNotSent(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(

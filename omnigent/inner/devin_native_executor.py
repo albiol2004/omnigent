@@ -9,6 +9,7 @@ from pathlib import Path
 
 from omnigent.harnesses.devin_native.bridge import (
     DEVIN_NATIVE_BRIDGE_DIR_ENV_VAR,
+    DevinInputNotSent,
     clear_agent_instructions_preamble,
     clear_fork_preamble,
     inject_model_command,
@@ -122,6 +123,9 @@ class DevinNativeExecutor(Executor):
                     clear_fork_preamble(self._bridge_dir)
                 if instructions:
                     clear_agent_instructions_preamble(self._bridge_dir)
+        except DevinInputNotSent as exc:
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from omnigent.harnesses.kiro_native.bridge import (
     KIRO_NATIVE_BRIDGE_DIR_ENV_VAR,
+    KiroInputNotSent,
     inject_user_message,
 )
 from omnigent.inner.executor import (
@@ -68,6 +69,9 @@ class KiroNativeExecutor(Executor):
         try:
             async with self._inject_lock:
                 await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+        except KiroInputNotSent as exc:
+            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

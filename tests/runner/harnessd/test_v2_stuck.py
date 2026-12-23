@@ -845,7 +845,7 @@ async def test_autonomous_turn_adopted_and_stoppable(
                 texts = _user_texts(broker_posts, dispatcher)
                 assert texts == ["[Request interrupted by user]"], texts
             finally:
-                app.state.unregister_v2_lifecycle_listener()
+                app.state.cleanup_v2_listeners()
                 runner.close()
                 await bridge.close()
     finally:
@@ -901,6 +901,7 @@ _HARNESS_USER_ITEM_CASES = [
 ]
 
 
+@pytest.mark.parametrize("steer_first", [False, True])
 @pytest.mark.parametrize(
     ("harness", "source_prefix", "item_factory", "two_phase"),
     _HARNESS_USER_ITEM_CASES,
@@ -911,12 +912,13 @@ async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
     source_prefix: str,
     item_factory: Any,
     two_phase: bool,
+    steer_first: bool,
 ) -> None:
-    """Late native echo (any source_id) drops once; two-phase Codex and steering handled."""
+    """Late native echo drops by content in either order; steering and two-phase preserved."""
     from omnigent.runner.app import create_runner_app
 
     monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor,agy,claude,codex")
-    session_id = f"sess-late-echo-{harness}"
+    session_id = f"sess-late-echo-{harness}-{steer_first}"
     server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
     start_entered = asyncio.Event()
     release_start = asyncio.Event()
@@ -945,22 +947,20 @@ async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
     ) -> dict[str, Any]:
         nonlocal seq
         tid = params.get("turn_id", "")
-        # Emit late native echo(es) with a completely different source_id AFTER fallback persisted.
-        if two_phase:
-            for phase in ("started", "completed"):
-                seq += 1
-                await server.emit_session_event(
-                    session_id,
-                    seq,
-                    {
-                        "type": "turn.item",
-                        "turn_id": tid,
-                        "source_id": f"{source_prefix}:{tid}:user:u1:{phase}",
-                        "item": item_factory("first-late", "u1", phase),
-                    },
-                    writer=writer,
-                )
-        else:
+        echo_phases = ("started", "completed") if two_phase else ("completed",)
+        events_to_emit: list[tuple[str, Any]] = [
+            (
+                f"{source_prefix}:{tid}:user:u1:{phase}",
+                item_factory("first-late", "u1", phase),
+            )
+            for phase in echo_phases
+        ]
+        steer_event = (
+            f"{source_prefix}:{tid}:user:u2:text:0",
+            item_factory("steered-msg", "u2", "completed"),
+        )
+        ordered = [steer_event, *events_to_emit] if steer_first else [*events_to_emit, steer_event]
+        for source_id, item in ordered:
             seq += 1
             await server.emit_session_event(
                 session_id,
@@ -968,24 +968,11 @@ async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
                 {
                     "type": "turn.item",
                     "turn_id": tid,
-                    "source_id": f"{source_prefix}:{tid}:user:u1:text:0",
-                    "item": item_factory("first-late", "u1", "completed"),
+                    "source_id": source_id,
+                    "item": item,
                 },
                 writer=writer,
             )
-        # Emit a steered user item for the same turn_id with a different item_id: must be stored!
-        seq += 1
-        await server.emit_session_event(
-            session_id,
-            seq,
-            {
-                "type": "turn.item",
-                "turn_id": tid,
-                "source_id": f"{source_prefix}:{tid}:user:u2:text:0",
-                "item": item_factory("steered-msg", "u2", "completed"),
-            },
-            writer=writer,
-        )
         seq += 1
         await server.emit_session_event(
             session_id,
@@ -1066,7 +1053,7 @@ async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
                 assert texts.count("steered-msg") == 1, texts
                 assert texts.index("first-late") < texts.index("[Request interrupted by user]")
             finally:
-                app.state.unregister_v2_lifecycle_listener()
+                app.state.cleanup_v2_listeners()
                 runner.close()
                 await bridge.close()
     finally:
@@ -1254,7 +1241,7 @@ async def test_late_user_echo_after_next_turn_started(
                     < texts.index("second-msg")
                 ), texts
             finally:
-                app.state.unregister_v2_lifecycle_listener()
+                app.state.cleanup_v2_listeners()
                 runner.close()
                 await bridge.close()
     finally:
@@ -1389,9 +1376,286 @@ async def test_streaming_pre_open_stop_concurrent_with_new_message(
                     texts = _user_texts(broker_posts, dispatcher)
                     assert texts.count("first-preopen") == 1, texts
             finally:
-                app.state.unregister_v2_lifecycle_listener()
+                app.state.cleanup_v2_listeners()
                 runner.close()
                 await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_codex_late_completed_phase_after_t2_finished_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex T1 completed echo arriving after T2 has already finished is still dropped."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "codex")
+    session_id = "sess-codex-phase-after-t2"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    t1_entered = asyncio.Event()
+    release_t1 = asyncio.Event()
+    turn_ids: list[str] = []
+    t2_writer: list[asyncio.StreamWriter] = []
+    seq = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        tid = params["turn_id"]
+        turn_ids.append(tid)
+        if len(turn_ids) == 1:
+            t1_entered.set()
+            await release_t1.wait()
+            return {
+                "session_id": params["session_id"],
+                "turn_id": tid,
+                "accepted": True,
+                "resend_count": 0,
+            }
+        t2_writer.append(writer)
+        tid1 = turn_ids[0]
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.item",
+                "turn_id": tid1,
+                "source_id": f"codex:{tid1}:user:u1:started",
+                "item": {
+                    "type": "userMessage",
+                    "id": "u1",
+                    "phase": "started",
+                    "content": [{"type": "text", "text": "first-msg"}],
+                },
+            },
+            writer=writer,
+        )
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.item",
+                "turn_id": tid,
+                "source_id": f"codex:{tid}:user:u2:completed",
+                "item": {
+                    "type": "userMessage",
+                    "id": "u2",
+                    "phase": "completed",
+                    "content": [{"type": "text", "text": "second-msg"}],
+                },
+            },
+            writer=writer,
+        )
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"turn:{tid}:done",
+                "outcome": "completed",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": tid,
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        tid = params.get("turn_id", "")
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.cancelled",
+                "turn_id": tid,
+                "turn_edge_id": f"turn:{tid}:cancelled",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_t1.set()
+        return {"session_id": session_id, "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, "codex-native", broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                async with app.router.lifespan_context(app):
+                    asgi_transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(
+                        base_url="http://runner.test",
+                        transport=asgi_transport,
+                    ) as http_client:
+
+                        async def _stream(text: str) -> str:
+                            chunks: list[str] = []
+                            async with http_client.stream(
+                                "POST",
+                                f"/v1/sessions/{session_id}/events?stream=true",
+                                json={
+                                    "type": "message",
+                                    "harness": "codex-native",
+                                    "content": [{"type": "text", "text": text}],
+                                },
+                            ) as resp:
+                                assert resp.status_code == 200
+                                async for chunk in resp.aiter_text():
+                                    chunks.append(chunk)
+                            return "".join(chunks)
+
+                        t1_task = asyncio.create_task(_stream("first-msg"))
+                        await t1_entered.wait()
+                        stop = await http_client.post(
+                            f"/v1/sessions/{session_id}/events",
+                            json={"type": "interrupt"},
+                        )
+                        assert stop.status_code == 204
+                        assert "response.cancelled" in await t1_task
+                        assert "response.completed" in await _stream("second-msg")
+
+                    tid1 = turn_ids[0]
+                    seq += 1
+                    await server.emit_session_event(
+                        session_id,
+                        seq,
+                        {
+                            "type": "turn.item",
+                            "turn_id": tid1,
+                            "source_id": f"codex:{tid1}:user:u1:completed",
+                            "item": {
+                                "type": "userMessage",
+                                "id": "u1",
+                                "phase": "completed",
+                                "content": [{"type": "text", "text": "first-msg"}],
+                            },
+                        },
+                        writer=t2_writer[0],
+                    )
+                    state = bridge.get_session(session_id)
+                    assert state is not None
+                    await state.forward_queue.join()
+                    bg = [t for t in bridge._background_tasks if not t.done()]
+                    if bg:
+                        await asyncio.gather(*bg, return_exceptions=True)
+
+                    texts = _user_texts(broker_posts, dispatcher)
+                    assert texts.count("first-msg") == 1, texts
+                    assert texts.count("second-msg") == 1, texts
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_runner_shutdown_unregisters_v2_listener() -> None:
+    """Creating and shutting down runner apps restores client listener count to baseline."""
+    from omnigent.runner.app import create_runner_app
+
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_transport = _make_broker_transport("sess-shutdown", "cursor-native", [])
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            baseline = len(client._global_listeners)
+            try:
+                for _ in range(2):
+                    app = create_runner_app(
+                        process_manager=process_manager,  # type: ignore[arg-type]
+                        server_client=broker,
+                        harnessd_v2_runner=runner,
+                    )
+                    assert len(client._global_listeners) == baseline + 1
+                    async with app.router.lifespan_context(app):
+                        pass
+                    assert len(client._global_listeners) == baseline
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_fingerprint_bound_preamble_and_attachments() -> None:
+    """Per-session fingerprints cap at 8 (newest win) and match stripped/attachment content."""
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                sid = "sess-fp"
+                bridge.record_injected_fork_preamble(sid, "t0", "[fork]\n")
+                await bridge.persist_turn_user_message(
+                    sid,
+                    "t0",
+                    "hello",
+                    input_items=[
+                        {"type": "input_text", "text": "[fork]\nhello"},
+                        {"type": "image", "source": "x"},
+                    ],
+                )
+                state = bridge.get_session(sid)
+                assert state is not None
+                assert list(state.persisted_user_message_fingerprints) == [("t0", "hello", 1)]
+                for idx in range(1, 10):
+                    await bridge.persist_turn_user_message(sid, f"t{idx}", f"msg-{idx}")
+                fps = list(state.persisted_user_message_fingerprints)
+                assert len(fps) == 8
+                assert ("t0", "hello", 1) not in fps
+                assert ("t1", "msg-1", 0) not in fps
+                assert fps[-1] == ("t9", "msg-9", 0)
+            finally:
+                await bridge.close()
+                assert not state.persisted_user_message_fingerprints
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()

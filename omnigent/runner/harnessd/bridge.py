@@ -10,6 +10,7 @@ reconciliation, and detached PTY proxying.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -73,6 +74,21 @@ def is_user_turn_item(item: object) -> bool:
     if item.get("kind") == "user_message" or item.get("type") == "userMessage":
         return True
     return item.get("type") == "text" and item.get("role") == "user"
+
+
+def _user_content_fingerprint(content: Sequence[Any]) -> tuple[str, int]:
+    """Return ``(normalized_text, attachment_count)`` for normalized user content blocks."""
+    texts: list[str] = []
+    attachments = 0
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        btype = block.get("type")
+        if btype in ("text", "input_text") and isinstance(block.get("text"), str):
+            texts.append(block["text"])
+        elif isinstance(btype, str):
+            attachments += 1
+    return ("\n".join(texts).strip(), attachments)
 
 
 def _is_orphan_unknown_turn_status(event: Mapping[str, Any]) -> bool:
@@ -372,7 +388,9 @@ def _normalize_codex_user_content(
             elif isinstance(btype, str):
                 blocks.append(dict(block))
     if not blocks and isinstance(raw_text, str) and raw_text:
-        blocks.append({"type": "input_text", "text": raw_text})
+        text, _did_strip = _strip_injected_fork_preamble(raw_text, injected_fork_preamble)
+        if text:
+            blocks.append({"type": "input_text", "text": text})
     return blocks
 
 
@@ -1597,6 +1615,9 @@ class SessionBridgeState:
     usage_accumulator: SessionUsageAccumulator = field(default_factory=SessionUsageAccumulator)
     injected_fork_preambles: dict[str, str] = field(default_factory=dict)
     persisted_user_message_sources: set[str] = field(default_factory=set)
+    persisted_user_message_fingerprints: deque[tuple[str, str, int]] = field(
+        default_factory=lambda: deque(maxlen=8)
+    )
     effort_cleared_reported: bool = False
     halted: bool = False
     halted_reason: str | None = None
@@ -1819,7 +1840,6 @@ class HarnessdSessionBridge:
         self._external_session_id_in_flight: set[str] = set()
         self._child_to_parent_session: dict[str, str] = {}
         self._tunnel_supports_model_change: bool | None = None
-        self._user_echo_filter: Callable[[str, str | None, str | None], bool] | None = None
 
         self._unregister_event = client.register_event_listener(self._on_session_event)
         self._unregister_applied = dispatcher.register_applied_listener(self._on_ack_applied)
@@ -1843,13 +1863,6 @@ class HarnessdSessionBridge:
     def pty_proxy(self) -> HarnessdPtyProxy:
         """Detached PTY proxy for ``direct_attach`` integration."""
         return self._pty_proxy
-
-    def set_user_echo_filter(
-        self,
-        callback: Callable[[str, str | None, str | None], bool] | None,
-    ) -> None:
-        """Install a hook that drops a turn's late first user echo after fallback persist."""
-        self._user_echo_filter = callback
 
     def get_session(self, session_id: str) -> SessionBridgeState | None:
         """Return tracked state for *session_id*, if registered."""
@@ -1915,10 +1928,14 @@ class HarnessdSessionBridge:
         timeout_s: float = 0.5,
     ) -> bool:
         """Persist a turn's user message once without blocking failure reporting."""
-        content = _normalize_codex_user_content(input_items, raw_text=prompt)
+        state = self._ensure_session(session_id)
+        content = _normalize_codex_user_content(
+            input_items,
+            raw_text=prompt,
+            injected_fork_preamble=state.injected_fork_preambles.get(turn_id),
+        )
         if not content:
             return False
-        state = self._ensure_session(session_id)
         source_id = f"acp:{turn_id}:user:0"
         if source_id in state.persisted_user_message_sources:
             return False
@@ -1934,15 +1951,24 @@ class HarnessdSessionBridge:
             },
         }
         state.persisted_user_message_sources.add(source_id)
+        fingerprint = (turn_id, *_user_content_fingerprint(content))
+        if fingerprint in state.persisted_user_message_fingerprints:
+            state.persisted_user_message_fingerprints.remove(fingerprint)
+        state.persisted_user_message_fingerprints.append(fingerprint)
+
+        def _rollback_persisted() -> None:
+            state.persisted_user_message_sources.discard(source_id)
+            with contextlib.suppress(ValueError):
+                state.persisted_user_message_fingerprints.remove(fingerprint)
 
         async def _submit() -> bool:
             try:
                 ack = await self._dispatcher.submit(session_id, [payload])
             except asyncio.CancelledError:
-                state.persisted_user_message_sources.discard(source_id)
+                _rollback_persisted()
                 raise
             except Exception:
-                state.persisted_user_message_sources.discard(source_id)
+                _rollback_persisted()
                 _logger.warning(
                     "Could not persist user message for refused turn session=%s turn=%s",
                     session_id,
@@ -1952,7 +1978,7 @@ class HarnessdSessionBridge:
                 )
                 return False
             if not _is_applied_ack(ack, 1):
-                state.persisted_user_message_sources.discard(source_id)
+                _rollback_persisted()
                 _logger.warning(
                     "Broker did not apply user message for refused turn "
                     "session=%s turn=%s outcome=%s status=%s applied=%s",
@@ -2802,6 +2828,7 @@ class HarnessdSessionBridge:
                 state.http_task.cancel()
                 tasks.append(state.http_task)
             state.http_idle.set()
+            state.persisted_user_message_fingerprints.clear()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -3186,26 +3213,6 @@ class HarnessdSessionBridge:
             state.ack_tracker.register(envelope.seq)
             self._commit_local_seq(state, envelope.seq)
             return
-        if (
-            target_session_id is None
-            and event_type == "turn.item"
-            and is_user_turn_item(envelope.event.get("item"))
-            and self._user_echo_filter is not None
-        ):
-            raw_item = envelope.event.get("item")
-            raw_item_id = (
-                raw_item.get("item_id") or raw_item.get("id")
-                if isinstance(raw_item, Mapping)
-                else None
-            )
-            if self._user_echo_filter(
-                session_id,
-                raw_turn_id_for_preamble if isinstance(raw_turn_id_for_preamble, str) else None,
-                raw_item_id if isinstance(raw_item_id, str) else None,
-            ):
-                state.ack_tracker.register(envelope.seq)
-                self._commit_local_seq(state, envelope.seq)
-                return
         broker_events = translate_session_events(
             envelope,
             harness=state.harness,
@@ -3221,6 +3228,24 @@ class HarnessdSessionBridge:
             ) or (event_type == "turn.status" and _is_orphan_unknown_turn_status(envelope.event)):
                 state.ack_tracker.register(envelope.seq)
                 self._commit_local_seq(state, envelope.seq)
+            return
+        if (
+            target_session_id is None
+            and event_type == "turn.item"
+            and state.persisted_user_message_fingerprints
+            and is_user_turn_item(envelope.event.get("item"))
+            and any(
+                isinstance((data := ev.get("data")), Mapping)
+                and isinstance((ev_turn_id := data.get("turn_id")), str)
+                and isinstance((item_data := data.get("item_data")), Mapping)
+                and isinstance((content := item_data.get("content")), list)
+                and (ev_turn_id, *_user_content_fingerprint(content))
+                in state.persisted_user_message_fingerprints
+                for ev in broker_events
+            )
+        ):
+            state.ack_tracker.register(envelope.seq)
+            self._commit_local_seq(state, envelope.seq)
             return
         if target_session_id is None and event_type == "turn.item":
             raw_source_id = envelope.event.get("source_id")

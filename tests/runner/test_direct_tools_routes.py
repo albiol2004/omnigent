@@ -1399,3 +1399,364 @@ print("Clean Title")
                 os.kill(desc_pid, signal.SIGKILL)
         server._shutdown_event.set()
         await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_session_id_mismatch_refused_without_execution(tmp_path: Path) -> None:
+    """Bug caught: mismatched path/params/context/args session_id leaks another chat's data."""
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    _init_git_repo(repo_a, "a.txt", "MARKER_A\n", "MARKER_A\n")
+    _init_git_repo(repo_b, "b.txt", "MARKER_B\n", "MARKER_B\n")
+
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "mismatch-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        st_seed, _h, _b = await _socket_http(
+            sock_path,
+            token,
+            "GET",
+            "/v1/sessions/chat-b/resources/environments/default/filesystem",
+            context={"workspace": str(repo_b)},
+            req_id="seed-b",
+        )
+        assert st_seed == 200
+
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            writer.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "mm-http",
+                            "token": token,
+                            "method": "http/request",
+                            "params": {
+                                "method": "GET",
+                                "path": (
+                                    "/v1/sessions/chat-b/resources/environments"
+                                    "/default/filesystem/b.txt"
+                                ),
+                                "query": "",
+                                "headers": [],
+                                "session_id": "chat-a",
+                                "context": {"workspace": str(repo_a)},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await writer.drain()
+            status = 0
+            chunks: list[bytes] = []
+            while True:
+                msg = json.loads((await asyncio.wait_for(reader.readline(), timeout=2.0)).decode())
+                if msg.get("kind") == "http.head":
+                    status = int(msg["status"])
+                elif msg.get("kind") == "http.body":
+                    chunks.append(base64.b64decode(msg.get("body_b64") or ""))
+                elif msg.get("kind") == "http.end":
+                    break
+            assert status == 400
+            assert b"MARKER_B" not in b"".join(chunks)
+
+            writer.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "mm-tool",
+                            "token": token,
+                            "method": "tools/call",
+                            "params": {
+                                "session_id": "chat-a",
+                                "name": "sys_os_shell",
+                                "arguments": {"session_id": "chat-b", "command": "echo LEAK"},
+                                "workspace": str(repo_a),
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await writer.drain()
+            tool_resp = json.loads(
+                (await asyncio.wait_for(reader.readline(), timeout=2.0)).decode()
+            )
+            assert tool_resp["error"]["code"] == -32000
+            assert "session_id" in tool_resp["error"]["message"]
+            assert "chat-a" not in server._sessions
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_connection_scoped_request_ids_cannot_cancel_other_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: connection 2 cancels connection 1's in-flight request via shared req_id."""
+    from omnigent.runner import pr_resource
+
+    repo_a = tmp_path / "repo-a"
+    _init_git_repo(repo_a, "a.txt", "1\n", "2\n")
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_pr(_root: str, **_kw: Any) -> dict[str, Any]:
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"object": "session.github.info", "ok": True}
+
+    monkeypatch.setattr(pr_resource, "cached_pr_info", _slow_pr)
+
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "conn-scope-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        r1, w1 = await asyncio.open_unix_connection(str(sock_path))
+        r2, w2 = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            w1.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "shared-1",
+                            "token": token,
+                            "method": "http/request",
+                            "params": {
+                                "method": "GET",
+                                "path": "/v1/sessions/chat-a/resources/github",
+                                "query": "",
+                                "headers": [],
+                                "context": {"workspace": str(repo_a)},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await w1.drain()
+            assert await asyncio.to_thread(entered.wait, 5.0)
+
+            w2.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "c2",
+                            "token": token,
+                            "method": "cancel",
+                            "params": {"id": "shared-1"},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await w2.drain()
+            c2_ack = json.loads((await asyncio.wait_for(r2.readline(), timeout=2.0)).decode())
+            assert c2_ack["result"]["cancelled"] is True
+
+            release.set()
+            head_status = 0
+            while True:
+                msg = json.loads((await asyncio.wait_for(r1.readline(), timeout=5.0)).decode())
+                assert "error" not in msg, msg
+                if msg.get("kind") == "http.head":
+                    head_status = int(msg["status"])
+                elif msg.get("kind") == "http.end":
+                    break
+            assert head_status == 200
+        finally:
+            release.set()
+            w1.close()
+            w2.close()
+            await w1.wait_closed()
+            await w2.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_per_chat_env_labels_and_private_empty_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug caught: dropped per-chat env/labels or empty workspace falling back to helper cwd."""
+    import stat as _stat
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    sessions_root = tmp_path / "sessions-root"
+    monkeypatch.setenv("OMNIGENT_RUNNER_OS_ENV_ROOT", str(sessions_root))
+
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "env-iso-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        st_a, _h, body_a = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-a/resources/environments/default/shell",
+            body=json.dumps({"command": "echo $CHAT_ENV_MARKER"}).encode("utf-8"),
+            context={
+                "workspace": str(repo_a),
+                "env": {"CHAT_ENV_MARKER": "ENV_A"},
+                "labels": {"omnigent.client_surface": "web"},
+                "owner": "owner-a",
+            },
+            req_id="env-a",
+        )
+        st_b, _h, body_b = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-b/resources/environments/default/shell",
+            body=json.dumps({"command": "echo $CHAT_ENV_MARKER"}).encode("utf-8"),
+            context={
+                "workspace": str(repo_b),
+                "env": {"CHAT_ENV_MARKER": "ENV_B"},
+            },
+            req_id="env-b",
+        )
+        assert st_a == 200 and st_b == 200
+        assert json.loads(body_a)["stdout"].strip() == "ENV_A"
+        assert json.loads(body_b)["stdout"].strip() == "ENV_B"
+        assert "CHAT_ENV_MARKER" not in os.environ
+        assert server._sessions["chat-a"].resource_registry.client_surface("chat-a") == "web"
+        assert server._sessions["chat-a"].owner == "owner-a"
+
+        st_clr, _h, body_clr = await _socket_http(
+            sock_path,
+            token,
+            "POST",
+            "/v1/sessions/chat-a/resources/environments/default/shell",
+            body=json.dumps({"command": "echo ${CHAT_ENV_MARKER:-UNSET}"}).encode("utf-8"),
+            context={"workspace": str(repo_a), "env": {}},
+            req_id="env-a-clr",
+        )
+        assert st_clr == 200
+        assert json.loads(body_clr)["stdout"].strip() == "UNSET"
+
+        r, w = await asyncio.open_unix_connection(
+            str(sock_path), limit=direct_tools.MAX_LINE_BYTES
+        )
+        try:
+            for sid in ("empty-a", "empty-b"):
+                w.write(
+                    (
+                        json.dumps(
+                            {
+                                "id": f"pwd-{sid}",
+                                "token": token,
+                                "method": "tools/call",
+                                "params": {
+                                    "session_id": sid,
+                                    "name": "sys_os_shell",
+                                    "arguments": {"command": "pwd"},
+                                    "workspace": "",
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            await w.drain()
+            pwds: dict[str, str] = {}
+            for _ in range(2):
+                resp = json.loads((await asyncio.wait_for(r.readline(), timeout=10.0)).decode())
+                out = json.loads(resp["result"]["output"])
+                pwds[str(resp["id"])] = out["stdout"].strip()
+            assert pwds["pwd-empty-a"] != pwds["pwd-empty-b"]
+            for p in pwds.values():
+                assert p != str(Path.cwd().resolve())
+                assert _stat.S_IMODE(os.lstat(p).st_mode) == 0o700
+        finally:
+            w.close()
+            await w.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_real_agent_spec_dict_parsed_and_socket_dir_refuses_bad_mode(
+    tmp_path: Path,
+) -> None:
+    """Bug caught: AgentSpec.model_validate AttributeError; auto-chmod on 0755 socket dir."""
+    from omnigent.runner.harnessd.paths import HarnessdSocketSecurityError
+
+    bad_dir = tmp_path / "open-dir"
+    bad_dir.mkdir(mode=0o755)
+    os.chmod(bad_dir, 0o755)
+    bad_server = DirectToolsServer(bad_dir / "tools.sock", "tok")
+    with pytest.raises(HarnessdSocketSecurityError):
+        await bad_server.start()
+    assert (os.lstat(bad_dir).st_mode & 0o777) == 0o755
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    real_spec: dict[str, Any] = {
+        "spec_version": 1,
+        "name": "iso-test-agent",
+        "description": "Test agent for direct_tools spec parsing",
+        "instructions": "Be helpful.",
+        "executor": {"type": "omnigent", "model": "test-model"},
+        "os_env": {"type": "caller_process"},
+    }
+    sock_path = tmp_path / "dt" / "tools.sock"
+    token = "spec-token"
+    server = DirectToolsServer(sock_path, token)
+    await server.start()
+    serve_task = asyncio.create_task(server.serve_forever())
+    try:
+        st, _h, body = await _socket_http(
+            sock_path,
+            token,
+            "GET",
+            "/v1/sessions/chat-spec/resources/environments/default",
+            context={"workspace": str(repo), "spec": real_spec},
+            req_id="spec-env",
+        )
+        assert st == 200, body
+        assert json.loads(body)["type"] == "environment"
+
+        r, w = await asyncio.open_unix_connection(
+            str(sock_path), limit=direct_tools.MAX_LINE_BYTES
+        )
+        try:
+            w.write(
+                (
+                    json.dumps(
+                        {
+                            "id": "spec-tools",
+                            "token": token,
+                            "method": "tools/list",
+                            "params": {"session_id": "chat-spec", "spec": real_spec},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            await w.drain()
+            resp = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
+            assert "result" in resp, resp
+            assert isinstance(resp["result"]["tool_names"], list)
+        finally:
+            w.close()
+            await w.wait_closed()
+    finally:
+        server._shutdown_event.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)

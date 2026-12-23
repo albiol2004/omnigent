@@ -31,6 +31,7 @@ import os
 import re
 import resource
 import secrets
+import shlex
 import signal
 import socket
 import stat
@@ -54,6 +55,7 @@ MAX_STREAMED_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB cap per streamed reque
 MAX_SEARCH_REGISTRIES_PER_SESSION = 8
 MAX_CONCURRENT_BACKGROUND_TITLES = 2
 _SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)(?:/|$)")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CODEX_TITLE_CONFIG_OVERRIDES: tuple[str, ...] = (
     'approval_policy="never"',
     "features.unified_exec=false",
@@ -174,6 +176,7 @@ class _DirectBackgroundTitleRunner:
         prompt: str,
         additional_instructions: str | None,
         model_override: str | None,
+        extra_env: dict[str, str] | None = None,
     ) -> str | None:
         from omnigent._platform import resolve_cli_binary
         from omnigent.inner import _proc
@@ -215,6 +218,7 @@ class _DirectBackgroundTitleRunner:
                             prompt=clipped_prompt,
                             model=model,
                             proc_mod=_proc,
+                            extra_env=extra_env,
                         )
                         if title:
                             return title
@@ -231,6 +235,7 @@ class _DirectBackgroundTitleRunner:
         prompt: str,
         model: str | None,
         proc_mod: Any,
+        extra_env: dict[str, str] | None = None,
     ) -> str | None:
         with tempfile.TemporaryDirectory(prefix="omnigent-direct-title-") as temp_dir:
             temp_root = Path(temp_dir)
@@ -243,11 +248,15 @@ class _DirectBackgroundTitleRunner:
                 model=model,
                 output_path=output_path,
             )
+            child_env: dict[str, str] | None = None
+            if extra_env:
+                child_env = {**os.environ, **extra_env}
             # Use subprocess.Popen rather than asyncio.create_subprocess_exec so no
             # asyncio child watcher reaps the leader before finally kills the group.
             process = subprocess.Popen(
                 cmd,
                 cwd=str(temp_root),
+                env=child_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -472,21 +481,66 @@ def register_resource_error_handlers(app: Any) -> None:
         return JSONResponse(status_code=status, content={"error": error})
 
 
-def _verify_socket_dir(directory: Path) -> None:
-    """Create or verify an owner-only ``0700`` parent directory."""
-    if not directory.exists():
-        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    info = os.lstat(directory)
-    if not stat.S_ISDIR(info.st_mode):
-        raise RuntimeError(f"Socket parent path is not a directory: {directory}")
-    if os.name == "posix":
-        if info.st_uid != os.getuid():
-            raise RuntimeError(f"Socket directory owned by foreign uid: {directory}")
-        if info.st_mode & 0o077:
-            os.chmod(directory, 0o700)
-            info = os.lstat(directory)
-            if info.st_mode & 0o077:
-                raise RuntimeError(f"Socket directory must be mode 0700: {directory}")
+def _verify_socket_dir(socket_path: Path) -> None:
+    """Create missing parent dir privately, then refuse wrong mode/owner/symlink."""
+    from omnigent.runner.harnessd.paths import verify_private_socket_dir
+
+    directory = socket_path.parent
+    if not directory.exists() and not directory.is_symlink():
+        old_umask = os.umask(0o077)
+        try:
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        finally:
+            os.umask(old_umask)
+    verify_private_socket_dir(socket_path)
+
+
+def _apply_shell_env_prefix(
+    command: str,
+    env: dict[str, str],
+    previous_keys: set[str],
+) -> tuple[str, set[str]]:
+    """Prepend POSIX export/unset statements for per-chat env without touching os.environ."""
+    current = {k: v for k, v in env.items() if _ENV_NAME_RE.match(k)}
+    removed = sorted(previous_keys - set(current))
+    parts: list[str] = []
+    if removed:
+        parts.append("unset " + " ".join(removed))
+    if current:
+        parts.append("export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in current.items()))
+    if not parts:
+        return command, set()
+    return "; ".join(parts) + "; " + command, set(current)
+
+
+def _resolve_verified_session_id(
+    params: dict[str, Any],
+    *,
+    raw_path: str | None = None,
+    tool_args: dict[str, Any] | None = None,
+) -> str:
+    """Resolve one session id and refuse mismatches across path, params, context, and args."""
+    from urllib.parse import unquote
+
+    param_sid = str(params.get("session_id") or "").strip()
+    ctx = params.get("context")
+    ctx_sid = str(ctx.get("session_id") or "").strip() if isinstance(ctx, dict) else ""
+    path_sid = ""
+    if raw_path is not None:
+        match = _SESSION_PATH_RE.match(raw_path)
+        if match is not None:
+            path_sid = unquote(match.group(1)).strip()
+
+    seen = [sid for sid in (path_sid, param_sid, ctx_sid) if sid]
+    if len(set(seen)) > 1:
+        raise ValueError("session_id mismatch between path, params, and context")
+    resolved = seen[0] if seen else ""
+    if tool_args is not None and resolved:
+        for arg_key in ("session_id", "conversation_id"):
+            val = tool_args.get(arg_key)
+            if isinstance(val, str) and val.strip() and val.strip() != resolved:
+                raise ValueError(f"{arg_key} in tool arguments does not match session_id")
+    return resolved
 
 
 def _peer_uid_allowed(sock: socket.socket) -> bool:
@@ -533,6 +587,7 @@ class _SessionState:
     agent_spec_raw: dict[str, Any] | None = None
     labels: dict[str, str] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
+    applied_shell_env_keys: set[str] = field(default_factory=set)
     permissions: dict[str, Any] = field(default_factory=dict)
     inbox: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
     async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = field(default_factory=dict)
@@ -541,6 +596,16 @@ class _SessionState:
     fs_registry: Any = None  # Private per-session FilesystemRegistry
     fs_registry_root: str | None = None
     search_fs_registries: OrderedDict[str, Any] = field(default_factory=OrderedDict)
+
+    def sync_registry_labels(self) -> None:
+        if self.resource_registry is None:
+            return
+        surface = self.labels.get("omnigent.client_surface")
+        if surface is not None:
+            self.resource_registry.set_client_surface(self.session_id, surface)
+        source = self.labels.get("omnigent.execution_source")
+        if source is not None:
+            self.resource_registry.set_execution_source(self.session_id, source)
 
     def ensure_resource_registry(self) -> Any:
         if self.resource_registry is None:
@@ -552,6 +617,7 @@ class _SessionState:
                 runner_workspace=ws,
                 per_session_workspace=False,
             )
+            self.sync_registry_labels()
         return self.resource_registry
 
     async def invalidate_workspace_caches(self) -> None:
@@ -564,6 +630,7 @@ class _SessionState:
         self.fs_registry = None
         self.fs_registry_root = None
         self.search_fs_registries.clear()
+        self.applied_shell_env_keys.clear()
 
     def get_http_client(self) -> Any:
         if self.http_client is not None:
@@ -612,11 +679,12 @@ class DirectToolsServer:
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._http_semaphore = asyncio.Semaphore(max_concurrent_http)
         self._sessions: dict[str, _SessionState] = {}
-        self._inflight_tasks: dict[str, asyncio.Task[None]] = {}
-        self._http_body_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
-        self._http_body_sizes: dict[str, int] = {}
-        self._http_disconnect_events: dict[str, asyncio.Event] = {}
-        self._abort_reasons: dict[str, tuple[int, str]] = {}
+        self._next_conn_id = 1
+        self._inflight_tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
+        self._http_body_queues: dict[tuple[int, str], asyncio.Queue[dict[str, Any]]] = {}
+        self._http_body_sizes: dict[tuple[int, str], int] = {}
+        self._http_disconnect_events: dict[tuple[int, str], asyncio.Event] = {}
+        self._abort_reasons: dict[tuple[int, str], tuple[int, str]] = {}
         self._bg_send_tasks: set[asyncio.Task[None]] = set()
         self._shutdown_event = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -687,6 +755,7 @@ class DirectToolsServer:
         raw_labels = params.get("labels")
         if isinstance(raw_labels, dict):
             sess.labels = {str(k): str(v) for k, v in raw_labels.items()}
+            sess.sync_registry_labels()
         raw_env = params.get("env")
         if isinstance(raw_env, dict):
             sess.env = {str(k): str(v) for k, v in raw_env.items()}
@@ -852,6 +921,15 @@ class DirectToolsServer:
                         }
                     },
                 )
+            sess = self._sessions.get(session_id)
+            if sess is not None and sess.env:
+                command, sess.applied_shell_env_keys = _apply_shell_env_prefix(
+                    command, sess.env, sess.applied_shell_env_keys
+                )
+            elif sess is not None and sess.applied_shell_env_keys:
+                command, sess.applied_shell_env_keys = _apply_shell_env_prefix(
+                    command, {}, sess.applied_shell_env_keys
+                )
             result = await _run_os_env_async(env.shell, command, timeout)
             return JSONResponse(
                 status_code=200,
@@ -935,6 +1013,7 @@ class DirectToolsServer:
                     prompt=body.prompt,
                     additional_instructions=body.additional_instructions,
                     model_override=body.model_override,
+                    extra_env=sess.env if sess is not None and sess.env else None,
                 )
             except TimeoutError:
                 return JSONResponse(
@@ -987,9 +1066,27 @@ class DirectToolsServer:
     def _parse_agent_spec(self, raw_spec: dict[str, Any] | None) -> Any:
         if not isinstance(raw_spec, dict):
             return None
-        from omnigent.spec.types import AgentSpec
+        import yaml
 
-        return AgentSpec.model_validate(raw_spec)
+        from omnigent.spec.parser import parse
+
+        with tempfile.TemporaryDirectory(prefix="omnigent-direct-spec-") as temp_dir:
+            temp_root = Path(temp_dir)
+            (temp_root / "config.yaml").write_text(
+                yaml.safe_dump(raw_spec, sort_keys=False),
+                encoding="utf-8",
+            )
+            return parse(temp_root, expand_env=False)
+
+    def _session_cwd_path(self, sess: _SessionState) -> Path:
+        if sess.workspace:
+            return Path(sess.workspace).resolve()
+        from omnigent.runner.resource_registry import _session_workspace
+
+        path = Path(_session_workspace(sess.session_id))
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        return path.resolve()
 
     def _open_terminal_count(self) -> int:
         if self._terminal_registry is None:
@@ -1035,7 +1132,7 @@ class DirectToolsServer:
         }
 
     async def start(self) -> None:
-        _verify_socket_dir(self._socket_path.parent)
+        _verify_socket_dir(self._socket_path)
         try:
             info = os.lstat(self._socket_path)
         except FileNotFoundError:
@@ -1074,11 +1171,15 @@ class DirectToolsServer:
             tmp_path.unlink(missing_ok=True)
         server: asyncio.AbstractServer | None = None
         try:
-            server = await asyncio.start_unix_server(
-                self._handle_client,
-                path=str(tmp_path),
-                limit=MAX_LINE_BYTES,
-            )
+            old_umask = os.umask(0o077)
+            try:
+                server = await asyncio.start_unix_server(
+                    self._handle_client,
+                    path=str(tmp_path),
+                    limit=MAX_LINE_BYTES,
+                )
+            finally:
+                os.umask(old_umask)
             os.chmod(tmp_path, 0o600)
             tmp_info = os.lstat(tmp_path)
             os.replace(tmp_path, self._socket_path)
@@ -1141,8 +1242,10 @@ class DirectToolsServer:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
             return
+        conn_id = self._next_conn_id
+        self._next_conn_id += 1
         write_lock = asyncio.Lock()
-        conn_tasks: set[str] = set()
+        conn_tasks: set[tuple[int, str]] = set()
         try:
             while not self._shutdown_event.is_set():
                 try:
@@ -1194,17 +1297,18 @@ class DirectToolsServer:
                 if method == "cancel":
                     target_id = params.get("id")
                     if isinstance(target_id, str):
-                        disc_ev = self._http_disconnect_events.pop(target_id, None)
+                        target_key = (conn_id, target_id)
+                        disc_ev = self._http_disconnect_events.pop(target_key, None)
                         if disc_ev is not None:
                             disc_ev.set()
-                        body_q = self._http_body_queues.pop(target_id, None)
-                        self._http_body_sizes.pop(target_id, None)
+                        body_q = self._http_body_queues.pop(target_key, None)
+                        self._http_body_sizes.pop(target_key, None)
                         if body_q is not None:
                             with contextlib.suppress(asyncio.QueueFull):
                                 body_q.put_nowait({"type": "http.disconnect"})
-                        task = self._inflight_tasks.get(target_id)
+                        task = self._inflight_tasks.get(target_key)
                         if task is not None:
-                            self._abort_reasons.setdefault(target_id, (-32002, "Cancelled"))
+                            self._abort_reasons.setdefault(target_key, (-32002, "Cancelled"))
                             task.cancel()
                     await self._send(
                         writer, write_lock, {"id": req_id, "result": {"cancelled": True}}
@@ -1212,25 +1316,24 @@ class DirectToolsServer:
                     continue
                 if method == "http/body":
                     target_id = params.get("id")
+                    target_key = (conn_id, target_id) if isinstance(target_id, str) else None
                     body_q = (
-                        self._http_body_queues.get(target_id)
-                        if isinstance(target_id, str)
-                        else None
+                        self._http_body_queues.get(target_key) if target_key is not None else None
                     )
-                    if body_q is not None and isinstance(target_id, str):
+                    if body_q is not None and target_key is not None:
                         raw_b64 = params.get("body_b64")
                         chunk = (
                             base64.b64decode(raw_b64)
                             if isinstance(raw_b64, str) and raw_b64
                             else b""
                         )
-                        new_size = self._http_body_sizes.get(target_id, 0) + len(chunk)
+                        new_size = self._http_body_sizes.get(target_key, 0) + len(chunk)
                         if new_size > MAX_STREAMED_HTTP_BODY_BYTES:
-                            self._http_body_queues.pop(target_id, None)
-                            self._http_body_sizes.pop(target_id, None)
-                            target_task = self._inflight_tasks.get(target_id)
+                            self._http_body_queues.pop(target_key, None)
+                            self._http_body_sizes.pop(target_key, None)
+                            target_task = self._inflight_tasks.get(target_key)
                             if target_task is not None:
-                                self._abort_reasons[target_id] = (
+                                self._abort_reasons[target_key] = (
                                     -32003,
                                     "Request body exceeds maximum size",
                                 )
@@ -1247,17 +1350,18 @@ class DirectToolsServer:
                                 },
                             )
                             continue
-                        self._http_body_sizes[target_id] = new_size
+                        self._http_body_sizes[target_key] = new_size
                         more = bool(params.get("more", False))
                         body_q.put_nowait(
                             {"type": "http.request", "body": chunk, "more_body": more}
                         )
                         if not more:
-                            self._http_body_queues.pop(target_id, None)
-                            self._http_body_sizes.pop(target_id, None)
+                            self._http_body_queues.pop(target_key, None)
+                            self._http_body_sizes.pop(target_key, None)
                     await self._send(writer, write_lock, {"id": req_id, "result": {"ok": True}})
                     continue
-                task_key = req_id if isinstance(req_id, str) else f"_anon_{id(req)}"
+                req_key = req_id if isinstance(req_id, str) else f"_anon_{id(req)}"
+                task_key = (conn_id, req_key)
                 if task_key in self._inflight_tasks:
                     await self._send(
                         writer,
@@ -1272,11 +1376,11 @@ class DirectToolsServer:
                 def _on_task_done(
                     _done: asyncio.Task[None],
                     *,
-                    _key: str = task_key,
+                    _key: tuple[int, str] = task_key,
                     _req_id: Any = req_id,
                     _writer: asyncio.StreamWriter = writer,
                     _lock: asyncio.Lock = write_lock,
-                    _conn_tasks: set[str] = conn_tasks,
+                    _conn_tasks: set[tuple[int, str]] = conn_tasks,
                 ) -> None:
                     _conn_tasks.discard(_key)
                     self._inflight_tasks.pop(_key, None)
@@ -1343,8 +1447,8 @@ class DirectToolsServer:
         req_id: Any,
         method: str,
         params: dict[str, Any],
-        task_key: str,
-        conn_tasks: set[str],
+        task_key: tuple[int, str],
+        conn_tasks: set[tuple[int, str]],
     ) -> None:
         try:
             async with self._semaphore:
@@ -1380,8 +1484,8 @@ class DirectToolsServer:
         write_lock: asyncio.Lock,
         req_id: Any,
         params: dict[str, Any],
-        task_key: str,
-        conn_tasks: set[str],
+        task_key: tuple[int, str],
+        conn_tasks: set[tuple[int, str]],
     ) -> None:
         head_sent = False
         try:
@@ -1393,13 +1497,34 @@ class DirectToolsServer:
                 raw_query = str(params.get("query") or "")
                 if raw_query.startswith("?"):
                     raw_query = raw_query[1:]
-                session_id = str(params.get("session_id") or "").strip()
-                if not session_id:
-                    match = _SESSION_PATH_RE.match(raw_path)
-                    if match is not None:
-                        from urllib.parse import unquote
-
-                        session_id = unquote(match.group(1))
+                try:
+                    session_id = _resolve_verified_session_id(params, raw_path=raw_path)
+                except ValueError as exc:
+                    payload = json.dumps(
+                        {"error": {"code": "invalid_input", "message": str(exc)}}
+                    ).encode("utf-8")
+                    head_sent = True
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "kind": "http.head",
+                            "status": 400,
+                            "headers": [["content-type", "application/json"]],
+                        },
+                    )
+                    await self._send(
+                        writer,
+                        write_lock,
+                        {
+                            "id": req_id,
+                            "kind": "http.body",
+                            "body_b64": base64.b64encode(payload).decode("ascii"),
+                        },
+                    )
+                    await self._send(writer, write_lock, {"id": req_id, "kind": "http.end"})
+                    return
                 ctx_params = params.get("context")
                 sess: _SessionState | None = None
                 if session_id:
@@ -1572,14 +1697,14 @@ class DirectToolsServer:
             return {"ok": True, "shutting_down": True}
 
         if method == "session/register":
-            session_id = str(params.get("session_id") or "").strip()
+            session_id = _resolve_verified_session_id(params)
             if not session_id:
                 raise ValueError("session_id is required")
             await self._apply_session_context(session_id, params)
             return {"ok": True, "session_id": session_id}
 
         if method == "session/forget":
-            session_id = str(params.get("session_id") or "").strip()
+            session_id = _resolve_verified_session_id(params)
             sess = self._sessions.pop(session_id, None)
             if sess is not None:
                 await sess.aclose()
@@ -1588,7 +1713,7 @@ class DirectToolsServer:
         if method == "tools/list":
             from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
 
-            session_id = str(params.get("session_id") or "").strip()
+            session_id = _resolve_verified_session_id(params)
             sess = self._sessions.get(session_id)
             raw_spec = (
                 params.get("spec")
@@ -1604,14 +1729,14 @@ class DirectToolsServer:
         if method == "tools/call":
             from omnigent.runner.tool_dispatch import _os_tool_refusal, execute_tool
 
-            session_id = str(params.get("session_id") or "").strip()
+            raw_args = params.get("arguments")
+            arguments = raw_args if isinstance(raw_args, dict) else {}
+            session_id = _resolve_verified_session_id(params, tool_args=arguments)
             if not session_id:
                 raise ValueError("session_id is required")
             tool_name = str(params.get("name") or "").strip()
             if not tool_name:
                 raise ValueError("tool name is required")
-            raw_args = params.get("arguments")
-            arguments = raw_args if isinstance(raw_args, dict) else {}
 
             ctx_keys = (
                 "broker_url",
@@ -1644,7 +1769,28 @@ class DirectToolsServer:
             terminal_registry = self._ensure_terminal_registry()
             resource_registry = sess.ensure_resource_registry()
             fs_registry = self._resolve_session_fs_registry_sync(session_id)
-            cwd_path = Path(sess.workspace).resolve() if sess.workspace else Path.cwd()
+            cwd_path = self._session_cwd_path(sess)
+            exec_args = dict(arguments)
+            if (
+                tool_name == "sys_os_shell"
+                and isinstance(exec_args.get("command"), str)
+                and (sess.env or sess.applied_shell_env_keys)
+            ):
+                exec_args["command"], sess.applied_shell_env_keys = _apply_shell_env_prefix(
+                    exec_args["command"], sess.env, sess.applied_shell_env_keys
+                )
+            elif (
+                tool_name == "sys_call_async"
+                and exec_args.get("tool") == "sys_os_shell"
+                and isinstance(exec_args.get("arguments"), dict)
+                and isinstance(exec_args["arguments"].get("command"), str)
+                and (sess.env or sess.applied_shell_env_keys)
+            ):
+                nested = dict(exec_args["arguments"])
+                nested["command"], sess.applied_shell_env_keys = _apply_shell_env_prefix(
+                    nested["command"], sess.env, sess.applied_shell_env_keys
+                )
+                exec_args["arguments"] = nested
 
             def _publish_event(_conv_id: str, _ev: Any) -> None:
                 # Events emitted during direct tool execution go via broker REST when needed.
@@ -1670,7 +1816,7 @@ class DirectToolsServer:
 
             output = await execute_tool(
                 tool_name=tool_name,
-                arguments=json.dumps(arguments),
+                arguments=json.dumps(exec_args),
                 server_client=sess.get_http_client(),
                 terminal_registry=terminal_registry,
                 resource_registry=resource_registry,
@@ -1690,7 +1836,8 @@ class DirectToolsServer:
                 effective_harness=sess.harness,
                 wake_on_async_result=_wake_on_async_result,
                 request_compaction=_request_compaction,
-                session_workspace=cwd_path if sess.workspace else None,
+                caller_user_id=sess.owner,
+                session_workspace=cwd_path,
             )
             return {"output": output}
 

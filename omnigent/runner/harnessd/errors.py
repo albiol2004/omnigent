@@ -117,9 +117,13 @@ def rpc_error_from_payload(code: int, message: str, data: Any = None) -> Harness
     return error_cls(code, message, data)
 
 
-def is_dead_session_or_turn_error(exc: BaseException) -> bool:
-    """Return whether *exc* means the daemon session or connection is gone."""
-    if isinstance(exc, (HarnessdDisconnectedError, HarnessdSessionNotFoundError)):
+def is_session_not_open_refusal(exc: BaseException) -> bool:
+    """Return whether the daemon refused a request because the session is not open.
+
+    Unlike :class:`HarnessdDisconnectedError`, an RPC refusal guarantees the request
+    was rejected before admission, so reopening once and resending is safe.
+    """
+    if isinstance(exc, HarnessdSessionNotFoundError):
         return True
     if isinstance(exc, HarnessdTurnStateError):
         msg = exc.message.casefold()
@@ -129,6 +133,11 @@ def is_dead_session_or_turn_error(exc: BaseException) -> bool:
             or "child process has exited" in msg
         )
     return False
+
+
+def is_dead_session_or_turn_error(exc: BaseException) -> bool:
+    """Return whether *exc* means the daemon session or connection is gone."""
+    return isinstance(exc, HarnessdDisconnectedError) or is_session_not_open_refusal(exc)
 
 
 _MAX_DISPLAY_LABEL_LEN = 80
@@ -304,5 +313,6 @@ __all__ = [
     "HarnessdUnsupportedPlatformError",
     "classify_v2_settings_refusal",
     "is_dead_session_or_turn_error",
+    "is_session_not_open_refusal",
     "rpc_error_from_payload",
 ]

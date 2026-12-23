@@ -9707,3 +9707,169 @@ async def test_session_settings_applied_forwards_explicit_effort_clear_once() ->
             {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": None}},
         ),
     ]
+
+
+async def test_run_turn_reopens_once_on_session_not_open_refusal_keeps_idempotency_key() -> None:
+    """Refused turn.start (-32008 child exited) reopens once with saved config and retries turn."""
+    from omnigent.runner.harnessd.errors import (
+        RPC_ERR_TURN_STATE,
+        HarnessdDisconnectedError,
+        HarnessdTurnStateError,
+    )
+    from tests.runner.harnessd._fake_daemon import _RpcErrorSignal
+
+    server = FakeHarnessdServer(capabilities=_V2_CAPS)
+    turn_attempts: list[dict[str, Any]] = []
+    open_calls: list[dict[str, Any]] = []
+    refuse_next_start: list[tuple[int, str]] = []
+    disconnect_next_start = False
+
+    async def handle_open(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        open_calls.append(dict(params))
+        return {
+            "session_id": params["session_id"],
+            "reattached": False,
+            "external_session_id": params.get("external_session_id") or "ext-saved-1",
+            "ack_floor": 0,
+            "latest_seq": 0,
+            "process_loss_count": len(open_calls) - 1,
+        }
+
+    async def handle_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal disconnect_next_start
+        turn_attempts.append(dict(params))
+        if disconnect_next_start:
+            disconnect_next_start = False
+            writer.close()
+            await writer.wait_closed()
+            raise asyncio.CancelledError()
+        if refuse_next_start:
+            code, message = refuse_next_start.pop(0)
+            raise _RpcErrorSignal(code, message)
+        await server.emit_session_event(
+            params["session_id"],
+            len(turn_attempts),
+            {
+                "type": "turn.done",
+                "turn_id": params["turn_id"],
+                "status": "completed",
+                "turn_edge_id": f"edge-{params['turn_id']}",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": params["turn_id"],
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    server.custom_handlers["session.open"] = handle_open
+    server.custom_handlers["turn.start"] = handle_start
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path, token_path=server.token_path
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge, clock=clock, sleep=clock.sleep)
+            try:
+                await runner.open_session(
+                    "sess-reopen-refusal",
+                    "codex",
+                    "/tmp/work",
+                    model="gpt-5-codex",
+                    external_session_id="ext-saved-1",
+                )
+                first = await runner.run_turn(
+                    "sess-reopen-refusal",
+                    "turn-1",
+                    "hello",
+                    idempotency_key="idem-1",
+                )
+                assert first.event_type == "turn.done"
+                assert len(open_calls) == 1
+
+                # Child exited between turns: turn.start refused with -32008.
+                refuse_next_start.append(
+                    (
+                        RPC_ERR_TURN_STATE,
+                        "Session sess-reopen-refusal child process has exited",
+                    )
+                )
+                second = await runner.run_turn(
+                    "sess-reopen-refusal",
+                    "turn-2",
+                    "after crash",
+                    idempotency_key="idem-2",
+                )
+                assert second.event_type == "turn.done"
+                assert len(open_calls) == 2
+                assert open_calls[1]["external_session_id"] == "ext-saved-1"
+                assert open_calls[1]["model"] == "gpt-5-codex"
+                assert [t["turn_id"] for t in turn_attempts[-2:]] == ["turn-2", "turn-2"]
+                assert [t["idempotency_key"] for t in turn_attempts[-2:]] == ["idem-2", "idem-2"]
+
+                # Reopening happens at most once if the retried turn.start is also refused.
+                refuse_next_start.extend(
+                    [
+                        (
+                            RPC_ERR_TURN_STATE,
+                            "Session sess-reopen-refusal child process has exited",
+                        ),
+                        (
+                            RPC_ERR_TURN_STATE,
+                            "Session sess-reopen-refusal child process has exited",
+                        ),
+                    ]
+                )
+                with pytest.raises(HarnessdTurnStateError, match="child process has exited"):
+                    await runner.run_turn(
+                        "sess-reopen-refusal",
+                        "turn-3",
+                        "still dead",
+                        idempotency_key="idem-3",
+                    )
+                assert len(open_calls) == 3
+                assert [t["turn_id"] for t in turn_attempts[-2:]] == ["turn-3", "turn-3"]
+
+                # Non-session-not-open -32008 is never retried.
+                refuse_next_start.append((RPC_ERR_TURN_STATE, "Turn turn-x is already active"))
+                with pytest.raises(HarnessdTurnStateError, match="already active"):
+                    await runner.run_turn(
+                        "sess-reopen-refusal",
+                        "turn-4",
+                        "conflict",
+                        idempotency_key="idem-4",
+                    )
+                assert len(open_calls) == 3
+                assert turn_attempts[-1]["turn_id"] == "turn-4"
+
+                # Disconnect after sending turn.start may have been accepted: never retried.
+                disconnect_next_start = True
+                attempts_before_disc = len(turn_attempts)
+                with pytest.raises(HarnessdDisconnectedError):
+                    await runner.run_turn(
+                        "sess-reopen-refusal",
+                        "turn-5",
+                        "maybe accepted",
+                        idempotency_key="idem-5",
+                    )
+                assert len(open_calls) == 3
+                assert len(turn_attempts) == attempts_before_disc + 1
+            finally:
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

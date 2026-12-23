@@ -57,7 +57,10 @@ from omnigent.runner.harnessd.errors import (
     HarnessdDisconnectedError,
     HarnessdError,
     HarnessdProtocolError,
+    HarnessdSessionNotFoundError,
     HarnessdSocketSecurityError,
+    HarnessdTurnStateError,
+    is_session_not_open_refusal,
 )
 from omnigent.runner.harnessd.paths import resolve_socket_path, resolve_token_path
 from omnigent.runner.harnessd.protocol import (
@@ -1340,6 +1343,22 @@ class HarnessdV2SessionRunner:
             resend=config.resend,
         )
 
+    def _saved_resume_config(self, session_id: str) -> SessionLaunchConfig | None:
+        saved_config = self._session_launch_configs.get(session_id)
+        if saved_config is None:
+            return None
+        state = self._bridge.get_session(session_id)
+        ext_id = (
+            state.resume_external_session_id(saved_config.external_session_id)
+            if state is not None
+            else saved_config.external_session_id
+        )
+        return (
+            replace(saved_config, external_session_id=ext_id)
+            if ext_id != saved_config.external_session_id
+            else saved_config
+        )
+
     async def run_turn(
         self,
         session_id: str,
@@ -1364,19 +1383,8 @@ class HarnessdV2SessionRunner:
             if not await self.wait_for_connected():
                 raise HarnessdDisconnectedError(DAEMON_UNAVAILABLE_MESSAGE)
         if self._session_open_generations.get(session_id) != self._client.connection_generation:
-            saved_config = self._session_launch_configs.get(session_id)
-            if saved_config is not None:
-                state = self._bridge.get_session(session_id)
-                ext_id = (
-                    state.resume_external_session_id(saved_config.external_session_id)
-                    if state is not None
-                    else saved_config.external_session_id
-                )
-                resume_config = (
-                    replace(saved_config, external_session_id=ext_id)
-                    if ext_id != saved_config.external_session_id
-                    else saved_config
-                )
+            resume_config = self._saved_resume_config(session_id)
+            if resume_config is not None:
                 await self.open_session_config(resume_config)
         effective_permission_mode = permission_mode
         consumed_pending_mode: str | None = None
@@ -1392,17 +1400,45 @@ class HarnessdV2SessionRunner:
         waiter: asyncio.Future[SessionEventEnvelope] = loop.create_future()
         self._turn_waiters[key] = waiter
         try:
-            await self._bridge.start_turn(
-                session_id,
-                turn_id,
-                prompt,
-                input_items=input_items,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                permission_mode=effective_permission_mode,
-                idempotency_key=idempotency_key,
-                resend=resend,
-            )
+            try:
+                await self._bridge.start_turn(
+                    session_id,
+                    turn_id,
+                    prompt,
+                    input_items=input_items,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    permission_mode=effective_permission_mode,
+                    idempotency_key=idempotency_key,
+                    resend=resend,
+                )
+            except (HarnessdSessionNotFoundError, HarnessdTurnStateError) as exc:
+                if not is_session_not_open_refusal(exc):
+                    raise
+                resume_config = self._saved_resume_config(session_id)
+                if resume_config is None:
+                    raise
+                _logger.warning(
+                    "v2 turn.start refused because session %s is not open (%s); "
+                    "reopening once and retrying turn %s",
+                    session_id,
+                    exc,
+                    turn_id,
+                    extra={"session_id": session_id},
+                )
+                self.mark_session_closed(session_id)
+                await self.open_session_config(resume_config)
+                await self._bridge.start_turn(
+                    session_id,
+                    turn_id,
+                    prompt,
+                    input_items=input_items,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    permission_mode=effective_permission_mode,
+                    idempotency_key=idempotency_key,
+                    resend=resend,
+                )
             return await waiter
         except BaseException:
             if consumed_pending_mode is not None:

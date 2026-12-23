@@ -2559,6 +2559,8 @@ def create_runner_app(
     ) -> str | None:
         if runner is None:
             return None
+        if _session_message_buffers.get(session_id):
+            return None
         turn = _v2_turns.get(session_id)
         if turn is not None and (turn.stop_requested or turn.state == "ended"):
             return None
@@ -6022,9 +6024,13 @@ def create_runner_app(
         _v2_turns[conv_id] = turn
         return turn
 
-    async def _persist_v2_turn_user_message(turn: _V2Turn) -> None:
-        """Persist *turn*'s user message once when stopped before harnessd echoed it."""
-        if not turn.stop_requested or turn.message_stored:
+    async def _persist_v2_turn_user_message(
+        turn: _V2Turn,
+        *,
+        require_stop: bool = True,
+    ) -> None:
+        """Persist *turn*'s user message once if not yet stored or echoed by harnessd."""
+        if (require_stop and not turn.stop_requested) or turn.message_stored:
             return
         if isinstance(turn.body.get("persisted_item_id"), str) and turn.body["persisted_item_id"]:
             turn.mark_message_stored()
@@ -10375,6 +10381,7 @@ def create_runner_app(
                     HarnessdSessionNotFoundError,
                     HarnessdTurnStateError,
                 ) as exc:
+                    await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
                     if is_dead_session_or_turn_error(exc):
                         _logger.warning(
                             "omg-harnessd v2 daemon/session lost during turn for %s: %s",
@@ -10429,6 +10436,7 @@ def create_runner_app(
                         _on_proxy_stream_end(conv_id, error=error_obj)
                         yield _encode_sse_event(failed_payload)
                 except Exception as exc:
+                    await _persist_v2_turn_user_message(_v2_turn, require_stop=False)
                     _logger.exception(
                         "omg-harnessd v2 turn failed for %s",
                         conv_id,
@@ -12073,6 +12081,28 @@ def create_runner_app(
                                 ),
                             },
                         )
+
+                if _session_message_buffers.get(conversation_id):
+                    _session_message_buffers[conversation_id].append(message_body)
+                    _remember_taken_input(conversation_id, message_body)
+                    _cont = asyncio.get_running_loop().create_task(
+                        _check_and_start_next_turn(conversation_id),
+                        name=f"turn-drain-{conversation_id}",
+                    )
+                    _cont.add_done_callback(_background_tasks.discard)
+                    _background_tasks.add(_cont)
+                    _logger.info(
+                        "post_session_events: buffering message behind queued input conv=%s",
+                        conversation_id,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "status": "buffered",
+                            "detail": "Message buffered behind earlier queued messages.",
+                        },
+                    )
 
                 new_item = _history_message_from_body(message_body)
                 if conversation_id in _session_histories:

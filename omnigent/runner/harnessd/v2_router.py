@@ -2303,8 +2303,10 @@ class BrokerApprovalProxy:
                     "content_preview": content_preview,
                 }
                 url = f"/v1/sessions/{session_id}/hooks/native-permission-request"
-        if elicitation_id.startswith(("elicit_agy_", "elicit_cursor_", "elicit_codex_")):
-            # agy, cursor, and codex handle denial/skip/reject and carry on; don't stop the turn.
+        if elicitation_id.startswith(
+            ("elicit_agy_", "elicit_cursor_", "elicit_codex_", "elicit_claude_")
+        ):
+            # They get the refusal as the call's result and carry on; don't stop the turn.
             body["interrupt_on_decline"] = False
         req_timeout = httpx.Timeout(
             self._timeout_s,

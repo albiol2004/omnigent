@@ -666,8 +666,9 @@ async def test_harness_initiated_turn_cancelled_does_not_duplicate_codex_user_me
         await server.stop()
 
 
-async def test_codex_approval_proxy_sets_interrupt_on_decline_false() -> None:
-    """Declining one parallel Codex command must not interrupt the whole Codex turn."""
+@pytest.mark.parametrize("assistant", ["codex", "claude"])
+async def test_approval_proxy_sets_interrupt_on_decline_false(assistant: str) -> None:
+    """Declining one parallel command must not interrupt the whole turn."""
     captured: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -680,14 +681,14 @@ async def test_codex_approval_proxy_sets_interrupt_on_decline_false() -> None:
     ) as broker:
         proxy = BrokerApprovalProxy(broker)
         verdict = await proxy.request_approval(
-            "sess-codex",
-            "elicit_codex_123",
+            f"sess-{assistant}",
+            f"elicit_{assistant}_123",
             "digest-123",
             {"message": "Allow command?"},
         )
         assert verdict.action == "decline"
         assert len(captured) == 1
-        assert captured[0]["elicitation_id"] == "elicit_codex_123"
+        assert captured[0]["elicitation_id"] == f"elicit_{assistant}_123"
         assert captured[0]["interrupt_on_decline"] is False
 
 

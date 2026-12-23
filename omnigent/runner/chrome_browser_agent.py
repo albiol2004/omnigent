@@ -95,8 +95,11 @@ _BUILDER_GLOBAL: Final[str] = "__omnigentPageScripts"
 _DIALOG_GRACE_S: Final[float] = 0.25
 # Actions that report what they changed.
 _EFFECT_ACTIONS: Final[frozenset[str]] = frozenset(
-    {"click", "drag", "type", "press_key", "select_option", "check"}
+    {"click", "drag", "type", "press_key", "select_option", "check", "dialog", "wait"}
 ) | frozenset({"navigate", "go_back", "go_forward", "reload"})
+# These report what changed since the last read: the page moved on by itself, or
+# (a dialog) paused the action that was about to read it.
+_SINCE_LAST_ACTIONS: Final[frozenset[str]] = frozenset({"dialog", "wait"})
 # Actions that can set the page going but report no changes: it settles after them too.
 _SETTLING_ACTIONS: Final[frozenset[str]] = frozenset({"evaluate", "hover", "scroll"})
 _MAX_STEPS: Final[int] = 20
@@ -954,10 +957,15 @@ async def _confirm_host_owns(cdp: CdpConnection, state_path: Path) -> None:
         )
 
 
+# Per tab, the whole snapshot an action last read, to report changes since.
+_last_trees: dict[str, dict[str, Any]] = {}
+
+
 def _forget_tab(target_id: str) -> None:
     """A watched tab closed: no session goes back to it."""
     _capture_scales.pop(target_id, None)
     page_reads.ref_floors.pop(target_id, None)
+    _last_trees.pop(target_id, None)
     for session_id, (selected, _shown) in list(_selected_tabs.items()):
         if selected == target_id:
             del _selected_tabs[session_id]
@@ -1308,22 +1316,26 @@ async def _act(
     args: Mapping[str, Any],
     *,
     effects: bool,
-    settle: bool = False,
+    name: str,
+    tabs_before: set[str] | None = None,
 ) -> tuple[dict[str, Any], BrowserActionError | None]:
     """Run *action* and, if asked, add what it changed once the page settles."""
     before = None
-    tabs_before: set[str] = set()
     if effects:
-        targets = (await tab.cdp.command("Target.getTargets")).get("targetInfos", [])
-        tabs_before = {str(target.get("targetId")) for target in targets}
-        if await tab.unseen_error() is None:
+        if tabs_before is None:
+            tabs_before = await _target_ids(tab.cdp)
+        if name in _SINCE_LAST_ACTIONS:
+            before = _last_trees.get(tab.target_id)
+        elif await tab.unseen_error() is None:
             before = await page_reads.try_read_tree(tab)
+            if before is not None:
+                _last_trees[tab.target_id] = before
     try:
         result = await action(tab, args)
     except BrowserActionError as exc:
         return {}, exc
     if not effects:
-        if settle:
+        if name in _SETTLING_ACTIONS:
             await page_reads.settle_page(tab)
         return result, None
     await page_reads.settle_page(tab)
@@ -1333,17 +1345,35 @@ async def _act(
         if await tab.unseen_error() is None:
             after = await page_reads.try_read_tree(tab)
     data = dict(result.get("data") or {})
-    if before is not None or after is not None:
-        data["changes"] = page_reads.describe_changes(before, after)
+    if after is not None:
+        _last_trees[tab.target_id] = after
+        if name == "wait" and (text := args.get("text")):
+            if line := page_reads.matching_line(after, text):
+                data["match"] = line
+    # A wait with nothing read before it has nothing to compare with.
+    if (before is not None or after is not None) and not (name == "wait" and before is None):
+        data["changes"] = page_reads.describe_changes(
+            before, after, left_page=name in _LEAVING_ACTIONS
+        )
     if before is not None and after is not None:
         for key in ("url", "title"):
             if before.get(key) != after.get(key):
                 data[key] = after.get(key)
         if before.get("snapshot_id") != after.get("snapshot_id"):
             data["snapshot_id"] = after.get("snapshot_id")
-    if opened := await _new_tabs(tab, ownership, tabs_before):
+    if opened := await _new_tabs(tab, ownership, tabs_before or set()):
         data["new_tabs"] = opened
     return ({**result, "data": data} if data else result), None
+
+
+async def _target_ids(cdp: CdpConnection) -> set[str]:
+    targets = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+    return {str(target.get("targetId")) for target in targets}
+
+
+async def _answered(_tab: _AgentTab, _args: Mapping[str, Any]) -> dict[str, Any]:
+    """The dialog is answered already: what is left is to report what that did."""
+    return {"ok": True}
 
 
 async def _unless_dialog(
@@ -1420,12 +1450,19 @@ async def _perform(
         )
         if mode != "trusted":
             await watch.record_console()
+        tabs_before = None
         if tool_name == "browser_dialog":
-            answered = await _answer_dialog(watch, args)
-            # The page's script carries on: give what it asks for time to arrive.
-            await page_reads.settle_network(watch)
-            return json.dumps(answered)
-        if watch.dialog is not None:
+            tabs_before = await _target_ids(cdp)
+            # Acting, so a dialog that follows is left to the agent too.
+            with watch.agent_acting():
+                answered = await _answer_dialog(watch, args)
+                await page_reads.settle_network(watch)
+            if await watch.current_document_error() is not None:
+                return json.dumps(answered)
+            if watch.dialog is not None:
+                return json.dumps({"ok": True, "data": {"dialog": watch.dialog}})
+            action, args = _answered, {}
+        elif watch.dialog is not None:
             return _error(await _paused_on_dialog(watch))
         assert action is not None
         # Chrome paints, and so lays out and screenshots, only the tab in front.
@@ -1454,7 +1491,8 @@ async def _perform(
                 action,
                 args,
                 effects=effects,
-                settle=name in _SETTLING_ACTIONS,
+                name=name,
+                tabs_before=tabs_before,
             )
             # A failure goes through the same checks as a result: its text can be the page's.
             await tab.settle()

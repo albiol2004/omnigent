@@ -187,7 +187,18 @@ def _scrolled_to(snapshot: Mapping[str, Any]) -> str | None:
     return found.group(1) if found else None
 
 
-def describe_changes(before: dict[str, Any] | None, after: dict[str, Any] | None) -> str:
+def matching_line(snapshot: Mapping[str, Any], text: str) -> str | None:
+    """The snapshot's first line saying *text*, with whatever ref it has."""
+    wanted = " ".join(text.split()).lower()
+    for line, _refs in _lines(snapshot):
+        if wanted in " ".join(line.split()).lower():
+            return line[:300]
+    return None
+
+
+def describe_changes(
+    before: dict[str, Any] | None, after: dict[str, Any] | None, *, left_page: bool = False
+) -> str:
     """What an action did to the snapshot: added, changed (~) and removed (-) lines."""
     if after is None:
         return "couldn't read the page after the action; call browser_snapshot"
@@ -195,7 +206,7 @@ def describe_changes(before: dict[str, Any] | None, after: dict[str, Any] | None
     if before is None or before.get("snapshot_id") != after.get("snapshot_id"):
         head = (
             "new page:\n"
-            if before is not None
+            if before is not None or left_page
             else "couldn't read the page before the action; it now reads:\n"
         )
         return head + _capped([text for text, _ in _lines(after)], _MAX_CHANGES_CHARS, more)
@@ -250,6 +261,7 @@ async def wait_for(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
         raise BrowserActionError(f"{kind} must be a string of at most 1000 characters")
     timeout = wait_seconds(args)
     end = time.monotonic() + timeout
+    first = True
     while True:
         # Stops once nothing guards the tab any more.
         tab.require_guard()
@@ -263,7 +275,12 @@ async def wait_for(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
                     script = _wait_script(kind, value)
                     met = (await tab.evaluate(script)).get("value") is True
                 if met:
-                    return {"ok": True, "data": await tab.where()}
+                    data: dict[str, Any] = await tab.where()
+                    # So text that was on the page all along doesn't pass for news.
+                    if first and kind != "network_idle":
+                        gone = "gone" if kind == "text_gone" else "there"
+                        data["note"] = f"already {gone} when the wait began"
+                    return {"ok": True, "data": data}
         except CdpCommandError:
             pass  # The document was replaced mid-check; look at the next one.
         except PageScriptError as exc:
@@ -272,6 +289,7 @@ async def wait_for(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
         if time.monotonic() >= end:
             what = "network idle" if kind == "network_idle" else f"{kind} {value!r}"
             raise BrowserActionError(f"timed out after {timeout:g}s waiting for {what}")
+        first = False
         await asyncio.sleep(_WAIT_POLL_S)
 
 

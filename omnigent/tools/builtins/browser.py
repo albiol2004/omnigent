@@ -52,7 +52,8 @@ class BrowserNavigateTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Open a URL in the session's browser (the desktop app's pane, or the host's "
-            "Chrome), which the user can watch."
+            "Chrome), which the user can watch. When the result shows the page, call "
+            "browser_snapshot afterwards only if it was cut, never alongside this."
         )
 
     def get_schema(self) -> dict[str, Any]:

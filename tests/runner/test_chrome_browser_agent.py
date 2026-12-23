@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -451,6 +451,7 @@ async def _isolated(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setattr(chrome_browser_agent, "_selected_tabs", {})
     monkeypatch.setattr(chrome_browser_agent, "_DIALOG_GRACE_S", 0)
     monkeypatch.setattr(chrome_browser_agent_page, "ref_floors", {})
+    monkeypatch.setattr(chrome_browser_agent, "_last_trees", {})
     for name in ("_SETTLE_QUIET_S", "_SETTLE_MAX_S", "_WAIT_POLL_S", "_POLL_S"):
         monkeypatch.setattr(chrome_browser_agent_page, name, 0)
     monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {})
@@ -2769,6 +2770,7 @@ async def test_a_dialog_is_reported_at_once_until_it_is_answered(tmp_path: Path)
     chrome.network_on["Input.dispatchMouseEvent"] = [("Page.javascriptDialogOpening", opening)]
     # Chrome doesn't answer the input while the dialog is open.
     chrome.slow["Input.dispatchMouseEvent"] = 3600
+    chrome.page_answers["snapshot"] = [_tree("a"), _tree("a", "Booking...")]
 
     clicked = await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
 
@@ -2777,7 +2779,8 @@ async def test_a_dialog_is_reported_at_once_until_it_is_answered(tmp_path: Path)
     assert blocked["ok"] is False
     assert "'Delete it?'" in blocked["error"]
     assert "browser_dialog" in blocked["error"]
-    assert (await _run(chrome, "browser_dialog", {"accept": False}, tmp_path / "s"))["ok"]
+    answered = await _run(chrome, "browser_dialog", {"accept": False}, tmp_path / "s")
+    assert answered["data"]["changes"] == "+ Booking..."
     assert chrome.sent("Page.handleJavaScriptDialog", watch=True) == [{"accept": False}]
     none = await _run(chrome, "browser_dialog", {"accept": True}, tmp_path / "s")
     assert none["error"] == "no dialog is open"
@@ -2959,3 +2962,85 @@ async def test_a_hostile_ref_count_moves_the_tabs_floor_only_so_far(tmp_path: Pa
 
     assert "line_refs" not in result["data"]
     assert chrome_browser_agent_page.ref_floors["page-1"] == 1 + 1_000_000
+
+
+async def test_a_first_navigation_reads_as_a_new_page() -> None:
+    changes = chrome_browser_agent_page.describe_changes(None, _tree("a"), left_page=True)
+
+    assert changes == "new page:\na"
+
+
+async def test_a_wait_says_the_text_was_there_already_and_what_changed_since(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_page, "_wait_script", lambda *_: "<<page:met>>")
+    chrome = _AgentChrome()
+    chrome.page_answers["met"] = [True]
+    chrome.page_answers["locate"] = [_point()]
+    intro = "The door code is printed after booking"
+    # Before and after the click, then what the wait finds.
+    chrome.page_answers["snapshot"] = [_tree(intro), _tree(intro), _tree(intro, "Booked")]
+    await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    waited = await _run(chrome, "browser_wait", {"text": "door code is"}, tmp_path / "s")
+
+    assert waited["data"]["note"] == "already there when the wait began"
+    assert waited["data"]["match"] == intro
+    assert waited["data"]["changes"] == "+ Booked"
+
+
+async def test_a_step_that_can_set_the_page_going_settles_before_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settled: list[int] = []
+    chrome = _AgentChrome()
+
+    async def settle(_tab: object) -> None:
+        settled.append(len(chrome.sent("Runtime.evaluate")))
+
+    monkeypatch.setattr(chrome_browser_agent_page, "settle_page", settle)
+
+    await _run_steps(chrome, [{"tool": "evaluate", "args": {"script": "go()"}}], tmp_path / "s")
+
+    assert len(settled) == 1
+
+
+async def test_a_run_keeps_the_tabs_any_step_opened() -> None:
+    async def call_tool(name: str, _args: dict[str, Any]) -> str:
+        opened = [{"tab_id": "page-9"}] if name == "browser_click" else []
+        return json.dumps({"ok": True, "data": {"new_tabs": opened}})
+
+    steps = [{"tool": "click", "args": {"ref": 1}}, {"tool": "press_key", "args": {"key": "a"}}]
+    result = json.loads(
+        await chrome_browser_agent.run_browser_steps({"steps": steps}, "on", call_tool)
+    )
+
+    assert result["data"]["new_tabs"] == [{"tab_id": "page-9"}]
+
+
+async def test_a_detached_frames_unfinished_requests_stop_holding_network_idle() -> None:
+    class Events:
+        def __init__(self) -> None:
+            self.events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def close(self) -> None:
+            return None
+
+    cdp = Events()
+    watch = chrome_browser_agent_watch.TabWatch(
+        cast(CdpConnection, cdp), "main", "page-1", lambda _target: None
+    )
+    watch._children.add("frame")
+    sent = {"requestId": "1", "request": {"url": "https://example.com/"}}
+    cdp.events.put_nowait(
+        {"method": "Network.requestWillBeSent", "sessionId": "frame", "params": sent}
+    )
+    for event in (
+        {"method": "Target.detachedFromTarget", "params": {"sessionId": "frame"}},
+        None,
+    ):
+        cdp.events.put_nowait(event)
+
+    await watch._pump_events()
+
+    assert watch.network_idle(0)

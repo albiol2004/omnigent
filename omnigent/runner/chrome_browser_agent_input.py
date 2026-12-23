@@ -95,6 +95,7 @@ _SCROLL_SETTLE_MAX_S: Final[float] = 1.5
 _SCROLL_START_WAIT_S: Final[float] = 0.3
 _CHECK_POLLS: Final[int] = 10
 _CHECK_POLL_S: Final[float] = 0.03
+_DRAG_STEPS: Final[int] = 5
 _TARGET_KEYS: Final[tuple[str, ...]] = ("ref", "snapshot_id", "selector")
 
 
@@ -220,6 +221,10 @@ class AgentPage(Protocol):
 
     async def verify_document(self) -> None:
         """Check the page is still the one the action started on."""
+        ...
+
+    def drag_data(self) -> Mapping[str, Any] | None:
+        """What the page's native drag carries, once Chrome intercepted one."""
         ...
 
 
@@ -392,6 +397,85 @@ async def type_text(page: AgentPage, args: Mapping[str, Any]) -> dict[str, Any]:
         )
         await page.send_input("Input.dispatchKeyEvent", {"type": "keyUp", **backspace})
     return {"ok": True}
+
+
+def _end_of_drag(point: Mapping[str, Any], what: str, *, when: str) -> None:
+    if not point.get("inView"):
+        raise BrowserActionError(f"the {what} moved off screen {when}; nothing was dropped")
+    if point.get("covered"):
+        raise BrowserActionError(
+            f"the {what} is covered by {point['covered']} {when}; nothing was dropped"
+        )
+
+
+async def drag(page: AgentPage, args: Mapping[str, Any]) -> dict[str, Any]:
+    """``browser_drag``: a held-button move, replaying a native HTML drag when one starts."""
+    _reject_unknown_args(
+        args, ("start_ref", "start_selector", "end_ref", "end_selector", "snapshot_id")
+    )
+    ends: list[str] = []
+    for prefix in ("start_", "end_"):
+        target = {
+            "ref": args.get(f"{prefix}ref"),
+            "selector": args.get(f"{prefix}selector"),
+            "snapshot_id": args.get("snapshot_id"),
+        }
+        node = await _pin_target(page, target)
+        if node is None:
+            raise BrowserActionError(f"{prefix}ref or {prefix}selector is required")
+        ends.append(node)
+    source, drop = ends
+    # Bring the drop target in first, then the source, so both end up visible, then
+    # measure both with no scrolling in between.
+    await _locate(page, drop, scroll="nearest", require_reachable=False)
+    await _locate(page, source, scroll="nearest")
+    start = await _locate(page, source, scroll="none")
+    end = await _locate(page, drop, scroll="none")
+    await page.send_input("Input.setInterceptDrags", {"enabled": True})
+    try:
+        at = await _point_at_rest(page, start, lambda _at: _locate(page, source, scroll="none"))
+        await _mouse(page, "mousePressed", at, button="left", buttons=1, clickCount=1)
+        to = end
+        for step in range(1, _DRAG_STEPS + 1):
+            part = step / _DRAG_STEPS
+            point = {"x": at["x"] + (to["x"] - at["x"]) * part}
+            point["y"] = at["y"] + (to["y"] - at["y"]) * part
+            await _mouse(page, "mouseMoved", point, button="left", buttons=1)
+            if step == 1:
+                # Placeholders and overlays can move the target once the drag starts.
+                to = await page.page("locate", {"scroll": "none"}, node=drop)
+                _end_of_drag(to, "drop target", when="once the drag started")
+
+        async def drag_event(event_type: str, point: Mapping[str, Any]) -> None:
+            if (data := page.drag_data()) is not None:
+                await page.send_input(
+                    "Input.dispatchDragEvent",
+                    {"type": event_type, "x": point["x"], "y": point["y"], "data": data},
+                )
+
+        await drag_event("dragEnter", to)
+        await drag_event("dragOver", to)
+        # A sortable list can reorder under the pointer: follow the target until it rests.
+        for attempt in range(1, _POINTER_SETTLE_TRIES + 1):
+            now = await page.page("locate", {"scroll": "none"}, node=drop)
+            _end_of_drag(now, "drop target", when="during the drag")
+            if abs(now["x"] - to["x"]) <= 1 and abs(now["y"] - to["y"]) <= 1:
+                break
+            if attempt == _POINTER_SETTLE_TRIES:
+                raise BrowserActionError(
+                    "the drop target kept moving during the drag; take a new snapshot and try "
+                    "again; nothing was dropped"
+                )
+            to = now
+            await _mouse(page, "mouseMoved", to, button="left", buttons=1)
+            await drag_event("dragOver", to)
+        html_drag = page.drag_data() is not None
+        await drag_event("drop", to)
+        await _mouse(page, "mouseReleased", to, button="left", clickCount=1)
+    finally:
+        with contextlib.suppress(Exception):
+            await page.send_input("Input.setInterceptDrags", {"enabled": False})
+    return {"ok": True, "html_drag": html_drag}
 
 
 async def press_key(page: AgentPage, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -570,6 +654,7 @@ INPUT_ACTIONS: Final[
     Mapping[str, Callable[[AgentPage, Mapping[str, Any]], Awaitable[dict[str, Any]]]]
 ] = {
     "click": click,
+    "drag": drag,
     "hover": hover,
     "type": type_text,
     "press_key": press_key,

@@ -30,6 +30,7 @@ from omnigent.runner.tool_dispatch import (
     strip_browser_tool_schemas,
 )
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.browser_agent_tools import HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
 
 # ── Helpers ──────────────────────────────────────────────────────
 
@@ -113,8 +114,9 @@ async def test_browser_tool_posts_action_request_with_stripped_prefix() -> None:
 
 @pytest.mark.asyncio
 async def test_browser_tool_strips_prefix_for_every_action() -> None:
-    """Each browser tool maps to the correct wire ``action``."""
-    expected = {name: name.removeprefix("browser_") for name in _EXPECTED_BROWSER_NAMES}
+    """Each tool the desktop app performs maps to the correct wire ``action``."""
+    desktop = _EXPECTED_BROWSER_NAMES - HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
+    expected = {name: name.removeprefix("browser_") for name in desktop}
     for tool_name, action in expected.items():
         client = _RecordingClient()
         await _execute_browser_tool(tool_name, {}, server_client=client, conversation_id="conv_x")
@@ -200,6 +202,12 @@ _EXPECTED_BROWSER_NAMES = {
     "browser_select_option",
     "browser_check",
     "browser_screenshot",
+    "browser_wait",
+    "browser_find",
+    "browser_evaluate",
+    "browser_logs",
+    "browser_dialog",
+    "browser_run",
 }
 
 

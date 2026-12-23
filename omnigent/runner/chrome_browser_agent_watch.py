@@ -17,7 +17,7 @@ import contextlib
 import logging
 import time
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
@@ -82,6 +82,13 @@ _FOREIGN_BLANK_ERROR: Final[str] = (
     "it's a blank page another page may have written into, which the agent can't check"
 )
 _BLANK_URLS: Final[frozenset[str]] = frozenset({"", "about:blank"})
+# What browser_logs keeps per tab, and how long a request takes to count as slow.
+_MAX_LOG_ENTRIES: Final[int] = 100
+_MAX_LOG_CHARS: Final[int] = 300
+_SLOW_REQUEST_S: Final[float] = 3.0
+# Requests that stay open by design, and how long any other can hold up "network idle".
+_LASTING_REQUESTS: Final[frozenset[str]] = frozenset({"WebSocket", "EventSource", "Media", "Ping"})
+_STUCK_REQUEST_S: Final[float] = 10.0
 
 
 @dataclass
@@ -137,6 +144,17 @@ class TabWatch:
         self._cancelled: str | None = None
         # Requests Chrome holds for a verdict not yet given, with their sessions.
         self._paused: dict[str, str] = {}
+        # The dialog the page is paused on, and those opened during the running action.
+        self.dialog: dict[str, str] | None = None
+        self.dialogs: list[dict[str, str]] = []
+        self._dialog_opened = asyncio.Event()
+        self._dialog_closed = asyncio.Event()
+        # Requests under way: id -> (started, method, address, document).
+        self._requests: dict[str, tuple[float, str, str, str | None]] = {}
+        self._last_network = 0.0
+        # (document, line) for console errors and warnings and failed or slow requests.
+        self._logs: deque[tuple[str | None, str]] = deque(maxlen=_MAX_LOG_ENTRIES)
+        self._console = False
 
     async def start(self) -> None:
         """Start listening to the tab's network and keeping its file pickers closed."""
@@ -287,6 +305,7 @@ class TabWatch:
         """Mark an agent action as running in the tab: violations cancel the page."""
         self._acting += 1
         self._cancelled = None
+        self.dialogs = []
         self.blocked_document_error = None
         try:
             yield
@@ -305,6 +324,66 @@ class TabWatch:
     def cancellation(self) -> str | None:
         """Why the page was cancelled during the running action, or ``None``."""
         return self._cancelled
+
+    async def record_console(self) -> None:
+        """Hear the page's console too (Chrome replays what it has buffered)."""
+        if self._console:
+            return
+        self._console = True
+        try:
+            await self._command("Runtime.enable")
+        except (CdpCommandError, ConnectionError, TimeoutError):
+            self._console = False
+
+    def logs(self) -> list[str]:
+        """Log lines of the documents the agent may see, oldest first."""
+        return [line for loader, line in self._logs if self._viewable_document(loader)]
+
+    def _viewable_document(self, loader_id: str | None) -> bool:
+        document = self._documents.get(loader_id) if loader_id is not None else None
+        if document is None:
+            # The document the watch started on, which each action checks itself.
+            return loader_id == self._current_loader
+        return document.error is None and (document.connected or document.url in _BLANK_URLS)
+
+    async def current_document_error(self) -> str | None:
+        """:meth:`document_error` of the tab's document, without asking its (paused) page."""
+        document = self._documents.get(self._current_loader or "")
+        return await self.document_error(
+            self._current_loader, document.url if document is not None else ""
+        )
+
+    def network_idle(self, quiet_s: float) -> bool:
+        """Whether no request is under way and none moved for *quiet_s*."""
+        now = time.monotonic()
+        busy = any(now - started < _STUCK_REQUEST_S for started, *_ in self._requests.values())
+        return not busy and now - self._last_network >= quiet_s
+
+    async def dialog_opens(self) -> None:
+        """Wait until the page is paused on a dialog."""
+        while self.dialog is None:
+            self._dialog_opened.clear()
+            await self._dialog_opened.wait()
+
+    async def dialog_closes(self, within_s: float) -> bool:
+        """Whether the open dialog is closed (by a viewer, say) within *within_s*."""
+        if self.dialog is not None:
+            self._dialog_closed.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._dialog_closed.wait(), timeout=within_s)
+        return self.dialog is None
+
+    async def answer_dialog(self, *, accept: bool, text: str | None) -> None:
+        """Accept or dismiss the open dialog."""
+        params: dict[str, Any] = {"accept": accept}
+        if text is not None:
+            params["promptText"] = text
+        await self._command("Page.handleJavaScriptDialog", params)
+        self._close_dialog()
+
+    def _close_dialog(self) -> None:
+        self.dialog = None
+        self._dialog_closed.set()
 
     async def document_error(self, loader_id: str | None, url: str) -> str | None:
         """
@@ -449,7 +528,69 @@ class TabWatch:
             await self._cdp.close()
             self.closed = True
 
+    def _record_activity(self, method: str, params: Mapping[str, Any]) -> None:
+        """Track dialogs, requests under way and what browser_logs reports."""
+        if method == "Page.javascriptDialogOpening":
+            self.dialog = {
+                "type": str(params.get("type", "")),
+                "message": str(params.get("message", ""))[:_MAX_LOG_CHARS],
+            }
+            self.dialogs.append(self.dialog)
+            self._dialog_opened.set()
+        elif method == "Page.javascriptDialogClosed":
+            self._close_dialog()
+        elif method.startswith("Network."):
+            self._record_request(method, params)
+        elif method == "Runtime.consoleAPICalled":
+            kind = params.get("type")
+            if kind in {"error", "warning", "assert"}:
+                text = " ".join(
+                    str(arg.get("value", arg.get("description", arg.get("type", ""))))
+                    for arg in params.get("args", [])
+                )
+                self._log(self._current_loader, f"console {kind}: {text}")
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails", {})
+            exception = details.get("exception") or {}
+            text = str(exception.get("description") or details.get("text", ""))
+            self._log(self._current_loader, f"uncaught: {text.split(chr(10), 1)[0]}")
+
+    def _record_request(self, method: str, params: Mapping[str, Any]) -> None:
+        request_id = str(params.get("requestId"))
+        now = time.monotonic()
+        if method == "Network.requestWillBeSent":
+            if params.get("type") not in _LASTING_REQUESTS:
+                request = params.get("request", {})
+                self._last_network = now
+                self._requests[request_id] = (
+                    now,
+                    str(request.get("method", "GET")),
+                    _log_url(str(request.get("url", ""))),
+                    params.get("loaderId") or self._current_loader,
+                )
+            return
+        started = self._requests.get(request_id)
+        if started is None:
+            return
+        since, verb, url, loader = started
+        if method == "Network.responseReceived":
+            status = params.get("response", {}).get("status", 0)
+            if status >= 400:
+                self._log(loader, f"request failed: {verb} {url} -> {status}")
+        elif method in {"Network.loadingFinished", "Network.loadingFailed"}:
+            del self._requests[request_id]
+            self._last_network = now
+            if method == "Network.loadingFailed" and not params.get("canceled"):
+                why = params.get("blockedReason") or params.get("errorText", "")
+                self._log(loader, f"request failed: {verb} {url} -> {why}")
+            elif now - since >= _SLOW_REQUEST_S:
+                self._log(loader, f"slow request: {verb} {url} took {now - since:.1f}s")
+
+    def _log(self, loader_id: str | None, line: str) -> None:
+        self._logs.append((loader_id, line[:_MAX_LOG_CHARS]))
+
     def _handle(self, method: str, params: Mapping[str, Any]) -> None:
+        self._record_activity(method, params)
         if method == "Page.frameNavigated":
             frame = params.get("frame", {})
             if frame.get("id") == self._main_frame_id and frame.get("loaderId"):
@@ -473,6 +614,8 @@ class TabWatch:
 
     def _handle_child(self, method: str, params: Mapping[str, Any]) -> None:
         """A frame's or worker's traffic counts against the page showing it."""
+        if method.startswith("Network."):
+            self._record_request(method, {**params, "loaderId": self._current_loader})
         if method == "Network.responseReceived":
             self._judge_response({**params, "type": "Other", "frameId": None})
         elif method == "Network.requestWillBeSent" and isinstance(
@@ -513,6 +656,15 @@ class TabWatch:
         error = await self.websocket_error(url)
         if error is not None:
             self._taint(loader_id, url, error, acting=acting)
+
+
+def _log_url(url: str) -> str:
+    """*url* without credentials, query or fragment, which can carry secrets."""
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https", "ws", "wss"}:
+        return f"{parts.scheme}:"
+    host = parts.netloc.rpartition("@")[2]
+    return f"{parts.scheme}://{host}{parts.path}"[:200]
 
 
 def response_error(response: Mapping[str, Any]) -> str | None:
@@ -626,6 +778,12 @@ async def trim_tab_watches() -> None:
         return
     async with _lifecycle_lock():
         await _evict_idle(keep=_MAX_WATCHES)
+
+
+def tab_watch(target_id: str) -> TabWatch | None:
+    """The live watch on *target_id*, if any."""
+    watch = _watches.get(target_id)
+    return watch if watch is not None and not watch.ended else None
 
 
 def has_tab_watches() -> bool:

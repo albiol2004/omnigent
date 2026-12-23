@@ -30,27 +30,9 @@ def _target_properties(noun: str = "element", prefix: str = "") -> dict[str, Any
     :returns: The ``ref`` / ``snapshot_id`` / ``selector`` properties.
     """
     return {
-        f"{prefix}ref": {
-            "type": "integer",
-            "description": (
-                f"Non-negative integer id of the {noun} from a recent "
-                "browser_snapshot. Preferred over selector."
-            ),
-        },
-        f"{prefix}snapshot_id" if prefix else "snapshot_id": {
-            "type": "string",
-            "description": (
-                "The snapshot_id the ref came from, so a stale ref is "
-                "rejected with a precise error."
-            ),
-        },
-        f"{prefix}selector": {
-            "type": "string",
-            "description": (
-                "CSS selector fallback when you already know a stable selector. "
-                "Provide either ref or selector, not both."
-            ),
-        },
+        f"{prefix}ref": {"type": "integer", "description": f"Ref of the {noun}."},
+        f"{prefix}snapshot_id" if prefix else "snapshot_id": {"type": "string"},
+        f"{prefix}selector": {"type": "string", "description": "CSS, instead of ref."},
     }
 
 
@@ -89,13 +71,10 @@ class TrustedBrowserClickTool(BrowserClickTool):
     def description(cls) -> str:
         """:returns: The standard description plus how real clicks behave."""
         return (
-            BrowserClickTool.description() + " Clicks with real mouse input at the "
-            "element's center, so it fails if something covers the element; "
-            "close the dialog or menu over it first. Native dropdowns, and "
-            "date, time or color inputs, can't be clicked: set them with "
-            "browser_type. "
-            '`button` "right" or "middle" and `double_click` send those '
-            "clicks instead."
+            "Click an element, by `ref` (with `snapshot_id`) or CSS `selector`, with real mouse "
+            "input; fails if something covers it. Native dropdowns and date, time or color "
+            "inputs can't be clicked: set them with browser_type. "
+            '`button` "right" or "middle" and `double_click` send those clicks.'
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -104,17 +83,8 @@ class TrustedBrowserClickTool(BrowserClickTool):
         schema["function"]["description"] = self.description()
         schema["function"]["parameters"]["properties"].update(
             {
-                "button": {
-                    "type": "string",
-                    "enum": ["left", "right", "middle"],
-                    "description": (
-                        "Mouse button. Defaults to left; use right to open a context menu."
-                    ),
-                },
-                "double_click": {
-                    "type": "boolean",
-                    "description": "Double-click instead of a single click.",
-                },
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+                "double_click": {"type": "boolean"},
             }
         )
         return schema
@@ -127,15 +97,10 @@ class TrustedBrowserTypeTool(BrowserTypeTool):
     def description(cls) -> str:
         """:returns: How the desktop app's real text input behaves."""
         return (
-            "Focus a text field, textarea or editable area (including "
-            "rich-text editors) and replace what it holds with `text`, "
-            "entered as real text input. Identify it with `ref` "
-            "(preferred — integer id from browser_snapshot, pair with "
-            "`snapshot_id` for precise stale-ref errors) or `selector` "
-            "(CSS, fallback). Date, time, color and range inputs get the "
-            'value set directly, e.g. "2026-03-04" for a date, and a native '
-            "dropdown (<select>) gets the option whose value or label is "
-            "`text`. Doesn't press Enter; use browser_press_key for that."
+            "Replace a field's or editor's content with `text` as real input, by `ref` or CSS "
+            "`selector`. Also sets date, time, color and range inputs; a <select> gets the "
+            "option whose value or label is `text`."
+            " Doesn't press Enter; use browser_press_key."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -163,11 +128,7 @@ class _HistoryTool(Tool):
 class BrowserGoBackTool(_HistoryTool):
     """Go back one page in the current tab's history (schema only)."""
 
-    _DESCRIPTION = (
-        "Go back one page in the embedded browser's current tab, like the "
-        "browser's back button. Waits for the page to load and returns its "
-        "url and title. Fails when there is no previous page."
-    )
+    _DESCRIPTION = "Go back one page."
 
     @classmethod
     def name(cls) -> str:
@@ -178,11 +139,7 @@ class BrowserGoBackTool(_HistoryTool):
 class BrowserGoForwardTool(_HistoryTool):
     """Go forward one page in the current tab's history (schema only)."""
 
-    _DESCRIPTION = (
-        "Go forward one page in the embedded browser's current tab, like "
-        "the browser's forward button. Waits for the page to load and "
-        "returns its url and title. Fails when there is no next page."
-    )
+    _DESCRIPTION = "Go forward one page."
 
     @classmethod
     def name(cls) -> str:
@@ -193,11 +150,7 @@ class BrowserGoForwardTool(_HistoryTool):
 class BrowserReloadTool(_HistoryTool):
     """Reload the current tab (schema only)."""
 
-    _DESCRIPTION = (
-        "Reload the page in the embedded browser's current tab. Waits for "
-        "the page to load and returns its url and title. Refs from earlier "
-        "snapshots are invalid afterwards."
-    )
+    _DESCRIPTION = "Reload the page."
 
     @classmethod
     def name(cls) -> str:
@@ -217,12 +170,8 @@ class BrowserTabsTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Manage this session's embedded-browser tabs, including tabs the "
-            "user opened. The other browser_* tools act on your current tab. "
-            "`list` returns every tab's tab_id, url, title and which one is "
-            "current. `new` opens a tab (optionally at `url`) and makes it "
-            "current. `select` makes `tab_id` current and shows it to the "
-            "user. `close` closes `tab_id`, or the current tab when omitted."
+            "This session's tabs: `list`, `new` (with `url`), `select` or `close` (`tab_id`). "
+            "Other browser_* tools act on the current one."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -234,15 +183,12 @@ class BrowserTabsTool(Tool):
                 "action": {
                     "type": "string",
                     "enum": ["list", "new", "select", "close"],
-                    "description": "The tab operation.",
                 },
                 "tab_id": {
                     "type": "string",
-                    "description": "Tab from `list`, for `select` and `close`.",
                 },
                 "url": {
                     "type": "string",
-                    "description": "URL to open in the new tab, for `new`.",
                 },
             },
             ["action"],
@@ -260,13 +206,7 @@ class BrowserHoverTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Move the mouse over an element in the embedded browser to "
-            "trigger hover menus, tooltips and hover styles. Identify the "
-            "element with `ref` (from browser_snapshot, with `snapshot_id`) "
-            "or `selector`. Call browser_snapshot afterwards to see what "
-            "appeared."
-        )
+        return "Hover an element, to open menus or tooltips."
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -284,14 +224,7 @@ class BrowserDragTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Drag an element and drop it on another element in the embedded "
-            "browser, using real mouse input (works for HTML drag-and-drop "
-            "and pointer-based sortable lists, sliders and canvases). Name "
-            "the source with `start_ref` or `start_selector` and the drop "
-            "target with `end_ref` or `end_selector`; pass `snapshot_id` "
-            "when using refs."
-        )
+        return "Drag one element onto another with real mouse input."
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -316,12 +249,7 @@ class BrowserScrollTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Scroll the embedded browser's page, or the scrollable container "
-            "around an element when `ref` or `selector` is given. Returns the "
-            "new scroll position and whether the end was reached. Use it to "
-            "load more of a long or virtualized list before browser_snapshot."
-        )
+        return "Scroll the page, or the container around `ref`/`selector`, e.g. to load more."
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -332,13 +260,10 @@ class BrowserScrollTool(Tool):
                 "direction": {
                     "type": "string",
                     "enum": ["up", "down", "left", "right"],
-                    "description": "Which way to scroll.",
                 },
                 "amount": {
                     "type": "integer",
-                    "description": (
-                        "Pixels to scroll. Defaults to most of the visible height or width."
-                    ),
+                    "description": "Pixels.",
                 },
                 **_target_properties("element inside the container to scroll"),
             },
@@ -358,12 +283,8 @@ class BrowserPressKeyTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Press a key or key combination in the embedded browser with "
-            "real keyboard input, for example `Enter` to submit, `Escape` to "
-            "close a dialog, `Tab`, `ArrowDown`, `Backspace`, `Shift+Tab` or "
-            "`Control+a`. Focuses the element first when `ref` or `selector` "
-            "is given; otherwise the key goes to the focused element. Use "
-            "browser_type to enter text."
+            "Press a key, e.g. `Enter`, `Escape`, `Shift+Tab` or `Control+a`, on `ref`/`selector` "
+            "or the focused element."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -374,10 +295,6 @@ class BrowserPressKeyTool(Tool):
             {
                 "key": {
                     "type": "string",
-                    "description": (
-                        "Key name or a single character, with optional "
-                        "`Shift+`, `Control+`, `Alt+` or `Meta+` modifiers."
-                    ),
                 },
                 **_target_properties("element to focus first"),
             },
@@ -396,13 +313,7 @@ class BrowserSelectOptionTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Choose options in a native <select> dropdown in the embedded "
-            "browser. Each entry in `values` matches an option's value or "
-            "its visible label; pass several for a multi-select. Fires "
-            "`input` and `change` like a user would. For custom (non-native) "
-            "dropdowns, click to open them and click an option instead."
-        )
+        return "Choose options of a native <select> by value or label. Click custom ones instead."
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -416,7 +327,6 @@ class BrowserSelectOptionTool(Tool):
                     "items": {"type": "string", "maxLength": 4096},
                     "minItems": 1,
                     "maxItems": 100,
-                    "description": "Option values or labels to select (1-100 entries).",
                 },
             },
             ["values"],
@@ -434,13 +344,7 @@ class BrowserCheckTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Set a checkbox, radio button or switch in the embedded browser "
-            "to checked (default) or unchecked. Clicks it only when its state "
-            "differs, then returns the resulting state. Works on native "
-            "inputs, their labels, and ARIA checkbox / radio / switch "
-            "elements. A radio button can't be unchecked; check another one."
-        )
+        return "Check or uncheck a checkbox, radio or switch."
 
     def get_schema(self) -> dict[str, Any]:
         """:returns: The OpenAI-format tool schema."""
@@ -451,10 +355,115 @@ class BrowserCheckTool(Tool):
                 **_target_properties("checkbox, radio or switch"),
                 "checked": {
                     "type": "boolean",
-                    "description": "Desired state. Defaults to true.",
                 },
             },
         )
+
+
+class _HostChromeTool(Tool):
+    """A tool only the host's Chrome performs (schema only)."""
+
+    _NAME = ""
+    _DESCRIPTION = ""
+    _PROPERTIES: dict[str, Any] = {}
+    _REQUIRED: tuple[str, ...] = ()
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: The tool's name."""
+        return cls._NAME
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return cls._DESCRIPTION
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: The OpenAI-format tool schema."""
+        return _function_schema(
+            self.name(),
+            self.description(),
+            copy.deepcopy(self._PROPERTIES),
+            list(self._REQUIRED),
+        )
+
+
+class BrowserWaitTool(_HostChromeTool):
+    """Wait for something on the page (schema only)."""
+
+    _NAME = "browser_wait"
+    _DESCRIPTION = "Wait until one condition holds."
+    _PROPERTIES = {
+        "text": {"type": "string", "description": "Text appears."},
+        "text_gone": {"type": "string"},
+        "selector": {"type": "string", "description": "CSS element is shown."},
+        "url": {"type": "string", "description": "URL contains this."},
+        "network_idle": {"type": "boolean"},
+        "timeout": {"type": "number", "description": "Seconds, default 10, max 30."},
+    }
+
+
+class BrowserFindTool(_HostChromeTool):
+    """Search the page (schema only)."""
+
+    _NAME = "browser_find"
+    _DESCRIPTION = "Snapshot lines matching a text or regex, with their refs."
+    _PROPERTIES = {"query": {"type": "string"}, "regex": {"type": "boolean"}}
+    _REQUIRED = ("query",)
+
+
+class BrowserEvaluateTool(_HostChromeTool):
+    """Run JavaScript in the page (schema only)."""
+
+    _NAME = "browser_evaluate"
+    _DESCRIPTION = (
+        "Run JavaScript in the page and get its value as JSON: an expression, or a body "
+        "with `return`. For reading exactly what you need."
+    )
+    _PROPERTIES = {"script": {"type": "string"}}
+    _REQUIRED = ("script",)
+
+
+class BrowserLogsTool(_HostChromeTool):
+    """Console errors and failed requests (schema only)."""
+
+    _NAME = "browser_logs"
+    _DESCRIPTION = "Recent console errors and warnings, and failed or slow requests, of this tab."
+
+
+class BrowserDialogTool(_HostChromeTool):
+    """Answer a JavaScript dialog (schema only)."""
+
+    _NAME = "browser_dialog"
+    _DESCRIPTION = "Accept or dismiss the open alert, confirm or prompt."
+    _PROPERTIES = {
+        "accept": {"type": "boolean"},
+        "text": {"type": "string", "description": "Answer to a prompt."},
+    }
+    _REQUIRED = ("accept",)
+
+
+class BrowserRunTool(_HostChromeTool):
+    """Several browser steps in one call (schema only)."""
+
+    _NAME = "browser_run"
+    _DESCRIPTION = (
+        "Run browser tools in order, stopping at the first failure; returns the last "
+        'result and what changed. E.g. steps [{"tool":"type","args":{...}},'
+        '{"tool":"press_key","args":{"key":"Enter"}},{"tool":"wait","args":{"text":"Done"}}].'
+    )
+    _PROPERTIES = {
+        "steps": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {"tool": {"type": "string"}, "args": {"type": "object"}},
+                "required": ["tool"],
+            },
+        }
+    }
+    _REQUIRED = ("steps",)
 
 
 # The advanced tools, in the order they're advertised.
@@ -469,6 +478,12 @@ ADVANCED_BROWSER_TOOL_CLASSES: tuple[type[Tool], ...] = (
     BrowserPressKeyTool,
     BrowserSelectOptionTool,
     BrowserCheckTool,
+    BrowserWaitTool,
+    BrowserFindTool,
+    BrowserEvaluateTool,
+    BrowserLogsTool,
+    BrowserDialogTool,
+    BrowserRunTool,
 )
 _TRUSTED_INPUT_CLASSES: tuple[type[Tool], ...] = (TrustedBrowserClickTool, TrustedBrowserTypeTool)
 

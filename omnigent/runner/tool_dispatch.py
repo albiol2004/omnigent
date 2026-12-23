@@ -98,7 +98,10 @@ from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_ima
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
-from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
+from omnigent.tools.browser_agent_tools import (
+    ADVANCED_BROWSER_TOOL_NAMES,
+    HOST_CHROME_ONLY_BROWSER_TOOL_NAMES,
+)
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
 from omnigent.tools.builtins.async_inbox import (
     SysCallAsyncTool,
@@ -5727,7 +5730,14 @@ async def _execute_browser_tool(
             tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
         )
         watch_the_flag(server_client)
-        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
+        # A run ending in a screenshot carries its image the same way.
+        is_image = tool_name in {"browser_screenshot", "browser_run"}
+        return _browser_screenshot_output(output) if is_image else output
+
+    if tool_name in HOST_CHROME_ONLY_BROWSER_TOOL_NAMES:
+        return json.dumps(
+            {"error": f"{tool_name} needs the host's Chrome browser, which isn't in use"}
+        )
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).

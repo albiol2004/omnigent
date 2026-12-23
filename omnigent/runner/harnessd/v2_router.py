@@ -1344,6 +1344,7 @@ class HarnessdV2SessionRunner:
             reasoning_effort=config.reasoning_effort,
             permission_mode=config.permission_mode,
             idempotency_key=config.idempotency_key,
+            input_stable_id=config.input_stable_id,
             resend=config.resend,
         )
 
@@ -1374,6 +1375,7 @@ class HarnessdV2SessionRunner:
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
         idempotency_key: str | None = None,
+        input_stable_id: str | None = None,
         resend: bool | None = None,
     ) -> SessionEventEnvelope:
         """Start a turn via the bridge and await its ``turn.done`` or ``turn.cancelled`` event."""
@@ -1415,6 +1417,7 @@ class HarnessdV2SessionRunner:
                     reasoning_effort=reasoning_effort,
                     permission_mode=effective_permission_mode,
                     idempotency_key=idempotency_key,
+                    input_stable_id=input_stable_id,
                     resend=resend,
                 )
             except (HarnessdSessionNotFoundError, HarnessdTurnStateError) as exc:
@@ -1446,6 +1449,7 @@ class HarnessdV2SessionRunner:
                     reasoning_effort=reasoning_effort,
                     permission_mode=effective_permission_mode,
                     idempotency_key=idempotency_key,
+                    input_stable_id=input_stable_id,
                     resend=resend,
                 )
             return await waiter

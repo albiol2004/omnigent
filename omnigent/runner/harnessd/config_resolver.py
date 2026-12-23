@@ -85,6 +85,7 @@ from omnigent.harnesses.opencode_native.provider import (
     build_opencode_omnigent_mcp_server,
 )
 from omnigent.inner.claude_sdk_executor import _parse_data_uri, _resolve_skills_option
+from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
@@ -1313,6 +1314,15 @@ async def resolve_v2_configs_with_snapshot(
         ),
         None,
     )
+    raw_input_stable_id = _non_empty_str(body.get("input_stable_id")) or _non_empty_str(
+        body.get("stable_id")
+    )
+    validated_input_stable_id = input_attributes({"input_stable_id": raw_input_stable_id}).get(
+        "input_stable_id"
+    )
+    input_stable_id = (
+        validated_input_stable_id if isinstance(validated_input_stable_id, str) else None
+    )
     turn_config = TurnRequestConfig(
         session_id=session_id,
         turn_id=turn_id,
@@ -1322,6 +1332,7 @@ async def resolve_v2_configs_with_snapshot(
         reasoning_effort=reasoning_effort,
         permission_mode=permission_mode,
         idempotency_key=idempotency_key,
+        input_stable_id=input_stable_id,
     )
     return launch_config, turn_config, snapshot
 

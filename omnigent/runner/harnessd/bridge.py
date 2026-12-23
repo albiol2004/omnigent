@@ -15,7 +15,6 @@ import hashlib
 import inspect
 import json
 import logging
-import re
 import time
 from bisect import bisect_left, bisect_right
 from collections import deque
@@ -25,6 +24,7 @@ from typing import Any, Literal, Protocol
 
 import httpx
 
+from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runner.harness_v2_config import normalize_v2_harness_id
 from omnigent.runner.harnessd.client import HarnessdClient
 from omnigent.runner.harnessd.errors import (
@@ -2298,6 +2298,7 @@ class HarnessdSessionBridge:
             reasoning_effort=config.reasoning_effort,
             permission_mode=config.permission_mode,
             idempotency_key=config.idempotency_key,
+            input_stable_id=config.input_stable_id,
             resend=config.resend,
         )
 
@@ -2312,6 +2313,7 @@ class HarnessdSessionBridge:
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
         idempotency_key: str | None = None,
+        input_stable_id: str | None = None,
         resend: bool | None = None,
     ) -> dict[str, Any]:
         """Start a turn on ``omg-harnessd`` and track it as active."""
@@ -2320,8 +2322,13 @@ class HarnessdSessionBridge:
         prior_status = state.status
         state.active_turn_id = turn_id
         state.status = "running"
-        if isinstance(idempotency_key, str) and re.fullmatch(r"[0-9a-f]{32}", idempotency_key):
-            state.turn_input_ids[turn_id] = idempotency_key
+        validated_input_id = input_attributes({"input_stable_id": input_stable_id}).get(
+            "input_stable_id"
+        )
+        if isinstance(validated_input_id, str):
+            state.turn_input_ids[turn_id] = validated_input_id
+        else:
+            state.turn_input_ids.pop(turn_id, None)
         state.pending_start_turn_ids.add(turn_id)
         state.settled_before_start_turn_ids.discard(turn_id)
         state.turn_unwind_events.pop(turn_id, None)
@@ -2342,6 +2349,8 @@ class HarnessdSessionBridge:
             state.pending_start_turn_ids.discard(turn_id)
             already_settled = turn_id in state.settled_before_start_turn_ids
             state.settled_before_start_turn_ids.discard(turn_id)
+            if not already_settled:
+                state.turn_input_ids.pop(turn_id, None)
             if is_dead_session_or_turn_error(exc):
                 if state.active_turn_id == turn_id or state.active_turn_id == prior_active_turn_id:
                     state.active_turn_id = None
@@ -2383,6 +2392,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
+            pop_turn_id = target_turn_id if target_turn_id is not None else state.active_turn_id
+            if pop_turn_id is not None:
+                state.turn_input_ids.pop(pop_turn_id, None)
             if target_turn_id is None or state.active_turn_id == target_turn_id:
                 state.active_turn_id = None
                 state.status = "idle"
@@ -2426,6 +2438,9 @@ class HarnessdSessionBridge:
                 sleep=self._sleep,
             )
         except HarnessdTurnStateError:
+            pop_turn_id = target_turn_id if target_turn_id is not None else state.active_turn_id
+            if pop_turn_id is not None:
+                state.turn_input_ids.pop(pop_turn_id, None)
             if target_turn_id is None or state.active_turn_id == target_turn_id:
                 state.active_turn_id = None
                 state.status = "idle"
@@ -2499,6 +2514,9 @@ class HarnessdSessionBridge:
         turn_id: str | None,
         reason: str,
     ) -> None:
+        pop_turn_id = turn_id if turn_id is not None else state.active_turn_id
+        if pop_turn_id is not None:
+            state.turn_input_ids.pop(pop_turn_id, None)
         if turn_id is None or state.active_turn_id == turn_id:
             state.active_turn_id = None
             state.status = "idle"
@@ -2548,6 +2566,7 @@ class HarnessdSessionBridge:
             state.process_loss_count = max(state.process_loss_count, orphan.process_loss_count)
             state.active_turn_id = None
             state.status = "failed"
+            state.turn_input_ids.clear()
 
             await self._cancel_open_approvals_and_policies(
                 state,
@@ -2669,15 +2688,15 @@ class HarnessdSessionBridge:
             state.active_turn_id = None
             state.status = "failed"
             self._signal_turn_unwound(state, failed_turn_id)
+            failed_input_id = (
+                state.turn_input_ids.pop(failed_turn_id, None)
+                if failed_turn_id is not None
+                else None
+            )
 
             if emit_status and not already_settled:
                 if failed_turn_id is not None:
                     state.settled_lost_turn_ids.append(failed_turn_id)
-                failed_input_id = (
-                    state.turn_input_ids.pop(failed_turn_id, None)
-                    if failed_turn_id is not None
-                    else None
-                )
                 if not state.halted and not self._dispatcher.is_session_halted(session_id):
                     fail_payload: dict[str, Any] = {
                         "type": "external_session_status",
@@ -2809,13 +2828,25 @@ class HarnessdSessionBridge:
             state.latest_seq = max(state.latest_seq, envelope.seq)
             self._update_session_state_from_envelope(state, envelope)
             self._maybe_report_external_session_id_from_envelope(state, envelope)
+            raw_turn_id = envelope.event.get("turn_id")
             if envelope.event_type == "turn.cancelled":
-                raw_turn_id = envelope.event.get("turn_id")
                 await self._post_session_interrupted(
                     session_id,
                     turn_id=raw_turn_id if isinstance(raw_turn_id, str) else None,
                 )
-            broker_events = translate_session_events(envelope, harness=state.harness)
+            turn_input_id = (
+                state.turn_input_ids.pop(raw_turn_id, None)
+                if isinstance(raw_turn_id, str)
+                and envelope.event_type in ("turn.done", "turn.cancelled")
+                else (
+                    state.turn_input_ids.get(raw_turn_id) if isinstance(raw_turn_id, str) else None
+                )
+            )
+            broker_events = translate_session_events(
+                envelope,
+                harness=state.harness,
+                turn_input_id=turn_input_id,
+            )
             if not broker_events:
                 continue
             state.ack_tracker.register(envelope.seq)
@@ -2867,6 +2898,7 @@ class HarnessdSessionBridge:
                 tasks.append(state.http_task)
             state.http_idle.set()
             state.persisted_user_message_fingerprints.clear()
+            state.turn_input_ids.clear()
         for task in tasks:
             if not task.done():
                 task.cancel()

@@ -5197,3 +5197,192 @@ async def test_permission_mode_http_501_not_repeated_and_other_settings_sent() -
     finally:
         await _shutdown_dispatcher(dispatcher)
         await server.stop()
+
+
+async def test_failure_event_uses_input_stable_id_never_idempotency_key() -> None:
+    """Failure events report validated input_stable_id and never substitute idempotency_key."""
+    from omnigent.runner.harnessd.config_resolver import resolve_v2_configs_with_snapshot
+
+    idem_a = "a" * 32
+    stable_b = "b" * 32
+    idem_c = "c" * 32
+    idem_d = "d" * 32
+
+    _, cfg_with_stable, _ = await resolve_v2_configs_with_snapshot(
+        session_id="sess-input-id",
+        turn_id="turn-with-stable",
+        harness_name="claude-native",
+        cwd="/tmp/work",
+        body={"input": "hi", "idempotency_key": idem_a, "input_stable_id": stable_b},
+    )
+    assert cfg_with_stable.idempotency_key == idem_a
+    assert cfg_with_stable.input_stable_id == stable_b
+    assert "input_stable_id" not in cfg_with_stable.to_wire_params()
+
+    _, cfg_without_stable, _ = await resolve_v2_configs_with_snapshot(
+        session_id="sess-input-id",
+        turn_id="turn-without-stable",
+        harness_name="claude-native",
+        cwd="/tmp/work",
+        body={"input": "hi", "idempotency_key": idem_c},
+    )
+    assert cfg_without_stable.idempotency_key == idem_c
+    assert cfg_without_stable.input_stable_id is None
+
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+    sent_events: list[dict[str, Any]] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        sent_events.extend(frame.events)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            try:
+                await bridge.open_session("sess-input-id", "claude", "/tmp/work")
+                state = bridge.get_session("sess-input-id")
+                assert state is not None
+
+                await bridge.start_turn_config(cfg_with_stable)
+                assert state.turn_input_ids == {"turn-with-stable": stable_b}
+                await server.emit_session_event(
+                    "sess-input-id",
+                    1,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-with-stable",
+                        "status": "failed",
+                        "error": {"code": "boom", "message": "failed"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                await bridge.start_turn_config(cfg_without_stable)
+                assert state.turn_input_ids == {}
+                await server.emit_session_event(
+                    "sess-input-id",
+                    2,
+                    {
+                        "type": "turn.done",
+                        "turn_id": "turn-without-stable",
+                        "status": "failed",
+                        "error": {"code": "boom", "message": "failed"},
+                    },
+                )
+                await client.ping()
+                await bridge.flush()
+
+                await bridge.start_turn(
+                    "sess-input-id",
+                    "turn-direct-idem",
+                    "hi",
+                    idempotency_key=idem_d,
+                )
+                assert state.turn_input_ids == {}
+
+                failed_statuses = [
+                    ev["data"]
+                    for ev in sent_events
+                    if ev["type"] == "external_session_status" and ev["data"]["status"] == "failed"
+                ]
+                assert len(failed_statuses) == 2
+                assert failed_statuses[0]["error"]["input_id"] == stable_b
+                assert "input_id" not in failed_statuses[1]["error"]
+            finally:
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+async def test_turn_input_ids_cleared_on_reject_synthetic_cancel_and_close() -> None:
+    """turn_input_ids entries are removed on rejected starts, synthetic cancels, and close()."""
+    server = FakeHarnessdServer()
+    await server.start()
+    clock = FakeClock()
+    dispatcher = RunnerEventDispatcher(sleep=clock.sleep, clock=clock)
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        dispatcher.acknowledge(
+            EventAckFrame(frame.id, len(frame.events), status=202, outcome="applied")
+        )
+
+    dispatcher.ready(send)
+    reject_starts = True
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        _writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        if reject_starts:
+            raise _RpcErrorSignal(-32010, "rejected turn start")
+        return {"turn_id": params["turn_id"], "status": "running"}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    try:
+        async with HarnessdClient(
+            socket_path=server.socket_path,
+            token_path=server.token_path,
+        ) as client:
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            await bridge.open_session("sess-leak", "fake", "/tmp/work")
+            state = bridge.get_session("sess-leak")
+            assert state is not None
+
+            for idx in range(5):
+                with pytest.raises(HarnessdRpcError):
+                    await bridge.start_turn(
+                        "sess-leak",
+                        f"turn-rej-{idx}",
+                        "hi",
+                        input_stable_id=f"{idx:032x}",
+                    )
+            assert state.turn_input_ids == {}
+
+            reject_starts = False
+            await bridge.start_turn(
+                "sess-leak",
+                "turn-wedged",
+                "hi",
+                input_stable_id="e" * 32,
+            )
+            assert state.turn_input_ids == {"turn-wedged": "e" * 32}
+            cancel_task = asyncio.create_task(
+                bridge.cancel_turn("sess-leak", "turn-wedged", reason="timeout")
+            )
+            await clock.wait_until_sleeping()
+            await clock.advance(3.0)
+            await clock.wait_until_sleeping()
+            await clock.advance(2.1)
+            result = await cancel_task
+            assert result.emitted_synthetic_status is True
+            assert state.turn_input_ids == {}
+
+            await bridge.start_turn(
+                "sess-leak",
+                "turn-open-at-close",
+                "hi",
+                input_stable_id="f" * 32,
+            )
+            assert state.turn_input_ids == {"turn-open-at-close": "f" * 32}
+            await bridge.close()
+            assert state.turn_input_ids == {}
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()

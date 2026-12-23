@@ -562,6 +562,8 @@ class TurnRequestConfig:
     permission_mode: str | None = None
     idempotency_key: str | None = None
     resend: bool | None = None
+    # Runner-only validated input id for failure events; omitted from daemon wire params.
+    input_stable_id: str | None = None
 
     def to_wire_params(self) -> dict[str, Any]:
         """Serialize to snake_case ``turn.start`` params, omitting ``None`` fields."""

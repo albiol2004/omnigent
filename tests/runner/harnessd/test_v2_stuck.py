@@ -853,54 +853,57 @@ async def test_autonomous_turn_adopted_and_stoppable(
         await server.stop()
 
 
+_HARNESS_USER_ITEM_CASES = [
+    (
+        "cursor-native",
+        "cursor-ext",
+        lambda text, item_id, _phase: {
+            "kind": "user_message",
+            "role": "user",
+            "text": text,
+            "item_id": item_id,
+        },
+        False,
+    ),
+    (
+        "antigravity-native",
+        "agy-ext",
+        lambda text, item_id, _phase: {
+            "kind": "user_message",
+            "role": "user",
+            "text": text,
+            "item_id": item_id,
+        },
+        False,
+    ),
+    (
+        "claude-native",
+        "claude",
+        lambda text, item_id, _phase: {
+            "type": "text",
+            "role": "user",
+            "text": text,
+            "item_id": item_id,
+        },
+        False,
+    ),
+    (
+        "codex-native",
+        "codex",
+        lambda text, item_id, phase: {
+            "type": "userMessage",
+            "id": item_id,
+            "phase": phase,
+            "content": [{"type": "text", "text": text}],
+        },
+        True,
+    ),
+]
+
+
 @pytest.mark.parametrize(
     ("harness", "source_prefix", "item_factory", "two_phase"),
-    [
-        (
-            "cursor-native",
-            "cursor-ext",
-            lambda text, item_id, _phase: {
-                "kind": "user_message",
-                "role": "user",
-                "text": text,
-                "item_id": item_id,
-            },
-            False,
-        ),
-        (
-            "antigravity-native",
-            "agy-ext",
-            lambda text, item_id, _phase: {
-                "kind": "user_message",
-                "role": "user",
-                "text": text,
-                "item_id": item_id,
-            },
-            False,
-        ),
-        (
-            "claude-native",
-            "claude",
-            lambda text, item_id, _phase: {
-                "type": "text",
-                "role": "user",
-                "text": text,
-                "item_id": item_id,
-            },
-            False,
-        ),
-        (
-            "codex-native",
-            "codex",
-            lambda text, item_id, phase: {
-                "type": "userMessage",
-                "id": item_id,
-                "phase": phase,
-                "content": [{"type": "text", "text": text}],
-            },
-            True,
-        ),
-    ],
+    _HARNESS_USER_ITEM_CASES,
 )
 async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
     monkeypatch: pytest.MonkeyPatch,
@@ -1062,6 +1065,194 @@ async def test_late_user_echo_after_fallback_dropped_but_steering_kept(
                 assert texts.count("first-late") == 1, texts
                 assert texts.count("steered-msg") == 1, texts
                 assert texts.index("first-late") < texts.index("[Request interrupted by user]")
+            finally:
+                app.state.unregister_v2_lifecycle_listener()
+                runner.close()
+                await bridge.close()
+    finally:
+        await _shutdown_dispatcher(dispatcher)
+        await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("harness", "source_prefix", "item_factory", "two_phase"),
+    _HARNESS_USER_ITEM_CASES,
+)
+async def test_late_user_echo_after_next_turn_started(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    source_prefix: str,
+    item_factory: Any,
+    two_phase: bool,
+) -> None:
+    """Late T1 echo arriving during T2 is dropped; turn_id-less M2 echo is kept."""
+    from omnigent.runner.app import create_runner_app
+
+    monkeypatch.setenv(HARNESS_V2_ENV_VAR, "cursor,agy,claude,codex")
+    session_id = f"sess-late-next-{harness}"
+    server = _ConcurrentFakeHarnessdServer(capabilities=_ALL_V2_CAPS)
+    t1_entered = asyncio.Event()
+    release_t1 = asyncio.Event()
+    turn_ids: list[str] = []
+    seq = 0
+
+    async def handle_turn_start(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        tid = params["turn_id"]
+        turn_ids.append(tid)
+        if len(turn_ids) == 1:
+            t1_entered.set()
+            await release_t1.wait()
+            return {
+                "session_id": params["session_id"],
+                "turn_id": tid,
+                "accepted": True,
+                "resend_count": 0,
+            }
+        # T2 starts while T1's fallback echo is still open.
+        # First emit M2's echo without turn_id: must NOT be dropped by T1's pending echo.
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.item",
+                "source_id": f"{source_prefix}:no-turn:user:u2:text:0",
+                "item": item_factory("second-msg", "u2", "completed"),
+            },
+            writer=writer,
+        )
+        # Then emit T1's late echo (with turn_id T1): MUST be dropped (both phases for Codex).
+        tid1 = turn_ids[0]
+        phases = ("started", "completed") if two_phase else ("completed",)
+        for phase in phases:
+            seq += 1
+            await server.emit_session_event(
+                session_id,
+                seq,
+                {
+                    "type": "turn.item",
+                    "turn_id": tid1,
+                    "source_id": f"{source_prefix}:{tid1}:user:u1:{phase}",
+                    "item": item_factory("first-msg", "u1", phase),
+                },
+                writer=writer,
+            )
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.done",
+                "turn_id": tid,
+                "turn_edge_id": f"turn:{tid}:done",
+                "outcome": "completed",
+            },
+            writer=writer,
+        )
+        return {
+            "session_id": params["session_id"],
+            "turn_id": tid,
+            "accepted": True,
+            "resend_count": 0,
+        }
+
+    async def handle_turn_interrupt(
+        _method: str,
+        params: dict[str, Any],
+        writer: asyncio.StreamWriter,
+    ) -> dict[str, Any]:
+        nonlocal seq
+        tid = params.get("turn_id", "")
+        seq += 1
+        await server.emit_session_event(
+            session_id,
+            seq,
+            {
+                "type": "turn.cancelled",
+                "turn_id": tid,
+                "turn_edge_id": f"turn:{tid}:cancelled",
+                "reason": "interrupt",
+            },
+            writer=writer,
+        )
+        release_t1.set()
+        return {"session_id": session_id, "interrupted": True}
+
+    server.custom_handlers["turn.start"] = handle_turn_start
+    server.custom_handlers["turn.interrupt"] = handle_turn_interrupt
+    await server.start()
+    clock = FakeClock()
+    dispatcher = _RecordingDispatcher(clock=clock)
+    broker_posts: list[dict[str, Any]] = []
+    broker_transport = _make_broker_transport(session_id, harness, broker_posts)
+    process_manager = _NoV1ProcessManager()
+    try:
+        async with (
+            httpx.AsyncClient(base_url="http://broker.test", transport=broker_transport) as broker,
+            HarnessdClient(socket_path=server.socket_path, token_path=server.token_path) as client,
+        ):
+            bridge = HarnessdSessionBridge(client, dispatcher, clock=clock, sleep=clock.sleep)
+            runner = HarnessdV2SessionRunner(bridge)
+            app = create_runner_app(
+                process_manager=process_manager,  # type: ignore[arg-type]
+                server_client=broker,
+                harnessd_v2_runner=runner,
+            )
+            try:
+                asgi_transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    base_url="http://runner.test",
+                    transport=asgi_transport,
+                ) as http_client:
+
+                    async def _stream(text: str) -> str:
+                        chunks: list[str] = []
+                        async with http_client.stream(
+                            "POST",
+                            f"/v1/sessions/{session_id}/events?stream=true",
+                            json={
+                                "type": "message",
+                                "harness": harness,
+                                "content": [{"type": "text", "text": text}],
+                            },
+                        ) as resp:
+                            assert resp.status_code == 200
+                            async for chunk in resp.aiter_text():
+                                chunks.append(chunk)
+                        return "".join(chunks)
+
+                    t1_task = asyncio.create_task(_stream("first-msg"))
+                    await t1_entered.wait()
+                    stop = await http_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={"type": "interrupt"},
+                    )
+                    assert stop.status_code == 204
+                    assert "response.cancelled" in await t1_task
+
+                    # Immediately send M2 while T1's fallback echo is still pending.
+                    assert "response.completed" in await _stream("second-msg")
+
+                state = bridge.get_session(session_id)
+                assert state is not None
+                await state.forward_queue.join()
+                bg = [t for t in bridge._background_tasks if not t.done()]
+                if bg:
+                    await asyncio.gather(*bg, return_exceptions=True)
+
+                texts = _user_texts(broker_posts, dispatcher)
+                assert texts.count("first-msg") == 1, texts
+                assert texts.count("second-msg") == 1, texts
+                assert (
+                    texts.index("first-msg")
+                    < texts.index("[Request interrupted by user]")
+                    < texts.index("second-msg")
+                ), texts
             finally:
                 app.state.unregister_v2_lifecycle_listener()
                 runner.close()

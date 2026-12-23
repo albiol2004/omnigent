@@ -2028,10 +2028,19 @@ def create_runner_app(
         message_stored: bool = False
         fallback_drop_pending: bool = False
         dropped_user_echo_item_id: str | None = None
+        previous_turn: _V2Turn | None = None
         stop_requested: bool = False
         stop_reason: str | None = None
         interrupt_forwarded: bool = False
         interrupt_event: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+        def has_open_echo(self) -> bool:
+            return self.fallback_drop_pending or self.dropped_user_echo_item_id is not None
+
+        def has_pending_fallback_echo(self) -> bool:
+            return self.fallback_drop_pending or (
+                self.previous_turn is not None and self.previous_turn.fallback_drop_pending
+            )
 
         def mark_submitted(self) -> None:
             self.was_submitted = True
@@ -5831,6 +5840,12 @@ def create_runner_app(
     def _is_v2_user_item(item: object) -> bool:
         return is_user_turn_item(item)
 
+    def _attach_v2_predecessor(new_turn: _V2Turn, existing: _V2Turn | None) -> None:
+        if existing is not None and existing is not new_turn:
+            existing.previous_turn = None
+            if existing.has_open_echo():
+                new_turn.previous_turn = existing
+
     def _consume_fallback_user_echo(
         session_id: str,
         turn_id: str | None,
@@ -5840,13 +5855,26 @@ def create_runner_app(
         turn = _v2_turns.get(session_id)
         if turn is None:
             return False
-        if turn_id is not None and turn.turn_id != turn_id:
-            return False
-        if turn.fallback_drop_pending:
-            turn.fallback_drop_pending = False
-            turn.dropped_user_echo_item_id = item_id or None
+        if turn_id is None:
+            target = turn
+        else:
+            target = next(
+                (
+                    candidate
+                    for candidate in (turn, turn.previous_turn)
+                    if candidate is not None and candidate.turn_id == turn_id
+                ),
+                None,
+            )
+            if target is None:
+                return False
+        if target.fallback_drop_pending:
+            target.fallback_drop_pending = False
+            target.dropped_user_echo_item_id = item_id or None
+            if target is turn.previous_turn and not item_id:
+                turn.previous_turn = None
             return True
-        return bool(item_id and turn.dropped_user_echo_item_id == item_id)
+        return bool(item_id and target.dropped_user_echo_item_id == item_id)
 
     def _adopt_v2_daemon_turn(
         session_id: str,
@@ -5867,6 +5895,7 @@ def create_runner_app(
             was_submitted=True,
             message_stored=True,
         )
+        _attach_v2_predecessor(turn, existing)
         _v2_turns[session_id] = turn
         return turn
 
@@ -5887,7 +5916,7 @@ def create_runner_app(
             turn = _v2_turns.get(session_id)
             if turn is not None and isinstance(turn_id, str) and turn.turn_id == turn_id:
                 turn.mark_ended(harness_settled=True)
-                if not turn.body and not turn.fallback_drop_pending:
+                if not turn.body and not turn.has_pending_fallback_echo():
                     _v2_turns.pop(session_id, None)
 
     def _ensure_v2_turn(
@@ -5915,6 +5944,7 @@ def create_runner_app(
             prompt=prompt,
             input_items=tuple(input_items) if input_items is not None else None,
         )
+        _attach_v2_predecessor(turn, existing)
         _v2_turns[conv_id] = turn
         return turn
 
@@ -6465,13 +6495,16 @@ def create_runner_app(
         _active_turns.pop(conv_id, None)
         if target_turn is not None:
             target_turn.mark_ended()
-            if _v2_turns.get(conv_id) is target_turn and not target_turn.fallback_drop_pending:
+            if (
+                _v2_turns.get(conv_id) is target_turn
+                and not target_turn.has_pending_fallback_echo()
+            ):
                 _v2_turns.pop(conv_id, None)
         elif (current_turn := _v2_turns.get(conv_id)) is not None and (
             current_turn.epoch == _turn_bind_epoch.get(conv_id, 0)
         ):
             current_turn.mark_ended()
-            if not current_turn.fallback_drop_pending:
+            if not current_turn.has_pending_fallback_echo():
                 _v2_turns.pop(conv_id, None)
         _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
@@ -10353,7 +10386,10 @@ def create_runner_app(
                         interrupt_task.cancel()
                         await asyncio.gather(interrupt_task, return_exceptions=True)
                     _v2_turn.mark_ended()
-                    if _v2_turns.get(conv_id) is _v2_turn and not _v2_turn.fallback_drop_pending:
+                    if (
+                        _v2_turns.get(conv_id) is _v2_turn
+                        and not _v2_turn.has_pending_fallback_echo()
+                    ):
                         _v2_turns.pop(conv_id, None)
                     if _turn_message_bodies.get(conv_id) is body:
                         _turn_message_bodies.pop(conv_id, None)

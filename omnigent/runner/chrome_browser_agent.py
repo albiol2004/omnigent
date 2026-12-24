@@ -1098,6 +1098,21 @@ async def run_host_chrome_browser_action(
             await trim_tab_watches()
 
 
+def opened_a_page(tool_name: str, args: Mapping[str, Any], output: str) -> bool:
+    """
+    Whether this call, answered with ``output``, opened a page: a navigation or a new
+    tab that succeeded. ``browser_run``'s steps are calls of their own.
+    """
+    new_tab = tool_name == "browser_tabs" and args.get("action") == "new"
+    if not (new_tab or tool_name == "browser_navigate"):
+        return False
+    try:
+        result = json.loads(output)
+    except ValueError:
+        return False
+    return isinstance(result, dict) and result.get("ok") is True
+
+
 def _parse_steps(
     args: Mapping[str, Any], mode: BrowserAgentToolsMode
 ) -> list[tuple[str, Mapping[str, Any]]]:

@@ -6550,6 +6550,23 @@ class SessionChangedFilesInvalidatedEvent(_SSEEventBase):
     environment_id: str = "default"
 
 
+class SessionBrowserOpenedEvent(_SSEEventBase):
+    """
+    The session's agent just opened a page in the host's Chrome.
+
+    Live only: never replayed, and it carries no address or page content. A client
+    with the browser view can show it; others ignore it.
+
+    :param type: Always ``"session.browser.opened"``.
+    :param conversation_id: The session whose agent opened the page.
+    :param open_id: Unique per opening.
+    """
+
+    type: Literal["session.browser.opened"]
+    conversation_id: str
+    open_id: str
+
+
 class SessionTerminalActivityEvent(_SSEEventBase):
     """
     A terminal's pane produced output (runner-determined activity pulse).
@@ -6675,6 +6692,7 @@ ServerStreamEvent = Annotated[
     | SessionChildSessionUpdatedEvent
     | SessionJournalAppendedEvent
     | SessionChangedFilesInvalidatedEvent
+    | SessionBrowserOpenedEvent
     | SessionTerminalActivityEvent
     # ── Transient (SSE-only) — incremental token deltas ────────
     | OutputTextDeltaEvent
@@ -6820,6 +6838,8 @@ SESSION_STREAM_RESUME_POLICY: Mapping[str, StreamResumePolicy] = MappingProxyTyp
         # Full state is re-sent by the snapshot-on-connect.
         "session.presence": _SKIP,
         "session.changed_files.invalidated": _SKIP,
+        # A replayed one would show a page opened long ago.
+        "session.browser.opened": _SKIP,
         # Keepalives and stream control.
         "session.heartbeat": _SKIP,
         "response.heartbeat": _SKIP,

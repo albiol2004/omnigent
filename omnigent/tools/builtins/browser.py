@@ -51,11 +51,9 @@ class BrowserNavigateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Open or navigate the session's browser to a URL: the Omnigent "
-            "desktop app's embedded browser pane (opened if it isn't yet), "
-            "or the Chrome browser tab when the session's host runs one. "
-            "Fails cleanly when neither is available. After a load settles, "
-            "call browser_snapshot to inspect what's on the page."
+            "Open a URL in the session's browser (the desktop app's pane, or the host's "
+            "Chrome), which the user can watch. When the result shows the page, call "
+            "browser_snapshot afterwards only if it was cut, never alongside this."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -73,10 +71,7 @@ class BrowserNavigateTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "The URL to open or navigate to.",
-                        },
+                        "url": {"type": "string"},
                     },
                     "required": ["url"],
                     "additionalProperties": False,
@@ -97,21 +92,10 @@ class BrowserSnapshotTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Capture an accessibility-tree snapshot of the embedded "
-            "browser. Returns a snapshot_id plus the current URL, "
-            "document.title, and a YAML-shaped tree of every "
-            "interactive / text-bearing / landmark element on the "
-            "page, each tagged with [ref=N]. In current "
-            "desktop apps the first line says which part of the page is on "
-            "screen (viewport: 0–900 of 10430px); a line marked [above], "
-            "[below], [left] or [right] is off screen that way, and a very "
-            "long tree is cut, keeping what's on screen, and ends with "
-            "'… N more'. Older apps return the plain tree without these. "
-            "Hand the refs (along with the snapshot_id) to browser_click / browser_type so the "
-            "renderer can detect when the snapshot has been superseded "
-            "by a newer one or invalidated by navigation. Refs are "
-            "dramatically more stable than CSS selectors against "
-            "generated class names and Shadow DOM."
+            "Read the page: its text, with [ref=N] on what you can act on, and a snapshot_id. "
+            "A ref keeps naming its element while the page lives. [above]/[below] marks "
+            "off-screen lines; a cut result says how to read on. Older apps return the "
+            "plain tree without text or arguments."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -128,7 +112,12 @@ class BrowserSnapshotTool(Tool):
                 "description": BrowserSnapshotTool.description(),
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "ref": {"type": "integer", "description": "Only this part of the page."},
+                        "mode": {"type": "string", "enum": ["all", "interactive"]},
+                        "from": {"type": "integer", "description": "Read on from this line."},
+                        "urls": {"type": "boolean", "description": "Include link targets."},
+                    },
                     "additionalProperties": False,
                 },
             },
@@ -146,17 +135,7 @@ class BrowserClickTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Click an element in the embedded browser. Prefer the "
-            "`ref` form (integer id from a recent browser_snapshot "
-            "result) — refs are stable against generated class names "
-            "and Shadow DOM. Pass `snapshot_id` alongside `ref` so the "
-            "renderer can reject stale-snapshot refs with a precise "
-            "error instead of a generic stale-ref message. CSS "
-            "`selector` is accepted as a fallback when you already know "
-            "a stable selector. Exactly one of `ref` or `selector` "
-            "must be provided."
-        )
+        return "Click an element, by `ref` (with `snapshot_id`) or CSS `selector`."
 
     def get_schema(self) -> dict[str, Any]:
         """
@@ -173,29 +152,9 @@ class BrowserClickTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "ref": {
-                            "type": "integer",
-                            "description": (
-                                "Non-negative integer id of the element "
-                                "from a recent browser_snapshot. Preferred "
-                                "over selector."
-                            ),
-                        },
-                        "snapshot_id": {
-                            "type": "string",
-                            "description": (
-                                "The snapshot_id the ref came from, so a "
-                                "stale ref is rejected with a precise error."
-                            ),
-                        },
-                        "selector": {
-                            "type": "string",
-                            "description": (
-                                "CSS selector fallback when you already "
-                                "know a stable selector. Provide either "
-                                "ref or selector, not both."
-                            ),
-                        },
+                        "ref": {"type": "integer"},
+                        "snapshot_id": {"type": "string"},
+                        "selector": {"type": "string"},
                     },
                     "additionalProperties": False,
                 },
@@ -214,15 +173,7 @@ class BrowserTypeTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Focus an input element and type text into it. Identify the "
-            "input with `ref` (preferred — integer id from "
-            "browser_snapshot, pair with `snapshot_id` for precise "
-            "stale-ref errors) or `selector` (CSS, fallback). "
-            "Dispatches `input` + `change` events using the native "
-            "value setter so React/Vue/etc. controlled inputs see the "
-            "value."
-        )
+        return "Type into a field, by `ref` or CSS `selector`, firing `input` and `change`."
 
     def get_schema(self) -> dict[str, Any]:
         """
@@ -239,33 +190,10 @@ class BrowserTypeTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "ref": {
-                            "type": "integer",
-                            "description": (
-                                "Non-negative integer id of the input "
-                                "element from a recent browser_snapshot. "
-                                "Preferred over selector."
-                            ),
-                        },
-                        "snapshot_id": {
-                            "type": "string",
-                            "description": (
-                                "The snapshot_id the ref came from, so a "
-                                "stale ref is rejected with a precise error."
-                            ),
-                        },
-                        "selector": {
-                            "type": "string",
-                            "description": (
-                                "CSS selector fallback when you already "
-                                "know a stable selector. Provide either "
-                                "ref or selector, not both."
-                            ),
-                        },
-                        "text": {
-                            "type": "string",
-                            "description": "The text to type into the input.",
-                        },
+                        "ref": {"type": "integer"},
+                        "snapshot_id": {"type": "string"},
+                        "selector": {"type": "string"},
+                        "text": {"type": "string"},
                     },
                     "required": ["text"],
                     "additionalProperties": False,
@@ -285,15 +213,7 @@ class BrowserScreenshotTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Capture a PNG screenshot of the embedded browser pane. "
-            "Returns image content the agent surface renders inline. "
-            "INTENDED FOR VISUAL INSPECTION ONLY — prefer "
-            "browser_snapshot for picking elements to act on, since "
-            "screenshots can't carry ref ids and you can't click a "
-            "pixel location. Use this when you need to verify what "
-            "something looks like, not to plan an interaction."
-        )
+        return "A PNG of the page, for how it looks. To read or act, use browser_snapshot."
 
     def get_schema(self) -> dict[str, Any]:
         """

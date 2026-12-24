@@ -12,6 +12,7 @@ from omnigent.tools.browser_agent_tools import (
     ADVANCED_BROWSER_TOOL_NAMES,
     BROWSER_AGENT_TOOLS_HEADER,
     BROWSER_AGENT_TOOLS_LABEL,
+    HOST_CHROME_ONLY_BROWSER_TOOL_NAMES,
     browser_agent_tools_creation_labels,
     browser_agent_tools_enabled,
     browser_agent_tools_mode,
@@ -37,6 +38,7 @@ BASIC = {
     "browser_type",
     "browser_screenshot",
 }
+DESKTOP_ADVANCED = ADVANCED_BROWSER_TOOL_NAMES - HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
 
 
 def _browser_tools() -> dict[str, Tool]:
@@ -160,9 +162,9 @@ def test_standard_gives_click_and_type_their_standard_contract(shape: Any) -> No
     _assert_no_hidden_tool_named(filtered)
 
 
-def test_on_keeps_everything() -> None:
-    schemas = _nested()
-    assert filter_browser_agent_tool_schemas(schemas, mode="on") is schemas
+def test_on_keeps_everything_the_desktop_app_performs() -> None:
+    filtered = filter_browser_agent_tool_schemas(_nested(), mode="on")
+    assert _names(filtered) == BASIC | DESKTOP_ADVANCED | {"list_comments"}
 
 
 def test_turn_filter_treats_missing_flags_as_standard() -> None:
@@ -173,7 +175,7 @@ def test_turn_filter_treats_missing_flags_as_standard() -> None:
     trusted = filter_turn_browser_tools(_nested(), {"browser_trusted_input": True})
     assert _tool(trusted, "browser_type")["description"].endswith("value or label is `text`.")
     assert _names(filter_turn_browser_tools(_nested(), {"browser_agent_tools": True})) == (
-        BASIC | ADVANCED_BROWSER_TOOL_NAMES | {"list_comments"}
+        BASIC | DESKTOP_ADVANCED | {"list_comments"}
     )
 
 
@@ -185,7 +187,7 @@ async def test_native_relay_uses_given_labels_without_fetching() -> None:
         server_client=client,
         session_labels={BROWSER_AGENT_TOOLS_LABEL: "on"},
     )
-    assert _names(filtered) == BASIC | ADVANCED_BROWSER_TOOL_NAMES | {"list_comments"}
+    assert _names(filtered) == BASIC | DESKTOP_ADVANCED | {"list_comments"}
     client.get.assert_not_called()
 
 
@@ -198,7 +200,7 @@ async def test_native_relay_fetches_labels_when_unknown() -> None:
             _flat(), session_id="conv_1", server_client=AsyncMock()
         )
     assert fetch.await_args.kwargs["session_id"] == "conv_1"
-    assert _names(filtered) == BASIC | ADVANCED_BROWSER_TOOL_NAMES | {"list_comments"}
+    assert _names(filtered) == BASIC | DESKTOP_ADVANCED | {"list_comments"}
 
 
 async def test_native_relay_without_labels_or_client_is_off() -> None:
@@ -232,6 +234,7 @@ async def test_native_relay_shows_what_the_hosts_chrome_performs(label: str | No
         host_chrome_tools=HOST_CHROME_BROWSER_TOOLS,
     )
     # The switch off still hides the advanced tools; otherwise every tool it performs shows.
-    expected = BASIC if label == "trusted" else HOST_CHROME_BROWSER_TOOLS
+    # browser_dialog stays: an open dialog would otherwise leave the tab stuck.
+    expected = BASIC | {"browser_dialog"} if label == "trusted" else HOST_CHROME_BROWSER_TOOLS
     assert _names(filtered) == expected | {"list_comments"}
     assert ("button" in _click(filtered)["parameters"]["properties"]) is (label != "trusted")

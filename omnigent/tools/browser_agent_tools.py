@@ -49,6 +49,17 @@ HOST_CHROME_AGENT_TOOLS_TURN_KEY = "chrome_browser_agent_tools"
 BrowserAgentToolsMode = Literal["on", "trusted", "standard"]
 _LABEL_MODES: dict[str, BrowserAgentToolsMode] = {"on": "on", "trusted": "trusted"}
 
+# Tools only the host's Chrome performs; hidden while the desktop app drives.
+HOST_CHROME_ONLY_BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "browser_wait",
+        "browser_find",
+        "browser_evaluate",
+        "browser_logs",
+        "browser_dialog",
+        "browser_run",
+    }
+)
 # Browser tools that only appear while the switch is on. The original five
 # (navigate, snapshot, click, type, screenshot) are always available.
 ADVANCED_BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
@@ -63,6 +74,7 @@ ADVANCED_BROWSER_TOOL_NAMES: frozenset[str] = frozenset(
         "browser_press_key",
         "browser_select_option",
         "browser_check",
+        *HOST_CHROME_ONLY_BROWSER_TOOL_NAMES,
     }
 )
 # Per always-available tool: the advanced-only arguments to drop, and where the
@@ -222,7 +234,7 @@ def filter_browser_agent_tool_schemas(
     :param mode: The session's mode, from ``browser_agent_tools_mode``.
     :param host_chrome_tools: The browser tools the host's Chrome performs, when
         it drives this session's agent; the others are dropped.
-    :returns: ``schemas`` itself when ``"on"``, otherwise a filtered copy.
+    :returns: A filtered copy.
     """
     if host_chrome_tools is not None:
         mode = _host_chrome_mode(mode)
@@ -232,12 +244,21 @@ def filter_browser_agent_tool_schemas(
             if not _is_browser_tool(_schema_function(schema).get("name"))
             or _schema_function(schema).get("name") in host_chrome_tools
         ]
+    else:
+        schemas = [
+            schema
+            for schema in schemas
+            if _schema_function(schema).get("name") not in HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
+        ]
     if mode == "on":
         return schemas
     kept: list[dict[str, Any]] = []
     for schema in schemas:
         name = _schema_function(schema).get("name")
-        if name in ADVANCED_BROWSER_TOOL_NAMES:
+        # Kept in "trusted" mode too: an open dialog would otherwise leave the tab stuck.
+        if name in ADVANCED_BROWSER_TOOL_NAMES and not (
+            mode == "trusted" and name == "browser_dialog"
+        ):
             continue
         if name in _ADVANCED_TAILS:
             schema = (

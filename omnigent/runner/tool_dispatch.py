@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import logging
@@ -98,7 +99,10 @@ from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_ima
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
-from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
+from omnigent.tools.browser_agent_tools import (
+    ADVANCED_BROWSER_TOOL_NAMES,
+    HOST_CHROME_ONLY_BROWSER_TOOL_NAMES,
+)
 from omnigent.tools.builtins._arguments import parse_json_object_arguments
 from omnigent.tools.builtins.async_inbox import (
     SysCallAsyncTool,
@@ -5662,6 +5666,7 @@ async def _execute_browser_tool(
     conversation_id: str | None,
     agent_spec: object = None,
     harness: str | None = None,
+    publish_event: _EventPublisher | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
@@ -5696,6 +5701,7 @@ async def _execute_browser_tool(
     :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
     :param harness: The harness the session runs; one that can't follow a routing change
         stays on the desktop app's browser.
+    :param publish_event: Publishes the session's approval events for a ``browser_run`` step.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
@@ -5704,6 +5710,7 @@ async def _execute_browser_tool(
         return json.dumps({"error": f"{tool_name} requires a session id"})
     from omnigent.runner.chrome_browser_agent import (
         HOST_CHROME_BROWSER_TOOLS,
+        run_browser_steps,
         run_host_chrome_browser_action,
     )
     from omnigent.runner.chrome_browser_agent_routing import (
@@ -5723,11 +5730,23 @@ async def _execute_browser_tool(
     ):
         # The desktop app's switch, as the session recorded it, still limits the tools.
         mode = await session_browser_mode(server_client, conversation_id)
+        if tool_name == "browser_run":
+            # Each step goes through the server's tools/call like the agent's own call,
+            # which is where TOOL_CALL and TOOL_RESULT policies and approvals apply.
+            from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+            proxy = ProxyMcpManager(conversation_id, server_client, publish_event=publish_event)
+            return await run_browser_steps(args, mode, functools.partial(proxy.call_tool, None))
         output = await run_host_chrome_browser_action(
             tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
         )
         watch_the_flag(server_client)
         return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
+
+    if tool_name in HOST_CHROME_ONLY_BROWSER_TOOL_NAMES:
+        return json.dumps(
+            {"error": f"{tool_name} needs the host's Chrome browser, which isn't in use"}
+        )
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -5747,9 +5766,30 @@ async def _execute_browser_tool(
         return json.dumps({"error": f"{tool_name} failed: {type(exc).__name__}: {exc}"})
     if resp.status_code >= 400:
         return json.dumps({"error": f"{tool_name} returned {resp.status_code}: {resp.text[:200]}"})
+    if action == "snapshot" and args and _is_refused_argument(resp.text):
+        # A desktop app from before the snapshot took arguments: take the plain one.
+        return await _execute_browser_tool(
+            tool_name,
+            {},
+            server_client=server_client,
+            conversation_id=conversation_id,
+            agent_spec=agent_spec,
+            harness=harness,
+        )
     if tool_name == "browser_screenshot":
         return _browser_screenshot_output(resp.text)
     return resp.text
+
+
+def _is_refused_argument(output: str) -> bool:
+    """Whether the desktop app refused a browser action's arguments."""
+    try:
+        result = json.loads(output)
+    except ValueError:
+        return False
+    return (
+        isinstance(result, dict) and result.get("error") == "Unsupported browser action argument"
+    )
 
 
 def _browser_screenshot_output(output: str) -> str:
@@ -9667,6 +9707,7 @@ async def execute_tool(
                 server_client=server_client,
                 conversation_id=conversation_id,
                 agent_spec=agent_spec,
+                publish_event=publish_event,
                 harness=(
                     _effective_harness_name(agent_spec, effective_harness)
                     if agent_spec is not None

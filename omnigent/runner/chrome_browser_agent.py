@@ -28,6 +28,8 @@ from urllib.parse import urlsplit
 
 import websockets.exceptions
 
+from omnigent.runner import chrome_browser_agent_page as page_reads
+from omnigent.runner.agent_navigation_policy import check_agent_navigation, loopback_port
 from omnigent.runner.chrome_browser import (
     CdpCommandError,
     CdpConnection,
@@ -56,7 +58,9 @@ from omnigent.runner.chrome_browser_agent_watch import (
     WatchesStopped,
     ensure_tab_watch,
     has_tab_watches,
+    neutral,
     response_error,
+    tab_watch,
     trim_tab_watches,
     watch_generation,
 )
@@ -66,6 +70,7 @@ from omnigent.runner.chrome_browser_state import (
     read_state,
 )
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+from omnigent.runtime.mcp_tool_result import decode_mcp_image_result, encode_mcp_image_result
 from omnigent.tools.browser_agent_tools import BrowserAgentToolsMode
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 
@@ -86,6 +91,23 @@ _SETTLED: Final[str] = "omnigent.settled"
 _HOST_CHROME_PID_FILE: Final[str] = "chrome.pid"
 _BUILDER_WORLD: Final[str] = "omnigent-agent-page-scripts"
 _BUILDER_GLOBAL: Final[str] = "__omnigentPageScripts"
+# How long a viewer gets to answer a dialog before the action reports it instead.
+_DIALOG_GRACE_S: Final[float] = 0.25
+# Actions that report what they changed.
+_EFFECT_ACTIONS: Final[frozenset[str]] = frozenset(
+    {"click", "drag", "type", "press_key", "select_option", "check", "dialog", "wait"}
+) | frozenset({"navigate", "go_back", "go_forward", "reload"})
+# These report what changed since the last read: the page moved on by itself, or
+# (a dialog) paused the action that was about to read it.
+_SINCE_LAST_ACTIONS: Final[frozenset[str]] = frozenset({"dialog", "wait"})
+# Actions that can set the page going but report no changes: it settles after them too.
+_SETTLING_ACTIONS: Final[frozenset[str]] = frozenset({"evaluate", "hover", "scroll"})
+_MAX_STEPS: Final[int] = 20
+_BUSY_SESSION_ERROR: Final[str] = (
+    "another browser call of this session is still running; try again once it returns"
+)
+_REACHED_BLOCKED: Final[str] = "the page reached an address agents can't open"
+# What a whole browser_run may take.
 # What the protocol says when a pinned node's page (its execution context) is gone.
 _GONE_OBJECT: Final[re.Pattern[str]] = re.compile(
     r"Could not find object|Cannot find context|context was destroyed|Inspected target navigated",
@@ -153,6 +175,8 @@ _STOPPED_ERROR: Final[str] = "host Chrome was turned off for agents; try again"
 _agent_tabs: dict[str, str] = {}
 # Per tab, the clip scale that gives its screenshots at CSS pixels.
 _capture_scales: dict[str, float] = {}
+# Per session, the tab browser_tabs chose, and what a viewer showed then.
+_selected_tabs: dict[str, tuple[str, str | None]] = {}
 # Per session, the lock its actions take, so one's input can't land amid another's.
 _session_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -163,7 +187,8 @@ def _mode_error(
     """Why the session's mode refuses this call, before anything reaches Chrome."""
     if mode != "trusted":
         return None
-    if tool_name not in BROWSER_TOOL_NAMES:
+    # Without browser_dialog an alert would leave the tab stuck.
+    if tool_name not in BROWSER_TOOL_NAMES and tool_name != "browser_dialog":
         return f"{tool_name} isn't available in this session: {_SWITCH_OFF}"
     if tool_name == "browser_click" and ("button" in args or "double_click" in args):
         return (
@@ -309,6 +334,7 @@ class _AgentTab:
         self._navigated = False
         self._input_sent = False
         self._pinned = False
+        self._drag_data: Mapping[str, Any] | None = None
         # Keys and buttons pressed and not yet released, with the input that releases each.
         self._held: dict[str, tuple[str, dict[str, Any]]] = {}
 
@@ -400,6 +426,12 @@ class _AgentTab:
                 continue
             if event_session != self.session_id:
                 continue
+            if method == "Input.dragIntercepted":
+                self._drag_data = params.get("data")
+                self._held["drag"] = (
+                    "Input.dispatchDragEvent",
+                    {"type": "dragCancel", "x": 0, "y": 0, "data": self._drag_data},
+                )
             if method == "Page.fileChooserOpened":
                 self.file_chooser_opened = True
             elif method == "Page.frameNavigated" and not params.get("frame", {}).get("parentId"):
@@ -508,6 +540,69 @@ class _AgentTab:
             self._builder_context = context_id
         return self._builder_context
 
+    def drag_data(self) -> Mapping[str, Any] | None:
+        """What the page's native drag carries, once Chrome intercepted one."""
+        return self._drag_data
+
+    async def evaluate_isolated(self, expression: str, *, timeout_ms: int | None = None) -> Any:
+        """Run *expression* in the isolated world, stopping it after *timeout_ms*."""
+        context_id = await self._isolated_world()
+        params: dict[str, Any] = {
+            "expression": expression,
+            "contextId": context_id,
+            "returnByValue": True,
+            "awaitPromise": True,
+        }
+        if timeout_ms is not None:
+            params["timeout"] = timeout_ms
+        result = await self.command("Runtime.evaluate", params)
+        if isinstance(details := result.get("exceptionDetails"), Mapping):
+            raise PageScriptError(_evaluation_error(details))
+        return result.get("result", {}).get("value")
+
+    async def evaluate_script(self, script: str) -> str:
+        """The agent's own script, an expression or a body with ``return``, as JSON."""
+        self._live()
+        timeout_ms = max(1, int((self._deadline - time.monotonic()) * 1000))
+        for body in (f"return JSON.stringify(await (\n{script}\n));", None):
+            source = (
+                f"(async () => {{ {body} }})()"
+                if body is not None
+                else f"(async () => {{ return JSON.stringify(await (async () => {{\n{script}\n"
+                "})()); })()"
+            )
+            result = await self.command(
+                "Runtime.evaluate",
+                {
+                    "expression": source,
+                    "returnByValue": True,
+                    "awaitPromise": True,
+                    "timeout": timeout_ms,
+                },
+            )
+            details = result.get("exceptionDetails")
+            if not isinstance(details, Mapping):
+                return str(result.get("result", {}).get("value", "undefined"))
+            exception = details.get("exception") or {}
+            message = str(exception.get("description") or details.get("text", "script failed"))
+            # A syntax error with no stack never ran: try it as a function body.
+            if body is None or not message.startswith("SyntaxError") or "\n    at " in message:
+                break
+        raise PageScriptError(message.split("\n", 1)[0][:500])
+
+    async def follow_document(self) -> None:
+        """Carry on with whatever document the tab shows now (after a navigation)."""
+        frame = (await self.command("Page.getFrameTree")).get("frameTree", {}).get("frame", {})
+        if self._navigated or frame.get("loaderId") != self._start_loader_id:
+            self._navigated = False
+            self._builder_context = None
+            self._start_loader_id = frame.get("loaderId")
+
+    async def unseen_error(self) -> str | None:
+        """Why the agent may not see the document the tab shows now."""
+        frame = (await self.command("Page.getFrameTree")).get("frameTree", {}).get("frame", {})
+        return await self.watch.document_error(frame.get("loaderId"), str(frame.get("url", "")))
+
     async def build(
         self,
         kind: Literal["browser", "agent"],
@@ -593,6 +688,8 @@ class _AgentTab:
         if pressed is not None and role != "release":
             self._held[pressed] = (method, _release_for(method, params))
         await self.command(method, params)
+        if params.get("type") in {"drop", "dragCancel"}:
+            self._held.pop("drag", None)
         if pressed is not None and role == "release":
             self._held.pop(pressed, None)
 
@@ -620,7 +717,10 @@ class _AgentTab:
         """The page's address and title."""
         expression = "JSON.stringify({url: location.href, title: document.title})"
         value = (await self.evaluate(expression)).get("value")
-        return json.loads(value) if isinstance(value, str) else {}
+        where = json.loads(value) if isinstance(value, str) else {}
+        if "title" in where:
+            where["title"] = neutral(str(where["title"]))
+        return where
 
 
 _Action = Callable[[_AgentTab, Mapping[str, Any]], Awaitable[dict[str, Any]]]
@@ -660,12 +760,13 @@ async def _navigate(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def _snapshot(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
-    _no_args(args)
-    value = await tab.run_script(await tab.build("browser", "snapshot", {}))
-    try:
-        return {"ok": True, "data": json.loads(value)}
-    except (TypeError, ValueError) as exc:
-        raise BrowserActionError(f"snapshot parse failed: {exc}") from exc
+    if any(key not in {"ref", "snapshot_id", "mode", "from", "urls"} for key in args):
+        raise BrowserActionError("Unsupported browser action argument")
+    return {"ok": True, "data": await page_reads.read_snapshot(tab, args)}
+
+
+async def _where(tab: _AgentTab, _args: Mapping[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "data": await tab.where()}
 
 
 async def _screenshot(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -775,13 +876,29 @@ _ACTIONS: Final[Mapping[str, _Action]] = {
     "go_back": _history("go_back"),
     "go_forward": _history("go_forward"),
     "reload": _history("reload"),
+    "wait": page_reads.wait_for,
+    "find": page_reads.find,
+    "evaluate": page_reads.evaluate,
+    "logs": page_reads.logs,
     **{name: _input_action(handler) for name, handler in INPUT_ACTIONS.items()},
 }
+# Handled around an action rather than as one.
+_SPECIAL_ACTIONS: Final[tuple[str, ...]] = ("tabs", "dialog", "run")
 
 # The browser tools the host's Chrome performs; the schemas show only these while it drives.
 HOST_CHROME_BROWSER_TOOLS: Final[frozenset[str]] = frozenset(
-    f"browser_{name}" for name in _ACTIONS
+    f"browser_{name}" for name in (*_ACTIONS, *_SPECIAL_ACTIONS)
 )
+
+
+def _preferred_tabs(session_id: str, usable: list[str]) -> list[str | None]:
+    """The tabs to act in, best first: browser_tabs' choice holds until a viewer moves."""
+    shown = shown_tab(session_id)
+    selected = _selected_tabs.get(session_id)
+    if selected is not None and selected[1] != shown:
+        del _selected_tabs[session_id]
+        selected = None
+    return [selected[0] if selected else None, shown, _agent_tabs.get(session_id), *usable]
 
 
 async def _open_agent_tab(cdp: CdpConnection, ownership: TabOwnership) -> tuple[str, str]:
@@ -802,7 +919,7 @@ async def _open_agent_tab(cdp: CdpConnection, ownership: TabOwnership) -> tuple[
         if is_viewable_tab(target) and str(target.get("targetId")) in owned
     ]
     session_id = ownership.session_id
-    preferred = [shown_tab(session_id), _agent_tabs.get(session_id), *usable]
+    preferred = _preferred_tabs(session_id, usable)
     for target_id in dict.fromkeys(tab for tab in preferred if tab is not None and tab in usable):
         page_session_id = await attach_to_tab(cdp, target_id)
         if page_session_id is not None:
@@ -840,9 +957,18 @@ async def _confirm_host_owns(cdp: CdpConnection, state_path: Path) -> None:
         )
 
 
+# Per tab, the whole snapshot an action last read, to report changes since.
+_last_trees: dict[str, dict[str, Any]] = {}
+
+
 def _forget_tab(target_id: str) -> None:
     """A watched tab closed: no session goes back to it."""
     _capture_scales.pop(target_id, None)
+    page_reads.ref_floors.pop(target_id, None)
+    _last_trees.pop(target_id, None)
+    for session_id, (selected, _shown) in list(_selected_tabs.items()):
+        if selected == target_id:
+            del _selected_tabs[session_id]
     for session_id, tab_id in list(_agent_tabs.items()):
         if tab_id == target_id:
             del _agent_tabs[session_id]
@@ -850,9 +976,7 @@ def _forget_tab(target_id: str) -> None:
 
 def _raise_if_cancelled(watch: TabWatch) -> None:
     if (cancelled := watch.cancellation()) is not None:
-        raise BrowserActionError(
-            f"the page reached an address agents can't open ({cancelled}), so it was closed"
-        )
+        raise BrowserActionError(f"{_REACHED_BLOCKED} ({cancelled}), so it was closed")
 
 
 async def _replace_foreign_blank(tab: _AgentTab, watch: TabWatch) -> None:
@@ -912,12 +1036,14 @@ async def run_host_chrome_browser_action(
     connect = connect or connect_cdp
     if (mode_error := _mode_error(tool_name, args, mode)) is not None:
         return _error(mode_error)
-    action = _ACTIONS.get(tool_name.removeprefix("browser_"))
-    if tool_name not in HOST_CHROME_BROWSER_TOOLS or action is None:
+    if tool_name not in HOST_CHROME_BROWSER_TOOLS:
         supported = ", ".join(sorted(HOST_CHROME_BROWSER_TOOLS))
         return _error(
             f"{tool_name} isn't available in the host's Chrome browser yet; use {supported}"
         )
+    if tool_name == "browser_run":
+        # A run here would skip the server's policies: see run_browser_steps.
+        return _error("browser_run makes each step as its own tool call")
     endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
     state_path = state_file if state_file is not None else configured_state_file()
     if endpoint is None or state_path is None:
@@ -926,7 +1052,7 @@ async def run_host_chrome_browser_action(
         session_id, state_path, runner_id=os.environ.get(RUNNER_ID_ENV_VAR) or None
     )
     # Counted from the call, so time spent queued behind another action counts too.
-    deadline = time.monotonic() + _ACTION_DEADLINE_S
+    called = time.monotonic()
     if admitted is None:
         admitted = watch_generation()
     if admitted != watch_generation():
@@ -938,33 +1064,344 @@ async def run_host_chrome_browser_action(
         await asyncio.wait_for(lock.acquire(), timeout=_ACTION_DEADLINE_S)
     except TimeoutError:
         _logger.warning("Host Chrome %s waited out its time behind another action", tool_name)
-        return _error(_PAGE_TIMEOUT_ERROR)
+        return _error(_BUSY_SESSION_ERROR)
+
     try:
-        # The whole action, setup included, within its time (and a page load's).
-        async with asyncio.timeout(max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S):
-            return await _perform(
-                tool_name,
-                action,
-                args,
-                ownership,
-                endpoint=endpoint,
-                state_path=state_path,
-                connect=connect,
-                deadline=deadline,
-                admitted=admitted,
-            )
-    except TimeoutError:
-        _logger.warning("Host Chrome %s ran out of time", tool_name)
-        return _error(_PAGE_TIMEOUT_ERROR)
+        seconds = _ACTION_DEADLINE_S
+        if tool_name == "browser_wait":
+            try:
+                seconds = max(seconds, page_reads.wait_seconds(args) + 5.0)
+            except BrowserActionError as exc:
+                return _error(str(exc))
+        deadline = called + seconds
+        try:
+            # The whole action, setup included, within its time (and a page load's).
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S):
+                return await _perform(
+                    tool_name,
+                    _ACTIONS.get(tool_name.removeprefix("browser_")),
+                    args,
+                    ownership,
+                    endpoint=endpoint,
+                    state_path=state_path,
+                    connect=connect,
+                    deadline=deadline,
+                    admitted=admitted,
+                    mode=mode,
+                )
+        except TimeoutError:
+            _logger.warning("Host Chrome %s ran out of time", tool_name)
+            return _error(_PAGE_TIMEOUT_ERROR)
     finally:
         lock.release()
         if has_tab_watches():
             await trim_tab_watches()
 
 
+def _parse_steps(
+    args: Mapping[str, Any], mode: BrowserAgentToolsMode
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """``browser_run``'s steps, all checked before the first runs."""
+    steps = args.get("steps")
+    if set(args) != {"steps"} or not isinstance(steps, list) or not 0 < len(steps) <= _MAX_STEPS:
+        raise BrowserActionError(f"steps must be a list of 1 to {_MAX_STEPS} steps")
+    parsed: list[tuple[str, Mapping[str, Any]]] = []
+    for number, step in enumerate(steps, 1):
+        tool = step.get("tool") if isinstance(step, Mapping) else None
+        step_args = step.get("args", {}) if isinstance(step, Mapping) else None
+        if not isinstance(tool, str) or not isinstance(step_args, Mapping):
+            raise BrowserActionError(f"step {number} needs a tool and an args object")
+        name = tool if tool.startswith("browser_") else f"browser_{tool}"
+        if name == "browser_run" or name not in HOST_CHROME_BROWSER_TOOLS:
+            raise BrowserActionError(f"step {number}: {tool} can't be a step")
+        if name == "browser_screenshot" and number != len(steps):
+            raise BrowserActionError("browser_screenshot can only be the last step")
+        if (error := _mode_error(name, step_args, mode)) is not None:
+            raise BrowserActionError(f"step {number}: {error}")
+        parsed.append((name, step_args))
+    return parsed
+
+
+async def run_browser_steps(
+    args: Mapping[str, Any],
+    mode: BrowserAgentToolsMode,
+    call_tool: Callable[[str, dict[str, Any]], Awaitable[str]],
+) -> str:
+    """
+    ``browser_run``: each step as its own tool call, until one fails or is denied.
+
+    :param call_tool: Makes one call the way the agent's own would be made, so tool
+        policies and approvals see it, and no lock or deadline is held while they do.
+    :returns: The last step's data and what the steps changed; after a screenshot,
+        its image with the same summary.
+    """
+    try:
+        steps = _parse_steps(args, mode)
+    except BrowserActionError as exc:
+        return _error(str(exc))
+    done: list[str] = []
+    changes: list[str] = []
+    new_tabs: list[Any] = []
+    page: dict[str, Any] = {}
+    last: Any = None
+    failure: str | None = None
+    image: list[dict[str, Any]] = []
+    for number, (name, step_args) in enumerate(steps, 1):
+        try:
+            output = await call_tool(name, dict(step_args))
+        except RuntimeError as exc:
+            output = json.dumps({"error": str(exc)})
+        try:
+            result = json.loads(output)
+        except ValueError:
+            # Not a tool result: a policy replaced it with its notice.
+            result = {"error": output}
+        if (shot := decode_mcp_image_result(result)) is not None and not shot.is_error:
+            image = shot.content
+        elif not isinstance(result, dict) or result.get("ok") is not True:
+            reason = result.get("error") if isinstance(result, dict) else output
+            failure = f"step {number} ({name}) failed: {reason}"
+            break
+        else:
+            last = result.get("data")
+            if isinstance(last, dict):
+                last = dict(last)
+                page.update({k: last[k] for k in ("url", "title", "snapshot_id") if k in last})
+                new_tabs += last.pop("new_tabs", [])
+                change = last.pop("changes", None)
+                if isinstance(change, str) and change != "no visible change":
+                    if change.startswith("new page:"):
+                        changes.clear()
+                    changes += change.split("\n")
+        done.append(name)
+    data: dict[str, Any] = {"completed": done, **page}
+    if last is not None:
+        data["last"] = last
+    if changes:
+        data["changes"] = page_reads.cap_changes(changes)
+    if new_tabs:
+        data["new_tabs"] = new_tabs
+    summary: dict[str, Any] = {"ok": failure is None, "data": data}
+    if failure is not None:
+        summary["error"] = failure
+    if image:
+        return encode_mcp_image_result(
+            [{"type": "text", "text": json.dumps(summary)}, *image], is_error=False
+        )
+    return json.dumps(summary)
+
+
+async def _manage_tabs(
+    cdp: CdpConnection,
+    ownership: TabOwnership,
+    args: Mapping[str, Any],
+    *,
+    endpoint: str,
+) -> dict[str, Any] | tuple[str, _Action, dict[str, Any]]:
+    """
+    ``browser_tabs``, within the session's own tabs.
+
+    :returns: The answer, or the guarded action (name, handler, arguments) to run in
+        the tab chosen.
+    """
+    verb = args.get("action")
+    tab_id = args.get("tab_id")
+    url = args.get("url")
+    allowed = {"new": {"url"}, "select": {"tab_id"}, "close": {"tab_id"}, "list": set()}
+    if verb not in allowed or not set(args) <= {"action"} | allowed[str(verb)]:
+        raise BrowserActionError("action must be list, new (url), select or close (tab_id)")
+    session_id = ownership.session_id
+    recorded = await ownership.recorded()
+    targets = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+    owned = await ownership.claim(targets, recorded_before=recorded)
+    mine = {
+        str(target["targetId"]): target
+        for target in targets
+        if is_viewable_tab(target) and str(target.get("targetId")) in owned
+    }
+    current = next(
+        (each for each in _preferred_tabs(session_id, list(mine)) if each in mine), None
+    )
+    if verb == "list":
+        tabs = []
+        for target_id, target in mine.items():
+            address = str(target.get("url", ""))
+            hidden = address != "about:blank" and (
+                loopback_port(address) == urlsplit(endpoint).port
+                or await check_agent_navigation(address, allow_localhost=True) is not None
+            )
+            # A title is page content: given only where the tab's watch vouches for it.
+            watch = tab_watch(target_id)
+            vouched = watch is not None and await watch.current_document_error() is None
+            entry = {"tab_id": target_id, "current": target_id == current}
+            if hidden or (watch is not None and not vouched and address != "about:blank"):
+                entry["url"] = "(a page agents can't see)"
+            else:
+                entry["url"] = address
+                if vouched:
+                    entry["title"] = neutral(str(target.get("title", "")))
+            tabs.append(entry)
+        return {"ok": True, "data": {"tabs": tabs}}
+    if verb == "new":
+        if url is not None and (not isinstance(url, str) or not url):
+            raise BrowserActionError("url must be a string")
+        created = await create_session_tab(cdp, ownership)
+        _selected_tabs[session_id] = (created, shown_tab(session_id))
+        if url is None:
+            return {"ok": True, "data": {"tab_id": created}}
+        return "browser_navigate", _navigate, {"url": url}
+    target_id = tab_id if tab_id is not None else current if verb == "close" else None
+    if target_id not in mine:
+        raise BrowserActionError(f"no tab {target_id!r} among this session's tabs; list them")
+    if verb == "close":
+        await cdp.command("Target.closeTarget", {"targetId": target_id})
+        await ownership.remove(str(target_id))
+        _forget_tab(str(target_id))
+        return {"ok": True, "data": {"closed": target_id}}
+    _selected_tabs[session_id] = (str(target_id), shown_tab(session_id))
+    return "browser_snapshot", _where, {}
+
+
+async def _answer_dialog(watch: TabWatch, args: Mapping[str, Any]) -> dict[str, Any]:
+    accept = args.get("accept")
+    text = args.get("text")
+    if not isinstance(accept, bool) or not set(args) <= {"accept", "text"}:
+        raise BrowserActionError("accept must be true or false")
+    if text is not None and not isinstance(text, str):
+        raise BrowserActionError("text must be a string")
+    if watch.ended:
+        raise BrowserActionError(_WATCH_ENDED_ERROR)
+    if watch.dialog is None:
+        raise BrowserActionError("no dialog is open")
+    # Agreeing to something is acting on the page; dismissing is always safe.
+    if accept and (error := await watch.current_document_error()) is not None:
+        raise BrowserActionError(f"this dialog's page can't be seen ({error}); only dismiss it")
+    await watch.answer_dialog(accept=accept, text=text)
+    return {"ok": True}
+
+
+async def _paused_on_dialog(watch: TabWatch) -> str:
+    """What to say of an open dialog, quoting it only when its page may be seen."""
+    dialog = watch.dialog or {}
+    said = ""
+    if await watch.current_document_error() is None:
+        said = f" ({dialog.get('type')}: {dialog.get('message')!r})"
+    return f"the page is paused on a dialog{said}; answer it with browser_dialog"
+
+
+async def _new_tabs(
+    tab: _AgentTab, ownership: TabOwnership, before: set[str]
+) -> list[dict[str, str]]:
+    """Tabs the action opened from this one, taken into the session."""
+    targets = (await tab.cdp.command("Target.getTargets")).get("targetInfos", [])
+    opened = []
+    for target in targets:
+        target_id = str(target.get("targetId", ""))
+        if target_id in before or target.get("openerId") != tab.target_id:
+            continue
+        if not is_viewable_tab(target) or not await ownership.add(target_id):
+            continue
+        entry = {"tab_id": target_id}
+        address = str(target.get("url", ""))
+        if address and await tab.navigation_error(address) is None:
+            entry["url"] = address
+        opened.append(entry)
+    return opened
+
+
+async def _act(
+    tab: _AgentTab,
+    ownership: TabOwnership,
+    action: _Action,
+    args: Mapping[str, Any],
+    *,
+    effects: bool,
+    name: str,
+    tabs_before: set[str] | None = None,
+) -> tuple[dict[str, Any], BrowserActionError | None]:
+    """Run *action* and, if asked, add what it changed once the page settles."""
+    before = None
+    if effects:
+        if tabs_before is None:
+            tabs_before = await _target_ids(tab.cdp)
+        if name in _SINCE_LAST_ACTIONS:
+            before = _last_trees.get(tab.target_id)
+        elif await tab.unseen_error() is None:
+            before = await page_reads.try_read_tree(tab)
+            if before is not None:
+                _last_trees[tab.target_id] = before
+    try:
+        result = await action(tab, args)
+    except BrowserActionError as exc:
+        return {}, exc
+    if not effects:
+        if name in _SETTLING_ACTIONS:
+            await page_reads.settle_page(tab)
+        return result, None
+    await page_reads.settle_page(tab)
+    after = None
+    with contextlib.suppress(CdpCommandError, TimeoutError):
+        await tab.follow_document()
+        if await tab.unseen_error() is None:
+            after = await page_reads.try_read_tree(tab)
+    data = dict(result.get("data") or {})
+    if after is not None:
+        _last_trees[tab.target_id] = after
+        if name == "wait" and (text := args.get("text")):
+            if line := page_reads.matching_line(after, text):
+                data["match"] = line
+    # A wait with nothing read before it has nothing to compare with.
+    if (before is not None or after is not None) and not (name == "wait" and before is None):
+        data["changes"] = page_reads.describe_changes(
+            before, after, left_page=name in _LEAVING_ACTIONS
+        )
+    if before is not None and after is not None:
+        for key in ("url", "title"):
+            if before.get(key) != after.get(key):
+                data[key] = after.get(key)
+        if before.get("snapshot_id") != after.get("snapshot_id"):
+            data["snapshot_id"] = after.get("snapshot_id")
+    if opened := await _new_tabs(tab, ownership, tabs_before or set()):
+        data["new_tabs"] = opened
+    return ({**result, "data": data} if data else result), None
+
+
+async def _target_ids(cdp: CdpConnection) -> set[str]:
+    targets = (await cdp.command("Target.getTargets")).get("targetInfos", [])
+    return {str(target.get("targetId")) for target in targets}
+
+
+async def _answered(_tab: _AgentTab, _args: Mapping[str, Any]) -> dict[str, Any]:
+    """The dialog is answered already: what is left is to report what that did."""
+    return {"ok": True}
+
+
+async def _unless_dialog(
+    watch: TabWatch, work: Coroutine[Any, Any, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """*work*'s result, or ``None`` once it is stuck behind a dialog nobody answers."""
+    task = asyncio.create_task(work)
+    try:
+        while True:
+            opened = asyncio.create_task(watch.dialog_opens())
+            try:
+                await asyncio.wait({task, opened}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                opened.cancel()
+            if watch.dialog is not None and not await watch.dialog_closes(_DIALOG_GRACE_S):
+                return None
+            if task.done():
+                return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 async def _perform(
     tool_name: str,
-    action: _Action,
+    action: _Action | None,
     args: Mapping[str, Any],
     ownership: TabOwnership,
     *,
@@ -973,6 +1410,7 @@ async def _perform(
     connect: Callable[[str], Awaitable[CdpConnection]],
     deadline: float,
     admitted: int,
+    mode: BrowserAgentToolsMode,
 ) -> str:
     """One action on the session's tab, its result JSON; the session's lock is held."""
     session_id = ownership.session_id
@@ -995,6 +1433,11 @@ async def _perform(
         websocket_url = await resolve_browser_websocket_url(validate_cdp_url(endpoint))
         cdp = await connect(websocket_url)
         await _confirm_host_owns(cdp, state_path)
+        if tool_name == "browser_tabs":
+            managed = await _manage_tabs(cdp, ownership, args, endpoint=endpoint)
+            if isinstance(managed, dict):
+                return json.dumps(managed)
+            tool_name, action, args = managed
         target_id, page_session_id = await _open_agent_tab(cdp, ownership)
         _agent_tabs[session_id] = target_id
         watch = await ensure_tab_watch(
@@ -1005,45 +1448,96 @@ async def _perform(
             admitted=admitted,
             devtools_port=urlsplit(endpoint).port,
         )
+        if mode != "trusted":
+            await watch.record_console()
+        tabs_before = None
+        if tool_name == "browser_dialog":
+            tabs_before = await _target_ids(cdp)
+            # Acting, so a dialog that follows is left to the agent too.
+            with watch.agent_acting():
+                answered = await _answer_dialog(watch, args)
+                await page_reads.settle_network(watch)
+            if await watch.current_document_error() is not None:
+                return json.dumps(answered)
+            if watch.dialog is not None:
+                return json.dumps({"ok": True, "data": {"dialog": watch.dialog}})
+            action, args = _answered, {}
+        elif watch.dialog is not None:
+            return _error(await _paused_on_dialog(watch))
+        assert action is not None
         # Chrome paints, and so lays out and screenshots, only the tab in front.
         with contextlib.suppress(CdpCommandError):
             await cdp.command("Target.activateTarget", {"targetId": target_id})
         tab = _AgentTab(cdp, page_session_id, target_id, deadline=deadline, watch=watch)
-        leaves_page = tool_name.removeprefix("browser_") in _LEAVING_ACTIONS
+        name = tool_name.removeprefix("browser_")
+        leaves_page = name in _LEAVING_ACTIONS
+        effects = name in _EFFECT_ACTIONS
         timeout = max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S
+
+        def check_connections() -> None:
+            _raise_if_cancelled(watch)
+
+        async def guarded() -> dict[str, Any]:
+            assert tab is not None
+            if not leaves_page:
+                # Before open(), which takes the document it finds as the action's.
+                await _replace_foreign_blank(tab, watch)
+            await tab.open()
+            if not leaves_page:
+                await _refuse_unseen_page(tab, watch)
+            result, failed = await _act(
+                tab,
+                ownership,
+                action,
+                args,
+                effects=effects,
+                name=name,
+                tabs_before=tabs_before,
+            )
+            # A failure goes through the same checks as a result: its text can be the page's.
+            await tab.settle()
+            if tab.connection_error is not None:
+                # The page reached such an address: end its connections, and say so.
+                with contextlib.suppress(CdpCommandError):
+                    await tab.command("Page.navigate", {"url": "about:blank"})
+                raise BrowserActionError(
+                    f"{_REACHED_BLOCKED} ({tab.connection_error}), so it was closed"
+                )
+            check_connections()
+            if failed is not None and not page_originated(failed):
+                raise failed
+            # A page that reached a non-public address on the way isn't handed back,
+            # nor is what it threw.
+            await _refuse_unseen_page(tab, watch)
+            if failed is not None:
+                raise failed
+            return result
+
         with watch.agent_acting():
             async with asyncio.timeout(timeout):
-                if not leaves_page:
-                    # Before open(), which takes the document it finds as the action's.
-                    await _replace_foreign_blank(tab, watch)
-                await tab.open()
-                if not leaves_page:
-                    await _refuse_unseen_page(tab, watch)
-                failed: BrowserActionError | None = None
-                result: dict[str, Any] = {}
-                try:
-                    result = await action(tab, args)
-                except BrowserActionError as exc:
-                    failed = exc
-                # A failure goes through the same checks as a result: its text can be the page's.
-                await tab.settle()
-                if tab.connection_error is not None:
-                    # The page reached such an address: end its connections, and say so.
-                    with contextlib.suppress(CdpCommandError):
-                        await tab.command("Page.navigate", {"url": "about:blank"})
-                    raise BrowserActionError(
-                        f"the page reached an address agents can't open ({tab.connection_error}), "
-                        "so it was closed"
-                    )
-                _raise_if_cancelled(watch)
-                if failed is not None and not page_originated(failed):
-                    raise failed
-                # A page that reached a non-public address on the way isn't handed back,
-                # nor is what it threw.
-                await _refuse_unseen_page(tab, watch)
-                if failed is not None:
-                    raise failed
-            _raise_if_cancelled(watch)
+                result = await _unless_dialog(watch, guarded())
+                if result is None:
+                    # Paused on a dialog, so the page can't be asked: the watch judges it.
+                    check_connections()
+                    error = tab.connection_error or await watch.current_document_error()
+                    if error is not None:
+                        raise BrowserActionError(
+                            f"the page opened a dialog, and it isn't one agents can see ({error})"
+                        )
+                    result = {
+                        "ok": True,
+                        "data": {
+                            "dialog": watch.dialog,
+                            "note": "the page is paused on it; answer it with browser_dialog",
+                        },
+                    }
+                elif watch.dialogs:
+                    # Answered while the action ran, by someone watching the tab.
+                    result["data"] = {
+                        **(result.get("data") or {}),
+                        "closed_dialogs": watch.dialogs,
+                    }
+            check_connections()
         return json.dumps(result)
     except BrowserActionError as exc:
         _logger.debug("Host Chrome %s refused: %s", tool_name, exc)

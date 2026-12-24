@@ -454,6 +454,27 @@ def test_key_event_params_only_inserts_text_on_a_press_that_carries_it() -> None
     assert key_event_params({"event": "press", "key": "a"}) is None
 
 
+@pytest.mark.parametrize(
+    ("platform", "code", "modifiers", "commands"),
+    [
+        ("darwin", "KeyA", 4, ["selectAll"]),
+        ("darwin", "KeyZ", 12, ["redo"]),
+        # Control+A is a Mac's "start of the line", and Command+K is the page's own.
+        ("darwin", "KeyA", 2, None),
+        ("darwin", "KeyK", 4, None),
+        ("linux", "KeyA", 4, None),
+    ],
+)
+def test_a_mac_command_shortcut_names_its_edit(
+    platform: str, code: str, modifiers: int, commands: list[str] | None
+) -> None:
+    message = {"key": code[-1].lower(), "code": code, "modifiers": modifiers}
+    down = key_event_params({"event": "down", **message}, platform)
+    up = key_event_params({"event": "up", **message}, platform)
+    assert down is not None and down.get("commands") == commands
+    assert up is not None and "commands" not in up
+
+
 def test_clamp_viewport_bounds_the_size() -> None:
     assert clamp_viewport(1280.4, 800) == (1280, 800)
     assert clamp_viewport(10, 99999) == (200, 2160)
@@ -2159,6 +2180,23 @@ async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
         "The page opened a dialog (confirm), which was dismissed.",
         "The page opened a dialog (alert), which was accepted.",
     ]
+    await _finish(viewer, task)
+
+
+async def test_a_dialog_the_agents_action_opened_waits_for_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_AGENT_DIALOG_WAIT_S", 0.05)
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    with chrome_browser.agent_acting_tab("page-1"):
+        chrome.emit("Page.javascriptDialogOpening", {"type": "confirm", "message": "Delete?"})
+        await _settle()
+        assert chrome.sent("Page.handleJavaScriptDialog") == []
+    # Unanswered, it goes the way it always has.
+    await poll_until_async(lambda: chrome.sent("Page.handleJavaScriptDialog"), timeout_s=5)
+    assert chrome.sent("Page.handleJavaScriptDialog") == [{"accept": False}]
     await _finish(viewer, task)
 
 

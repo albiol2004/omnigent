@@ -62,6 +62,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -127,7 +128,9 @@ _RECONCILE_RETRY_S: Final[float] = 0.5
 _RECONCILE_RETRIES: Final[int] = 3
 # Frames a viewer may hold unacknowledged before newer ones replace the waiting one.
 _MAX_FRAMES_IN_FLIGHT: Final[int] = 2
-_FRAME_ACK_TIMEOUT_S: Final[float] = 2.0
+# Only for an ack that is never sent: on a slow link acks are late, and every frame sent on expiry
+# piles up in the server, which relays without dropping any.
+_FRAME_ACK_TIMEOUT_S: Final[float] = 30.0
 # How often an attached viewer re-checks the host's Chrome browser state file.
 _PROFILE_STATE_POLL_S: Final[float] = 1.0
 
@@ -176,6 +179,10 @@ _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ignored."
 _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
+# How long a dialog the agent's action opened waits for the agent to answer it,
+# and how recent this viewer's own input makes a dialog the person's instead.
+_AGENT_DIALOG_WAIT_S: float = 30.0
+_OWN_INPUT_WINDOW_S: Final[float] = 2.0
 # Design requests a viewer may have running at once; it asks one at a time per kind.
 _MAX_DESIGN_REQUESTS: Final[int] = 4
 _DESIGN_DEADLINE_S: Final[float] = DESIGN_DEADLINE_S
@@ -204,6 +211,22 @@ def agent_driving_tab(target_id: str) -> Iterator[None]:
         remaining = _agent_busy_tabs.pop(target_id, 1) - 1
         if remaining > 0:
             _agent_busy_tabs[target_id] = remaining
+
+
+# Tabs an agent action is running in (reading or acting), and how many in each.
+_agent_acting_tabs: dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def agent_acting_tab(target_id: str) -> Iterator[None]:
+    """Mark *target_id* as having an agent action, whose dialogs are the agent's."""
+    _agent_acting_tabs[target_id] = _agent_acting_tabs.get(target_id, 0) + 1
+    try:
+        yield
+    finally:
+        remaining = _agent_acting_tabs.pop(target_id, 1) - 1
+        if remaining > 0:
+            _agent_acting_tabs[target_id] = remaining
 
 
 # Per tab, the viewers showing it in this runner, so an agent action can take over their input.
@@ -545,6 +568,16 @@ def _short_text(value: object) -> str:
     return value if isinstance(value, str) and len(value) <= _MAX_KEY_FIELD_CHARS else ""
 
 
+# Command (4) and Command+Shift (12) shortcuts, by DOM key code.
+_MAC_EDITING_COMMANDS: Final = {
+    ("KeyA", 4): "selectAll",
+    ("KeyC", 4): "copy",
+    ("KeyX", 4): "cut",
+    ("KeyZ", 4): "undo",
+    ("KeyZ", 12): "redo",
+}
+
+
 def mouse_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     """
     Translate a viewer ``mouse`` message to ``Input.dispatchMouseEvent`` params.
@@ -573,10 +606,30 @@ def mouse_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     return params
 
 
-def key_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
+def mac_editing_commands(code: str, modifiers: int, platform: str = sys.platform) -> list[str]:
+    """
+    The edit commands a Command shortcut stands for in a Mac's Chrome.
+
+    macOS resolves these shortcuts in the app's menu, which a headless Chrome has not got: the
+    key alone reaches the page and edits nothing.
+
+    :param code: The DOM ``code`` of the key, e.g. ``"KeyA"``.
+    :param modifiers: DevTools modifier bits (Alt 1, Control 2, Meta 4, Shift 8).
+    :param platform: ``sys.platform`` of the machine Chrome runs on.
+    """
+    if platform != "darwin":
+        return []
+    command = _MAC_EDITING_COMMANDS.get((code, modifiers))
+    return [command] if command else []
+
+
+def key_event_params(
+    message: Mapping[str, Any], platform: str = sys.platform
+) -> dict[str, Any] | None:
     """
     Translate a viewer ``key`` message to ``Input.dispatchKeyEvent`` params.
 
+    :param platform: ``sys.platform`` of the machine Chrome runs on.
     :returns: The params, or ``None`` when the message is malformed.
     """
     event = message.get("event")
@@ -597,6 +650,10 @@ def key_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     if event_type == "keyDown":
         params["text"] = text
+    if event == "down" and (
+        commands := mac_editing_commands(params["code"], params["modifiers"], platform)
+    ):
+        params["commands"] = commands
     return params
 
 
@@ -860,6 +917,8 @@ class ChromeBrowserSession:
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
         self._agent_notice_at = float("-inf")
+        self._own_input_at = float("-inf")
+        self._dialog_wait: asyncio.Task[None] | None = None
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
         self._design = DesignWorld(cdp)
@@ -906,6 +965,7 @@ class ChromeBrowserSession:
                 profile,
                 owned,
                 self._reconcile_retry,
+                self._dialog_wait,
                 *self._design_requests,
             ):
                 if task is None:
@@ -1355,6 +1415,8 @@ class ChromeBrowserSession:
             await self._send_state()
         elif method == "Page.javascriptDialogOpening":
             await self._handle_dialog(params)
+        elif method == "Page.javascriptDialogClosed":
+            self._drop_dialog_wait()
 
     async def _handle_frame(self, params: Mapping[str, Any], session_id: str) -> None:
         # Acknowledge at once; the viewer, not Chrome, is what gets paced.
@@ -1399,6 +1461,35 @@ class ChromeBrowserSession:
     async def _handle_dialog(self, params: Mapping[str, Any]) -> None:
         # A screencast cannot show a dialog, and an open one blocks the page.
         kind = params.get("type")
+        theirs = time.monotonic() - self._own_input_at < _OWN_INPUT_WINDOW_S
+        if kind != "beforeunload" and not theirs and self._target_id in _agent_acting_tabs:
+            self._drop_dialog_wait()
+            self._dialog_wait = asyncio.create_task(self._answer_dialog_later(kind))
+            await self._send_json(
+                {
+                    "type": "notice",
+                    "message": (
+                        f"The page opened a dialog ({kind}) during the agent's action; "
+                        f"the agent has {_AGENT_DIALOG_WAIT_S:.0f} s to answer it."
+                    ),
+                }
+            )
+            return
+        await self._answer_dialog(kind)
+
+    async def _answer_dialog_later(self, kind: object) -> None:
+        await asyncio.sleep(_AGENT_DIALOG_WAIT_S)
+        # Answering closes the dialog, whose event must not cancel this halfway.
+        self._dialog_wait = None
+        with contextlib.suppress(CdpCommandError, ConnectionError, TimeoutError):
+            await self._answer_dialog(kind)
+
+    def _drop_dialog_wait(self) -> None:
+        if self._dialog_wait is not None:
+            self._dialog_wait.cancel()
+            self._dialog_wait = None
+
+    async def _answer_dialog(self, kind: object) -> None:
         accept = kind in {"alert", "beforeunload"}
         await self._page("Page.handleJavaScriptDialog", {"accept": accept})
         await self._send_json(
@@ -1444,6 +1535,10 @@ class ChromeBrowserSession:
         if kind in _AGENT_EXCLUSIVE_CONTROLS and agent_is_driving_tab(self._target_id):
             await self._note_agent_busy(kind, payload)
             return
+        if kind in _AGENT_EXCLUSIVE_CONTROLS and (
+            kind != "mouse" or payload.get("event") in {"down", "up"}
+        ):
+            self._own_input_at = time.monotonic()
         failed = _FailedTabAction.of(kind, payload)
         try:
             if failed is None:

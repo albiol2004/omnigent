@@ -13,9 +13,11 @@ import base64
 import contextlib
 import json
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,6 +30,7 @@ from omnigent.runner import (
     chrome_browser,
     chrome_browser_agent,
     chrome_browser_agent_input,
+    chrome_browser_agent_page,
     chrome_browser_agent_routing,
     chrome_browser_agent_watch,
 )
@@ -60,6 +63,10 @@ from omnigent.runner.journal_tools import invalidate_server_features
 from omnigent.runner.tool_dispatch import _execute_browser_tool, shape_turn_browser_tools
 from omnigent.runtime.tool_result_replay import tool_result_content_blocks
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.browser_agent_tools import (
+    ADVANCED_BROWSER_TOOL_NAMES,
+    HOST_CHROME_ONLY_BROWSER_TOOL_NAMES,
+)
 from tests._helpers.polling import poll_until_async
 from tests._image_fixtures import _TINY_PNG_BASE64
 
@@ -229,6 +236,8 @@ class _AgentChrome:
             return {"result": {"type": "object", "objectId": "node-1"}}
         if marker is not None:
             return self._page_answer(marker[2])
+        if "JSON.stringify(await" in expression:
+            return self._page_answer("evaluate")
         if "location.href" in expression:
             return {"result": {"type": "string", "value": json.dumps(self.where)}}
         return {"result": {"type": "undefined"}}
@@ -440,6 +449,12 @@ async def _isolated(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setattr(chrome_browser_agent, "_agent_tabs", {})
     monkeypatch.setattr(chrome_browser_agent, "_capture_scales", {})
     monkeypatch.setattr(chrome_browser_agent, "_FILE_CHOOSER_SETTLE_S", 0)
+    monkeypatch.setattr(chrome_browser_agent, "_selected_tabs", {})
+    monkeypatch.setattr(chrome_browser_agent, "_DIALOG_GRACE_S", 0)
+    monkeypatch.setattr(chrome_browser_agent_page, "ref_floors", {})
+    monkeypatch.setattr(chrome_browser_agent, "_last_trees", {})
+    for name in ("_SETTLE_QUIET_S", "_SETTLE_MAX_S", "_WAIT_POLL_S", "_POLL_S"):
+        monkeypatch.setattr(chrome_browser_agent_page, name, 0)
     monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {})
     monkeypatch.setattr(chrome_browser_agent_watch, "_RECORD_WAIT_S", 0)
     monkeypatch.setattr(chrome_browser_agent_routing, "_flag_watchdog", None)
@@ -610,7 +625,8 @@ async def test_turn_schemas_follow_the_browser_that_performs_them(
         assert await names({}) == ["browser_click", "sys_session_message"]
         _host_owns_chrome(monkeypatch, tmp_path / "state.json")
         # Host Chrome needs no renderer, and shows what it performs, history included.
-        assert await names(headless) == ["browser_click", "browser_go_back", "sys_session_message"]
+        every = ["browser_click", "browser_drag", "browser_go_back", "sys_session_message"]
+        assert await names(headless) == every
         # The desktop's switch off still hides the advanced tools.
         trusted = {**headless, "browser_trusted_input": True}
         assert await names(trusted) == ["browser_click", "sys_session_message"]
@@ -620,8 +636,8 @@ async def test_turn_schemas_follow_the_browser_that_performs_them(
                 tools, headless, server_client=client, agent_spec=_spec(sandbox)
             )
             assert [schema["function"]["name"] for schema in shaped] == ["sys_session_message"]
-    assert "browser_drag" not in HOST_CHROME_BROWSER_TOOLS
-    assert {"browser_press_key", "browser_scroll", "browser_go_back"} <= HOST_CHROME_BROWSER_TOOLS
+    assert HOST_CHROME_ONLY_BROWSER_TOOL_NAMES <= HOST_CHROME_BROWSER_TOOLS
+    assert ADVANCED_BROWSER_TOOL_NAMES <= HOST_CHROME_BROWSER_TOOLS
 
 
 # ── Choosing the agent's tab ───────────────────────────────────────
@@ -998,6 +1014,25 @@ async def test_press_key_sends_a_real_key_and_refuses_paste(tmp_path: Path) -> N
     }
 
 
+async def test_on_a_mac_the_agent_selects_all_but_leaves_the_users_clipboard_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        chrome_browser_agent_input,
+        "mac_editing_commands",
+        partial(chrome_browser.mac_editing_commands, platform="darwin"),
+    )
+    chrome = _AgentChrome()
+    for combo in ("Meta+a", "Meta+c", "Meta+x"):
+        await _run(chrome, "browser_press_key", {"key": combo}, tmp_path / "s")
+    pressed = {
+        key["code"]: key.get("commands")
+        for key in chrome.sent("Input.dispatchKeyEvent")
+        if key["type"] == "rawKeyDown" and key["code"].startswith("Key")
+    }
+    assert pressed == {"KeyA": ["selectAll"], "KeyC": None, "KeyX": None}
+
+
 async def test_the_viewer_is_held_back_only_while_the_agent_sends_input(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1027,10 +1062,10 @@ async def test_the_viewer_is_held_back_only_while_the_agent_sends_input(
 async def test_tools_host_chrome_does_not_perform_say_so(tmp_path: Path) -> None:
     chrome = _AgentChrome()
 
-    result = await _run(chrome, "browser_drag", {}, tmp_path / "s")
+    result = await _run(chrome, "browser_upload", {}, tmp_path / "s")
 
     assert result["ok"] is False
-    assert "browser_drag isn't available in the host's Chrome browser yet" in result["error"]
+    assert "browser_upload isn't available in the host's Chrome browser yet" in result["error"]
     assert "browser_press_key" in result["error"]
     assert chrome.log == []
 
@@ -1296,7 +1331,6 @@ async def test_a_page_the_watch_never_saw_load_is_not_shown(tmp_path: Path) -> N
         "page was loaded from; reload it with browser_reload, or navigate to it, first); "
         "navigate it elsewhere first",
     }
-    assert chrome.sent("Runtime.evaluate") == []
     # Reloading lets the watch see where it comes from.
     chrome.network("Network.responseReceived", _document_response(chrome.frame_url, "8.8.4.4"))
     assert (await _run(chrome, "browser_reload", {}, tmp_path / "s"))["ok"] is True
@@ -1981,15 +2015,16 @@ async def test_dispatch_runs_the_real_action_where_the_session_allows_it(
         )
         assert server.relayed == []
 
-        # A tool host Chrome doesn't perform, or a sandboxed agent, goes to the desktop app.
-        await dispatch("browser_drag", {})
+        # A sandboxed agent goes to the desktop app, which has no host-only tools.
         await dispatch("browser_click", {"ref": 1}, _spec(_RESTRICTED_SANDBOXES[-1]))
-        assert server.relayed == ["/v1/sessions/session-a/browser/action_request"] * 2
+        assert server.relayed == ["/v1/sessions/session-a/browser/action_request"]
+        host_only = await dispatch("browser_evaluate", {}, _spec(_RESTRICTED_SANDBOXES[-1]))
+        assert "needs the host's Chrome" in host_only
         # The server restarted with the feature off: after the reconnect, the desktop again.
         server.features = {"chrome_browser": False}
         invalidate_server_features(client)
         await dispatch("browser_click", {"ref": 1})
-        assert len(server.relayed) == 3
+        assert len(server.relayed) == 2
 
 
 async def test_a_capture_is_withheld_when_its_page_reached_a_private_address_first(
@@ -2625,3 +2660,435 @@ async def test_a_shutdown_mid_action_stops_its_input_before_the_guard_goes(
     assert "the runner stopped guarding this tab" in result["error"]
     assert _presses(chrome) == []
     assert [c.closed for c in chrome.connections if c.is_watch()] == [True]
+
+
+# ── What actions report, runs, dialogs and tabs ────────────────────
+
+
+def _tree(*lines: str, document: str = "s1", title: str = "Home", top: int = 0) -> dict[str, Any]:
+    tree = "\n".join((f"viewport: {top}–{top + 600} of 900px", *lines))
+    refs = [[int(ref) for ref in re.findall(r"\[ref=(\d+)\]", line)] for line in ("", *lines)]
+    return {"snapshot_id": document, "url": "u", "title": title, "tree": tree, "line_refs": refs}
+
+
+async def test_an_action_returns_what_it_changed_or_that_nothing_did(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [_point()]
+    before = _tree('button "Add" [ref=1]', 'checkbox "All" [unchecked] [ref=2]', "0 items")
+    after = _tree(
+        'button "Add" [ref=1] [below]', 'checkbox "All" [checked] [ref=2]', "1 item", "Saved"
+    )
+    chrome.page_answers["snapshot"] = [before, after]
+
+    clicked = await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    assert clicked["data"]["changes"].split("\n") == [
+        '~ checkbox "All" [checked] [ref=2]',
+        "+ 1 item",
+        "+ Saved",
+        "- 0 items",
+    ]
+    again = await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+    assert again["data"]["changes"] == "no visible change"
+    # Another document: its first lines, cut at the cap, with its snapshot id.
+    chrome.page_answers["snapshot"] = [
+        after,
+        _tree(*(f"line {i} of the next page" for i in range(200)), document="s2", title="Next"),
+    ]
+    moved = await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+    assert moved["data"]["snapshot_id"] == "s2"
+    assert moved["data"]["title"] == "Next"
+    assert moved["data"]["changes"].startswith("new page:\nline 0 ")
+    assert len(moved["data"]["changes"]) < 1600
+
+
+async def _run_steps(
+    chrome: _AgentChrome, steps: list[dict[str, Any]], state_file: Path
+) -> dict[str, Any]:
+    async def call_tool(name: str, args: dict[str, Any]) -> str:
+        return json.dumps(await _run(chrome, name, args, state_file))
+
+    return json.loads(
+        await chrome_browser_agent.run_browser_steps({"steps": steps}, "on", call_tool)
+    )
+
+
+async def test_a_run_stops_at_the_first_failure_and_says_which_step(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    # The first click measures twice; the second finds its element gone.
+    chrome.page_answers["locate"] = [_point(), _point(), RuntimeError("element is gone")]
+    chrome.page_answers["snapshot"] = [_tree("a"), _tree("a", "b")]
+    steps = [
+        {"tool": "click", "args": {"ref": 1}},
+        {"tool": "browser_click", "args": {"ref": 2}},
+        {"tool": "press_key", "args": {"key": "Enter"}},
+    ]
+
+    result = await _run_steps(chrome, steps, tmp_path / "s")
+
+    assert result["ok"] is False
+    assert result["error"] == "step 2 (browser_click) failed: element is gone"
+    assert result["data"]["completed"] == ["browser_click"]
+    assert result["data"]["changes"] == "+ b"
+    assert chrome.sent("Input.dispatchKeyEvent") == []
+    nested = await _run_steps(chrome, [{"tool": "run"}], tmp_path / "s")
+    assert "can't be a step" in nested["error"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("browser_evaluate", {"script": "document.body.innerText"}),
+        ("browser_logs", {}),
+    ],
+)
+async def test_reading_tools_hand_nothing_back_from_a_page_that_reached_a_private_address(
+    tmp_path: Path, tool: str, args: dict[str, Any]
+) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["evaluate"] = ['"internal secret"']
+    assert (await _run(chrome, "browser_evaluate", {"script": "1"}, tmp_path / "s"))["ok"]
+    private = _document_response("https://internal.example.com/", "10.0.0.1", loaderId="loader-1")
+    logged = {"type": "error", "args": [{"value": "internal secret"}]}
+    # Heard as the next action starts.
+    chrome.network_on["Page.getFrameTree"] = [
+        ("Network.responseReceived", private),
+        ("Runtime.consoleAPICalled", logged),
+    ]
+
+    result = await _run(chrome, tool, args, tmp_path / "s")
+
+    assert result["ok"] is False
+    assert "internal secret" not in json.dumps(result)
+
+
+async def test_logs_report_errors_and_failed_requests_without_secrets(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    await _run(chrome, "browser_logs", {}, tmp_path / "s")
+    assert chrome.sent("Runtime.enable", watch=True) == [{}]
+    chrome.network("Runtime.consoleAPICalled", {"type": "log", "args": [{"value": "chatter"}]})
+    chrome.network("Runtime.consoleAPICalled", {"type": "error", "args": [{"value": "boom"}]})
+    request = {"url": "https://user:pw@example.com/api?token=abc", "method": "POST"}
+    chrome.network(
+        "Network.requestWillBeSent", {"requestId": "r1", "request": request, "type": "XHR"}
+    )
+    failed = {"requestId": "r1", "response": {"status": 500, "url": ""}}
+    chrome.network("Network.responseReceived", failed)
+
+    logs = (await _run(chrome, "browser_logs", {}, tmp_path / "s"))["data"]["logs"]
+
+    assert logs.split("\n") == [
+        "console error: boom",
+        "request failed: POST https://example.com/api -> 500",
+    ]
+
+
+async def test_a_dialog_is_reported_at_once_until_it_is_answered(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [_point()]
+    opening = {"type": "confirm", "message": "Delete it?"}
+    chrome.network_on["Input.dispatchMouseEvent"] = [("Page.javascriptDialogOpening", opening)]
+    # Chrome doesn't answer the input while the dialog is open.
+    chrome.slow["Input.dispatchMouseEvent"] = 3600
+    chrome.page_answers["snapshot"] = [_tree("a"), _tree("a", "Booking...")]
+
+    clicked = await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    assert clicked["data"]["dialog"] == opening
+    blocked = await _run(chrome, "browser_snapshot", {}, tmp_path / "s")
+    assert blocked["ok"] is False
+    assert "'Delete it?'" in blocked["error"]
+    assert "browser_dialog" in blocked["error"]
+    answered = await _run(chrome, "browser_dialog", {"accept": False}, tmp_path / "s")
+    assert answered["data"]["changes"] == "+ Booking..."
+    assert chrome.sent("Page.handleJavaScriptDialog", watch=True) == [{"accept": False}]
+    none = await _run(chrome, "browser_dialog", {"accept": True}, tmp_path / "s")
+    assert none["error"] == "no dialog is open"
+
+
+async def test_a_second_dialog_opened_by_the_answer_to_the_first_can_be_answered(
+    tmp_path: Path,
+) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [_point()]
+    first = {"type": "confirm", "message": "Delete it?"}
+    second = {"type": "confirm", "message": "Really?"}
+    chrome.network_on["Input.dispatchMouseEvent"] = [("Page.javascriptDialogOpening", first)]
+    chrome.network_on["Page.handleJavaScriptDialog"] = [
+        ("Page.javascriptDialogClosed", {}),
+        ("Page.javascriptDialogOpening", second),
+    ]
+    chrome.slow["Input.dispatchMouseEvent"] = 3600
+    chrome.page_answers["snapshot"] = [_tree("a")]
+    await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    answered = await _run(chrome, "browser_dialog", {"accept": True}, tmp_path / "s")
+
+    assert answered["data"]["dialog"] == second
+    chrome.network_on["Page.handleJavaScriptDialog"] = [("Page.javascriptDialogClosed", {})]
+    last = await _run(chrome, "browser_dialog", {"accept": False}, tmp_path / "s")
+    assert last["ok"] is True
+    assert chrome.sent("Page.handleJavaScriptDialog", watch=True) == [
+        {"accept": True},
+        {"accept": False},
+    ]
+
+
+async def test_wait_returns_when_text_appears_and_says_when_it_times_out(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    missed = await _run(chrome, "browser_wait", {"text": "Done", "timeout": 0}, tmp_path / "s")
+    assert missed["error"] == "timed out after 0s waiting for text 'Done'"
+    idle = await _run(chrome, "browser_wait", {"url": "a", "text": "b"}, tmp_path / "s")
+    assert "exactly one" in idle["error"]
+
+
+async def test_tabs_are_limited_to_the_sessions_own_and_a_selection_holds(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    write_state(state_file, ChromeBrowserState(tabs={"session-b": ["page-3"]}))
+    theirs = {**_PAGE, "targetId": "page-3", "url": "https://theirs.example.com/"}
+    chrome = _AgentChrome([_PAGE, _OTHER_PAGE, theirs])
+
+    listed = await _run(chrome, "browser_tabs", {"action": "list"}, state_file)
+
+    assert [tab["tab_id"] for tab in listed["data"]["tabs"]] == ["page-1", "page-2"]
+    # No watch vouches for these yet, so their titles (page content) are left out.
+    assert not any("title" in tab for tab in listed["data"]["tabs"])
+    for verb in ("select", "close"):
+        refused = await _run(
+            chrome, "browser_tabs", {"action": verb, "tab_id": "page-3"}, state_file
+        )
+        assert "no tab 'page-3'" in refused["error"]
+    assert chrome.sent("Target.closeTarget") == []
+    closed = await _run(
+        chrome, "browser_tabs", {"action": "close", "tab_id": "page-2"}, state_file
+    )
+    assert closed["data"] == {"closed": "page-2"}
+    assert read_state(state_file).tabs["session-a"] == ["page-1"]
+
+
+async def test_drag_holds_the_button_from_the_source_to_the_target(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    source, target = _point(10, 10), _point(90, 10)
+    # Both brought into view, measured, the source re-measured under the pointer.
+    chrome.page_answers["locate"] = [target, source, source, target, source, target]
+
+    result = await _run(chrome, "browser_drag", {"start_ref": 1, "end_ref": 2}, tmp_path / "s")
+
+    assert result["data"]["html_drag"] is False
+    events = chrome.sent("Input.dispatchMouseEvent")
+    assert [(e["type"], e["x"]) for e in events if e["type"] != "mouseMoved"] == [
+        ("mousePressed", 10),
+        ("mouseReleased", 90),
+    ]
+    assert chrome.sent("Input.setInterceptDrags") == [{"enabled": True}, {"enabled": False}]
+
+
+async def test_a_runs_steps_go_through_tool_policies_as_their_own_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.runner import pending_approvals
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [_point()]
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    features = _Server()
+    gated: list[tuple[str, dict[str, Any], bool]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/mcp"):
+            return features.respond(request)
+        # The server's tools/call: its policy verdict, then execution on the runner.
+        params = json.loads(request.content)["params"]
+        name, args = params["name"], params["arguments"]
+        approved = "inputResponses" in params
+        gated.append((name, args, approved))
+        if name == "browser_evaluate":
+            error = {"code": -32000, "message": "Denied by policy: no scripts"}
+            return httpx.Response(200, json={"error": error})
+        if name == "browser_click" and not approved:
+            asked = {
+                "resultType": "input_required",
+                "inputRequests": {"elicit_1": {}},
+                "requestState": "state",
+            }
+            return httpx.Response(200, json={"result": asked})
+        output = await execute_tool(
+            tool_name=name,
+            arguments=json.dumps(args),
+            server_client=client,
+            agent_spec=_spec(),
+            conversation_id="session-a",
+        )
+        return httpx.Response(
+            200, json={"result": {"content": [{"type": "text", "text": output}]}}
+        )
+
+    async def approve(**_kwargs: object) -> pending_approvals.Verdict:
+        # While a person decides, the session's browser is free for other calls.
+        lock = chrome_browser_agent._session_locks.get("session-a")
+        assert lock is None or not lock.locked()
+        return pending_approvals.Verdict(approved=True)
+
+    monkeypatch.setattr(pending_approvals, "wait_for_user_verdict", approve)
+    steps = [
+        {"tool": "click", "args": {"ref": 1}},
+        {"tool": "evaluate", "args": {"script": "1"}},
+        {"tool": "press_key", "args": {"key": "Enter"}},
+    ]
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(respond)
+    ) as client:
+        result = json.loads(
+            await _execute_browser_tool(
+                "browser_run",
+                {"steps": steps},
+                server_client=client,
+                conversation_id="session-a",
+                agent_spec=_spec(),
+            )
+        )
+
+    assert gated == [
+        ("browser_click", {"ref": 1}, False),
+        ("browser_click", {"ref": 1}, True),
+        ("browser_evaluate", {"script": "1"}, False),
+    ]
+    assert result["data"]["completed"] == ["browser_click"]
+    assert result["error"] == "step 2 (browser_evaluate) failed: Denied by policy: no scripts"
+    assert chrome.sent("Input.dispatchKeyEvent") == []
+
+
+def test_changes_in_a_huge_repetitive_page_cost_no_more_than_its_lines() -> None:
+    rows = ["- same row"] * 8000
+    before = _tree(*rows[:4000], "old middle", *rows[4000:], "- tail")
+    after = _tree("- head", *rows[:4000], "new middle", *rows[4000:])
+
+    started = time.monotonic()
+    changed = chrome_browser_agent_page.describe_changes(before, after)
+
+    # Quadratic matching takes most of a minute here, on the event loop.
+    assert time.monotonic() - started < 5
+    assert changed.split("\n") == ["+ - head", "+ new middle", "- old middle", "- - tail"]
+    # A scroll alone is a change; refs pair lines, whatever their text says.
+    assert chrome_browser_agent_page.describe_changes(
+        _tree('button "a [ref=9]" [ref=1]'), _tree('button "a [ref=9]" [ref=1]', top=300)
+    ).startswith("~ scrolled, viewport: 300")
+
+
+def test_a_pages_ref_counter_and_printed_marks_cannot_reach_the_next_snapshot() -> None:
+    assert (
+        chrome_browser_agent_watch.neutral('button "x" [ref=1] [filled] … cut: viewport: [1]')
+        == 'button "x" (ref=1] (filled] ... cut: viewport : [1]'
+    )
+
+
+async def test_a_call_behind_a_long_one_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent, "_ACTION_DEADLINE_S", 0.01)
+    lock = chrome_browser_agent._session_locks["session-a"] = asyncio.Lock()
+    async with lock:
+        result = await _run(_AgentChrome(), "browser_snapshot", {}, tmp_path / "s")
+
+    assert "still running" in result["error"]
+
+
+async def test_an_alert_can_be_answered_with_the_switch_off(tmp_path: Path) -> None:
+    result = await chrome_browser_agent.run_host_chrome_browser_action(
+        "browser_dialog", {"accept": True}, session_id="session-a", mode="trusted"
+    )
+
+    assert "switched off" not in result
+
+
+async def test_a_hostile_ref_count_moves_the_tabs_floor_only_so_far(tmp_path: Path) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["snapshot"] = [{**_tree("a"), "next_ref": 2**53}]
+
+    result = await _run(chrome, "browser_snapshot", {}, tmp_path / "s")
+
+    assert "line_refs" not in result["data"]
+    assert chrome_browser_agent_page.ref_floors["page-1"] == 1 + 1_000_000
+
+
+async def test_a_first_navigation_reads_as_a_new_page() -> None:
+    changes = chrome_browser_agent_page.describe_changes(None, _tree("a"), left_page=True)
+
+    assert changes == "new page:\na"
+
+
+async def test_a_wait_says_the_text_was_there_already_and_what_changed_since(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_page, "_wait_script", lambda *_: "<<page:met>>")
+    chrome = _AgentChrome()
+    chrome.page_answers["met"] = [True]
+    chrome.page_answers["locate"] = [_point()]
+    intro = "The door code is printed after booking"
+    # Before and after the click, then what the wait finds.
+    chrome.page_answers["snapshot"] = [_tree(intro), _tree(intro), _tree(intro, "Booked")]
+    await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    waited = await _run(chrome, "browser_wait", {"text": "door code is"}, tmp_path / "s")
+
+    assert waited["data"]["note"] == "already there when the wait began"
+    assert waited["data"]["match"] == intro
+    assert waited["data"]["changes"] == "+ Booked"
+
+
+async def test_a_step_that_can_set_the_page_going_settles_before_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settled: list[int] = []
+    chrome = _AgentChrome()
+
+    async def settle(_tab: object) -> None:
+        settled.append(len(chrome.sent("Runtime.evaluate")))
+
+    monkeypatch.setattr(chrome_browser_agent_page, "settle_page", settle)
+
+    await _run_steps(chrome, [{"tool": "evaluate", "args": {"script": "go()"}}], tmp_path / "s")
+
+    assert len(settled) == 1
+
+
+async def test_a_run_keeps_the_tabs_any_step_opened() -> None:
+    async def call_tool(name: str, _args: dict[str, Any]) -> str:
+        opened = [{"tab_id": "page-9"}] if name == "browser_click" else []
+        return json.dumps({"ok": True, "data": {"new_tabs": opened}})
+
+    steps = [{"tool": "click", "args": {"ref": 1}}, {"tool": "press_key", "args": {"key": "a"}}]
+    result = json.loads(
+        await chrome_browser_agent.run_browser_steps({"steps": steps}, "on", call_tool)
+    )
+
+    assert result["data"]["new_tabs"] == [{"tab_id": "page-9"}]
+
+
+async def test_a_detached_frames_unfinished_requests_stop_holding_network_idle() -> None:
+    class Events:
+        def __init__(self) -> None:
+            self.events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def close(self) -> None:
+            return None
+
+    cdp = Events()
+    watch = chrome_browser_agent_watch.TabWatch(
+        cast(CdpConnection, cdp), "main", "page-1", lambda _target: None
+    )
+    watch._children.add("frame")
+    sent = {"requestId": "1", "request": {"url": "https://example.com/"}}
+    cdp.events.put_nowait(
+        {"method": "Network.requestWillBeSent", "sessionId": "frame", "params": sent}
+    )
+    for event in (
+        {"method": "Target.detachedFromTarget", "params": {"sessionId": "frame"}},
+        None,
+    ):
+        cdp.events.put_nowait(event)
+
+    await watch._pump_events()
+
+    assert watch.network_idle(0)

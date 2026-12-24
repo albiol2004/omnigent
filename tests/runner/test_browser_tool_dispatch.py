@@ -30,6 +30,7 @@ from omnigent.runner.tool_dispatch import (
     strip_browser_tool_schemas,
 )
 from omnigent.spec.types import AgentSpec
+from omnigent.tools.browser_agent_tools import HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
 
 # ── Helpers ──────────────────────────────────────────────────────
 
@@ -113,8 +114,9 @@ async def test_browser_tool_posts_action_request_with_stripped_prefix() -> None:
 
 @pytest.mark.asyncio
 async def test_browser_tool_strips_prefix_for_every_action() -> None:
-    """Each browser tool maps to the correct wire ``action``."""
-    expected = {name: name.removeprefix("browser_") for name in _EXPECTED_BROWSER_NAMES}
+    """Each tool the desktop app performs maps to the correct wire ``action``."""
+    desktop = _EXPECTED_BROWSER_NAMES - HOST_CHROME_ONLY_BROWSER_TOOL_NAMES
+    expected = {name: name.removeprefix("browser_") for name in desktop}
     for tool_name, action in expected.items():
         client = _RecordingClient()
         await _execute_browser_tool(tool_name, {}, server_client=client, conversation_id="conv_x")
@@ -200,6 +202,12 @@ _EXPECTED_BROWSER_NAMES = {
     "browser_select_option",
     "browser_check",
     "browser_screenshot",
+    "browser_wait",
+    "browser_find",
+    "browser_evaluate",
+    "browser_logs",
+    "browser_dialog",
+    "browser_run",
 }
 
 
@@ -449,3 +457,29 @@ async def test_screenshot_normalizes_base64_without_changing_image_bytes() -> No
         == "data:image/png;base64," + _TINY_PNG_BASE64
     )
     assert body["data_url"] == "data:image/png;base64," + wrapped
+
+
+async def test_an_older_desktop_app_gets_the_plain_snapshot() -> None:
+    sent: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/browser/action_request"):
+            return httpx.Response(200, json={})
+        sent.append(json.loads(request.content)["args"])
+        if sent[-1]:
+            error = "Unsupported browser action argument"
+            return httpx.Response(200, json={"ok": False, "error": error})
+        return httpx.Response(200, json={"ok": True, "data": {"tree": "t"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(respond)
+    ) as client:
+        output = await _execute_browser_tool(
+            "browser_snapshot",
+            {"mode": "interactive"},
+            server_client=client,
+            conversation_id="session-a",
+        )
+
+    assert sent == [{"mode": "interactive"}, {}]
+    assert json.loads(output)["ok"] is True

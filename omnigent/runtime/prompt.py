@@ -98,16 +98,13 @@ SUBAGENT_WAKE_NOTICE_INSTRUCTION = (
 # description alone loses to a model's native web tooling, so the composed
 # system prompt must carry the preference explicitly.
 EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
-    "Embedded browser: the browser_navigate / browser_snapshot / "
-    "browser_click / browser_type / browser_screenshot tools drive the "
-    "Omnigent app's embedded browser pane, which the user can watch "
-    "alongside the chat. When asked to look at, open, or interact with a "
-    "web page, prefer these embedded-browser tools over your own web "
-    "tooling (a built-in web fetch/search tool, shell commands like curl, "
-    "or launching a separate browser) so the user sees the page as you "
-    "work. Fall back to other web tooling only when the embedded browser "
-    "is unavailable (its tools fail because no Omnigent app window is "
-    "attached) or for non-interactive bulk fetching."
+    "Embedded browser: browser_navigate / browser_snapshot / browser_click / browser_type / "
+    "browser_screenshot and the other browser_* tools drive a browser the user can watch; "
+    "prefer them to your own web tooling when asked to look at or use a page. "
+    "Snapshot, act, and read the changes each action returns. Where offered, use "
+    "browser_find or browser_evaluate for a detail and browser_run for a known sequence. "
+    "A plain fetch is fine for public documents that need no browser, or for bulk "
+    "fetching, unless the user wants to watch, and when the browser is unavailable."
 )
 
 WORKSPACE_IMAGE_INSTRUCTION = (

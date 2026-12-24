@@ -128,7 +128,9 @@ _RECONCILE_RETRY_S: Final[float] = 0.5
 _RECONCILE_RETRIES: Final[int] = 3
 # Frames a viewer may hold unacknowledged before newer ones replace the waiting one.
 _MAX_FRAMES_IN_FLIGHT: Final[int] = 2
-_FRAME_ACK_TIMEOUT_S: Final[float] = 2.0
+# Only for an ack that is never sent: on a slow link acks are late, and every frame sent on expiry
+# piles up in the server, which relays without dropping any.
+_FRAME_ACK_TIMEOUT_S: Final[float] = 30.0
 # How often an attached viewer re-checks the host's Chrome browser state file.
 _PROFILE_STATE_POLL_S: Final[float] = 1.0
 

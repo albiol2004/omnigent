@@ -117,7 +117,7 @@ async def test_launch_writes_v2_config_with_ask_all_permissions(
     agents_md = (xdg / "opencode" / "AGENTS.md").read_text(encoding="utf-8")
     # Author text first, then the framework-owned instructions.
     assert agents_md.startswith("Agent rules.")
-    assert "Embedded browser: the browser_navigate" in agents_md
+    assert "Embedded browser: browser_navigate" in agents_md
     assert written["model"] == "anthropic/claude-sonnet-4-5"
     assert not {"provider", "permission", "plugin"} & set(written)
     assert launch_env["seeded"] == [bridge_dir]

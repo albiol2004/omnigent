@@ -9618,6 +9618,7 @@
             "response.retry": "#/components/schemas/RetryEvent",
             "session.agent_changed": "#/components/schemas/SessionAgentChangedEvent",
             "session.background_tasks": "#/components/schemas/SessionBackgroundTasksEvent",
+            "session.browser.opened": "#/components/schemas/SessionBrowserOpenedEvent",
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
             "session.caught_up": "#/components/schemas/SessionCaughtUpEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
@@ -9738,6 +9739,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionChangedFilesInvalidatedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionBrowserOpenedEvent"
           },
           {
             "$ref": "#/components/schemas/SessionTerminalActivityEvent"
@@ -9932,6 +9936,47 @@
           "background_task_count"
         ],
         "title": "SessionBackgroundTasksEvent",
+        "type": "object"
+      },
+      "SessionBrowserOpenedEvent": {
+        "description": "The session's agent just opened a page in the host's Chrome.\n\nLive only: never replayed, and it carries no address or page content. A client\nwith the browser view can show it; others ignore it.",
+        "properties": {
+          "conversation_id": {
+            "description": "The session whose agent opened the page.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "open_id": {
+            "description": "Unique per opening.",
+            "title": "Open Id",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.browser.opened",
+            "description": "Always `\"session.browser.opened\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "open_id"
+        ],
+        "title": "SessionBrowserOpenedEvent",
         "type": "object"
       },
       "SessionBtwSidechatEvent": {
@@ -20531,6 +20576,26 @@
           }
         },
         "summary": "List Claude Accounts",
+        "tags": [
+          "harnesses"
+        ]
+      }
+    },
+    "/v1/claude-accounts/switch": {
+      "post": {
+        "description": "Guarded global `cswap switch` coordinated across online runners.\n\nRefuses with HTTP 409 listing live default-profile Claude sessions unless\n`force=true` is passed. On `force=true`, flags affected sessions on\ntheir runner(s) before mutating the global login so resume fails closed.",
+        "operationId": "switch_claude_account_v1_claude_accounts_switch_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Switch Claude Account",
         "tags": [
           "harnesses"
         ]

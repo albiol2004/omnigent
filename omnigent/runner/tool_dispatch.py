@@ -5701,7 +5701,8 @@ async def _execute_browser_tool(
     :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
     :param harness: The harness the session runs; one that can't follow a routing change
         stays on the desktop app's browser.
-    :param publish_event: Publishes the session's approval events for a ``browser_run`` step.
+    :param publish_event: Publishes ``session.browser.opened`` for a page the call opened,
+        and the session's approval events for a ``browser_run`` step.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
@@ -5710,6 +5711,7 @@ async def _execute_browser_tool(
         return json.dumps({"error": f"{tool_name} requires a session id"})
     from omnigent.runner.chrome_browser_agent import (
         HOST_CHROME_BROWSER_TOOLS,
+        opened_a_page,
         run_browser_steps,
         run_host_chrome_browser_action,
     )
@@ -5741,6 +5743,16 @@ async def _execute_browser_tool(
             tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
         )
         watch_the_flag(server_client)
+        if publish_event is not None and opened_a_page(tool_name, args, output):
+            # For clients showing the browser: every harness's calls pass here.
+            publish_event(
+                conversation_id,
+                {
+                    "type": "session.browser.opened",
+                    "conversation_id": conversation_id,
+                    "open_id": uuid.uuid4().hex,
+                },
+            )
         return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     if tool_name in HOST_CHROME_ONLY_BROWSER_TOOL_NAMES:

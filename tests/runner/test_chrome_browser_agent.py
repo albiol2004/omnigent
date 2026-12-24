@@ -2027,6 +2027,43 @@ async def test_dispatch_runs_the_real_action_where_the_session_allows_it(
         assert len(server.relayed) == 2
 
 
+async def test_a_page_the_agent_opens_is_announced_once_without_its_address(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A client can't rely on the transcript: some harnesses never write their tool calls."""
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    server = _Server()
+    published: list[tuple[str, dict[str, Any]]] = []
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(server.respond)
+    ) as client:
+
+        async def dispatch(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(
+                await _execute_browser_tool(
+                    tool,
+                    args,
+                    server_client=client,
+                    conversation_id="session-a",
+                    agent_spec=_spec(),
+                    publish_event=lambda session, event: published.append((session, dict(event))),
+                )
+            )
+
+        assert (await dispatch("browser_navigate", {"url": "https://8.8.8.8/"}))["ok"] is True
+        assert (await dispatch("browser_tabs", {"action": "new"}))["ok"] is True
+        # Looking around, and a navigation that fails, open nothing.
+        assert (await dispatch("browser_tabs", {"action": "list"}))["ok"] is True
+        chrome.navigate_error = "net::ERR_NAME_NOT_RESOLVED"
+        assert (await dispatch("browser_navigate", {"url": "https://8.8.4.4/"}))["ok"] is False
+
+    ids = [event.pop("open_id") for _, event in published]
+    opened = {"type": "session.browser.opened", "conversation_id": "session-a"}
+    assert published == [("session-a", opened), ("session-a", opened)]
+    assert len(set(ids)) == 2 and all(ids)
+
+
 async def test_a_capture_is_withheld_when_its_page_reached_a_private_address_first(
     tmp_path: Path,
 ) -> None:

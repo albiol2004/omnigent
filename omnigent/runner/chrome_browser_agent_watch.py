@@ -397,8 +397,11 @@ class TabWatch:
         params: dict[str, Any] = {"accept": accept}
         if text is not None:
             params["promptText"] = text
+        answered = self.dialog
         await self._command("Page.handleJavaScriptDialog", params)
-        self._close_dialog()
+        # The page may have opened its next dialog before the command returned.
+        if self.dialog is answered:
+            self._close_dialog()
 
     def _close_dialog(self) -> None:
         self.dialog = None

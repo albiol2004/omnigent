@@ -2806,6 +2806,34 @@ async def test_a_dialog_is_reported_at_once_until_it_is_answered(tmp_path: Path)
     assert none["error"] == "no dialog is open"
 
 
+async def test_a_second_dialog_opened_by_the_answer_to_the_first_can_be_answered(
+    tmp_path: Path,
+) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [_point()]
+    first = {"type": "confirm", "message": "Delete it?"}
+    second = {"type": "confirm", "message": "Really?"}
+    chrome.network_on["Input.dispatchMouseEvent"] = [("Page.javascriptDialogOpening", first)]
+    chrome.network_on["Page.handleJavaScriptDialog"] = [
+        ("Page.javascriptDialogClosed", {}),
+        ("Page.javascriptDialogOpening", second),
+    ]
+    chrome.slow["Input.dispatchMouseEvent"] = 3600
+    chrome.page_answers["snapshot"] = [_tree("a")]
+    await _run(chrome, "browser_click", {"ref": 1}, tmp_path / "s")
+
+    answered = await _run(chrome, "browser_dialog", {"accept": True}, tmp_path / "s")
+
+    assert answered["data"]["dialog"] == second
+    chrome.network_on["Page.handleJavaScriptDialog"] = [("Page.javascriptDialogClosed", {})]
+    last = await _run(chrome, "browser_dialog", {"accept": False}, tmp_path / "s")
+    assert last["ok"] is True
+    assert chrome.sent("Page.handleJavaScriptDialog", watch=True) == [
+        {"accept": True},
+        {"accept": False},
+    ]
+
+
 async def test_wait_returns_when_text_appears_and_says_when_it_times_out(tmp_path: Path) -> None:
     chrome = _AgentChrome()
     missed = await _run(chrome, "browser_wait", {"text": "Done", "timeout": 0}, tmp_path / "s")

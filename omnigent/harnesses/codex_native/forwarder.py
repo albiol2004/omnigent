@@ -8325,6 +8325,15 @@ async def _register_child_session(
     nickname = item.get("agent_nickname")
     if isinstance(nickname, str) and nickname:
         data["agent_nickname"] = nickname
+    role = item.get("agent_role") or item.get("agentType")
+    if isinstance(role, str) and role:
+        data["agent_role"] = role
+    prompt = item.get("prompt")
+    if isinstance(prompt, str) and prompt:
+        data["prompt"] = prompt
+    model = item.get("model")
+    if isinstance(model, str) and model.strip():
+        data["model"] = model.strip()
     if isinstance(item.get("parent_item_id"), str):
         data["parent_item_id"] = item["parent_item_id"]
     response = await _post_session_event(

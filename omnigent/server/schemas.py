@@ -1048,6 +1048,7 @@ class ChildSessionSummary(BaseModel):
     updated_at: int
     agent_id: str | None = None
     agent_name: str | None = None
+    sub_agent_name: str | None = None
     current_task_id: str | None = None
     current_task_status: str | None = None
     busy: bool = False
@@ -1061,6 +1062,8 @@ class ChildSessionSummary(BaseModel):
     harness: str | None = None
     llm_model: str | None = None
     model_override: str | None = None
+    reasoning_effort: str | None = None
+    spawn_source: str | None = None
 
 
 # ── Responses ───────────────────────────────────────────────────

@@ -1959,14 +1959,18 @@ async def _register_subagent_child(
     """
     role = spec.get("role")
     agent_type = spec.get("typeName")
+    model = spec.get("model")
+    data: dict[str, object] = {
+        "cascade_id": child_cascade_id,
+        "role": role if isinstance(role, str) else "",
+        "agent_type": agent_type if isinstance(agent_type, str) else "",
+        "tool_call_id": tool_call_id,
+    }
+    if isinstance(model, str) and model.strip():
+        data["model"] = model.strip()
     payload: dict[str, object] = {
         "type": "external_antigravity_subagent_start",
-        "data": {
-            "cascade_id": child_cascade_id,
-            "role": role if isinstance(role, str) else "",
-            "agent_type": agent_type if isinstance(agent_type, str) else "",
-            "tool_call_id": tool_call_id,
-        },
+        "data": data,
     }
     try:
         response = await client.post(
@@ -3112,6 +3116,35 @@ def _resolve_reported_model(display_name: str) -> tuple[str, str | None]:
     return model_id or display_name, effort
 
 
+def _step_model_enum(step: dict[str, object]) -> str | None:
+    """
+    Extract a model enum from either a ``USER_INPUT`` or a committed
+    ``PLANNER_RESPONSE`` step.
+
+    Root cascades carry ``planModel`` on ``USER_INPUT``, while sub-agent
+    cascades receive parent assignments without a ``plannerConfig`` and only
+    name their model on ``PLANNER_RESPONSE`` DONE ``metadata.modelUsage.model``
+    / ``metadata.generatorModel``.
+    """
+    requested = _requested_model_enum_from_step(step)
+    if requested is not None:
+        return requested
+    if step.get("type") != _TYPE_PLANNER_RESPONSE or step.get("status") != _STATUS_DONE:
+        return None
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    raw_usage = metadata.get("modelUsage")
+    if isinstance(raw_usage, dict):
+        usage_model = raw_usage.get("model")
+        if isinstance(usage_model, str) and usage_model:
+            return usage_model
+    gen_model = metadata.get("generatorModel")
+    if isinstance(gen_model, str) and gen_model:
+        return gen_model
+    return None
+
+
 async def _maybe_emit_model_change(
     step: dict[str, object],
     *,
@@ -3120,26 +3153,26 @@ async def _maybe_emit_model_change(
     state: _ReaderState,
 ) -> None:
     """
-    Emit ``external_model_change`` when a USER_INPUT step carries a new model enum.
+    Emit ``external_model_change`` when a step carries a new model enum.
 
     Tracks the per-run ``state.posted_model_enum`` baseline; emits only when the
-    turn's requested model differs from the last-emitted enum (design §10.4).
+    turn's model differs from the last-emitted enum (design §10.4).
     Normalizes agy's display label to ``(family_id, effort)`` so the broker
     stores a launchable CLI model id in ``model_override`` (and emits
     ``external_reasoning_effort_change`` when the label encodes an effort).
     The catalog is fetched once per run and cached in ``state``.
 
     De-dup: this function is only called inside the ``key not in state.seen``
-    branch, so a replayed USER_INPUT (already in ``seen``) never reaches here.
+    branch, so a replayed step (already in ``seen``) never reaches here.
     The enum-vs-posted_enum comparison further deduplicates same-model turns.
 
-    :param step: One RPC step dict (must be a USER_INPUT).
+    :param step: One RPC step dict (USER_INPUT or PLANNER_RESPONSE DONE).
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id.
     :param state: Per-run trackers (posted_model_enum + model_catalog + port).
     :returns: None.
     """
-    model_enum = _requested_model_enum_from_step(step)
+    model_enum = _step_model_enum(step)
     if model_enum is None:
         return
     if model_enum == state.posted_model_enum:

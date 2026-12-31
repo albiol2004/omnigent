@@ -4417,6 +4417,62 @@ def _parse_external_conversation_item(
 
 
 @restart_on_stale_cursor
+def _find_antigravity_native_subagent_child(
+    conversation_store: ConversationStore,
+    parent_id: str,
+    cascade_id: str,
+) -> Conversation | None:
+    """Look up an existing Antigravity sub-agent child by its ``cascade_id`` label."""
+    after: str | None = None
+    while True:
+        page = conversation_store.find_sub_agent_children_by_label_page(
+            parent_id,
+            {_ANTIGRAVITY_NATIVE_SUBAGENT_CASCADE_ID_LABEL_KEY: [cascade_id]},
+            after=after,
+        )
+        for child in page.data:
+            if (
+                child.labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_CASCADE_ID_LABEL_KEY)
+                == cascade_id
+            ):
+                return child
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
+
+
+def _native_subagent_overrides(
+    parent_conv: Conversation,
+    body: SessionEventInput,
+) -> tuple[str | None, str | None]:
+    """Resolve initial ``(model_override, reasoning_effort)`` for a native sub-agent."""
+    raw_model = body.data.get("model")
+    explicit_model = (
+        raw_model.strip()
+        if isinstance(raw_model, str)
+        and raw_model.strip()
+        and raw_model.strip().lower() != "inherit"
+        and raw_model.strip() != "<synthetic>"
+        else None
+    )
+    parent_model = concrete_reported_model(parent_conv.reported_model) or (
+        parent_conv.model_override.strip()
+        if isinstance(parent_conv.model_override, str) and parent_conv.model_override.strip()
+        else None
+    )
+    raw_effort = body.data.get("reasoning_effort")
+    explicit_effort = (
+        raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
+    )
+    parent_effort = (
+        parent_conv.reasoning_effort.strip()
+        if isinstance(parent_conv.reasoning_effort, str) and parent_conv.reasoning_effort.strip()
+        else None
+    )
+    return (explicit_model or parent_model, explicit_effort or parent_effort)
+
+
+@restart_on_stale_cursor
 def _find_claude_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4937,6 +4993,9 @@ async def _create_and_publish_antigravity_child(
     agent_type: str,
     labels: dict[str, str],
     conversation_store: ConversationStore,
+    *,
+    model_override: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     """
     Create an agy sub-agent child row and publish ``session.created``.
@@ -4959,6 +5018,8 @@ async def _create_and_publish_antigravity_child(
             agent_id=parent_conv.agent_id,
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type or _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK,
+            model_override=model_override,
+            reasoning_effort=reasoning_effort,
         )
     except NameAlreadyExistsError:
         # The (parent, title) unique index fired: a concurrent start, or a
@@ -5413,6 +5474,22 @@ async def _create_and_publish_devin_child(
         harness=DEVIN_NATIVE_CODING_AGENT.harness,
     )
     return child.id
+
+
+def _is_antigravity_native_subagent(conv: Conversation) -> bool:
+    """Return whether a child conversation tracks an Antigravity sub-agent."""
+    return (
+        conv.kind == "sub_agent"
+        and conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+        == _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE
+    )
+
+
+def _antigravity_subagent_display_tool(labels: dict[str, str]) -> str:
+    """Return the UI-facing label for an Antigravity sub-agent child."""
+    role = labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_ROLE_LABEL_KEY)
+    agent_type = labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_TYPE_LABEL_KEY)
+    return role or agent_type or _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK
 
 
 def _is_devin_native_subagent(conv: Conversation) -> bool:
@@ -13698,6 +13775,7 @@ def _child_session_summary_from_conversation(
     cached_status: str | None = None,
     harness: str | None = None,
     spec_model: str | None = None,
+    agent_name: str | None = None,
 ) -> ChildSessionSummary:
     """
     Build a :class:`ChildSessionSummary` from a child conversation.
@@ -13772,6 +13850,14 @@ def _child_session_summary_from_conversation(
         # the raw Devin agent_id as ``session_name`` for correlation.
         tool = _devin_subagent_display_tool(labels)
         session_name = labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY)
+    elif _is_antigravity_native_subagent(conv):
+        tool = _antigravity_subagent_display_tool(labels)
+        session_name = labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_CASCADE_ID_LABEL_KEY)
+    elif labels.get(_ACP_SUBAGENT_ID_LABEL_KEY):
+        tool = (conv.sub_agent_name or "").strip() or (
+            display_title.partition(":")[0].strip() if display_title else None
+        ) or None
+        session_name = labels.get(_ACP_SUBAGENT_ID_LABEL_KEY)
     elif display_title and ":" in display_title:
         head, _, tail = display_title.partition(":")
         if head == _UI_ADDED_AGENT_TITLE_PREFIX and ":" in tail:
@@ -13813,6 +13899,13 @@ def _child_session_summary_from_conversation(
             last_message_preview = collapsed[:_CHILD_PREVIEW_LIMIT] or None
 
     routing_decision_id = conv.labels.get(ROUTING_DECISION_LABEL_KEY)
+    is_native_subagent = (
+        _is_codex_native_subagent(conv)
+        or _is_claude_native_subagent(conv)
+        or _is_devin_native_subagent(conv)
+        or _is_antigravity_native_subagent(conv)
+        or bool(labels.get(_ACP_SUBAGENT_ID_LABEL_KEY))
+    )
     return ChildSessionSummary(
         id=conv.id,
         parent_session_id=parent_session_id,
@@ -13820,12 +13913,12 @@ def _child_session_summary_from_conversation(
         task_summary=conv.task_summary,
         tool=tool,
         session_name=session_name,
+        kind="sub_agent" if conv.parent_conversation_id else "default",
         created_at=conv.created_at,
         updated_at=conv.updated_at,
-        # agent_id comes from the conversation row; agent_name and task_id
-        # are no longer available from the (removed) tasks table.
         agent_id=conv.agent_id,
-        agent_name=None,
+        agent_name=agent_name,
+        sub_agent_name=conv.sub_agent_name,
         current_task_id=None,
         current_task_status=current_task_status,
         busy=busy,
@@ -13852,6 +13945,8 @@ def _child_session_summary_from_conversation(
             ),
         ),
         model_override=conv.model_override,
+        reasoning_effort=conv.reasoning_effort,
+        spawn_source="native" if is_native_subagent else "omnigent",
     )
 
 

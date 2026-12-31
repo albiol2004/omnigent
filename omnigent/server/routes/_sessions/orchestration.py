@@ -320,6 +320,8 @@ from omnigent.server.routes._sessions.helpers import (
     _collect_descendant_conversation_ids,
     _consume_pre_resolved_harness_elicitation,
     _create_and_publish_antigravity_child,
+    _find_antigravity_native_subagent_child,
+    _native_subagent_overrides,
     _create_and_publish_codex_child,
     _create_and_publish_devin_child,
     _create_session_worktree,
@@ -3818,14 +3820,19 @@ async def _persist_external_antigravity_subagent_start(
     )
     labels = _antigravity_subagent_labels_from_body(cascade_id, body)
     existing = await asyncio.to_thread(
-        _find_subagent_child_by_title, conversation_store, parent_id, title
+        _find_antigravity_native_subagent_child, conversation_store, parent_id, cascade_id
     )
+    if existing is None:
+        existing = await asyncio.to_thread(
+            _find_subagent_child_by_title, conversation_store, parent_id, title
+        )
     if existing is not None:
         await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )
         return existing.id
+    model_override, reasoning_effort = _native_subagent_overrides(parent_conv, body)
     return await _create_and_publish_antigravity_child(
         parent_id,
         parent_conv,
@@ -3833,6 +3840,8 @@ async def _persist_external_antigravity_subagent_start(
         agent_type if isinstance(agent_type, str) else "",
         labels,
         conversation_store,
+        model_override=model_override,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -16629,7 +16638,7 @@ async def _child_session_summaries_from_conversations(
             child_id: _latest_message_preview(message_items)
             for child_id, message_items in message_items_by_child.items()
         }
-        _, harnesses_by_id, spec_models_by_id = _session_model_metadata_batch(
+        agents_by_id, harnesses_by_id, spec_models_by_id = _session_model_metadata_batch(
             children, agent_store, agent_cache
         )
         return [
@@ -16639,6 +16648,11 @@ async def _child_session_summaries_from_conversations(
                 previews.get(child.id),
                 harness=harnesses_by_id.get(child.id),
                 spec_model=spec_models_by_id.get(child.id),
+                agent_name=(
+                    agents_by_id[child.agent_id].name
+                    if child.agent_id and child.agent_id in agents_by_id
+                    else None
+                ),
             )
             for child in children
         ]

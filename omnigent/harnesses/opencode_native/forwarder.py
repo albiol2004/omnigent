@@ -136,6 +136,8 @@ class _SessionTurn:
     running_response_id: str | None = None
     # Model of the step in flight, ``provider/id``.
     step_model: str | None = None
+    # Last model reported to Omnigent for a child conversation.
+    posted_model: str | None = None
     # (assistantMessageID, ordinal) -> final text awaiting the step-end flush.
     pending_text: dict[tuple[str, int], str] = field(default_factory=dict)
     # (assistantMessageID, ordinal) -> text streamed so far without an end.
@@ -825,6 +827,19 @@ class OpenCodeNativeForwarder:
             if self._bridge_dir is not None:
                 update_active_message_id(self._bridge_dir, message_id, status="busy")
             await self._observe_model(turn.step_model, explicit=False)
+        elif (
+            turn.conversation_id is not None
+            and turn.step_model is not None
+            and turn.step_model != turn.posted_model
+        ):
+            switched = turn.posted_model is not None
+            response = await self._post_event(
+                _EXTERNAL_MODEL_CHANGE,
+                {"model": turn.step_model, "switched": switched},
+                conversation_id=turn.conversation_id,
+            )
+            if response is not None and response.is_success:
+                turn.posted_model = turn.step_model
         await self._begin_turn_if_needed(turn)
         if turn.retry_label is not None:
             turn.retry_label = None
